@@ -58,11 +58,14 @@ def project_recent_rows(
     occurrences = Counter(keys)
     rows: list[Any] = []
     objects: dict[str, dict[str, Any]] = {}
+    provider_labels: dict[str, str] = {}
     for item, key in zip(source_items, keys):
         objects[key] = item
         provider = str(item.get("provider_id") or "local")
         temporal = format_recent_timestamp(item.get("acquired_at"))
-        label = recent_provider_label(provider, provider_display_name)
+        if provider not in provider_labels:
+            provider_labels[provider] = recent_provider_label(provider, provider_display_name)
+        label = provider_labels[provider]
         packet = item.get("_exact_local_cover_evidence")
         link = item.get("_public_canonical_cover_link")
         safe_link = (

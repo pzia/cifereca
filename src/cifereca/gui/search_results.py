@@ -196,6 +196,7 @@ def _render_search_results(self) -> int:
     if self._search_mode == "local":
         audio_formats = {"mp3", "m4a", "ogg", "opus", "flac", "wav"}
         local_rows: list[BookListItem] = []
+        provider_labels = {"local": "Local"}
         for item in state.filter(self._search_local_objects.values()):
             key = str(item["key"])
             media_format = str(item.get("media_format") or "").casefold()
@@ -262,10 +263,12 @@ def _render_search_results(self) -> int:
                     self._library_state_label(item),
                     local_match_explanation(item, state.text, field=state.field),
                 ] if x)
+            if provider not in provider_labels:
+                provider_labels[provider] = self.service.provider_display_name(provider)
             view_row = BookListItem(
                 key, str(item.get("title") or "Sans titre"), str(item.get("author") or ""),
                 summary,
-                self.service.provider_display_name(provider) if provider != "local" else "Local",
+                provider_labels[provider],
                 cover_url,
             )
             if is_c:

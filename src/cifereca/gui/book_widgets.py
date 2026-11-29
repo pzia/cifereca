@@ -101,13 +101,18 @@ class CoverView(Gtk.Overlay):
         self.spinner.set_valign(Gtk.Align.CENTER)
         self.spinner.set_visible(False)
         self.add_overlay(self.spinner)
+        self._logical_size = (self._width, self._height)
 
     def _set_logical_size(self, width: int, height: int) -> None:
         width = int(width)
         height = int(height)
+        size = (width, height)
+        if getattr(self, "_logical_size", None) == size:
+            return
         self.set_size_request(width, height)
         self.picture.set_size_request(width, height)
         self.placeholder.set_pixel_size(max(24, width // 2))
+        self._logical_size = size
 
     def set_missing_size(self, width: int, height: int) -> None:
         """Use a compact placeholder only once cover absence is confirmed."""
@@ -868,10 +873,16 @@ class BookListCell(Gtk.Box):
         while child:
             nxt = child.get_next_sibling(); self.facet_box.remove(child); child = nxt
         tags=getattr(item,'tags',None)
+        visible_facet_labels = []
+        has_author_facet = False
         if tags is not None:
             for facet,callback in tags:
                 guarded = guard_link(callback)
                 self.facet_box.insert(attribute_tag(facet.label,guarded,group=facet.group,tooltip=facet.tooltip),-1)
+                field = getattr(facet, 'field', None)
+                if field != '_overflow':
+                    visible_facet_labels.append(facet.label)
+                has_author_facet = has_author_facet or field == 'author'
         else:
             for label, callback in getattr(item, 'facet_actions', ()):
                 self.facet_box.insert(attribute_tag(label, guard_link(callback)), -1)
@@ -880,7 +891,7 @@ class BookListCell(Gtk.Box):
         self.title_label.set_tooltip_text(item.title)
         self.subtitle_label.set_label(item.subtitle)
         authors = getattr(item, "author_actions", ())
-        self.subtitle_label.set_visible(bool(item.subtitle) and not authors and not any(f.field=="author" for f,_ in (tags or [])))
+        self.subtitle_label.set_visible(bool(item.subtitle) and not authors and not has_author_facet)
         child = self.author_box.get_first_child()
         while child:
             nxt = child.get_next_sibling(); self.author_box.remove(child); child = nxt
@@ -897,10 +908,6 @@ class BookListCell(Gtk.Box):
             link.connect("activate-link", activate)
             self.author_box.insert(link, -1)
         self.author_box.set_visible(bool(authors))
-        visible_facet_labels = [
-            facet.label for facet,_callback in (tags or [])
-            if getattr(facet,'field',None) != '_overflow'
-        ]
         meta_text = compact_row_meta(item.meta, visible_facet_labels)
         self.meta_label.set_label(meta_text)
         self.meta_label.set_visible(bool(meta_text))

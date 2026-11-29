@@ -56,3 +56,16 @@ def test_recent_projection_is_pure_for_empty_and_one_pass_iterable():
     assert rows[0][4] == "Paris"
     assert lookup["one"]["provider_id"] == "paris"
     assert len(calls) == 1
+
+
+def test_provider_labels_are_resolved_once_per_projection_not_cached_across_refresh():
+    calls = []
+    def display(provider):
+        calls.append(provider)
+        return "Source " + str(len(calls))
+    items = [{"placement_id": str(i), "provider_id": "remote"} for i in range(3)]
+    first, _ = project_recent_rows(items, row_factory=_row, provider_display_name=display)
+    second, _ = project_recent_rows(items, row_factory=_row, provider_display_name=display)
+    assert calls == ["remote", "remote"]
+    assert [row[4] for row in first] == ["Source 1"] * 3
+    assert [row[4] for row in second] == ["Source 2"] * 3
