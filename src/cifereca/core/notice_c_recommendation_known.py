@@ -369,3 +369,41 @@ def known_public_c_primary_hit(item: object):
             or visible_facts != projected):
         return None
     return hit
+
+
+def public_c_ranking_group_key(item: object, *, identity_id: str) -> str | None:
+    """Descriptive grouping of already witnessed occurrences at one C revision.
+
+    This is not a possession key, a live C lease or action authorization.
+    Never derive a group from provider/record, ISBN, title, metadata hints or
+    caller-supplied epoch. No storage read, supplier call or row mutation.
+    """
+    from .notice_c_known_projection import matching_live_public_canonical_ref
+    from .notice_c_cached_revision import matching_cached_public_canonical_ref
+    from .notice_c_live_revision import persisted_live_c_revision
+
+    if (type(item) is not SearchResult or type(identity_id) is not str
+            or not identity_id or len(identity_id) > 1024
+            or not identity_id.isprintable()):
+        return None
+    try:
+        binding = known_public_c_binding_facts(item)
+        if binding is None:
+            document = matching_live_public_canonical_ref(item, identity_id=identity_id)
+            if document is None:
+                document = matching_cached_public_canonical_ref(item, identity_id=identity_id)
+            epoch = persisted_live_c_revision(item, document)
+            if document is None or epoch is None:
+                return None
+            binding = document, epoch
+        document, epoch = binding
+        if not _native_canonical(document) or type(epoch) is not int or not 1 <= epoch < 2**63:
+            return None
+        digest = sha256(
+            ("cifereca.public-c.ranking.v1\0" + document.source_key
+             + "\0" + str(epoch)).encode("ascii")
+        ).hexdigest()
+        return "public-c.v1:" + digest
+    except Exception:
+        # A malformed or mutated native occurrence is not evidence.
+        return None
