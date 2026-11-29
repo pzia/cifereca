@@ -1381,7 +1381,6 @@ def connect_configured(self, *, logger, caller_category: str = "other",
             registration_started = time.monotonic()
             registration_returned = False
             try:
-                self._sessions[key] = session
                 binding = {
                     "identity_id": identity_id, "provider_id": provider_id,
                     "credential_id": credential_id,
@@ -1408,6 +1407,10 @@ def connect_configured(self, *, logger, caller_category: str = "other",
                         "is_primary": account.is_primary,
                         "metadata": {"barcode": account.barcode},
                     })
+                # A connected transport is not yet a published Core session.
+                # Failed registration must not leave a closed session reachable
+                # through the live registry while other sources start normally.
+                self._sessions[key] = session
                 all_accounts.extend(accounts)
                 connected.append(key)
                 registration_returned = True
