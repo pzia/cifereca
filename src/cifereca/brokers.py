@@ -111,6 +111,14 @@ class ScopedCatalogSearch:
             return []
         return CatalogBrokerImpl(self.service).known_public_notices(query, **options)
 
+    def public_c_ranking_group_key(self, item: object) -> str | None:
+        """Same admitted reader/epoch; descriptive proof, not a capability."""
+        if not self.request_scope.current(self.service):
+            return None
+        from .core.notice_c_recommendation_known import public_c_ranking_group_key
+        key = public_c_ranking_group_key(item, identity_id=self.request_scope.identity_id)
+        return key if self.request_scope.current(self.service) else None
+
 
 @dataclass(slots=True)
 class CatalogBrokerImpl:

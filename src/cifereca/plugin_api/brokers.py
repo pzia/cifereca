@@ -59,6 +59,20 @@ class KnownPublicNoticeBroker(Protocol):
 
 
 @runtime_checkable
+class PublicNoticeRankingGroupBroker(Protocol):
+    """Optional facet on a reader-scoped catalogue broker.
+
+    Return an opaque equality key for a native, already attested public C
+    document at one revision, or None for absent/invalid evidence or a
+    revoked scope. Use only within the current ranking computation, never
+    as a possession key, action target, live lease or persisted identifier.
+    Do not reconstruct keys, merge titles, modify source rows or grant rights.
+    No I/O. Original occurrences remain available to their ordinary guards.
+    """
+    def public_c_ranking_group_key(self, item: object) -> str | None: ...
+
+
+@runtime_checkable
 class LibraryCoverAuditBroker(Protocol):
     """Optional read-only worker facet of the catalog broker (#3995).
 

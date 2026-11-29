@@ -4,6 +4,7 @@ Synthetic recorded public HTML; only wire transport is substituted, using
 the actual Core HTTPX service and its normal capture wrapper. No network.
 """
 from pathlib import Path
+from copy import copy
 import json
 from time import perf_counter
 
@@ -11,6 +12,7 @@ import httpx
 import pytest
 
 from cifereca import http_trace
+from cifereca.plugin_api import PublicNoticeRankingGroupBroker
 from cifereca.brokers import CatalogBrokerImpl, MetadataBrokerImpl
 from cifereca.core.notice_c_cover_index import persist_exact_public_search_cover
 from cifereca.core.notice_c_known_projection import matching_live_public_canonical_ref
@@ -98,6 +100,9 @@ def test_public_recommendations_httpx_cold_warm_and_429(tmp_path, monkeypatch, c
         assert [p for p, _ in service.searchable_providers()] == [session.provider_id]
         metadata = MetadataBrokerImpl(service)
         catalog = CatalogBrokerImpl(service)
+        scoped = catalog.for_identity(owner)
+        assert isinstance(scoped, PublicNoticeRankingGroupBroker)
+        assert not isinstance(catalog, PublicNoticeRankingGroupBroker)
         cache = LibrarySnapshotCache()
         receipt = {}
         dispatches = []
@@ -158,6 +163,30 @@ def test_public_recommendations_httpx_cold_warm_and_429(tmp_path, monkeypatch, c
         assert known.source_credential == "" and cached.source_credential == "__public__"
         assert set(row.item.title for row in cold.ranked) == set(row.item.title for row in warm.ranked)
         receipt["warm"]["exact_c_overlap_rows"] = 2
+        group = scoped.public_c_ranking_group_key(live)
+        assert type(group) is str and group.startswith("public-c.v1:")
+        assert scoped.public_c_ranking_group_key(cached) == group
+        assert scoped.public_c_ranking_group_key(known) == group
+        # Original native receipts only: clones and visible metadata are
+        # not proof, even with copied private attributes and equal titles.
+        for item in (live, cached, known):
+            assert scoped.public_c_ranking_group_key(copy(item)) is None
+        assert scoped.public_c_ranking_group_key({
+            "title": live.title, "metadata": {"notice_c_known": True},
+        }) is None
+        saved_epoch = cached._core_notice_canonical_cover_document_epoch
+        cached._core_notice_canonical_cover_document_epoch = saved_epoch + 1
+        assert scoped.public_c_ranking_group_key(cached) is None
+        cached._core_notice_canonical_cover_document_epoch = saved_epoch
+        assert scoped.public_c_ranking_group_key(cached) == group
+        known.title += " modified"
+        assert scoped.public_c_ranking_group_key(known) is None
+        known.title = live.title
+        assert scoped.public_c_ranking_group_key(known) == group
+        # Distinct exact canonical seed is never grouped by similar theme.
+        seed, = [row.item for row in warm.ranked if row.item.source_provider == "seller-fixture"]
+        seed_key = scoped.public_c_ranking_group_key(seed)
+        assert seed_key is not None and seed_key != group
         # This is a separate ranking/UI convergence issue: the current
         # engine uses different keys for C description and source offers.
         # Do not silently drop either row or merge by title/ISBN here.
@@ -181,6 +210,11 @@ def test_public_recommendations_httpx_cold_warm_and_429(tmp_path, monkeypatch, c
         exchanges = capture.snapshot()["exchanges"]
         assert len(exchanges) == (2 if trace_enabled else 0)
         assert all(e["request"]["producer"] == "provider.numilog.public" for e in exchanges)
+        # A source-generation revocation denies even valid known C keys.
+        service._source_context_epoch += 1
+        for item in (live, cached, known, seed):
+            assert scoped.public_c_ranking_group_key(item) is None
+        assert calls == [200, 429]
         with capsys.disabled():
             print("CIFERECA_4681_HTTPX_RECEPTION=" + json.dumps({
                 "trace": trace_enabled, "wire_statuses": calls, "capture_exchanges": len(exchanges),
