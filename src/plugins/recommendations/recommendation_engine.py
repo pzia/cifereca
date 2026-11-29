@@ -87,7 +87,27 @@ def author_values(item: Any) -> list[str]:
 
 
 def subject_values(item: Any) -> list[str]:
-    return field_values(item, "subjects", "subject", "tags", "genres", "genre", "categories")
+    values = field_values(item, "subjects", "subject", "tags", "genres", "genre", "categories")
+    # The existing public C projection also carries explicit keywords and
+    # themes. Treat those labels as ordinary documentary subjects, never
+    # as a new preference, award, identity or entitlement signal.
+    # Only the current row's own declared text is admitted: no traversal
+    # of alternative notices, arbitrary mappings or opaque proof objects.
+    md = metadata(item)
+    epub = md.get("epub_metadata")
+    epub = epub if isinstance(epub, Mapping) else {}
+    for name in ("keywords", "themes"):
+        for raw in (get_field(item, name, None), md.get(name), epub.get(name)):
+            if type(raw) is str:
+                parts = (raw,)
+            elif type(raw) in (list, tuple) and len(raw) <= 32:
+                parts = raw
+            else:
+                continue
+            if all(type(part) is str and len(part) <= 8192
+                   and part.isprintable() for part in parts):
+                values.extend(part for part in parts if part.strip())
+    return values
 
 
 def series_values(item: Any) -> list[str]:
