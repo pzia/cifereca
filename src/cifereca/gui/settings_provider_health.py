@@ -39,14 +39,14 @@ def build_provider_health_settings(window, *, section, page_lifetime, Gtk, Adw):
         shown[0] = current
         rendering[0] = True
         try:
-            switch.set_active(current is not None and current[2])
+            switch.set_active(current is not None and (current[2] or current[3]))
             switch.set_sensitive(current is not None)
         finally:
             rendering[0] = False
         if current is None:
             status.set_label("Surveillance indisponible.")
         elif current[2] != current[3]:
-            status.set_label("État non persisté : vérifier le réglage avant redémarrage.")
+            status.set_label("Collecte arrêtée, désactivation non enregistrée : désactiver à nouveau avant redémarrage.")
         elif current[2]:
             status.set_label("Surveillance active. Consulter Plugins puis Diagnostics.")
         else:
