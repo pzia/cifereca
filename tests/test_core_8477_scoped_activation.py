@@ -237,3 +237,35 @@ def test_new_publication_during_connect_rejects_stale_session_and_retries_latest
     assert service._sessions["fixture-b::b"] is b.created[0]
     global_read.assert_not_called()
     scoped_read.assert_called_once()
+
+
+@pytest.mark.parametrize("when", ["during_connect", "after_publish"])
+def test_full_refresh_cannot_republish_a_retired_direct_session(rig, when):
+    service, manager, events, a, b, global_read, scoped_read = rig
+    latest = Adapter("fixture-a", events)
+
+    def replace():
+        manager.adapters["fixture-a"] = latest
+        service.attach_plugin_manager(manager)
+
+    # In the second case A connects first, then B's connect replaces A
+    # before the full sweep publishes its account roster.
+    (a if when == "during_connect" else b).hook = replace
+    result = service.connect_configured_with_caller(caller_category="explicit_refresh")
+    stale = a.created[-1]
+    healthy = b.created[-1]
+    assert "fixture-a::a" not in service._sessions
+    assert "fixture-a::a" not in result["connected"]
+    assert all(account.provider_id != "fixture-a" for account in service.accounts)
+    assert service._sessions["fixture-b::b"] is healthy
+    global_read.assert_called_once()
+
+    result = activate(service)
+    assert stale.closes == 1
+    assert service._sessions["fixture-a::a"] is latest.created[0]
+    assert service._sessions["fixture-b::b"] is healthy
+    assert healthy.closes == 0
+    assert "fixture-a::a" not in result["errors"]
+    assert "fixture-missing::m" in result["errors"]
+    global_read.assert_called_once()
+    scoped_read.assert_not_called()
