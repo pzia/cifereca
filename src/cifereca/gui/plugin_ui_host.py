@@ -398,7 +398,11 @@ class _UiHost:
             self.window.open_identity_view(identity_id, route=route, providers=providers)
     def synchronize(self, *, deep: bool = False, control=None) -> None:
         if self._window_alive():
-            self.window.run_opening_sync(control, deep=deep)
+            # This host action is an explicit command, including plugin
+            # buttons which do not supply a GTK control (Home compact row).
+            from .startup_lifecycle import explicit_opening_request
+            with explicit_opening_request(self.window):
+                self.window.run_opening_sync(control, deep=deep)
     def subscribe_identity_overview(self, callback):
         # Do not register a new owner-bound observer once teardown has started.
         if not self._window_alive():
