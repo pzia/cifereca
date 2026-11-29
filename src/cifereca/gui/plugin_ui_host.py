@@ -400,7 +400,7 @@ class _UiHost:
         if self._window_alive():
             # This host action is an explicit command, including plugin
             # buttons which do not supply a GTK control (Home compact row).
-            from .startup_lifecycle import explicit_opening_request
+            from cifereca.gui.startup_lifecycle import explicit_opening_request
             with explicit_opening_request(self.window):
                 self.window.run_opening_sync(control, deep=deep)
     def subscribe_identity_overview(self, callback):
