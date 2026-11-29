@@ -73,10 +73,9 @@ def connect_configured_sources(
         window.dashboard_loading_status.set_label("Connexion aux sources en arrière-plan…")
         window.dashboard_loading_status.set_visible(True)
 
-    def ok(result: dict[str, Any]) -> None:
+    def complete(result: dict[str, Any]) -> None:
         # A TaskRunner result may have been queued before close().
         # Detached GTK widgets must never receive its completion.
-        release_startup()
         if getattr(window, "_closed", False) or window.service is not service:
             return
         _TRACE_LOG.info("TRACE gui connect-configured ok connected=%s errors=%s", len(result.get("connected", [])), len(result.get("errors", {}) or {}))
@@ -127,6 +126,8 @@ def connect_configured_sources(
         # A close can happen after the connection callback but before GTK
         # dispatches this idle source. Never start sync on a dead window.
         def initial_opening_sync():
+            if window.service is not service:
+                return
             # A one-shot marker, consumed synchronously by run_opening_sync.
             # A later user command with control=None must never inherit
             # startup-only consent from this particular connection callback.
@@ -144,6 +145,8 @@ def connect_configured_sources(
             # activation has already read its newly connected borrowers only;
             # it is never permission to start global inventory/acquisition.
             def explicit_refresh_sync():
+                if window.service is not service:
+                    return
                 with explicit_opening_request(window):
                     window.run_opening_sync()
             idle_add(once_while_open(window, explicit_refresh_sync))
@@ -153,12 +156,20 @@ def connect_configured_sources(
         if timeout_add_seconds is not None and source_remove is not None:
             from . import source_inventory_timer
             def schedule_inventory_timer():
+                if window.service is not service:
+                    return
                 source_inventory_timer.configure(
                     window, idle_add=idle_add,
                     timeout_add_seconds=timeout_add_seconds,
                     source_remove=source_remove,
                 )
             idle_add(once_while_open(window, schedule_inventory_timer))
+
+    def ok(result: dict[str, Any]) -> None:
+        try:
+            complete(result)
+        finally:
+            release_startup()
 
     def err(exc: BaseException) -> None:
         release_startup()
