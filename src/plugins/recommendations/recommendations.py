@@ -2439,6 +2439,9 @@ class UxRecommendationsView:
                 exploration=exploration,
                 exclude_owned=exclude_owned,
                 snapshot_cache=self._library_snapshot_cache,
+                **({"use_public_documentary": True} if callable(
+                    getattr(type(metadata_broker), "library_documentary_entries", None)
+                ) else {}),
                 **({"use_saved_explicit_preferences": True} if use_preferences else {}),
                 **({"documentary_source_policy": "attested_local"} if local_only else {}),
                 progress=progress,
@@ -3827,27 +3830,37 @@ class UxRecommendationsView:
 
 def _refresh_on_first_map(view, widget, GLib):
     """Schedule exactly one initial refresh when the page becomes visible."""
-    scheduled = False
+    pending = False
+    started = False
 
     def refresh_if_active():
-        if getattr(view, "_disposed", False):
+        nonlocal pending, started
+        pending = False
+        if getattr(view, "_disposed", False) or started:
             return False
+        mapped = getattr(widget, "get_mapped", None)
+        if callable(mapped) and not mapped():
+            # The first map may have been transient. The next real map
+            # can rearm this idle without starting hidden catalogue work.
+            return False
+        started = True
         view.refresh()
         return False
 
     def on_map(_widget):
-        nonlocal scheduled
+        nonlocal pending
         if getattr(view, "_disposed", False):
             return
-        if scheduled:
+        if started:
             # Same-profile notifications received while the page was hidden
             # remain pending. A remap without a pending notification is free.
             resume = getattr(view, "_schedule_overview_refresh", None)
             if callable(resume):
                 resume()
             return
-        scheduled = True
-        GLib.idle_add(refresh_if_active)
+        if not pending:
+            pending = True
+            GLib.idle_add(refresh_if_active)
 
     widget.connect("map", on_map)
     get_mapped = getattr(widget, "get_mapped", None)

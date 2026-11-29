@@ -463,12 +463,51 @@ def _query_label_order(value: str) -> tuple[bool, str, str]:
     return (value.isupper(), value.casefold(), value)
 
 
+def _public_documentary_values(book: Any, identity_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Consume only the closed Core library facet, never candidate metadata."""
+    if type(book) is not dict or book.get("identity_id") != identity_id:
+        return (), ()
+    if book.get("state") != "local" or book.get("local") is not True:
+        return (), ()
+    artifact, placement = book.get("artifact_id"), book.get("placement_id")
+    if any(type(value) is not str or not 0 < len(value) <= 256
+           or not value.isprintable() for value in (artifact, placement)):
+        return (), ()
+    placements = book.get("placements")
+    if type(placements) not in (tuple, list) or not 0 < len(placements) <= 256:
+        return (), ()
+    matches = [row for row in placements if type(row) is dict
+               and row.get("placement_id") == placement]
+    if (len(matches) != 1 or matches[0].get("identity_id") != identity_id
+            or matches[0].get("state") != "present"):
+        return (), ()
+    facts = book.get("public_documentary")
+    if type(facts) is not dict or not facts or not facts.keys() <= {"subjects", "series"}:
+        return (), ()
+    for values in facts.values():
+        if (type(values) is not tuple or not 0 < len(values) <= 32
+                or any(type(value) is not str or not 0 < len(value) <= 8192
+                       or not value.isprintable() or value != value.strip()
+                       for value in values)
+                or sum(len(value.encode("utf-8")) for value in values) > 32768):
+            return (), ()
+    return facts.get("subjects", ()), facts.get("series", ())
+
+
 def build_profile(
     books: Sequence[Any], *,
     identity_id: str | None = None,
     explicit_signals: Sequence[ExplicitReadingSignal] | None = None,
     documentary_source_policy: str = "neutral",
+    include_public_documentary: bool = False,
 ) -> ProfileVector:
+    if type(include_public_documentary) is not bool:
+        raise ValueError("invalid_public_documentary_mode")
+    if include_public_documentary and (
+        type(identity_id) is not str or not 0 < len(identity_id) <= 256
+        or identity_id != identity_id.strip() or not identity_id.isprintable()
+    ):
+        raise ValueError("invalid_public_documentary_scope")
     if type(documentary_source_policy) is not str or documentary_source_policy not in (
         "neutral", "attested_local",
     ):
@@ -514,13 +553,22 @@ def build_profile(
         # The same descriptive fact may be projected at the top level, in
         # catalogue metadata and in EPUB metadata. Count books, not copies
         # of a fact. A title/description overlap is one lexical signal too.
+        public_subjects, public_series = (
+            _public_documentary_values(book, identity_id)
+            if include_public_documentary else ((), ())
+        )
         book_subjects = {
-            token for subject in subject_values(book) for token in tokens(subject)
+            token for subject in (*subject_values(book), *public_subjects)
+            for token in tokens(subject)
         }
         if signal_weight:
             subjects.update({token: signal_weight for token in sorted(book_subjects)})
         book_series: set[str] = set()
-        for value in series_values(book):
+        native_series = series_values(book)
+        # A distinct public series must not replace a native declaration.
+        # The public facet supplies a series only when the native row is silent.
+        series_labels_for_book = native_series if any(map(normalize, native_series)) else public_series
+        for value in series_labels_for_book:
             key = normalize(value)
             if key and key not in book_series:
                 # The first projection of a fact in one book keeps its
