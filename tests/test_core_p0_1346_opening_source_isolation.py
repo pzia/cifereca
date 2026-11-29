@@ -117,8 +117,12 @@ def test_failed_loan_acquisition_marks_only_origin_source_partial(
         enable_synthetic_paris_opening(service)
         attach_opening_loan_reader(service, lambda account, force=False: [loan] if account is paris else [], typed=lambda a: a.provider_id != "paris")
         result = service.opening_sync()
-        assert next(row for row in result["identities"]
-                    if row["identity_id"] == "default")["attention_required"] == 1
+        default = next(row for row in result["identities"] if row["identity_id"] == "default")
+        assert default["attention_required"] == 1
+        receipt = default["source_phase_outcomes"]["items"]
+        assert any(row["status"] == "partial" and "acquisition_attention" in row["reasons"]
+                   for row in receipt)
+        assert any(row["status"] == "success" and not row["reasons"] for row in receipt)
         assert _state(service, paris)["status"] == "partial"
         assert _state(service, kobo)["status"] == "success"
     finally:
