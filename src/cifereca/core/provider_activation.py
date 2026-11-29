@@ -168,48 +168,58 @@ def current(service, activation, provider_id, plugin):
         return False
 
 
-def finish(service, activation, accounts, errors, failures):
+def finish(service, activation, sessions, accounts, errors, failures):
     """Publish a scoped roster; never change the selected identity or run Sync."""
     affected, publication, manager, epoch = activation
     partial = False
     if not affected:
         return result(service)
+    stale = False
     with source_context_mutation(service):
-        if source_context_epoch(service) != epoch:
-            # A newer publication has its own queued task. Do not publish a
-            # stale roster/error, nor undo an explicit disconnect or close.
+        if (source_context_epoch(service) != epoch
+                or any(not current(service, activation, pid, publication[pid][1])
+                       for pid in affected if pid in publication)):
+            stale = True
             if getattr(service, "_activation_pending_providers", None):
                 service._activation_pending_providers.update(affected)
-            return result(service, partial=True)
-        service._session_errors.update(errors)
-        service._connection_failures_by_key = {
-            **getattr(service, "_connection_failures_by_key", {}), **failures,
-        }
-        service._connect_failures_public = tuple(service._connection_failures_by_key.values())
-        with service._search_generation_lock:
-            owner = getattr(service.current_identity, "identity_id", None)
-            old_current = service.current_account
-            old_primary = service.primary
-            rows = list(service.accounts)
-            rows.extend(accounts)
-            previous = getattr(service, "_activation_previous_account", None)
-            if previous is not None and previous[0] == owner and old_current.provider_id == "local":
-                replacement = next((row for row in accounts if _account_scope(row) == previous), None)
-            else:
-                replacement = None
-            if replacement is None and old_current.provider_id == "local":
-                replacement = next((row for row in accounts if row.identity_id == owner), None)
-            if replacement is not None:
-                rows = [row for row in rows if row is not old_current]
-                service.current_account = replacement
-                if old_primary is old_current:
-                    service.primary = replacement
-                service._account_context_epoch += 1
-                service._active_session_key = service._session_key(
-                    replacement.provider_id, replacement.credential_id)
-            service.accounts = rows
-            service._activation_previous_account = None
-            account_epoch = service._account_context_epoch
+        else:
+            service._sessions.update(sessions)
+            service._session_errors.update(errors)
+            service._connection_failures_by_key = {
+                **getattr(service, "_connection_failures_by_key", {}), **failures,
+            }
+            service._connect_failures_public = tuple(service._connection_failures_by_key.values())
+            with service._search_generation_lock:
+                owner = getattr(service.current_identity, "identity_id", None)
+                old_current = service.current_account
+                old_primary = service.primary
+                rows = list(service.accounts)
+                rows.extend(accounts)
+                previous = getattr(service, "_activation_previous_account", None)
+                if previous is not None and previous[0] == owner and old_current.provider_id == "local":
+                    replacement = next((row for row in accounts if _account_scope(row) == previous), None)
+                else:
+                    replacement = None
+                if replacement is None and old_current.provider_id == "local":
+                    replacement = next((row for row in accounts if row.identity_id == owner), None)
+                if replacement is not None:
+                    rows = [row for row in rows if row is not old_current]
+                    service.current_account = replacement
+                    if old_primary is old_current:
+                        service.primary = replacement
+                    service._account_context_epoch += 1
+                    service._active_session_key = service._session_key(
+                        replacement.provider_id, replacement.credential_id)
+                service.accounts = rows
+                service._activation_previous_account = None
+                account_epoch = service._account_context_epoch
+    if stale:
+        for session in sessions.values():
+            try:
+                session.close()
+            except Exception:
+                pass
+        return result(service, partial=True)
 
     # Read only newly connected borrowers of the still selected identity.
     # This is the existing typed loan display reader, not acquisition/Sync.
@@ -243,13 +253,37 @@ def finish(service, activation, accounts, errors, failures):
     return result(service, partial=partial)
 
 
+def configured_row_current(service, row, plugin):
+    """Check exact persisted owner and row before an automatic login."""
+    provider = row["provider"].strip().lower()
+    credential = row["id"].strip()
+    if row.get("anonymous") is True:
+        return not any(
+            str(candidate.get("provider") or "").strip().lower() == provider
+            for candidate in service.config.provider_accounts(enabled_only=True)
+            if isinstance(candidate, dict)
+        ) and not plugin.descriptor.credential_fields
+    try:
+        owner = row.get("identity_id")
+        if type(owner) is not str or not owner or service.identity_by_id(owner) is None:
+            return False
+        matches = [candidate for candidate in service.config.provider_accounts(enabled_only=True)
+                   if isinstance(candidate, dict)
+                   and str(candidate.get("provider") or "").strip().lower() == provider
+                   and str(candidate.get("id") or "").strip() == credential]
+        return (len(matches) == 1 and matches[0] == row
+                and service.storage.identity_for_connection(provider, credential) == owner)
+    except Exception:
+        return False
+
+
 def result(service, *, partial=False):
     from .public_provider_diagnostics import bounded_connection_failures
     return {
         "accounts": getattr(service, "accounts", []),
         "identities": getattr(service, "identities", []),
         "loans": getattr(service, "last_loans", []),
-        "connected": [key for key, session in service._sessions.items()
+        "connected": [key for key, session in list(service._sessions.items())
                       if getattr(session, "connected", None) is True],
         "errors": dict(getattr(service, "_session_errors", {})),
         "connection_failures": bounded_connection_failures(
