@@ -100,17 +100,23 @@ utile, coalescence des rafraîchissements partiels, MMR borné et rendu GTK virt
 
 ## Diagnostic de performance
 
-Les refresh Recommendations émettent deux lignes de trace expurgées dans le logger `cifereca.plugin.recommendations` :
+Le logger `cifereca.plugin.recommendations` émet les mesures suivantes :
 
-- `TRACE recommendations performance ...` : `snapshot_ms`, `profile_ms`, `providers_ms`, `catalog_ms`, `rank_ms`, `total_ms` ;
+- `TRACE recommendations performance ...` : `snapshot_ms`, `snapshot_policy`, `profile_ms`, `providers_ms`, `catalog_ms`, `rank_ms`, `total_ms`, annulation ;
+- `TRACE recommendations catalogue-dispatch ...` : appels du broker catalogue, lectures locales C, lots cachés/non cachés et réponses historiques non qualifiées ;
+- `TRACE recommendations library-snapshot ...` : lectures et réutilisation du snapshot ;
 - `TRACE recommendations ui ...` : `apply_ms` et `total_ui_ms`.
+
+Un dispatch broker ou un lot hors cache ne prouve pas un échange HTTP. Ces traces ne mesurent pas le transport.
 
 Les traces ne contiennent ni identifiant de profil, ni titre de livre, ni requête catalogue. Pour #519, comparer en priorité `snapshot_ms` au `total_ui_ms` sur le profil représentatif, trois fois de suite.
 
 
 ## Snapshot bibliothèque de session
 
-Depuis 0.2.20, Recommendations conserve un snapshot de projection par identité pendant la session. Les recalculs manuels, changements de filtres nécessitant un recalcul et retours sur une identité déjà visitée ne relisent plus systématiquement `metadata.library_entries(..., scan=False)`. Une notification `identity_overview` invalide le cache avant le recalcul coalescé suivant.
+Le parcours historique et celui par livre de référence conservent un snapshot par identité pendant la session. Le recalcul explicite invalide le snapshot courant ; les changements de projection observables l'invalident par identité avant recalcul coalescé. Une rafale de notifications de même profil sur page masquée est différée jusqu'au remap ; un changement de profil révoque immédiatement l'ancien calcul.
+
+Sur Core exposant le port optionnel `library_documentary_entries(identity_id=...)`, le calcul global lit une projection enrichie fraîche par campagne admise (#4681). L'égalité des compteurs de bibliothèque ne garantit pas la fraîcheur des preuves C : cette lecture n'entre donc pas dans le cache de session historique. La série native prévaut ; les thèmes publics qualifiés complètent le profil sans poids supplémentaire. Les anciens brokers gardent leur fonctionnement historique. Aucun scan, aucune seconde lecture de bibliothèque ni autorisation fournisseur n'est ajouté.
 
 La recette `tests/test_snapshot_burst_measurement.py` compare trois recalculs synthétiques de 562 livres : le chemin sans cache effectue 3 lectures complètes, le chemin avec cache 1 seule. Les traces `TRACE recommendations performance` exposent désormais aussi `snapshot_cached=true|false`, sans identifiant ni contenu de livre.
 
@@ -126,9 +132,9 @@ grep "TRACE recommendations" <fichier.log> | \
   python3 src/plugins/recommendations/trace_report.py -
 ```
 
-Le rapport donne le nombre de refresh, les snapshots cachés/non cachés et les médianes/min/max de `snapshot_ms`, profil, recherche catalogue, classement, calcul total, application UI et temps UI total. Avec au moins trois relances, il signale explicitement si plusieurs snapshots complets non cachés persistent après l’amorçage.
+Le rapport indique les effectifs et médianes/min/max, p50 et p95 (rang supérieur), ainsi que les calculs annulés. Il distingue les lectures documentaires fraîches voulues, les lectures directes historiques et les misses/hits de cache historiques. Les anciens journaux sans politique restent lisibles ; un miss historique répété est un signal à qualifier, pas une preuve d'anomalie. Les compteurs de dispatches et de lots sont agrégés séparément avec couverture par champ, sans reconstituer de lien entre événements concurrents par leur ordre. Les appels HTTP effectifs restent non mesurés.
 
-Pour une recette déterministe volumineuse, le dépôt fournit aussi `simulation/profiles/ux-library.toml` (1 000 EPUB locaux + Kobo Vault + Numilog). Le rapport n’enregistre ni identité, ni titre, ni requête catalogue.
+Pour une recette déterministe volumineuse, le dépôt fournit aussi `simulation/profiles/ux-library.toml` (1 000 EPUB locaux + Kobo Vault + Numilog). Le rapport n’enregistre ni identité, ni titre, ni requête catalogue. Le profil de simulation seul n'exerce pas automatiquement Recommandations : utiliser le plugin exact du checkout, un état isolé et des fournisseurs synthétiques. Le comparatif local `measure_documentary_pairs` de `tests/test_snapshot_burst_measurement.py` isole l'ablation de la facette sur 653 livres en mémoire ; exécuter le module avec son environnement de test pour 20 paires alternées. Ce n'est pas une comparaison entre deux SHA, une mesure SQLite ou une recette GTK/HTTP.
 
 
 ## Durcissement des identifiants — 0.2.26

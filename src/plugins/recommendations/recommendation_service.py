@@ -365,7 +365,8 @@ def compute_recommendations(
         _LOG.info(
             "TRACE recommendations performance books=%s queries=%s providers=%s "
             "snapshot_ms=%.3f snapshot_cached=%s profile_ms=%.3f providers_ms=%.3f "
-            "catalog_ms=%.3f rank_ms=%.3f total_ms=%.3f cancelled=%s",
+            "catalog_ms=%.3f rank_ms=%.3f total_ms=%.3f cancelled=%s "
+            "snapshot_policy=%s",
             len(books),
             len(queries),
             len(providers),
@@ -377,6 +378,9 @@ def compute_recommendations(
             rank_ms,
             (time.perf_counter() - total_started) * 1000.0,
             str(bool(cancelled)).lower(),
+            "documentary_fresh" if documentary_loaded else (
+                "legacy_cache" if snapshot_cache is not None else "legacy_direct"
+            ),
         )
         _LOG.info(
             "TRACE recommendations catalogue-dispatch broker_search_calls=%s "
