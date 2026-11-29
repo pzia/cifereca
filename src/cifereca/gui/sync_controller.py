@@ -577,7 +577,7 @@ def _refresh_sync_page(self) -> None:
                     if not sync_action_scope_current(self, scope):
                         return
                     button.set_sensitive(False)
-                    from .startup_lifecycle import connection_caller
+                    from cifereca.gui.startup_lifecycle import connection_caller
                     with connection_caller(self, "explicit_refresh"):
                         self.connect_configured_sources()
                 reconnect.connect("clicked", retry)
