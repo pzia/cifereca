@@ -27,6 +27,28 @@ def attribute_tag(label,callback=None,*,group='form',tooltip=None):
     full_label=str(label)
     display_label=compact_facet_label(full_label)
     button_cls = getattr(Gtk, 'Button', None)
+    # Native GTK: set initial properties at construction, before parenting.
+    # No widget or callback survives a bind; the epoch guard remains intact.
+    if getattr(Gtk.Label, "__gtype__", None) is not None and (
+        not callback or getattr(button_cls, "__gtype__", None) is not None
+    ):
+        alignment = dict(halign=Gtk.Align.START, valign=Gtk.Align.CENTER,
+                         tooltip_text=tooltip or full_label)
+        clickable = bool(callback and button_cls is not None)
+        text = Gtk.Label(
+            label=display_label, xalign=0, single_line_mode=True,
+            ellipsize=Pango.EllipsizeMode.END,
+            max_width_chars=LIST_FACET_MAX_CHARS, hexpand=True,
+            **({} if clickable else alignment),
+        )
+        if clickable:
+            tag = button_cls(child=text, **alignment)
+            tag.add_css_class('flat')
+            tag.connect('clicked', lambda _button: callback(None))
+        else:
+            tag = text
+        _add_css(tag, 'book-tag', 'tag-content' if group == 'content' else 'tag-form')
+        return tag
     text=Gtk.Label(label=display_label, xalign=0)
     try:
         text.set_single_line_mode(True)
