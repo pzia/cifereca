@@ -106,7 +106,8 @@ def connect_configured_sources(
                 window.run_opening_sync()
             finally:
                 window._source_inventory_startup_pending = False
-        if not getattr(window, "_source_inventory_startup_connection_seen", False):
+        if (caller_category == "startup/connect_configured"
+                and not getattr(window, "_source_inventory_startup_connection_seen", False)):
             window._source_inventory_startup_connection_seen = True
             idle_add(once_while_open(window, initial_opening_sync))
         elif caller_category == "explicit_refresh":
@@ -147,11 +148,17 @@ def connect_configured_sources(
     # reconnect submission and removes it immediately afterward. A stray or
     # unknown marker cannot become Core provenance.
     startup_seen = getattr(window, "_source_inventory_startup_connection_seen", False) is True
-    caller_category = (
-        "startup/connect_configured" if not startup_seen else
-        "plugin_activation" if getattr(window, "_provider_connect_caller_hint", None) == "plugin_activation"
-        else "explicit_refresh"
+    startup_started = getattr(window, "_source_inventory_startup_connection_started", False) is True
+    is_activation = (
+        getattr(window, "_provider_connect_caller_hint", None) == "plugin_activation"
+        and (startup_started or startup_seen)
     )
+    caller_category = (
+        "plugin_activation" if is_activation else
+        "startup/connect_configured" if not startup_seen else "explicit_refresh"
+    )
+    if caller_category == "startup/connect_configured":
+        window._source_inventory_startup_connection_started = True
     # The dedicated Core facade accepts this audited marker. Historical
     # test/plugin service doubles may expose only connect_configured(); do
     # not force a new argument into that established public method.
