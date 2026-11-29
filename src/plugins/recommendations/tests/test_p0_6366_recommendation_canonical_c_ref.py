@@ -468,3 +468,55 @@ def test_public_c_keywords_and_themes_rank_after_restart_without_supplier(tmp_pa
         assert restored.entitlements() == [] and restored.acquisitions() == []
     finally:
         restored.close()
+
+
+def test_exact_rank_group_real_host_retains_originals_and_paint_receipt(tmp_path):
+    from cifereca.brokers import CatalogBrokerImpl
+    from cifereca.core.notice_c_recommendation_known import public_c_ranking_group_key
+    from cifereca.gui.plugin_public_c_binding import (
+        issue_public_c_group_binding, public_c_binding_revision,
+    )
+    from recommendation_engine import build_profile
+    from recommendation_engine_fast import rank_candidates_prepared
+
+    db = Storage(tmp_path / "exact-group.sqlite")
+    try:
+        live = _verified(db, metadata={"subjects": ["histoire"]})
+        known, = CatalogBrokerImpl(NS(storage=db)).known_public_notices("Même", scope="digital")
+        group = public_c_ranking_group_key(live, identity_id="alice")
+        assert group is not None
+        assert public_c_ranking_group_key(known, identity_id="alice") == group
+        def key(item):
+            value = public_c_ranking_group_key(item, identity_id="alice")
+            return "c-group:" + value if value is not None else None
+        profile = build_profile([{"title": "Autre livre", "author": "Même auteur",
+                                  "metadata": {"subjects": ["histoire"]}}])
+        ranked, = rank_candidates_prepared(profile, [[known, live]], exploration=0, group_key=key)
+        assert ranked.query_hits == 1 and len(ranked.notices) == 2
+        assert {id(v.item) for v in ranked.notices} == {id(known), id(live)}
+        window = NS(service=NS(current_identity=NS(identity_id="alice"),
+                               _account_context_epoch=1, _source_context_epoch=1))
+        host = NS(public_notice_group_cover_binding=lambda item, **kw:
+                  issue_public_c_group_binding(window, item, **kw))
+        doc, receipt = _attested_recommendation_c_cover(
+            ranked, host=host, identity_id="alice", catalogue_sources=(), with_receipt=True,
+        )
+        assert doc == live._core_notice_canonical_cover_document_ref
+        assert public_c_binding_revision(window, doc, receipt) is not None
+        assert _attested_recommendation_c_cover(
+            ranked, host=_host(), identity_id="alice", catalogue_sources=(),
+        ) is None
+        assert _attested_recommendation_c_cover(
+            replace(ranked, group_key=""), host=host, identity_id="alice", catalogue_sources=(),
+        ) is None
+        assert _attested_recommendation_c_cover(
+            ranked, host=host, identity_id="alice", catalogue_sources=("unrelated",),
+        ) is None
+        known.title += " modified"
+        assert public_c_binding_revision(window, doc, receipt) is None
+        assert _attested_recommendation_c_cover(
+            ranked, host=host, identity_id="alice", catalogue_sources=(),
+        ) is None
+        assert db.entitlements() == [] and db.acquisitions() == []
+    finally:
+        db.close()

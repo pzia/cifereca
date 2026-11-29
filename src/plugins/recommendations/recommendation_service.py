@@ -203,8 +203,9 @@ def _provisional_head(
             sources=tuple(sources),
             query_hits=0,
             notices=tuple(notices.values()),
+            group_key=key if key.startswith("c-group:") else "",
         )
-        for item, score, reasons, sources, notices in provisional.values()
+        for key, (item, score, reasons, sources, notices) in provisional.items()
         if score > 0.0
     )
     return heapq.nsmallest(
@@ -441,12 +442,32 @@ def compute_recommendations(
     # the unresolved-variant policy correctly treats each new object as
     # another occurrence and rejects the sole-edition cover.
     local_candidates: dict[tuple[str, ...], Any] = {}
+    read_group = getattr(type(catalog_broker), "public_c_ranking_group_key", None)
+    group_keys: dict[int, tuple[Any, str | None]] = {}
+
+    def group_key(item):
+        if not callable(read_group):
+            return None
+        original = group_keys.get(id(item))
+        if original is not None:
+            return original[1]
+        try:
+            opaque = read_group(catalog_broker, item)
+        except Exception:
+            opaque = None
+        key = ("c-group:" + opaque
+               if type(opaque) is str and 0 < len(opaque) <= 256
+               and opaque.isprintable() else None)
+        # Keep original alive; object id cannot be reused in this computation.
+        group_keys[id(item)] = (item, key)
+        return key
 
     def ingest_provisional(rows: list[Any]) -> None:
         for item in rows:
-            key = candidate_key(item)
             if exclude_owned and is_already_present(profile, item):
                 continue
+            group = group_key(item)
+            key = group or candidate_key(item)
             score, reasons = score_candidate_cached(
                 profile, item, score_cache, known_absent=True
             )
@@ -454,11 +475,11 @@ def compute_recommendations(
             previous = provisional.get(key)
             if previous is None:
                 notices: dict[tuple[str, ...], CatalogNoticeVariant] = {}
-                _remember_notice(notices, item)
+                _remember_notice(notices, item, exact_group=group is not None)
                 provisional[key] = (item, score, reasons, [source] if source else [], notices)
                 continue
             prev_item, prev_score, prev_reasons, sources, notices = previous
-            _remember_notice(notices, item)
+            _remember_notice(notices, item, exact_group=group is not None)
             if source and source not in sources:
                 sources.append(source)
             provisional[key] = (
@@ -528,6 +549,9 @@ def compute_recommendations(
                         "source_collection", "record_id", "docbase",
                         "medium", "revision_id", "isbn",
                     ))
+                    # A different witnessed C revision must not reuse the
+                    # previous original merely because its fields look equal.
+                    key += (group_key(item) or "",)
                     known_rows.append(local_candidates.setdefault(key, item))
             except Exception:
                 warnings.append("known_public_notice_read_failed")
@@ -691,6 +715,7 @@ def compute_recommendations(
         exploration=exploration,
         score_cache=score_cache,
         exclude_owned=exclude_owned,
+        **({"group_key": group_key} if callable(read_group) else {}),
     )
     rank_ms = (time.perf_counter() - rank_started) * 1000.0
     if cancelled_or_revoked():
