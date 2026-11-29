@@ -86,10 +86,13 @@ def connect_configured_sources(
             status += f", {len(errors)} en erreur"
             if safe_details:
                 status += ". " + safe_details
+        partial_inventory = result.get("inventory_partial") is True
+        if partial_inventory:
+            status += ". Inventaire partiel ; actualisation disponible."
         window._activity_result(
             status,
-            success=not bool(errors),
-            persistent=bool(errors),
+            success=not bool(errors or partial_inventory),
+            persistent=bool(errors or partial_inventory),
         )
         window._render_dashboard()
         # A close can happen after the connection callback but before GTK
@@ -106,9 +109,10 @@ def connect_configured_sources(
         if not getattr(window, "_source_inventory_startup_connection_seen", False):
             window._source_inventory_startup_connection_seen = True
             idle_add(once_while_open(window, initial_opening_sync))
-        else:
-            # A user-triggered reconnect is not an application startup, even
-            # when no source happened to be due on the first connection.
+        elif caller_category == "explicit_refresh":
+            # Explicit refresh retains the full established Sync. An
+            # activation has already read its newly connected borrowers only;
+            # it is never permission to start global inventory/acquisition.
             idle_add(once_while_open(window, window.run_opening_sync))
         # No periodic poll is registered unless a Kobo source has a strict
         # per-source inventory opt-in. This is separate from startup backup
@@ -163,8 +167,10 @@ def connect_configured_sources(
     # An explicit reconnect retains its user-origin error presentation.
     task_origin = "user" if caller_category == "explicit_refresh" else "automatic"
     window.runner.submit(
-        "Connexion aux providers…", connect, ok, err, control=control,
+        "Connexion aux providers…", connect, ok, err,
+        control=None if caller_category == "plugin_activation" else control,
         priority=TaskPriority.PROVIDER_SYNC, kind="provider-connect",
+        coalesce_key="plugin-activation" if caller_category == "plugin_activation" else None,
         origin=task_origin,
     )
     return False
