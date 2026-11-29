@@ -47,12 +47,9 @@ def change_provider_health_setting(service, *, expected, enabled):
             health.set_enabled(False)
         draft = deepcopy(config)
         draft.set(KEY, enabled)
-        try:
-            draft.save()
-        except Exception:
-            if not enabled:
-                config.set(KEY, False)
-            raise
+        # Keep the last known persisted preference on failure so a revoked
+        # but unpersisted state is visible and a retry really writes to disk.
+        draft.save()
         config.data = draft.data
         if enabled:
             health.set_enabled(True)
