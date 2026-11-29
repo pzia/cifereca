@@ -171,6 +171,17 @@ class _UiHost:
         from .plugin_public_c_binding import issue_public_c_binding
         return issue_public_c_binding(self.window, item, identity_id=identity_id)
 
+    def public_notice_group_cover_binding(
+        self, item: object, *, members: tuple[object, ...], identity_id: str,
+    ) -> tuple[object, object] | None:
+        """Same-revision native C group paint receipt; no ranking key input."""
+        if not self._window_alive():
+            return None
+        from .plugin_public_c_binding import issue_public_c_group_binding
+        return issue_public_c_group_binding(
+            self.window, item, members=members, identity_id=identity_id,
+        )
+
     def public_notice_alternative_fields(
         self, item: object, *, identity_id: str, document: object,
         receipt: object, catalogue_sources: tuple[str, ...] = (),
@@ -182,8 +193,8 @@ class _UiHost:
         """
         if not self._window_alive():
             return ()
-        from .plugin_public_c_binding import _PublicCBinding, public_c_binding_revision
-        if (type(receipt) is not _PublicCBinding or receipt.source is not item
+        from .plugin_public_c_binding import public_c_binding_contains, public_c_binding_revision
+        if (not public_c_binding_contains(receipt, item)
                 or type(identity_id) is not str or receipt.identity_id != identity_id
                 or public_c_binding_revision(self.window, document, receipt) is None):
             return ()
@@ -213,8 +224,8 @@ class _UiHost:
                 or len(catalogue_sources) > 128
                 or any(type(source) is not str for source in catalogue_sources)):
             return ()
-        from .plugin_public_c_binding import _PublicCBinding, public_c_binding_revision
-        if (type(receipt) is not _PublicCBinding or receipt.source is not item
+        from .plugin_public_c_binding import public_c_binding_contains, public_c_binding_revision
+        if (not public_c_binding_contains(receipt, item)
                 or type(identity_id) is not str or receipt.identity_id != identity_id
                 or public_c_binding_revision(self.window, document, receipt) is None):
             return ()

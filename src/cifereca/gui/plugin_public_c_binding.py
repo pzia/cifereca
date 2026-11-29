@@ -7,7 +7,7 @@ rights decisions or source registration occur here.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..core.book_cover_projection import CoverDocumentScope
@@ -37,6 +37,10 @@ class _PublicCBinding:
     source_epoch: int
     document: CoverDocumentScope
     epoch: int
+    # Group bindings still name one original representative, but every
+    # original member must remain valid for the same document/revision.
+    members: tuple[object, ...] = field(default=(), repr=False, compare=False)
+    member_ids: tuple[int, ...] = ()
 
 
 def _binding_facts(item: object, identity_id: str):
@@ -75,6 +79,40 @@ def issue_public_c_binding(
     )
 
 
+def issue_public_c_group_binding(
+    window: Any, item: object, *, members: tuple[object, ...], identity_id: str,
+) -> tuple[CoverDocumentScope, object] | None:
+    """Issue a paint receipt only for a bounded, exact same-revision group.
+
+    Never take a plugin ranking key as documentary evidence. Members remain
+    original native objects; the group grants no action or possession right.
+    """
+    if (type(members) is not tuple or not 2 <= len(members) <= 256
+            or not any(member is item for member in members)
+            or len({id(member) for member in members}) != len(members)):
+        return None
+    try:
+        binding = issue_public_c_binding(window, item, identity_id=identity_id)
+        if binding is None:
+            return None
+        document, receipt = binding
+        ordered = tuple(sorted(members, key=id))
+        group = replace(receipt, members=ordered, member_ids=tuple(map(id, ordered)))
+        if public_c_binding_revision(window, document, group) is None:
+            return None
+        return document, group
+    except Exception:
+        return None
+
+
+def public_c_binding_contains(receipt: object, item: object) -> bool:
+    """Membership only; callers MUST also revalidate the receipt."""
+    return (type(receipt) is _PublicCBinding
+            and (receipt.source is item
+                 or (type(receipt.members) is tuple
+                     and any(member is item for member in receipt.members))))
+
+
 def public_c_binding_revision(
     window: Any, document: object, receipt: object,
 ) -> int | None:
@@ -103,4 +141,20 @@ def public_c_binding_revision(
             or _binding_facts(receipt.source, receipt.identity_id)
                 != (document, receipt.epoch)):
         return None
+    if type(receipt.members) is not tuple or type(receipt.member_ids) is not tuple:
+        return None
+    if receipt.members or receipt.member_ids:
+        if (not 2 <= len(receipt.members) <= 256
+                or len(receipt.member_ids) != len(receipt.members)
+                or any(type(value) is not int for value in receipt.member_ids)
+                or tuple(map(id, receipt.members)) != receipt.member_ids
+                or len(set(receipt.member_ids)) != len(receipt.member_ids)
+                or not any(member is receipt.source for member in receipt.members)):
+            return None
+        try:
+            if any(_binding_facts(member, receipt.identity_id) != (document, receipt.epoch)
+                   for member in receipt.members):
+                return None
+        except Exception:
+            return None
     return receipt.epoch
