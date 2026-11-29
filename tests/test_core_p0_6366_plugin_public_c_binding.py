@@ -160,3 +160,76 @@ def test_live_plugin_c_receipt_rejects_equal_noninteger_context(tmp_path, coordi
         assert db.entitlements() == [] and db.acquisitions() == []
     finally:
         db.close()
+
+
+def test_group_binding_real_c_and_live_same_revision_revalidates_all_members(tmp_path, monkeypatch):
+    from cifereca.brokers import CatalogBrokerImpl
+    from cifereca.gui.plugin_public_c_binding import public_c_binding_contains
+    from cifereca.plugin_api import UiPublicNoticeGroupCoverBindingHost
+
+    clock = [200]
+    monkeypatch.setattr(search_orchestration.time, "time", lambda: clock[0])
+    db = Storage(tmp_path / "group-binding.sqlite")
+    view, window, service = _view()
+    host = host_type()(window)
+    assert isinstance(host, UiPublicNoticeGroupCoverBindingHost)
+    try:
+        live = witnessed(public_row(title="La forêt connue"))
+        assert mirror(db, [live]) == 1
+        catalog = CatalogBrokerImpl(NS(storage=db))
+        known, = catalog.known_public_notices("forêt", scope="digital")
+        doc, group = host.public_notice_group_cover_binding(
+            live, members=(known, live), identity_id="alice",
+        )
+        assert public_c_binding_revision(window, doc, group) == 1
+        assert public_c_binding_contains(group, live)
+        assert public_c_binding_contains(group, known)
+        assert not public_c_binding_contains(group, replace(known))
+        assert host.public_notice_group_cover_binding(
+            live, members=(live, known), identity_id="alice",
+        )[1] == group
+        for members in ((live,), (known, known), (known, replace(live)),
+                        (live, replace(known)), [live, known], (live, object())):
+            assert host.public_notice_group_cover_binding(
+                live, members=members, identity_id="alice",
+            ) is None
+        assert host.public_notice_group_cover_binding(
+            live, members=(live, known), identity_id="bob",
+        ) is None
+
+        # Use the actual list/detail guard, not just receipt equality.
+        view.show_rows((replace(_book(document=doc), cover_document_receipt=group),))
+        visible = view._page.rows[0]
+        view._page.selection.current = visible
+        cell = NS(window=window, _bind_epoch=3, _bound_key=visible.key,
+                  _thumbnail_item=visible)
+        assert _method("_admit_core_local_cover")(cell, visible, object(), doc)
+        options = _method("_search_cover_guard")(cell, visible)
+        assert options["minimum_revision"] == 1 and options["is_current"]()
+        known.title += " modified"
+        assert public_c_binding_revision(window, doc, group) is None
+        assert not options["is_current"]()
+        known.title = live.title
+
+        # Same document at another epoch is not the same presentation.
+        clock[0] = 201
+        updated = witnessed(public_row(title=live.title, thumbnail_url=OTHER_URL))
+        assert mirror(db, [updated]) == 1
+        assert read_consolidated_notice_cover(db, doc).epoch == 2
+        assert host.public_notice_group_cover_binding(
+            live, members=(live, updated), identity_id="alice",
+        ) is None
+        fresh, = catalog.known_public_notices("forêt", scope="digital")
+        assert host.public_notice_group_cover_binding(
+            updated, members=(updated, fresh), identity_id="alice",
+        ) is not None
+        other = witnessed(public_row(title=live.title, record_id="other-edition"))
+        assert mirror(db, [other]) == 1
+        assert host.public_notice_group_cover_binding(
+            updated, members=(updated, other), identity_id="alice",
+        ) is None
+        service._source_context_epoch += 1
+        assert public_c_binding_revision(window, doc, group) is None
+        assert db.entitlements() == [] and db.acquisitions() == []
+    finally:
+        db.close()
