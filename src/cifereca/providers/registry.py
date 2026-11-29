@@ -33,6 +33,14 @@ class ProviderRegistry:
             raise ValueError(f"duplicate provider id: {provider_id}")
         self._plugins[provider_id] = plugin
 
+    def unregister_direct(self, provider_id: str, *, expected: ProviderPlugin) -> None:
+        """Retire exactly a previously published direct adapter, never a child."""
+        key = provider_id.strip().lower()
+        if key in self._virtual_owners:
+            raise ValueError("cannot retire a virtual provider as direct")
+        if self._plugins.get(key) is expected:
+            self._plugins.pop(key)
+
     def get(self, provider_id: str) -> ProviderPlugin:
         return self._plugins[provider_id.strip().lower()]
 
