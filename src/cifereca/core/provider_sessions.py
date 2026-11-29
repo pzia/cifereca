@@ -12,6 +12,7 @@ from typing import Any, Callable
 from ..models import Account
 from ..providers import ProviderConfigurationError, ProviderSession
 from . import provider_activation
+from .source_context import source_context_mutation
 from .public_provider_diagnostics import (
     CONNECT_FAILURE_CODE, MISSING_PROVIDER_CODE,
     public_connection_failure, bounded_connection_failures,
@@ -1238,6 +1239,7 @@ def _connect_configured(self, *, logger, caller_category: str,
     failures: list[dict[str, str]] = []
     failures_by_key: dict[str, dict[str, str]] = {}
     staged_sessions = {}
+    published_sessions = {}
     configured_provider_ids = {str(row.get("provider") or "").strip().lower() for row in rows if isinstance(row, dict)}
     # Plugin API v1: a ready provider with no credential fields is a public
     # anonymous source.  Do not require a provider-specific config migration
@@ -1288,6 +1290,8 @@ def _connect_configured(self, *, logger, caller_category: str,
             continue
         credential_id = "__public__"
         key = self._session_key(provider_id, credential_id)
+        full_token = (provider_activation.capture_full_publication(self, provider_id)
+                      if activation is None else None)
         public_started = time.monotonic()
         attempt = new_attempt(
             self.registry, provider_id, diagnostics=self.diagnostics,
@@ -1297,6 +1301,8 @@ def _connect_configured(self, *, logger, caller_category: str,
         session = None
         invoked = False
         try:
+            if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
+                raise ProviderConfigurationError("provider_publication_changed")
             session = plugin.create_session(
                 credential_id=credential_id, label=plugin.descriptor.display_name,
                 credentials={}, options={}, config=self.config, storage=self.storage,
@@ -1306,6 +1312,8 @@ def _connect_configured(self, *, logger, caller_category: str,
                     not provider_activation.current(self, activation, provider_id, plugin)
                     or session.provider_id != provider_id or session.credential_id != credential_id):
                 raise ProviderConfigurationError("activation_source_changed")
+            if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
+                raise ProviderConfigurationError("provider_publication_changed")
             invoked = True
             attempt.emit(self.diagnostics, "connect_invoked", "unknown", "connect_invoked")
             session.connect()
@@ -1318,7 +1326,11 @@ def _connect_configured(self, *, logger, caller_category: str,
                     raise ProviderConfigurationError("activation_source_changed")
                 staged_sessions[key] = session
             else:
-                self._sessions[key] = session
+                with source_context_mutation(self):
+                    if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
+                        raise ProviderConfigurationError("provider_publication_changed")
+                    self._sessions[key] = session
+                    published_sessions[key] = session
             connected.append(key)
             attempt.emit(self.diagnostics, "terminal", "success", "connected")
             _publish_connection_success(
@@ -1432,9 +1444,13 @@ def _connect_configured(self, *, logger, caller_category: str,
             # the provider's direct HTTP connect; never synthesize a browser.
             attempt.emit(self.diagnostics, "terminal", "skipped", "interactive_auth_required")
             continue
+        full_token = (provider_activation.capture_full_publication(self, provider_id)
+                      if activation is None else None)
         session = None
         invoked = False
         try:
+            if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
+                raise ProviderConfigurationError("provider_publication_changed")
             create_started = time.monotonic()
             create_returned = False
             try:
@@ -1457,6 +1473,8 @@ def _connect_configured(self, *, logger, caller_category: str,
                     or not provider_activation.configured_row_current(self, row, plugin)
                     or session.provider_id != provider_id or session.credential_id != credential_id):
                 raise ProviderConfigurationError("activation_source_changed")
+            if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
+                raise ProviderConfigurationError("provider_publication_changed")
             logger.info("TRACE provider connect begin kind=configured")
             invoked = True
             attempt.emit(self.diagnostics, "connect_invoked", "unknown", "connect_invoked")
@@ -1481,6 +1499,8 @@ def _connect_configured(self, *, logger, caller_category: str,
                            or type(account.unique_id) is not str for account in accounts)
                     or len({account.unique_id for account in accounts}) != len(accounts)):
                 raise ProviderConfigurationError("activation_source_changed")
+            if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
+                raise ProviderConfigurationError("provider_publication_changed")
             logger.info("TRACE provider connect end account_count=%s dt=%.3fs", len(accounts), time.monotonic()-item_started)
             registration_started = time.monotonic()
             registration_returned = False
@@ -1520,7 +1540,11 @@ def _connect_configured(self, *, logger, caller_category: str,
                         raise ProviderConfigurationError("activation_source_changed")
                     staged_sessions[key] = session
                 else:
-                    self._sessions[key] = session
+                    with source_context_mutation(self):
+                        if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
+                            raise ProviderConfigurationError("provider_publication_changed")
+                        self._sessions[key] = session
+                        published_sessions[key] = session
                 all_accounts.extend(accounts)
                 connected.append(key)
                 registration_returned = True
@@ -1576,37 +1600,50 @@ def _connect_configured(self, *, logger, caller_category: str,
         return provider_activation.finish(
             self, activation, staged_sessions, all_accounts, errors, failures_by_key,
         )
-    self._session_errors = errors
-    self._connect_failures_public = tuple(failures)
-    self._connection_failures_by_key = failures_by_key
-    public_failures = bounded_connection_failures(failures)
-    if not all_accounts:
-        # Local-first cifereca is usable without any provider. Plugin
-        # installation/configuration and the local Library remain available.
-        self.primary = self._local_account()
-        self.accounts = [self.primary]
-        self.current_account = self.primary
-        self._active_session_key = None
-        self.last_loans = []
-        return {"accounts": self.accounts, "identities": self.identities, "loans": [], "connected": connected, "errors": errors, "connection_failures": public_failures}
+    with source_context_mutation(self):
+        if getattr(self, "_virtual_collection_closed", False):
+            return provider_activation.result(self, partial=True)
+        if hasattr(self, "_attached_direct_providers"):
+            # A source detached after its successful connect may no longer
+            # contribute a borrower or a connected key to the full receipt.
+            connected = [key for key in connected
+                         if key in published_sessions
+                         and self._sessions.get(key) is published_sessions[key]]
+            live_keys = set(connected)
+            all_accounts = [account for account in all_accounts
+                            if self._session_key(account.provider_id, account.credential_id)
+                            in live_keys]
+        self._session_errors = errors
+        self._connect_failures_public = tuple(failures)
+        self._connection_failures_by_key = failures_by_key
+        public_failures = bounded_connection_failures(failures)
+        if not all_accounts:
+            # Local-first cifereca is usable without any provider. Plugin
+            # installation/configuration and the local Library remain available.
+            self.primary = self._local_account()
+            self.accounts = [self.primary]
+            self.current_account = self.primary
+            self._active_session_key = None
+            self.last_loans = []
+            return {"accounts": self.accounts, "identities": self.identities, "loans": [], "connected": connected, "errors": errors, "connection_failures": public_failures}
 
-    # The initial refresh belongs to the first connected account of this
-    # sweep, not whichever profile the client happens to display later.
-    first_account = all_accounts[0]
-    connected_identity_id = first_account.identity_id
-    connected_identity = self.identity_by_id(connected_identity_id)
-    opening_sync_identity_id = (
-        connected_identity_id
-        if type(connected_identity_id) is str
-        and bool(connected_identity_id.strip())
-        and getattr(connected_identity, "identity_id", None) == connected_identity_id
-        else None
-    )
-    self.accounts = all_accounts
-    self.current_account = first_account
-    self.current_identity = connected_identity or self.current_identity
-    self._active_session_key = self._session_key(first_account.provider_id, first_account.credential_id)
-    self.primary = first_account
+        # The initial refresh belongs to the first connected account of this
+        # sweep, not whichever profile the client happens to display later.
+        first_account = all_accounts[0]
+        connected_identity_id = first_account.identity_id
+        connected_identity = self.identity_by_id(connected_identity_id)
+        opening_sync_identity_id = (
+            connected_identity_id
+            if type(connected_identity_id) is str
+            and bool(connected_identity_id.strip())
+            and getattr(connected_identity, "identity_id", None) == connected_identity_id
+            else None
+        )
+        self.accounts = all_accounts
+        self.current_account = first_account
+        self.current_identity = connected_identity or self.current_identity
+        self._active_session_key = self._session_key(first_account.provider_id, first_account.credential_id)
+        self.primary = first_account
     if opening_sync_identity_id is None:
         # An unproven owner cannot authorize a read of a different profile.
         loans = []
