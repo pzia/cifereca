@@ -234,7 +234,9 @@ def test_llm_http_failures_return_only_safe_status_reasons():
     for status, expected in [
         (401, "auth_refused"), (403, "auth_refused"),
         (404, "not_found"), (429, "rate_limited"),
-        (500, "backend_unavailable"),
+        (400, "request_rejected"), (422, "request_rejected"),
+        (402, "billing_required"), (302, "redirect_refused"),
+        (418, "http_error"), (500, "server_error"), (503, "server_error"),
     ]:
         def reject(request, *, timeout):
             raise HTTPError("https://example.test/v1/chat/completions", status, "Not available", {}, None)
@@ -244,6 +246,7 @@ def test_llm_http_failures_return_only_safe_status_reasons():
         )
         assert response.ok is False
         assert response.reason == expected
+        assert response.http_status == status
 
 
 
@@ -424,3 +427,22 @@ def test_urllib_network_timeout_and_deadline_agree_on_safe_public_reason(failure
     assert result.generated is False
     assert "PRIVATE" not in repr(result)
     assert result.text == ""
+
+
+@pytest.mark.parametrize("reason,expected", [
+    (__import__("socket").gaierror(-2, "PRIVATE_DNS"), "dns_error"),
+    (__import__("ssl").SSLError("PRIVATE_TLS"), "tls_error"),
+    (ConnectionRefusedError("PRIVATE_CONNECTION"), "connection_error"),
+])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_llm_classifies_network_error_by_type_only(reason, expected, wrapped):
+    from urllib.error import URLError
+
+    def opener(_request, *, timeout):
+        raise URLError(reason) if wrapped else reason
+
+    service = OptionalLLMService(_config(), opener=opener)
+    result = service.generate(LLMRequest("synthetic"))
+    assert not result.ok and result.reason == expected
+    assert result.http_status is None and "PRIVATE" not in repr(result)
+    assert service.metrics_snapshot()[f"local:{expected}"]["count"] == 1

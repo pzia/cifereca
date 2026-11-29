@@ -30,6 +30,8 @@ class LLMResult:
     model: str = ""
     generated: bool = False
     remote: bool = False
+    # Observed HTTP failure status, if available; no response body or headers.
+    http_status: int | None = None
 
 
 @runtime_checkable
