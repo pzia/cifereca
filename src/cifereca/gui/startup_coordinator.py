@@ -7,7 +7,7 @@ import time
 from functools import partial
 from typing import Any
 from ..task_queue import TaskPriority
-from .startup_lifecycle import once_while_open
+from .startup_lifecycle import explicit_opening_request, once_while_open
 from .connection_failure_summary import connection_failure_summary
 _TRACE_LOG = logging.getLogger("cifereca")
 
@@ -38,6 +38,34 @@ def connect_configured_sources(
 ) -> bool:
     if getattr(window, "_closed", False):
         return False
+    service = window.service
+    startup_seen = getattr(window, "_source_inventory_startup_connection_seen", False) is True
+    startup_started = getattr(window, "_source_inventory_startup_connection_started", False) is True
+    hint = getattr(window, "_provider_connect_caller_hint", None)
+    is_activation = hint == "plugin_activation" and (startup_started or startup_seen)
+    if hint == "startup/connect_configured" and startup_seen:
+        _TRACE_LOG.info("TRACE gui startup connection suppressed reason=already_completed")
+        return False
+    caller_category = (
+        "plugin_activation" if is_activation else
+        "explicit_refresh" if hint == "explicit_refresh" or startup_seen else
+        "startup/connect_configured"
+    )
+    reservation = None
+    if caller_category == "startup/connect_configured":
+        pending = getattr(window, "_startup_connection_reservation", None)
+        if pending is not None and pending[0] is service:
+            _TRACE_LOG.info("TRACE gui startup connection suppressed reason=in_flight")
+            return False
+        # A startup sweep revokes the source epoch itself. Hold this one-shot
+        # reservation through GTK completion instead of treating that epoch
+        # change as a request for another startup sweep.
+        reservation = (service, object())
+
+    def release_startup():
+        if reservation is not None and getattr(window, "_startup_connection_reservation", None) is reservation:
+            window._startup_connection_reservation = None
+
     _TRACE_LOG.info("TRACE gui connect-configured-sources begin")
     if hasattr(window, "startup_status"):
         window.startup_status.set_label("Connexion aux sources configurées…")
@@ -45,10 +73,10 @@ def connect_configured_sources(
         window.dashboard_loading_status.set_label("Connexion aux sources en arrière-plan…")
         window.dashboard_loading_status.set_visible(True)
 
-    def ok(result: dict[str, Any]) -> None:
+    def complete(result: dict[str, Any]) -> None:
         # A TaskRunner result may have been queued before close().
         # Detached GTK widgets must never receive its completion.
-        if getattr(window, "_closed", False):
+        if getattr(window, "_closed", False) or window.service is not service:
             return
         _TRACE_LOG.info("TRACE gui connect-configured ok connected=%s errors=%s", len(result.get("connected", [])), len(result.get("errors", {}) or {}))
         if hasattr(window, "dashboard_loading_status"):
@@ -98,6 +126,8 @@ def connect_configured_sources(
         # A close can happen after the connection callback but before GTK
         # dispatches this idle source. Never start sync on a dead window.
         def initial_opening_sync():
+            if window.service is not service:
+                return
             # A one-shot marker, consumed synchronously by run_opening_sync.
             # A later user command with control=None must never inherit
             # startup-only consent from this particular connection callback.
@@ -114,13 +144,20 @@ def connect_configured_sources(
             # Explicit refresh retains the full established Sync. An
             # activation has already read its newly connected borrowers only;
             # it is never permission to start global inventory/acquisition.
-            idle_add(once_while_open(window, window.run_opening_sync))
+            def explicit_refresh_sync():
+                if window.service is not service:
+                    return
+                with explicit_opening_request(window):
+                    window.run_opening_sync()
+            idle_add(once_while_open(window, explicit_refresh_sync))
         # No periodic poll is registered unless a Kobo source has a strict
         # per-source inventory opt-in. This is separate from startup backup
         # and does not mutate the legacy global acquisition timer.
         if timeout_add_seconds is not None and source_remove is not None:
             from . import source_inventory_timer
             def schedule_inventory_timer():
+                if window.service is not service:
+                    return
                 source_inventory_timer.configure(
                     window, idle_add=idle_add,
                     timeout_add_seconds=timeout_add_seconds,
@@ -128,8 +165,15 @@ def connect_configured_sources(
                 )
             idle_add(once_while_open(window, schedule_inventory_timer))
 
+    def ok(result: dict[str, Any]) -> None:
+        try:
+            complete(result)
+        finally:
+            release_startup()
+
     def err(exc: BaseException) -> None:
-        if getattr(window, "_closed", False):
+        release_startup()
+        if getattr(window, "_closed", False) or window.service is not service:
             return
         if hasattr(window, "startup_status"):
             # Provider errors can include credentials or signed URLs.
@@ -147,39 +191,35 @@ def connect_configured_sources(
     # The reload controller installs the marker only around its synchronous
     # reconnect submission and removes it immediately afterward. A stray or
     # unknown marker cannot become Core provenance.
-    startup_seen = getattr(window, "_source_inventory_startup_connection_seen", False) is True
-    startup_started = getattr(window, "_source_inventory_startup_connection_started", False) is True
-    is_activation = (
-        getattr(window, "_provider_connect_caller_hint", None) == "plugin_activation"
-        and (startup_started or startup_seen)
-    )
-    caller_category = (
-        "plugin_activation" if is_activation else
-        "startup/connect_configured" if not startup_seen else "explicit_refresh"
-    )
-    if caller_category == "startup/connect_configured":
-        window._source_inventory_startup_connection_started = True
+
     # The dedicated Core facade accepts this audited marker. Historical
     # test/plugin service doubles may expose only connect_configured(); do
     # not force a new argument into that established public method.
-    connect_with_caller = getattr(window.service, "connect_configured_with_caller", None)
+    connect_with_caller = getattr(service, "connect_configured_with_caller", None)
     connect = (
         partial(connect_with_caller, caller_category=caller_category)
         if callable(connect_with_caller)
-        else window.service.connect_configured
+        else service.connect_configured
     )
     # Startup and plugin activation are not user actions. A failed GTK
     # completion callback remains recorded in TaskRunner activity/diagnostics,
     # but must not open an unsolicited modal over the first loaded page.
     # An explicit reconnect retains its user-origin error presentation.
     task_origin = "user" if caller_category == "explicit_refresh" else "automatic"
-    window.runner.submit(
-        "Connexion aux providers…", connect, ok, err,
-        control=None if caller_category == "plugin_activation" else control,
-        priority=TaskPriority.PROVIDER_SYNC, kind="provider-connect",
-        coalesce_key="plugin-activation" if caller_category == "plugin_activation" else None,
-        origin=task_origin,
-    )
+    if reservation is not None:
+        window._startup_connection_reservation = reservation
+        window._source_inventory_startup_connection_started = True
+    try:
+        window.runner.submit(
+            "Connexion aux providers…", connect, ok, err,
+            control=None if caller_category == "plugin_activation" else control,
+            priority=TaskPriority.PROVIDER_SYNC, kind="provider-connect",
+            coalesce_key="plugin-activation" if caller_category == "plugin_activation" else None,
+            origin=task_origin,
+        )
+    except Exception:
+        release_startup()
+        raise
     return False
 
 
