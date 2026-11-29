@@ -72,6 +72,14 @@ def close_window_resources(window: Any, *, source_remove: Callable[[int], Any]) 
     except Exception:
         pass
     try:
+        unsubscribe_virtual = getattr(window, "_virtual_source_unsubscribe", None)
+        if callable(unsubscribe_virtual):
+            unsubscribe_virtual()
+    except Exception:
+        pass
+    finally:
+        window._virtual_source_unsubscribe = None
+    try:
         window._cached_book_unsubscribe()
     except Exception:
         pass

@@ -592,7 +592,7 @@ class TaskRunner:
         # A reconnected source (or replaced Core) must never inherit an old
         # in-flight result merely because the automatic key is identical.
         # These process-local coordinates are not emitted into TRACE.
-        if admission is not None and kind in {"opening-sync", "source-sync"}:
+        if admission is not None and kind in {"opening-sync", "source-sync", "provider-connect"}:
             service = getattr(self.window, "service", None)
             epoch = getattr(service, "_source_context_epoch", 0)
             admission = (

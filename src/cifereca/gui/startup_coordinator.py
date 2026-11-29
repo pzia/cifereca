@@ -86,10 +86,13 @@ def connect_configured_sources(
             status += f", {len(errors)} en erreur"
             if safe_details:
                 status += ". " + safe_details
+        partial_inventory = result.get("inventory_partial") is True
+        if partial_inventory:
+            status += ". Inventaire partiel ; actualisation disponible."
         window._activity_result(
             status,
-            success=not bool(errors),
-            persistent=bool(errors),
+            success=not bool(errors or partial_inventory),
+            persistent=bool(errors or partial_inventory),
         )
         window._render_dashboard()
         # A close can happen after the connection callback but before GTK
@@ -103,12 +106,14 @@ def connect_configured_sources(
                 window.run_opening_sync()
             finally:
                 window._source_inventory_startup_pending = False
-        if not getattr(window, "_source_inventory_startup_connection_seen", False):
+        if (caller_category == "startup/connect_configured"
+                and not getattr(window, "_source_inventory_startup_connection_seen", False)):
             window._source_inventory_startup_connection_seen = True
             idle_add(once_while_open(window, initial_opening_sync))
-        else:
-            # A user-triggered reconnect is not an application startup, even
-            # when no source happened to be due on the first connection.
+        elif caller_category == "explicit_refresh":
+            # Explicit refresh retains the full established Sync. An
+            # activation has already read its newly connected borrowers only;
+            # it is never permission to start global inventory/acquisition.
             idle_add(once_while_open(window, window.run_opening_sync))
         # No periodic poll is registered unless a Kobo source has a strict
         # per-source inventory opt-in. This is separate from startup backup
@@ -143,11 +148,17 @@ def connect_configured_sources(
     # reconnect submission and removes it immediately afterward. A stray or
     # unknown marker cannot become Core provenance.
     startup_seen = getattr(window, "_source_inventory_startup_connection_seen", False) is True
-    caller_category = (
-        "startup/connect_configured" if not startup_seen else
-        "plugin_activation" if getattr(window, "_provider_connect_caller_hint", None) == "plugin_activation"
-        else "explicit_refresh"
+    startup_started = getattr(window, "_source_inventory_startup_connection_started", False) is True
+    is_activation = (
+        getattr(window, "_provider_connect_caller_hint", None) == "plugin_activation"
+        and (startup_started or startup_seen)
     )
+    caller_category = (
+        "plugin_activation" if is_activation else
+        "startup/connect_configured" if not startup_seen else "explicit_refresh"
+    )
+    if caller_category == "startup/connect_configured":
+        window._source_inventory_startup_connection_started = True
     # The dedicated Core facade accepts this audited marker. Historical
     # test/plugin service doubles may expose only connect_configured(); do
     # not force a new argument into that established public method.
@@ -163,11 +174,31 @@ def connect_configured_sources(
     # An explicit reconnect retains its user-origin error presentation.
     task_origin = "user" if caller_category == "explicit_refresh" else "automatic"
     window.runner.submit(
-        "Connexion aux providers…", connect, ok, err, control=control,
+        "Connexion aux providers…", connect, ok, err,
+        control=None if caller_category == "plugin_activation" else control,
         priority=TaskPriority.PROVIDER_SYNC, kind="provider-connect",
+        coalesce_key="plugin-activation" if caller_category == "plugin_activation" else None,
         origin=task_origin,
     )
     return False
+
+
+def _subscribe_virtual_source_projection(window, *, idle_add):
+    """Refresh source choices after a collection worker, never enqueue Sync."""
+    service = window.service
+    subscribe = getattr(service, "subscribe_virtual_sources", None)
+    if not callable(subscribe) or getattr(window, "_virtual_source_unsubscribe", None):
+        return
+
+    def changed():
+        def refresh():
+            if window.service is not service:
+                return
+            from .query_widget_factory_controller import refresh_query_providers
+            refresh_query_providers(window)
+        idle_add(once_while_open(window, refresh))
+
+    window._virtual_source_unsubscribe = subscribe(changed)
 
 
 def activate_startup_plugins(window, *, idle_add) -> bool:
@@ -183,6 +214,7 @@ def activate_startup_plugins(window, *, idle_add) -> bool:
     _TRACE_LOG.info("TRACE gui plugin-activation begin")
     started = time.perf_counter()
     try:
+        _subscribe_virtual_source_projection(window, idle_add=idle_add)
         window.plugin_manager.activate()
         if getattr(window, "_closed", False):
             return False

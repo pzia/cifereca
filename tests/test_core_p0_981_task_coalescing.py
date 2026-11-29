@@ -514,3 +514,37 @@ def test_inventory_automatic_scope_is_core_epoch_bound_but_manual_never_coalesce
         release.set()
     s.drain_until(lambda: s.runner._count == 0)
     assert not s.runner._coalesced
+
+
+def test_activation_after_new_publication_is_not_lost_behind_older_gtk_receipt(session):
+    """#8477: a new provider publication must retain its own worker admission."""
+    s = session
+    s.window.service = NS(_source_context_epoch=7)
+    first, entered, release, calls = s.work()
+    second, entered_second, release_second, calls_second = s.work()
+    opts = dict(kind="provider-connect", coalesce_key="plugin-activation",
+                origin="automatic")
+    s.runner.submit("Activation", first, **opts)
+    assert entered.wait(3)
+    s.runner.submit("Duplicate", first, **opts)
+    assert s.runner._count == 1
+    # Hold the old completion in GTK; a new publication must not inherit it.
+    release.set()
+    deadline = time.monotonic() + 3
+    while True:
+        callback, args = s.queue.get(timeout=max(0.01, deadline - time.monotonic()))
+        if callback.__name__ == "deliver":
+            break
+        callback(*args)
+        assert time.monotonic() < deadline
+    s.window.service._source_context_epoch += 1
+    s.runner.submit("New activation", second, **opts)
+    assert entered_second.wait(3)
+    s.runner.submit("Duplicate new", second, **opts)
+    assert s.runner._count == 2 and len(s.runner._coalesced) == 2
+    callback(*args)
+    assert s.runner._count == 1 and len(s.runner._coalesced) == 1
+    release_second.set()
+    s.drain_until(lambda: s.runner._count == 0)
+    assert calls == calls_second == ["started"]
+    assert not s.runner._coalesced

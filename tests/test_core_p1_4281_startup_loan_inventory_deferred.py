@@ -28,7 +28,6 @@ def _covered_by_opening_sync(service, *, enabled=True):
 @pytest.mark.parametrize("caller_category,read_expected", [
     ("startup/connect_configured", False),
     ("explicit_refresh", True),
-    ("plugin_activation", True),
     ("profile_change", True),
     ("other", True),
 ])
@@ -197,3 +196,18 @@ def test_unresolved_connected_owner_never_refreshes_selected_foreign_identity():
     )
     assert result["loans"] == []
     service.refresh_identity_loans.assert_not_called()
+
+
+def test_activation_without_verified_publication_cannot_fall_back_to_global_sweep():
+    service, session, plugin = _rig(succeeds=True)
+    service.refresh_identity_loans = Mock(return_value=[])
+    service.disconnect_configured = Mock(side_effect=AssertionError("global disconnect"))
+    result = provider_sessions.connect_configured(
+        service, logger=logging.getLogger("cifereca"),
+        caller_category="plugin_activation",
+    )
+    assert result["connected"] == []
+    session.connect.assert_not_called()
+    plugin.create_session.assert_not_called()
+    service.refresh_identity_loans.assert_not_called()
+    service.disconnect_configured.assert_not_called()
