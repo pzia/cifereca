@@ -335,7 +335,7 @@ jobs:
   # One-PR comparative pilot: exact common product base, identical probe,
   # sequential measurements on the same runner. No new artifact publisher.
   performance_comparison:
-    name: GTK synthetic before-after comparison
+    name: GTK synthetic label ablation
     needs: [startup]
     if: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 8473 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'coreui/p0-8459-1741-warm-baseline' }}
     runs-on: ubuntu-24.04
@@ -348,7 +348,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: e54f05997662337d72a31b2d0df637e08a562304
+          ref: 1113ab049a980c78034271acf863cf1d6ff73892
           path: reference
           persist-credentials: false
       - name: Install GTK E2E runtime
@@ -361,7 +361,7 @@ jobs:
       - name: Execute closed synthetic comparison
         env:
           CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
-          REFERENCE_SHA: e54f05997662337d72a31b2d0df637e08a562304
+          REFERENCE_SHA: 1113ab049a980c78034271acf863cf1d6ff73892
         run: |
           set -euo pipefail
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
@@ -378,21 +378,38 @@ jobs:
           echo "CIFERECA_PERF_SHARED_PROBE:$probe_hash"
           status=0
           for width in 1366 1600; do
-            if test "$width" = 1366; then order='reference candidate'; else order='candidate reference'; fi
-            for role in $order; do
-              out="$RUNNER_TEMP/perf-$role-$width"
-              if test "$role" = reference; then sha="$REFERENCE_SHA"; else sha="$CANDIDATE_SHA"; fi
-              (
-                cd "$role"
-                CIFERECA_PERF_EXPECTED_SHA="$sha" PYTHONPATH="$PWD/src" dbus-run-session -- "$RUNNER_TEMP/perf-venv/bin/python" e2e/diagnostics_navigation_probe.py --width "$width" --out "$out" --performance-campaign --ci-synthetic-campaign >/dev/null 2>&1
-              ) || status=1
-              if test -f "$out/numeric-receipt.json"; then
-                echo "CIFERECA_PERF_RECEIPT:$role:$width"
-                cat "$out/numeric-receipt.json"
-              else
-                echo "CIFERECA_PERF_RECEIPT_MISSING:$role:$width"
-                status=1
-              fi
+            for batch in $(seq 0 9); do
+              if (( (batch + (width == 1600)) % 2 == 0 )); then order='reference candidate'; else order='candidate reference'; fi
+              for role in $order; do
+                out="$RUNNER_TEMP/perf-$role-$width-$batch"
+                if test "$role" = reference; then sha="$REFERENCE_SHA"; else sha="$CANDIDATE_SHA"; fi
+                (
+                  cd "$role"
+                  CIFERECA_PERF_EXPECTED_SHA="$sha" PYTHONPATH="$PWD/src" dbus-run-session -- "$RUNNER_TEMP/perf-venv/bin/python" e2e/diagnostics_navigation_probe.py --width "$width" --out "$out" --performance-campaign --ci-synthetic-campaign --campaign-batch "$batch" >/dev/null 2>&1
+                ) || status=1
+                echo "CIFERECA_ABLATION_BATCH:$role:$width:$batch"
+              done
             done
           done
+          /usr/bin/python3 - <<'PY' || status=1
+          import json, os, statistics, math
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          for width in (1366, 1600):
+              for role in ("reference", "candidate"):
+                  receipts = [json.loads((root / f"perf-{role}-{width}-{i}" / "numeric-receipt.json").read_text()) for i in range(10)]
+                  first = receipts[0]
+                  assert all(r["git_sha"] == first["git_sha"] and r["width"] == width and r["rejected_count"] == 0 and set(r["cells"]) == set(first["cells"]) for r in receipts)
+                  attempts = [a for r in receipts for a in r["attempts"]]
+                  assert len(attempts) == 20 and all(a["status"] == "PASS" for a in attempts)
+                  assert {(a["batch"], a["capture_enabled"]) for a in attempts} == {(i, enabled) for i in range(10) for enabled in (False, True)}
+                  cells = {}
+                  for key in first["cells"]:
+                      values = [v for r in receipts for v in r["cells"][key]["samples_ms"]]
+                      assert values and all(math.isfinite(v) and v >= 0 for v in values)
+                      cells[key] = dict(samples_ms=values, count=len(values), p50_ms=round(statistics.median(values), 3), p95_ms=sorted(values)[math.ceil(.95*len(values))-1], max_ms=max(values), coverage="limited" if len(values)<20 else "descriptive")
+                  first.update(attempts=attempts, cells=cells)
+                  print(f"CIFERECA_PERF_RECEIPT:{role}:{width}")
+                  print(json.dumps(first, indent=2, allow_nan=False))
+          PY
           exit "$status"

@@ -604,7 +604,7 @@ def run_performance_campaign(args):
         temporary.replace(manifest_path)
 
     persist()
-    for batch in range(10):
+    for batch in (range(10) if args.campaign_batch is None else (args.campaign_batch,)):
         for enabled in ((False, True) if batch % 2 == 0 else (True, False)):
             name = f"batch-{batch:02d}-capture-{'on' if enabled else 'off'}"
             directory = out / name
@@ -682,9 +682,12 @@ def main() -> int:
                         help="Private isolated 30-pair campaign per capture state")
     parser.add_argument("--ci-synthetic-campaign", action="store_true",
                         help="Closed numeric receipt on dedicated GitHub Actions runner")
+    parser.add_argument("--campaign-batch", type=int, choices=range(10), help=argparse.SUPPRESS)
     parser.add_argument("--performance-batch", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--capture-detail", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.campaign_batch is not None and not (args.performance_campaign and args.ci_synthetic_campaign):
+        parser.error("Batch selection requires synthetic CI campaign")
     if args.ci_synthetic_campaign and not args.performance_campaign:
         parser.error("CI synthetic mode requires performance campaign")
     if args.performance_campaign:
