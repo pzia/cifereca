@@ -1347,6 +1347,14 @@ class MetadataBrokerImpl:
         if type(scan) is not bool:
             raise ValueError("library_scan_flag_invalid")
         return self.service.library_entries(identity_id=identity_id, scan=scan)
+
+    def library_documentary_entries(self, *, identity_id: str) -> list[dict[str, Any]]:
+        """Optional worker-only read of exact local-origin public C labels."""
+        if (type(identity_id) is not str or not 0 < len(identity_id) <= 256
+                or identity_id != identity_id.strip() or not identity_id.isprintable()):
+            raise ValueError("identity_id_required")
+        return self.service.library_documentary_entries(identity_id=identity_id)
+
     def scan(self, **options: Any): return self.service.catalog_scan(**options)
     def reading_preference_snapshot(self, *, identity_id: str):
         """Optional Core-only opt-in feedback snapshot, active identity required.

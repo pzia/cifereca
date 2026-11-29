@@ -3996,6 +3996,16 @@ class LibraryService:
             self, identity_id=admitted_identity, scan=scan, logger=_TRACE_LOG,
         )
 
+    def library_documentary_entries(self, *, identity_id: str) -> list[dict[str, Any]]:
+        """Additive read-only facade; never borrow the legacy GTK selection."""
+        if (type(identity_id) is not str or not 0 < len(identity_id) <= 256
+                or identity_id != identity_id.strip() or not identity_id.isprintable()):
+            raise ValueError("identity_id_required")
+        return library_projection.library_entries(
+            self, identity_id=identity_id, scan=False, logger=_TRACE_LOG,
+            include_public_documentary=True,
+        )
+
     def library_entries_all_profiles(self) -> list[dict[str, Any]]:
         """Read the shared Library without conflating placements across owners.
 

@@ -141,6 +141,21 @@ class MetadataBroker(Protocol):
     def scan(self, **options: Any) -> Mapping[str, Any]: ...
 
 @runtime_checkable
+class LibraryDocumentaryReadBroker(Protocol):
+    """Optional worker-only extension of the ordinary metadata read.
+
+    The same owner-scoped rows may include public_documentary, a mapping
+    containing only subjects and/or series tuples of literal public labels
+    from an exactly bound local C. Missing labels mean no qualified evidence,
+    not absence of themes. Native metadata, rights and cover priority are
+    unchanged. No scan or provider calls; the snapshot is not a live lease.
+    """
+    def library_documentary_entries(
+        self, *, identity_id: str,
+    ) -> list[Mapping[str, Any]]: ...
+
+
+@runtime_checkable
 class ReconciliationBroker(Protocol):
     def reconcile_acquisitions(self) -> Mapping[str, Any]: ...
 
