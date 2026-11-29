@@ -63,13 +63,17 @@ def test_same_corpus_before_after_rank_diversity_and_possession(monkeypatch):
         legacy.setattr(engine, "subject_values", legacy_subjects)
         legacy.setattr(fast, "subject_values", legacy_subjects)
         before = rank_candidates_prepared(profile, batches, exploration=0)
-        assert {row.item["title"] for row in before} == {"Carte", "Biographie"}
+        # The homonym already has a title-based lexical match; its distinct
+        # ISBN/author must remain admitted in both arms.
+        assert {row.item["title"] for row in before} == {"Carte", "Biographie", "Journal"}
+        homonym_before = next(row.score for row in before if row.item is homonym)
 
     assert is_already_present(profile, owned)
     assert not is_already_present(profile, homonym)
     for exploration in (0, 25, 100):
         after = rank_candidates_prepared(profile, batches, exploration=exploration)
         assert {row.item["title"] for row in after} == {"Atlas", "Carte", "Biographie", "Journal"}
+        assert next(row.score for row in after if row.item is homonym) > homonym_before
         assert next(row for row in after if row.item is match).reasons == (
             "thèmes proches : astronomie, cosmos",
         )
