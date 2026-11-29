@@ -577,7 +577,9 @@ def _refresh_sync_page(self) -> None:
                     if not sync_action_scope_current(self, scope):
                         return
                     button.set_sensitive(False)
-                    self.connect_configured_sources()
+                    from .startup_lifecycle import connection_caller
+                    with connection_caller(self, "explicit_refresh"):
+                        self.connect_configured_sources()
                 reconnect.connect("clicked", retry)
                 row.add_suffix(reconnect)
             group.add(row)
