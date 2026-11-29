@@ -222,9 +222,16 @@ def finish(service, activation, sessions, accounts, errors, failures):
                 service._activation_pending_providers.update(affected)
         else:
             service._sessions.update(sessions)
+            # A full sweep that raced the publication can have recorded an
+            # old failure after detachment. Replace only this delta's errors.
+            for key in tuple(service._session_errors):
+                if _matches_key(service, key, affected):
+                    service._session_errors.pop(key, None)
             service._session_errors.update(errors)
             service._connection_failures_by_key = {
-                **getattr(service, "_connection_failures_by_key", {}), **failures,
+                **{key: value for key, value in getattr(service, "_connection_failures_by_key", {}).items()
+                   if not _matches_key(service, key, affected)},
+                **failures,
             }
             service._connect_failures_public = tuple(service._connection_failures_by_key.values())
             with service._search_generation_lock:
