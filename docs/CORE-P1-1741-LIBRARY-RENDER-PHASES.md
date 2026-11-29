@@ -77,7 +77,54 @@ Le protocole de terrain doit garder une comparaison capture OFF/ON et des
 comptes d'échantillons suffisants ; cette sonde ne mesure toujours ni
 le CPU entier, ni les frames affichées, ni un fournisseur distant.
 
-Restent pour fermer #1741 : capture réellement GTK de fin de frame, analyse
-de l'impact de sonde et du GC, décomposition GObject/GTK et CPU/RSS sur
-installation réelle, ingestion dans le plugin Diagnostics, comparaison avec
-des distributions de taille suffisante et arbitrage d'un budget explicite.
+## Qualification comparative GTK et règles pérennes (#8459)
+
+Le probe existant `e2e/diagnostics_navigation_probe.py` fournit une campagne
+synthétique distincte des gates fonctionnelles. Depuis un environnement GTK
+isolé, avec Xvfb et les dépendances E2E :
+
+```bash
+PYTHONPATH=src /usr/bin/python3 e2e/diagnostics_navigation_probe.py --width 1366 --out /tmp/cifereca-baseline-1366 --performance-campaign
+```
+
+Répéter à 1600 avec un répertoire vide distinct, hors checkout. Comparer
+deux SHA produit avec le même probe, fixture, environnement et état de
+capture OFF/ON ; alterner les variantes par batch, sans charge concurrente.
+Dix processus par état et largeur, trois paires chaudes retenues par
+processus après chauffe : 30 observations chaudes mais seulement dix
+processus indépendants. Démarrage, filtre et sélection : dix observations
+par cellule. Conserver les échecs, les échantillons bruts et les rejets ;
+p50 médiane, p95 nearest-rank, max et effectif. Ne pas traiter les phases
+inclusives comme additives ni le comparateur historique U0 comme un
+avant/après produit. Le premier after-paint n'est ni une mesure de pixels
+présentés ni une preuve de couverture prête. La micro-exécution Sync
+simulée ne représente pas une synchronisation fournisseur.
+
+### Invariants de réalisation
+
+- GTK/GObject sur le thread principal ; préserver identité, sélection,
+  focus, scroll et facettes. Éviter la lecture des anciennes lignes
+  uniquement lorsque ni restauration ni comparaison utile ne l'exigent.
+- Géométrie de couverture idempotente pour une taille logique identique ;
+  conserver annulation, génération, provenance et ordre de préférence.
+- Construction native des facettes avec callbacks frais et garde de
+  génération ; ne pas réutiliser un callback de cellule recyclée.
+- Ajouter seulement les nouvelles actions si le préfixe natif est
+  identique ; sinon reconstruire. Aucun cache de droits.
+- Une projection hors GTK ou une mémorisation ne se justifie que par
+  mesure comparable et conservation des contrats. L'ablation appariée
+  précède la conservation d'une optimisation douteuse.
+
+### Réception et limites
+
+[#8459](https://github.com/pzia/cifereca/issues/8459) et #1741 sont clos
+techniquement sur `7843d6e9824e5588407f4ad96575a28808e05f98` ;
+les reçus numériques restent dans #1741. Les mesures synthétiques ont
+établi un gain local de reset/bind URL des couvertures, pas un gain global.
+Les mémorisations de libellés Récents/Recherche ont été retirées après
+ablation non concluante. Ne pas convertir ces résultats en seuils CI.
+La recette réelle (démarrage, sync, volumes, détail, couverture prête,
+budgets et impact de capture) relève de
+[#8481](https://github.com/pzia/cifereca/issues/8481), sans PASS terrain
+implicite. Voir aussi [microbenchmark headless](CORE-P1-1741-DIAGNOSTICS-BENCHMARK.md)
+pour le coût des producteurs, distinct des latences GTK.
