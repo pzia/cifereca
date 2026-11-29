@@ -636,7 +636,7 @@ def synchronize_account_source(self, account: Account, *, deep: bool=False, cont
         raise
 
 
-def _opening_failed_configured_connections(self, identity_id: str) -> int:
+def _opening_failed_configured_connections(self, identity_id: str, *, providers=None) -> int:
     """An unconnected configured source has no Account, but is not success.
 
     Scope by persisted identity and connection key. Do not fabricate a
@@ -664,6 +664,8 @@ def _opening_failed_configured_connections(self, identity_id: str) -> int:
         key = self._session_key(provider, credential)
         if key in errors and getattr(self._sessions.get(key), "connected", False) is not True:
             count += 1
+            if providers is not None:
+                providers.append(provider)
     return count
 
 
@@ -922,6 +924,41 @@ def _cache_validated_typed_loan_observation(
     self._record_loan_statistics(account, loans)
 
 
+def _opening_source_phase_outcomes(self, accounts, outcomes, reasons, failed_connections):
+    """Bounded, provider-aggregate receipt, not a new rights or retry authority.
+
+    Source/account/identity keys stay in the local coordinator. Only a
+    registered canonical provider slug and Core-owned phase codes leave it.
+    Multiple accounts with identical receipts are counted, never identified.
+    """
+    from .public_provider_diagnostics import registered_public_provider_id
+
+    counts = {}
+    registry = getattr(self, "registry", None)
+
+    def add(provider, status, codes):
+        key = (registered_public_provider_id(registry, provider), status, tuple(sorted(codes)))
+        counts[key] = counts.get(key, 0) + 1
+
+    for account in accounts:
+        source_id = self.sync_source_id(account)
+        status = outcomes.get(source_id, "failed")
+        codes = reasons.get(source_id, ())
+        if status != "success" and not codes:
+            codes = ("source_outcome_unclassified",)
+        add(account.provider_id, status, codes)
+    for provider in failed_connections:
+        add(provider, "failed", ("connection_unavailable",))
+    ordered = sorted(counts.items())
+    return {
+        "items": [
+            {"provider_id": provider, "status": status, "reasons": list(codes), "count": count}
+            for (provider, status, codes), count in ordered[:64]
+        ],
+        "truncated": sum(count for _, count in ordered[64:]),
+    }
+
+
 def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None=None, *, deep: bool=False, logger) -> dict[str, Any]:
     from ..brokers import SynchronizationBrokerImpl
     from ..plugin_api import Cancelled
@@ -981,6 +1018,11 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
         # another account of the same identity (#1346). Keep only opaque source
         # IDs in this bookkeeping; the identity-level run remains aggregate.
         source_outcomes: dict[str, str] = {}
+        source_reasons: dict[str, set[str]] = {}
+
+        def reason(source_id, code):
+            source_reasons.setdefault(source_id, set()).add(code)
+
         try:
             loans: list[Loan] = []
             # Preserve the exact positive observation for each upstream
@@ -1000,6 +1042,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                 source_id = self.sync_source_id(account)
                 # A provider exception leaves this source failed, never successful.
                 source_outcomes[source_id] = "failed"
+                failure_phase = "loan_source_failed"
                 provider = account.provider_id
                 if provider not in detail["providers"]:
                     detail["providers"].append(provider)
@@ -1047,6 +1090,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                         snapshot is not None and snapshot.status == "partial"
                     )
                     if inventory_partial:
+                        reason(source_id, "loan_legacy_unverified" if legacy_unverified else "loan_partial_failure")
                         # Unknown v1 coverage is not a *provider error*: do
                         # not inflate failure counts (or blame an acquisition).
                         # It still makes this source and identity incomplete.
@@ -1102,6 +1146,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                     # mirror_personal_libraries() call. No rights are cached
                     # across opening runs, and a different/changed owner cannot
                     # borrow a previously observed manifest.
+                    failure_phase = "source_inventory_failed"
                     inventory_stack = _OPENING_SOURCE_INVENTORY_STACK.get()
                     if (inventory_stack is not None and session is not None
                             and getattr(getattr(session, "capabilities", None),
@@ -1139,6 +1184,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                     # phase used by explicit source Sync. No additional
                     # reconciliation orchestration or automatic delivery
                     # permissions are invented by the startup path.
+                    failure_phase = "canonical_rights_observation_failed"
                     from .canonical_sync_stage import observe_canonical_rights_in_sync
                     admitted_epoch = source_context_epoch(self)
                     admitted_snapshots = []
@@ -1171,6 +1217,8 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                         rights_detail["sources"] += 1
                         if canonical["status"] != "success":
                             inventory_partial = True
+                            reason(source_id, "canonical_rights_observation_failed"
+                                   if canonical["status"] == "failed" else "canonical_rights_incomplete")
                         if canonical["status"] == "failed":
                             errors += 1
                             provider_errors.append({
@@ -1181,6 +1229,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                     # materialization/reconciliation worker. Older providers
                     # and accounts without exact persisted consent remain
                     # inventory-only, with zero selected-offer or candidate GET.
+                    failure_phase = "canonical_execution_failed"
                     counts = _run_observed_canonical_convergence(
                         self, account, admitted_snapshots,
                         admitted_epoch=admitted_epoch,
@@ -1190,6 +1239,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                     if (counts is None and canonical is not None
                             and canonical.get("pending", 0) > 0):
                         inventory_partial = True
+                        reason(source_id, "canonical_pending")
                     if counts is not None:
                         completed = detail.setdefault("canonical_execution", {
                             status: 0 for status in counts
@@ -1202,12 +1252,18 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                         # provider errors or changing any source right.
                         if counts["blocked"] or counts["failed"] or counts["pending"]:
                             inventory_partial = True
+                            for field, code in (("blocked", "canonical_blocked"),
+                                                ("failed", "canonical_execution_failed"),
+                                                ("pending", "canonical_pending")):
+                                if counts[field]:
+                                    reason(source_id, code)
                         new_acquisitions += counts["downloaded"]
                     source_outcomes[source_id] = (
                         "partial" if inventory_partial else "success"
                     )
                 except Exception:
                     source_outcomes[source_id] = "failed"
+                    reason(source_id, failure_phase)
                     errors += 1
                     provider_errors.append({"code": "loan_source_failed"})
                     # logger.exception would serialize a provider-controlled
@@ -1324,9 +1380,14 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                     ]
                     # An orphan/ambiguous loan cannot prove that any source
                     # completed its opening cycle. Be conservative.
-                    if len(affected) != 1:
+                    exact_acquisition_source = len(affected) == 1
+                    if not exact_acquisition_source:
                         affected = list(source_outcomes)
                     for source_id in affected:
+                        reason(source_id, (
+                            "acquisition_attention" if result["status"] == "attention_required"
+                            else "acquisition_retryable"
+                        ) if exact_acquisition_source else "acquisition_scope_unproven")
                         if source_outcomes.get(source_id) == "success":
                             source_outcomes[source_id] = "partial"
                     issue = {"provider": loan.source_provider, "loan_id": loan.id,
@@ -1358,14 +1419,27 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
             source_outcomes = {
                 self.sync_source_id(account): "failed" for account in accounts
             }
+            for source_id in source_outcomes:
+                reason(source_id, "identity_batch_failed")
         # Failed configured connects never reach self.accounts, so an opening
         # cycle with no surviving provider sessions must not report success.
-        connection_failures = _opening_failed_configured_connections(self, identity.identity_id)
+        failed_connections = []
+        connection_failures = _opening_failed_configured_connections(
+            self, identity.identity_id, providers=failed_connections,
+        )
         if connection_failures:
             detail["connection_failures"] = connection_failures
             errors += connection_failures
             if status == "success":
                 status = "partial" if accounts else "failed"
+        # This is optional attribution of existing outcomes, not an
+        # additional observation, source state writer or admission policy.
+        try:
+            detail["source_phase_outcomes"] = _opening_source_phase_outcomes(
+                self, accounts, source_outcomes, source_reasons, failed_connections,
+            )
+        except Exception:
+            logger.warning("TRACE opening source phase receipt unavailable")
         finished = int(time.time())
         self.storage.sync_run_put({
             "sync_run_id": run_id, "identity_id": identity.identity_id, "scope": "opening", "status": status,
