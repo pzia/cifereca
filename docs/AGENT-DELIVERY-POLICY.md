@@ -13,6 +13,14 @@ Historique, parent clos réalisé : appliquer les invariants capitalisés dans [
 
 Historique, parent clos `not_planned` : contrat et arbitrages capitalisés dans [AGENTS.md](../AGENTS.md), section « #6366 — priorité Notices C + miniatures, six vues (16/11/2026) ». Source [#6366](https://github.com/pzia/cifereca/issues/6366). Aucun PASS global induit ; les P1 gardent leurs propres critères. Gates et risques non reportables restent impératifs.
 
+## Retour d'expérience #8465 — coordination et qualification
+
+Le [P0 #8465](https://github.com/pzia/cifereca/issues/8465), clos réalisé, illustre une livraison consolidée de plusieurs P-1 : une PR lorsque les lots sont cohérents, ordre et preuves individuelles conservés, publication groupée sans désactiver de gate. Vérifier les contrôles applicables sur le HEAD exact avant fusion puis sur main exact ; documenter les workflows filtrés non applicables sans les compter comme PASS.
+
+Si le propriétaire autorise plusieurs Focus, isoler branches, environnements, fixtures et artefacts, identifier les contrats partagés et coordonner les recouvrements. Sérialiser les fusions ; réexaminer l'ordre si un axe indépendant bloque, avec arbitrage explicite si nécessaire. Conserver les baselines statistiques sur leur SHA et leur environnement, sans charge concurrente perturbatrice ni réattribution à un nouveau SHA. Aucun parallélisme supplémentaire implicite.
+
+Une fixture HTTP et un vrai plugin redémarré en environnement jetable prouvent le contrat technique, pas un fournisseur réel ni AT-SPI. Un report terrain explicitement autorisé garde ses critères et son statut UNKNOWN dans un suivi distinct (#8475), sans report des gardes de sécurité ni autorisation de secret/coût implicite. Contrat LLM : [LLM_OPTIONAL_SERVICE.md](LLM_OPTIONAL_SERVICE.md).
+
 ## Objectif
 
 Plusieurs fils ChatGPT travaillent **asynchroniquement**. Le dépôt GitHub est
