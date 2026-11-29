@@ -3384,17 +3384,20 @@ class LibraryService:
             raise ProviderConfigurationError("Aucune Identity active pour l'import ACSM")
         iid = identity_id
         try:
-            # One dedicated import lock also covers two paths containing the
-            # same ACSM, and avoids re-entering the global acquisition lock
-            # when a provider delegates fulfillment to this public broker.
+            # Keep the entire receipt lifecycle (including complete reuse)
+            # outside concurrent relocation/scan. Take the common lease
+            # before the dedicated import lease; an admitted provider may
+            # already hold the common lease in this same worker thread.
             try:
-                with InterProcessLock(acquisition_lock_file().with_name("manual-acsm.lock")):
-                    result = self._import_acsm_impl(
-                        source, identity_id=iid, provider_id=provider_id,
-                        title=title, placement_provider_id=placement_provider_id,
-                    )
+                lock_path = acquisition_lock_file()
+                with InterProcessLock(lock_path, reentrant=True):
+                    with InterProcessLock(lock_path.with_name("manual-acsm.lock")):
+                        result = self._import_acsm_impl(
+                            source, identity_id=iid, provider_id=provider_id,
+                            title=title, placement_provider_id=placement_provider_id,
+                        )
             except LockBusyError:
-                raise ProviderConfigurationError("Un import ACSM est déjà en cours") from None
+                raise ProviderConfigurationError("Bibliothèque occupée : une opération est déjà en cours") from None
             outcome = "success" if result.get("status") in {"complete", "unchanged"} else "failed"
             self._record_action(iid, "import", outcome, provider_id=provider_id, facts={"status": result.get("status", "")})
             return result

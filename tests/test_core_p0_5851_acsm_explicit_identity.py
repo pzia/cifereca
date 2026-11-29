@@ -93,12 +93,20 @@ def test_public_facade_pins_explicit_identity_without_reading_navigation(monkeyp
         calls.append(("import", path, kw)) or {"status": "complete"}
     )
     service._record_action = lambda *args, **kw: calls.append(("action", args, kw))
-    monkeypatch.setattr(facade, "InterProcessLock", lambda *_: nullcontext())
+    locks = []
+    def lock(path, **options):
+        locks.append((path, options))
+        return nullcontext()
+    monkeypatch.setattr(facade, "InterProcessLock", lock)
     monkeypatch.setattr(facade, "acquisition_lock_file", lambda: Path("acquisition.lock"))
     path = Path("synthetic.acsm")
     assert facade.LibraryService.import_acsm(
         service, path, identity_id="reader-A",
     ) == {"status": "complete"}
+    assert locks == [
+        (Path("acquisition.lock"), {"reentrant": True}),
+        (Path("manual-acsm.lock"), {}),
+    ]
     assert calls[0][0:2] == ("import", path)
     assert calls[0][2]["identity_id"] == "reader-A"
     assert calls[1][0:2] == ("action", ("reader-A", "import", "success"))
