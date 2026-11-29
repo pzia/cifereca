@@ -48,7 +48,7 @@ def attach_plugin_manager(self, manager: Any) -> list[str]:
     direct_ids = set()
     for _, service, _ in candidates:
         provider_id = service.descriptor.id.strip().lower()
-        if provider_id in direct_ids or self.registry.virtual_parent(provider_id) is not None:
+        if provider_id in direct_ids or not self.registry.direct_provider_id_available(provider_id):
             raise ProviderConfigurationError("provider_publication_ambiguous")
         direct_ids.add(provider_id)
         descriptors[provider_id] = service.descriptor
@@ -1476,7 +1476,9 @@ def _connect_configured(self, *, logger, caller_category: str,
                     not provider_activation.current(self, activation, provider_id, plugin)
                     or not provider_activation.configured_row_current(self, row, plugin)
                     or any(type(account) is not Account or account.provider_id != provider_id
-                           or account.credential_id != credential_id for account in accounts)
+                           or account.credential_id != credential_id
+                           or account.identity_id not in {identity_id, "default"}
+                           or type(account.unique_id) is not str for account in accounts)
                     or len({account.unique_id for account in accounts}) != len(accounts)):
                 raise ProviderConfigurationError("activation_source_changed")
             logger.info("TRACE provider connect end account_count=%s dt=%.3fs", len(accounts), time.monotonic()-item_started)
