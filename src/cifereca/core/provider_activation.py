@@ -57,7 +57,12 @@ def direct_publication(service, manager, candidates):
         # plugin is not implicitly enabled for an existing private row.
         for provider_id, (plugin_id, _, _) in new.items():
             service._provider_plugin_ids[provider_id] = plugin_id
-        service._attached_direct_providers = new
+        # Unchanged entries retain their publication identity. A full
+        # refresh racing an unrelated activation can still publish them.
+        service._attached_direct_providers = {
+            key: old[key] if key not in changed else entry
+            for key, entry in new.items()
+        }
         service._direct_provider_manager = manager
         if not changed:
             return
@@ -141,6 +146,38 @@ def begin(service):
         epoch = source_context_epoch(service)
     take_retired(service)
     return affected, publication, manager, epoch
+
+
+def capture_full_publication(service, provider_id):
+    """Pin one adapter for a startup/explicit sweep, without global widening."""
+    with source_context_mutation(service):
+        if not hasattr(service, "_attached_direct_providers"):
+            return None  # Legacy host without an attached PluginManager.
+        return (getattr(service, "_direct_provider_manager", None),
+                service._attached_direct_providers.get(provider_id))
+
+
+def full_publication_current(service, token, provider_id, plugin):
+    if token is None:
+        return True
+    manager, entry = token
+    if (getattr(service, "_virtual_collection_closed", False)
+            or service.registry.maybe_get(provider_id) is not plugin
+            or getattr(service, "_direct_provider_manager", None) is not manager
+            or service._attached_direct_providers.get(provider_id) is not entry):
+        return False
+    if entry is None:
+        return True
+    try:
+        if entry[1] is not plugin or manager.service(entry[0]) is not plugin:
+            return False
+        read = getattr(manager, "status", None)
+        if callable(read):
+            status = read(entry[0])
+            return status.enabled is True and status.state == "ready"
+        return True
+    except Exception:
+        return False
 
 
 def current(service, activation, provider_id, plugin):
