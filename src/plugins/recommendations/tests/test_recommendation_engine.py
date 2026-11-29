@@ -348,3 +348,14 @@ def test_non_string_source_coordinates_cannot_enter_recommendation_identity():
     }
     assert identifier_values(row) == set()
     assert "private" not in candidate_key(row)
+
+
+def test_equal_weight_signals_have_stable_query_budget_under_reordering():
+    books = [
+        {"title": "Titre " + name, "author": name, "metadata": {"subjects": [theme]}}
+        for name, theme in (("Zoé", "voyage"), ("Bob", "histoire"), ("Alice", "science"),
+                            ("Denis", "nature"), ("Claire", "culture"))
+    ]
+    baseline = build_queries(books, max_queries=3)
+    assert baseline == ("Alice", "Bob", "Claire")
+    assert build_queries(list(reversed(books)), max_queries=3) == baseline

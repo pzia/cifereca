@@ -330,6 +330,11 @@ def compute_recommendations(
     providers = tuple(catalog_broker.searchable_providers() or ())
     providers_ms = (time.perf_counter() - providers_started) * 1000.0
 
+    # Count broker dispatches, not HTTP requests. A non-cache batch is
+    # not proof of a transport call (offline fallback/error are possible).
+    broker_search_calls = known_notice_calls = 0
+    cache_batches = network_batches = cache_unknown_calls = 0
+
     def trace_performance(*, catalog_ms: float = 0.0, rank_ms: float = 0.0, cancelled: bool = False) -> None:
         _LOG.info(
             "TRACE recommendations performance books=%s queries=%s providers=%s "
@@ -347,6 +352,13 @@ def compute_recommendations(
             (time.perf_counter() - total_started) * 1000.0,
             str(bool(cancelled)).lower(),
         )
+        _LOG.info(
+            "TRACE recommendations catalogue-dispatch broker_search_calls=%s "
+            "known_notice_calls=%s cached_batches=%s noncached_batches=%s "
+            "legacy_observed_calls=%s",
+            broker_search_calls, known_notice_calls, cache_batches,
+            network_batches, cache_unknown_calls,
+        )
 
     known_reader = getattr(catalog_broker, "known_public_notices", None)
     if not books or not queries or (not providers and not callable(known_reader)):
@@ -361,7 +373,7 @@ def compute_recommendations(
 
     batches: list[list[Any]] = []
     warnings: list[str] = []
-    cache_batches = network_batches = cache_unknown_calls = results_seen = 0
+    results_seen = 0
     provider_total = max(1, len(providers))
     total_units = max(1, len(queries) * provider_total)
     progressive = getattr(catalog_broker, "search_progressive", None)
@@ -466,6 +478,7 @@ def compute_recommendations(
         known_rows = []
         if callable(known_reader):
             try:
+                known_notice_calls += 1
                 raw_known = list(known_reader(
                     query, scope=scope,
                     # Public C is installation-scoped and persists without
@@ -545,11 +558,12 @@ def compute_recommendations(
                         max(0, done - 1),
                         total_units,
                         f"{query} · requête {query_index}/{len(queries)} · catalogues {min(provider_done, provider_total)}/{provider_total} · "
-                        f"{results_seen} résultats · cache {cache_batches} / réseau {network_batches}",
+                        f"{results_seen} résultats · cache {cache_batches} / hors cache {network_batches}",
                     )
                 emit_partial(query_index, provider_done)
 
             try:
+                broker_search_calls += 1
                 summary = progressive(
                     query,
                     scope=scope,
@@ -574,6 +588,7 @@ def compute_recommendations(
             batches.append([*known_rows, *rows])
         else:
             try:
+                broker_search_calls += 1
                 rows = list(catalog_broker.search(query, scope=scope, force=False) or [])
                 results_seen += len(rows)
                 cache_unknown_calls += 1
@@ -596,7 +611,7 @@ def compute_recommendations(
                 query_index * provider_total - 1,
                 total_units,
                 f"{query} · requête {query_index}/{len(queries)} terminée · {results_seen} résultats · "
-                f"cache {cache_batches} / réseau {network_batches}",
+                f"cache {cache_batches} / hors cache {network_batches}",
             )
         if was_cancelled or cancelled_or_revoked():
             was_cancelled = True
