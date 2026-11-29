@@ -7,7 +7,7 @@ import time
 from functools import partial
 from typing import Any
 from ..task_queue import TaskPriority
-from .startup_lifecycle import once_while_open
+from .startup_lifecycle import explicit_opening_request, once_while_open
 from .connection_failure_summary import connection_failure_summary
 _TRACE_LOG = logging.getLogger("cifereca")
 
@@ -114,7 +114,10 @@ def connect_configured_sources(
             # Explicit refresh retains the full established Sync. An
             # activation has already read its newly connected borrowers only;
             # it is never permission to start global inventory/acquisition.
-            idle_add(once_while_open(window, window.run_opening_sync))
+            def explicit_refresh_sync():
+                with explicit_opening_request(window):
+                    window.run_opening_sync()
+            idle_add(once_while_open(window, explicit_refresh_sync))
         # No periodic poll is registered unless a Kobo source has a strict
         # per-source inventory opt-in. This is separate from startup backup
         # and does not mutate the legacy global acquisition timer.
