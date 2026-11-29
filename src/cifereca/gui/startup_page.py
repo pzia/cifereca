@@ -33,7 +33,7 @@ def build_startup_page(window: Any) -> Gtk.Widget:
     actions = AdaptiveActionBar(source=card)
     window.startup_connect_button = Gtk.Button(label="Connecter les sources"); window.startup_connect_button.add_css_class("suggested-action")
     def connect_clicked(_button):
-        from .startup_lifecycle import connection_caller
+        from cifereca.gui.startup_lifecycle import connection_caller
         with connection_caller(window, "explicit_refresh"):
             window.connect_configured_sources()
     window.startup_connect_button.connect("clicked", connect_clicked); actions.append(window.startup_connect_button)
