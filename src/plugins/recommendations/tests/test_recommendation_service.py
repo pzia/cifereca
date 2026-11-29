@@ -301,14 +301,16 @@ def test_service_optin_explicit_preferences_change_queries_without_rescan():
     preferred = compute_recommendations(
         metadata, catalog, "id-1", max_queries=2, snapshot_cache=cache,
         explicit_signals=(ExplicitReadingSignal(
-            "id-1", "entry:alice", "liked",
+            "id-1", "entry:bob", "liked",
         ),),
     )
-    assert ordinary.queries[:2] == ("Bob", "Alice")
-    assert preferred.queries[:2] == ("Alice", "Bob")
+    # Equal neutral weights are ordered by normalized signal, not input
+    # order. A real opt-in must still overcome that deterministic tie.
+    assert ordinary.queries[:2] == ("Alice", "Bob")
+    assert preferred.queries[:2] == ("Bob", "Alice")
     assert ordinary.books_count == preferred.books_count == 2
     assert metadata.calls == [{"identity_id": "id-1", "scan": False}]
-    assert len(catalog.queries) == 4  # Still only explicit catalogue searches.
+    assert catalog.queries == ["Alice", "Bob", "Bob", "Alice"]
 
 
 def test_cross_identity_explicit_feedback_cannot_trigger_search():

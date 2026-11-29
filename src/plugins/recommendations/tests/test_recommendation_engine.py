@@ -359,3 +359,16 @@ def test_equal_weight_signals_have_stable_query_budget_under_reordering():
     baseline = build_queries(books, max_queries=3)
     assert baseline == ("Alice", "Bob", "Claire")
     assert build_queries(list(reversed(books)), max_queries=3) == baseline
+
+
+def test_query_labels_keep_fact_precedence_and_stable_observed_spelling():
+    first = {"title": "Premier", "author": "Alice Martin", "series": "Archives",
+             "metadata": {"authors": ["ALICE MARTIN"], "collection": "ARCHIVES"}}
+    second = {"title": "Second", "author": "ALICE MARTIN", "series": "ARCHIVES"}
+    expected = build_profile([first, second])
+    assert expected.author_labels == {"alice martin": "Alice Martin"}
+    assert expected.series_labels == {"archives": "Archives"}
+    assert expected.authors == {"alice martin": 2}
+    assert expected.series == {"archives": 2}
+    assert build_profile([second, first]) == expected
+    assert build_queries([first, second]) == build_queries([second, first])

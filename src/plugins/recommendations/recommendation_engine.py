@@ -436,6 +436,13 @@ class ProfileVector:
     total_books: int
 
 
+def _query_label_order(value: str) -> tuple[bool, str, str]:
+    # Prefer an observed non-all-caps label, then a deterministic spelling.
+    # Do not synthesize labels or let a duplicate metadata projection
+    # override the first occurrence of that fact within the same book.
+    return (value.isupper(), value.casefold(), value)
+
+
 def build_profile(
     books: Sequence[Any], *,
     identity_id: str | None = None,
@@ -482,7 +489,7 @@ def build_profile(
             author_book_counts.update(book_authors.keys())
         for key, author in book_authors.items():
             previous = author_labels.get(key)
-            if previous is None or (author.casefold(), author) < (previous.casefold(), previous):
+            if previous is None or _query_label_order(author) < _query_label_order(previous):
                 author_labels[key] = author
         # The same descriptive fact may be projected at the top level, in
         # catalogue metadata and in EPUB metadata. Count books, not copies
@@ -495,10 +502,13 @@ def build_profile(
         book_series: set[str] = set()
         for value in series_values(book):
             key = normalize(value)
-            if key:
+            if key and key not in book_series:
+                # The first projection of a fact in one book keeps its
+                # established precedence (top-level before metadata/EPUB).
+                # Between books, choose a stable observed spelling.
                 book_series.add(key)
                 previous = series_labels.get(key)
-                if previous is None or (value.casefold(), value) < (previous.casefold(), previous):
+                if previous is None or _query_label_order(value) < _query_label_order(previous):
                     series_labels[key] = value
         if signal_weight:
             series.update({key: signal_weight for key in sorted(book_series)})
