@@ -62,8 +62,9 @@ def _direct_provider_snapshot(snapshot):
         return None
     manager, rows = snapshot
     # Effective priority changes selection order, not session identity.
-    return manager, tuple((key[:-1], service) for key, service in rows
-                          if key[0] == "provider.library")
+    direct = [(key[:-1], service) for key, service in rows
+              if key[0] == "provider.library"]
+    return manager, tuple(sorted(direct, key=lambda row: row[0][1]))
 
 
 def plugins_changed(window) -> None:
