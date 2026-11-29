@@ -9,6 +9,8 @@ import json
 import math
 import os
 import re
+import socket
+import ssl
 from ipaddress import ip_address
 from threading import BoundedSemaphore, Event, Lock, Thread
 from copy import deepcopy
@@ -116,6 +118,37 @@ def _safe_model_name(value: object) -> str:
     return value.strip()
 
 
+def _network_failure(reason: object) -> str:
+    """Classify by exception type only; never inspect backend error text."""
+    if isinstance(reason, TimeoutError):
+        return "timeout"
+    if isinstance(reason, socket.gaierror):
+        return "dns_error"
+    if isinstance(reason, ssl.SSLError):
+        return "tls_error"
+    if isinstance(reason, ConnectionError):
+        return "connection_error"
+    return "backend_unavailable"
+
+
+def _http_failure(status: int) -> str:
+    if status in (401, 403):
+        return "auth_refused"
+    if status == 402:
+        return "billing_required"
+    if status == 404:
+        return "not_found"
+    if status == 429:
+        return "rate_limited"
+    if status in (400, 422):
+        return "request_rejected"
+    if 300 <= status < 400:
+        return "redirect_refused"
+    if 500 <= status < 600:
+        return "server_error"
+    return "http_error"
+
+
 class OptionalLLMService:
     """One bounded generate()/structured-JSON transport, no implicit retries."""
 
@@ -192,6 +225,9 @@ class OptionalLLMService:
             "unavailable", "invalid_request", "cancelled", "request_too_large",
             "busy", "response_too_large", "invalid_response", "auth_refused",
             "not_found", "rate_limited", "backend_unavailable", "timeout",
+            "billing_required", "request_rejected", "redirect_refused",
+            "server_error", "http_error", "dns_error", "tls_error",
+            "connection_error", "empty_response", "output_limit",
         }
         status = "success" if result.ok else (
             result.reason if result.reason in statuses else "other")
@@ -209,8 +245,9 @@ class OptionalLLMService:
     def _generate(self, request: LLMRequest, *, control=None) -> LLMResult:
         enabled, remote, provider, model, endpoint, timeout, max_input, max_tokens = self._settings()
 
-        def failed(reason: str) -> LLMResult:
-            return LLMResult(False, reason=reason, provider=provider, model=model, remote=remote)
+        def failed(reason: str, http_status: int | None = None) -> LLMResult:
+            return LLMResult(False, reason=reason, provider=provider, model=model,
+                             remote=remote, http_status=http_status)
 
         if not enabled:
             return failed("unavailable")
@@ -304,7 +341,13 @@ class OptionalLLMService:
                 # conflicting duplicate keys or IEEE non-finite numbers.
                 try:
                     obj = _strict_model_json(data)
-                    content = obj["choices"][0]["message"]["content"]
+                    choice = obj["choices"][0]
+                    content = choice["message"]["content"]
+                    if content is None or (type(content) is str and not content.strip()):
+                        reason = ("output_limit" if choice.get("finish_reason") == "length"
+                                  else "empty_response")
+                        result.append(failed(reason))
+                        return
                     if (type(content) is not str or len(content) > 16000
                             or any(0xD800 <= ord(ch) <= 0xDFFF for ch in content)):
                         raise ValueError("invalid model text")
@@ -323,12 +366,9 @@ class OptionalLLMService:
                 ))
             except HTTPError as exc:
                 # Expose only safe status categories: never error bodies/URLs.
-                if exc.code in (401, 403):
-                    result.append(failed("auth_refused"))
-                elif exc.code == 404:
-                    result.append(failed("not_found"))
-                elif exc.code == 429:
-                    result.append(failed("rate_limited"))
+                code = exc.code
+                if type(code) is int and 100 <= code <= 599:
+                    result.append(failed(_http_failure(code), http_status=code))
                 else:
                     result.append(failed("backend_unavailable"))
             except TimeoutError:
@@ -340,11 +380,9 @@ class OptionalLLMService:
                 # urllib wraps connect/read timeouts in URLError on some
                 # platforms. Inspect only the exception TYPE, not its text:
                 # error messages can contain the endpoint or credentials.
-                reason = getattr(exc, "reason", None)
-                result.append(failed(
-                    "timeout" if isinstance(reason, TimeoutError)
-                    else "backend_unavailable"
-                ))
+                result.append(failed(_network_failure(exc.reason)))
+            except (socket.gaierror, ssl.SSLError, ConnectionError) as exc:
+                result.append(failed(_network_failure(exc)))
             except Exception:
                 result.append(failed("backend_unavailable"))
             finally:
