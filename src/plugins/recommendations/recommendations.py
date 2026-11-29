@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 import re
 import time
 from ipaddress import ip_address
@@ -736,6 +737,26 @@ def _known_public_c_candidate(item: Any) -> bool:
     return type(metadata) is dict and metadata.get("notice_c_known") is True
 
 
+def _has_exact_rank_group(ranked: Any) -> bool:
+    key = getattr(ranked, "group_key", "")
+    return type(key) is str and key.startswith("c-group:") and 0 < len(key) <= 264
+
+
+def _known_group_member(ranked: RankedCandidate, sources: tuple[str, ...] = ()):
+    # This is presentation selection only. The CoreUI passive-field port
+    # verifies original membership and the complete receipt before use.
+    if _known_public_c_candidate(ranked.item) and (
+            not sources or ranked.item.source_provider in sources):
+        return ranked.item
+    if _has_exact_rank_group(ranked) and type(ranked.notices) is tuple:
+        for variant in ranked.notices[:256]:
+            if (type(variant) is CatalogNoticeVariant
+                    and _known_public_c_candidate(variant.item)
+                    and (not sources or variant.source_provider in sources)):
+                return variant.item
+    return None
+
+
 def _attested_recommendation_c_cover(
     ranked: Any, *, host: Any, identity_id: str | None,
     catalogue_sources: tuple[str, ...], with_receipt: bool = False,
@@ -754,8 +775,38 @@ def _attested_recommendation_c_cover(
             or len(catalogue_sources) > 128
             or any(type(x) is not str for x in catalogue_sources)
             or type(ranked.notices) is not tuple
-            or len(ranked.notices) != 1):
+            or not 1 <= len(ranked.notices) <= 256):
         return (None, None) if with_receipt else None
+    if len(ranked.notices) > 1:
+        absent = (None, None) if with_receipt else None
+        # The worker grouping key is NOT a paint proof. Require the new
+        # host port to revalidate every native original at the same epoch.
+        if not _has_exact_rank_group(ranked):
+            return absent
+        members = []
+        sources = set()
+        for variant in ranked.notices:
+            if type(variant) is not CatalogNoticeVariant:
+                return absent
+            item = variant.item
+            if (type(item) is not SearchResult
+                    or any(getattr(variant, field) != getattr(item, field)
+                           for field in ("source_provider", "source_credential",
+                                         "record_id", "docbase", "source_collection"))):
+                return absent
+            members.append(item)
+            sources.add(variant.source_provider)
+        if (type(ranked.sources) is not tuple or set(ranked.sources) != sources
+                or (catalogue_sources and sources.isdisjoint(catalogue_sources))
+                or not any(item is ranked.item for item in members)):
+            return absent
+        bind = getattr(host, "public_notice_group_cover_binding", None)
+        if not callable(bind):
+            return absent
+        packet = bind(ranked.item, members=tuple(members), identity_id=identity_id)
+        if type(packet) is not tuple or len(packet) != 2 or packet[0] is None or packet[1] is None:
+            return absent
+        return packet if with_receipt else packet[0]
     original = ranked.notices[0]
     if type(original) is not CatalogNoticeVariant:
         return (None, None) if with_receipt else None
@@ -2019,6 +2070,17 @@ class UxRecommendationsView:
         if state is None:
             return False
         text, sources, languages = state
+        if _has_exact_rank_group(ranked) and len(ranked.notices) > 1:
+            # One member must satisfy all predicates. Never combine a
+            # language/subject from A with a source facet from B.
+            return any(
+                self._matches(replace(
+                    ranked, item=variant.item, sources=(variant.source_provider,),
+                    notices=(variant,), group_key="",
+                ))
+                for variant in ranked.notices[:256]
+                if type(variant) is CatalogNoticeVariant
+            )
         # The shared control can evaluate the exact retained C sources.
         # A source facet and a bibliographic predicate must match the same
         # observation, not a union of the group's unrelated descriptions.
@@ -2203,6 +2265,8 @@ class UxRecommendationsView:
     @staticmethod
     def _candidate_key(ranked: Any) -> str:
         item = ranked.item
+        if _has_exact_rank_group(ranked):
+            return ranked.group_key
         key = candidate_key(item)
         if key:
             return str(key)
@@ -2831,7 +2895,7 @@ class UxRecommendationsView:
             meta_parts = []
             if sources:
                 meta_parts.append(sources)
-            if _known_public_c_candidate(item):
+            if _known_group_member(ranked) is not None:
                 meta_parts.append("Notice C connue · disponibilité non vérifiée")
             if reasons:
                 meta_parts.append("Pourquoi : " + reasons)
@@ -3103,7 +3167,8 @@ class UxRecommendationsView:
             "recommendation", "Recommandation",
             tuple(recommendation_fields), 10,
         ))
-        if _known_public_c_candidate(item):
+        known_item = _known_group_member(ranked, catalogue_sources)
+        if known_item is not None:
             catalogue_fields.append(DetailField(
                 "known-public-c", "Disponibilité", "Notice connue · non vérifiée",
             ))
@@ -3123,10 +3188,10 @@ class UxRecommendationsView:
         # exchange the original opaque C receipt for the source's typed facts;
         # never reconstruct authority from mutable provider metadata here.
         project_primary_age = getattr(self.host, "public_notice_primary_age_fields", None)
-        if (row_cover_ref is not None and _known_public_c_candidate(item)
+        if (row_cover_ref is not None and known_item is not None
                 and callable(project_primary_age)):
             primary_age_fields = project_primary_age(
-                item, identity_id=exact_identity, document=row_cover_ref,
+                known_item, identity_id=exact_identity, document=row_cover_ref,
                 receipt=state["cover_document_receipt"],
                 catalogue_sources=catalogue_sources,
             )
@@ -3152,11 +3217,11 @@ class UxRecommendationsView:
             # compatibility projection or mint a new one at selection.
             alternative_fields = (
                 project_alternatives(
-                    item, identity_id=exact_identity, document=row_cover_ref,
+                    known_item, identity_id=exact_identity, document=row_cover_ref,
                     receipt=state["cover_document_receipt"],
                     catalogue_sources=catalogue_sources,
                 )
-                if row_cover_ref is not None and _known_public_c_candidate(item) else ()
+                if row_cover_ref is not None and known_item is not None else ()
             )
         else:
             alternative_fields = _known_source_alternative_fields(
@@ -3698,7 +3763,7 @@ class UxRecommendationsView:
             empty_reason = "Aucune recommandation trouvée avec les catalogues actuellement connectés."
         else:
             suffix = f" · {len(result.warnings)} recherche(s) partiellement en erreur" if result.warnings else ""
-            if any(_known_public_c_candidate(row.item) for row in result.ranked):
+            if any(_known_group_member(row) is not None for row in result.ranked):
                 suffix += " · Notices C connues, disponibilités non vérifiées"
             if self._reference_book is not None:
                 self._summary.set_label(

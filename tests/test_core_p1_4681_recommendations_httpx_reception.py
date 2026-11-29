@@ -147,9 +147,12 @@ def test_public_recommendations_httpx_cold_warm_and_429(tmp_path, monkeypatch, c
         # projection. Record exact overlap, without treating title equality
         # as edition identity or assuming the duplicate is harmless.
         def supplier_rows(result):
-            return [row.item for row in result.ranked
-                    if row.item.source_provider == session.provider_id]
+            return [notice.item for row in result.ranked for notice in row.notices
+                    if notice.item.source_provider == session.provider_id]
         live, = supplier_rows(cold)
+        merged, = [row for row in warm.ranked if session.provider_id in row.sources]
+        assert len(merged.notices) == 2 and merged.query_hits == 1
+        assert merged.group_key
         canonical = matching_live_public_canonical_ref(live, identity_id=owner)
         assert canonical is not None
         known, = [item for item in supplier_rows(warm)
@@ -162,7 +165,8 @@ def test_public_recommendations_httpx_cold_warm_and_429(tmp_path, monkeypatch, c
         assert known.title == cached.title == live.title
         assert known.source_credential == "" and cached.source_credential == "__public__"
         assert set(row.item.title for row in cold.ranked) == set(row.item.title for row in warm.ranked)
-        receipt["warm"]["exact_c_overlap_rows"] = 2
+        receipt["warm"]["exact_c_overlap_rows"] = 1
+        receipt["warm"]["exact_c_originals"] = 2
         group = scoped.public_c_ranking_group_key(live)
         assert type(group) is str and group.startswith("public-c.v1:")
         assert scoped.public_c_ranking_group_key(cached) == group
@@ -187,9 +191,9 @@ def test_public_recommendations_httpx_cold_warm_and_429(tmp_path, monkeypatch, c
         seed, = [row.item for row in warm.ranked if row.item.source_provider == "seller-fixture"]
         seed_key = scoped.public_c_ranking_group_key(seed)
         assert seed_key is not None and seed_key != group
-        # This is a separate ranking/UI convergence issue: the current
-        # engine uses different keys for C description and source offers.
-        # Do not silently drop either row or merge by title/ISBN here.
+        # Both original occurrences remain available under one rank.
+        assert merged.group_key == next(row.group_key for row in cold.ranked
+                                       if session.provider_id in row.sources)
 
         # Invalidate both transport-independent caches only as a fixture
         # action, not as a claimed automatic user refresh implementation.
