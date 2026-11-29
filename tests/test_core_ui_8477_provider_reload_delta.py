@@ -73,7 +73,7 @@ def test_eight_maintenance_activations_and_reload_never_admit_provider_work():
 
 
 @pytest.mark.parametrize("change", [
-    "add", "remove", "replace", "state", "priority", "collection", "transport",
+    "add", "remove", "replace", "state",
 ])
 def test_actual_connection_relevant_delta_preserves_reconnect_and_provenance(change):
     window, calls, published, submitted, invoked, posted = _rig()
@@ -86,12 +86,6 @@ def test_actual_connection_relevant_delta_preserves_reconnect_and_provenance(cha
         provider.service = object()
     elif change == "state":
         provider.state = "degraded"
-    elif change == "priority":
-        provider.effective_priority += 1
-    elif change == "collection":
-        published["collection-fixture"].service = object()
-    elif change == "transport":
-        published["transport"] = _published("transport", "transport")
     plugin_reload_controller.plugins_changed(window)
     assert calls.count(("attach", window.plugin_manager)) == 1
     assert len(submitted) == 1
@@ -104,6 +98,20 @@ def test_actual_connection_relevant_delta_preserves_reconnect_and_provenance(cha
     plugin_reload_controller.plugins_changed(window)
     assert len(submitted) == 1
     assert calls.count(("attach", window.plugin_manager)) == 1
+
+
+@pytest.mark.parametrize("change", ["priority", "collection", "transport", "sync"])
+def test_non_direct_delta_updates_shell_without_connection_task(change):
+    window, calls, published, submitted, invoked, posted = _rig()
+    if change == "priority":
+        published["provider-fixture"].effective_priority += 1
+    elif change == "collection":
+        published["collection-fixture"].service = object()
+    else:
+        published[change] = _published(change, change)
+    plugin_reload_controller.plugins_changed(window)
+    assert calls.count(("attach", window.plugin_manager)) == 1
+    assert submitted == invoked == posted == []
 
 
 def test_attachment_failure_keeps_shell_usable_and_retries_same_delta():
@@ -153,3 +161,27 @@ def test_unknown_discovery_does_not_claim_unchanged_services():
     assert calls.count(("attach", window.plugin_manager)) == 1
     assert len(submitted) == 1
     assert window._provider_reload_snapshot is None
+
+
+@pytest.mark.parametrize("hint,expect_sync", [("plugin_activation", False), (None, True)])
+def test_activation_completion_never_chains_global_sync_but_explicit_refresh_does(hint, expect_sync):
+    window, calls, published, submitted, invoked, posted = _rig()
+    window.service.last_loans = []
+    window._populate_loans = lambda _rows: None
+    window._activity_result = lambda *a, **kw: calls.append(("activity", kw))
+    window._render_dashboard = lambda: None
+    window.run_opening_sync = lambda: calls.append(("sync",))
+    window._provider_connect_caller_hint = hint
+    window._connect_sources_if_open()
+    args, kw = submitted[0]
+    assert kw["coalesce_key"] == ("plugin-activation" if hint else None)
+    if hint:
+        assert kw["control"] is None
+    args[2]({"connected": [], "errors": {}, "inventory_partial": bool(hint)})
+    assert len(posted) == int(expect_sync)
+    if expect_sync:
+        posted[0]()
+        assert ("sync",) in calls
+    else:
+        assert ("activity", {"success": False, "persistent": True}) in calls
+        assert ("sync",) not in calls
