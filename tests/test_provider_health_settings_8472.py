@@ -23,7 +23,7 @@ def change(service, enabled):
 
 def test_opt_in_persist_and_revoke(service):
     health = service._provider_health
-    assert settings.provider_health_state(service)[2:] == (False, False)
+    assert settings.provider_health_state(service)[2:4] == (False, False)
     assert change(service, True) is True
     assert Config(service.config.path).get(settings.KEY) is True
     lease = health.lease()
@@ -62,10 +62,36 @@ def test_stale_command_and_draft_cannot_restore_consent(service):
     with pytest.raises(ValueError):
         settings.change_provider_health_setting(service, expected=before, enabled=False)
     change(service, False)
+    with pytest.raises(ValueError):
+        settings.change_provider_health_setting(service, expected=before, enabled=True)
     stale = {"diagnostics": {"provider_health_enabled": True, "level": "trace"}}
     assert settings.preserve_provider_health_preference(stale, current=service.config) == {
         "diagnostics": {"provider_health_enabled": False, "level": "trace"}
     }
+
+
+def test_revocation_even_when_recipe_holds_acquisition_lock(service):
+    from cifereca.locking import InterProcessLock, LockBusyError
+    change(service, True)
+    lease = service._provider_health.lease()
+    with InterProcessLock(settings.acquisition_lock_file()):
+        with pytest.raises(LockBusyError):
+            change(service, False)
+        assert service._provider_health.lease() is None
+        assert settings.provider_health_state(service)[2:4] == (False, True)
+    assert change(service, False) is False
+    assert Config(service.config.path).get(settings.KEY) is False
+    change(service, True)
+    assert service._provider_health.lease() != lease
+
+
+def test_closed_health_rejects_queued_activation(service):
+    before = settings.provider_health_state(service)
+    service._provider_health.close()
+    assert settings.provider_health_state(service) is None
+    with pytest.raises(ValueError):
+        settings.change_provider_health_setting(service, expected=before, enabled=True)
+    assert service._provider_health.lease() is None
 
 
 def test_real_gtk_switch_drives_core(service):

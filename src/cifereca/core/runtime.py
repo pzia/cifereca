@@ -326,7 +326,7 @@ class CiferecaCore:
         self._notice_age_hold = None
         health = getattr(self.library, '_provider_health', None)
         if health is not None:
-            health.set_enabled(False)
+            health.close()
         if self.notice_work is not None:
             self.notice_work.close()
         self.plugins.close()

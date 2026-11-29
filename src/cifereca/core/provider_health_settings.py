@@ -24,7 +24,11 @@ def provider_health_state(service):
     health = getattr(service, "_provider_health", None)
     if type(config) is not Config or type(health) is not PassiveHealth:
         return None
-    return config, health, health.lease() is not None, config.get(KEY, False) is True
+    state = health.setting_state()
+    if state is None:
+        return None
+    active, generation = state
+    return config, health, active, config.get(KEY, False) is True, generation
 
 
 def change_provider_health_setting(service, *, expected, enabled):
@@ -36,21 +40,29 @@ def change_provider_health_setting(service, *, expected, enabled):
     """
     if type(enabled) is not bool or expected is None:
         raise ValueError("provider_health_setting_invalid")
-    with InterProcessLock(acquisition_lock_file()):
-        current = provider_health_state(service)
-        if current is None or current != expected:
+    current = provider_health_state(service)
+    if current is None or current != expected:
+        raise ValueError("provider_health_setting_stale")
+    config, health, active, saved, _generation = current
+    with health.setting_guard():
+        if provider_health_state(service) != expected:
             raise ValueError("provider_health_setting_stale")
-        config, health, active, saved = current
         if active is enabled and saved is enabled:
             return enabled
+        # A long recipe may own the acquisition lock. Revoke its admission
+        # first, without waiting for that lock; saving may need a later retry.
+        # An already admitted archival critical section can finish first.
         if not enabled:
             health.set_enabled(False)
-        draft = deepcopy(config)
-        draft.set(KEY, enabled)
-        # Keep the last known persisted preference on failure so a revoked
-        # but unpersisted state is visible and a retry really writes to disk.
-        draft.save()
-        config.data = draft.data
-        if enabled:
-            health.set_enabled(True)
-        return enabled
+        with InterProcessLock(acquisition_lock_file()):
+            if service.config is not config or service._provider_health is not health:
+                raise ValueError("provider_health_setting_stale")
+            draft = deepcopy(config)
+            draft.set(KEY, enabled)
+            # Retain the last known persisted value on failure, so the
+            # discrepancy stays visible and a retry really writes to disk.
+            draft.save()
+            config.data = draft.data
+            if enabled:
+                health.set_enabled(True)
+            return enabled
