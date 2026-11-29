@@ -418,13 +418,13 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def reconnect_sources(self) -> None:
-        from .startup_lifecycle import connection_caller
+        from cifereca.gui.startup_lifecycle import connection_caller
         with connection_caller(self, "explicit_refresh"):
             self.connect_configured_sources()
 
     def _connect_sources_if_open(self) -> bool:
         """One-shot GTK callback; never connect after window teardown."""
-        from .startup_lifecycle import connection_caller
+        from cifereca.gui.startup_lifecycle import connection_caller
         category = ("plugin_activation"
                     if getattr(self, "_provider_connect_caller_hint", None) == "plugin_activation"
                     else "startup/connect_configured")
