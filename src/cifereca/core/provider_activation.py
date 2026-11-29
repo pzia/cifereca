@@ -49,12 +49,13 @@ def direct_publication(service, manager, candidates):
         same_manager = getattr(service, "_direct_provider_manager", None) is manager
         changed = {key for key in old.keys() | new.keys()
                    if not same_manager or not _same_entry(old.get(key), new.get(key))}
-        for provider_id in old.keys() - new.keys():
-            service.registry.unregister_direct(provider_id, expected=old[provider_id][1])
-            # Keep the old manager ID as a visibility tombstone. An absent
-            # plugin is not implicitly enabled for an existing private row.
-        for provider_id, (plugin_id, adapter, _) in new.items():
-            service.registry.register(adapter, replace=True)
+        service.registry.replace_direct_publication(
+            {key: entry[1] for key, entry in old.items()},
+            {key: entry[1] for key, entry in new.items()},
+        )
+        # Keep retired manager IDs as visibility tombstones. An absent
+        # plugin is not implicitly enabled for an existing private row.
+        for provider_id, (plugin_id, _, _) in new.items():
             service._provider_plugin_ids[provider_id] = plugin_id
         service._attached_direct_providers = new
         service._direct_provider_manager = manager
@@ -86,7 +87,7 @@ def _retire_projection(service, providers):
                 current = service._local_account()
                 accounts.append(current)
             service.current_account = current
-            service._account_context_epoch += 1
+        service._account_context_epoch += 1
         if service.primary.provider_id in providers:
             service.primary = current
         service.accounts = accounts
@@ -229,7 +230,9 @@ def finish(service, activation, sessions, accounts, errors, failures):
         if account.identity_id != owner:
             continue
         plugin = publication[account.provider_id][1]
-        if not current(service, activation, account.provider_id, plugin):
+        if (not current(service, activation, account.provider_id, plugin)
+                or service._account_context_epoch != account_epoch
+                or getattr(service.current_identity, "identity_id", None) != owner):
             partial = True
             break
         try:
@@ -255,15 +258,17 @@ def finish(service, activation, sessions, accounts, errors, failures):
 
 def configured_row_current(service, row, plugin):
     """Check exact persisted owner and row before an automatic login."""
-    provider = row["provider"].strip().lower()
-    credential = row["id"].strip()
-    if row.get("anonymous") is True:
-        return not any(
-            str(candidate.get("provider") or "").strip().lower() == provider
-            for candidate in service.config.provider_accounts(enabled_only=True)
-            if isinstance(candidate, dict)
-        ) and not plugin.descriptor.credential_fields
     try:
+        provider = str(row.get("provider") or "").strip().lower()
+        credential = str(row.get("id") or "").strip()
+        if not provider or not credential:
+            return False
+        if row.get("anonymous") is True:
+            return not any(
+                str(candidate.get("provider") or "").strip().lower() == provider
+                for candidate in service.config.provider_accounts(enabled_only=True)
+                if isinstance(candidate, dict)
+            ) and not plugin.descriptor.credential_fields
         owner = row.get("identity_id")
         if type(owner) is not str or not owner or service.identity_by_id(owner) is None:
             return False
