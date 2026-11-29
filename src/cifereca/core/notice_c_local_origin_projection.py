@@ -296,10 +296,14 @@ def project_local_origin_public_c(
     for row in rows:
         if (type(row) is not dict
                 or row.get("identity_id") != identity_id
-                or row.get("_library_view_owner") not in (None, identity_id)):
+                or row.get("_library_view_owner") not in (None, identity_id)
+                or (not documentary_only and not include_public_documentary
+                    and row.get("_exact_local_cover_evidence") is not None)):
             continue
         artifact, placement = row.get("artifact_id"), row.get("placement_id")
-        if (artifact, placement) not in wanted or (artifact, placement) not in present:
+        if (type(artifact) is not str or type(placement) is not str
+                or (artifact, placement) not in wanted
+                or (artifact, placement) not in present):
             continue
         consolidated = selected.get(artifact)
         if consolidated is None:

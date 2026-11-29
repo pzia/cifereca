@@ -144,3 +144,43 @@ def test_documentary_facade_cannot_scan_or_infer_gtk_profile(monkeypatch):
                     {"identity_id": "A", "include_public_documentary": 1}):
         with pytest.raises(ValueError, match="library_documentary_read_only"):
             host.library_entries(**({"include_public_documentary": True} | options))
+
+
+def test_public_documentary_missing_vs_divergent_labels():
+    # The helper consumes only already validated native source declarations.
+    from cifereca.core.notice_c_local_origin_projection import _documentary_labels
+    from cifereca.core.public_search_projection import PublicClassification
+
+    def member(labels=None, series=None):
+        return NS(visibility="public", public_bibliography=NS(
+            classification=None if labels is None else PublicClassification(
+                entries=(("themes", tuple(labels)),),
+            ),
+            series_relation=None if series is None else NS(label=series),
+        ))
+
+    first = member(["Cosmos"], "Série A")
+    absent = member()
+    divergent = member(["Cuisine"], "Série B")
+    assert _documentary_labels(NS(sources=(first, absent))) == {
+        "subjects": ("Cosmos",), "series": ("Série A",),
+    }
+    assert _documentary_labels(NS(sources=(first, divergent))) == {}
+    assert _documentary_labels(NS(sources=(divergent, first))) == {}
+
+
+def test_malformed_n1_row_cannot_interrupt_a_valid_documentary_projection(tmp_path):
+    db = Storage(tmp_path / "malformed.sqlite")
+    try:
+        a, _, path = _real_origins(db, tmp_path)
+        first = _source(db, "seller-a", "edition-a", A_URL, themes=["Cosmos"])
+        persist_exact_public_search_cover(db, first)
+        row, _ = _views(db, a.artifact_id, a.placement_id, path)
+        malformed = {**row, "placement_id": [], "_exact_local_cover_evidence": object(),
+                     "public_documentary": {"subjects": ("ancien",)}}
+        project_local_origin_public_c(db, [malformed, row], identity_id="A",
+                                      include_public_documentary=True)
+        assert "public_documentary" not in malformed
+        assert row["public_documentary"]["subjects"] == ("Cosmos",)
+    finally:
+        db.close()
