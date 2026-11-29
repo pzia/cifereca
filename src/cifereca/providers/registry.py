@@ -33,13 +33,28 @@ class ProviderRegistry:
             raise ValueError(f"duplicate provider id: {provider_id}")
         self._plugins[provider_id] = plugin
 
-    def unregister_direct(self, provider_id: str, *, expected: ProviderPlugin) -> None:
-        """Retire exactly a previously published direct adapter, never a child."""
+    def direct_provider_id_available(self, provider_id: str) -> bool:
+        """A retired collection child keeps its namespace reservation."""
         key = provider_id.strip().lower()
-        if key in self._virtual_owners:
-            raise ValueError("cannot retire a virtual provider as direct")
-        if self._plugins.get(key) is expected:
-            self._plugins.pop(key)
+        return bool(key) and key not in self._virtual_owners and not any(
+            key == child.plugin_id for snap in self._collections.values()
+            for child in snap.children
+        )
+
+    def replace_direct_publication(self, previous, desired) -> None:
+        """Validate all direct replacements before changing the registry."""
+        planned = dict(self._plugins)
+        for key, adapter in previous.items():
+            if key in self._virtual_owners:
+                raise ValueError("cannot retire a virtual provider as direct")
+            if planned.get(key) is adapter:
+                planned.pop(key)
+        for key, adapter in desired.items():
+            if (not self.direct_provider_id_available(key)
+                    or adapter.descriptor.id.strip().lower() != key):
+                raise ValueError("provider publication collision")
+            planned[key] = adapter
+        self._plugins = planned
 
     def get(self, provider_id: str) -> ProviderPlugin:
         return self._plugins[provider_id.strip().lower()]
