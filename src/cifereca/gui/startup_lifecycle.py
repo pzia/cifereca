@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Callable, Any
 
 
@@ -16,3 +17,18 @@ def once_while_open(window: Any, operation: Callable[[], Any]) -> Callable[[], b
         return False
 
     return dispatch
+
+
+@contextmanager
+def explicit_opening_request(window: Any):
+    """Carry a proven explicit UI action through the existing window facade.
+
+    A control-less action is still explicit. The marker is synchronous and
+    never survives submission, GTK idle delivery, or an exceptional callback.
+    """
+    previous = getattr(window, "_opening_sync_explicit_request", False)
+    window._opening_sync_explicit_request = True
+    try:
+        yield
+    finally:
+        window._opening_sync_explicit_request = previous
