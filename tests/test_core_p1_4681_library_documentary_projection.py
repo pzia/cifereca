@@ -130,7 +130,7 @@ def test_public_optional_broker_pins_identity_and_preserves_legacy_call(monkeypa
 
 @pytest.mark.parametrize("bad", [None, "", " A", "A\n", False, 1, "x" * 257])
 def test_bad_public_scope_rejected_before_projection(bad):
-    broker = MetadataBrokerImpl(NS(library_entries=lambda **kw: pytest.fail("read")))
+    broker = MetadataBrokerImpl(NS(library_documentary_entries=lambda **kw: pytest.fail("read")))
     with pytest.raises(ValueError, match="identity_id_required"):
         broker.library_documentary_entries(identity_id=bad)
 
@@ -142,8 +142,11 @@ def test_documentary_facade_cannot_scan_or_infer_gtk_profile(monkeypatch):
                         lambda *a, **kw: pytest.fail("unexpected worker"))
     for options in ({"identity_id": "A", "scan": True}, {},
                     {"identity_id": "A", "include_public_documentary": 1}):
-        with pytest.raises(ValueError, match="library_documentary_read_only"):
-            host.library_entries(**({"include_public_documentary": True} | options))
+        with pytest.raises(TypeError):
+            host.library_documentary_entries(**options)
+    for identity_id in (None, "", " A", "A\n", False, 1, "x" * 257):
+        with pytest.raises(ValueError, match="identity_id_required"):
+            host.library_documentary_entries(identity_id=identity_id)
 
 
 def test_public_documentary_missing_vs_divergent_labels():

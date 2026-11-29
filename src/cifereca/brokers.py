@@ -1353,9 +1353,7 @@ class MetadataBrokerImpl:
         if (type(identity_id) is not str or not 0 < len(identity_id) <= 256
                 or identity_id != identity_id.strip() or not identity_id.isprintable()):
             raise ValueError("identity_id_required")
-        return self.service.library_entries(
-            identity_id=identity_id, scan=False, include_public_documentary=True,
-        )
+        return self.service.library_documentary_entries(identity_id=identity_id)
 
     def scan(self, **options: Any): return self.service.catalog_scan(**options)
     def reading_preference_snapshot(self, *, identity_id: str):
