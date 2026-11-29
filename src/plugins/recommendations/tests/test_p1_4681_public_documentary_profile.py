@@ -82,17 +82,26 @@ def test_fresh_grouped_read_replaces_legacy_only_for_declared_mode_and_revokes_a
     assert "cosmos" not in before.queries and "cosmos" in first.queries
     assert "Atlas céleste" in first.queries
     assert first.books_count == before.books_count == 1
-    assert "Cosmic atlas" in [row.item["title"] for row in first.ranked]
-    assert "Cosmic atlas" not in [row.item["title"] for row in before.ranked]
-    assert "Owned" not in [row.item["title"] for row in first.ranked]
-    assert "Injected" not in [row.item["title"] for row in first.ranked]
-    assert "Journal" in [row.item["title"] for row in first.ranked]
+    baseline = {row.item["title"]: row for row in before.ranked}
+    enriched = {row.item["title"]: row for row in first.ranked}
+    # The fixture returns the same offers for every query. RRF keeps offers
+    # found by at least two queries even with zero documentary content score.
+    # Compare relevance and reasons, not disappearance of those offers.
+    assert set(baseline) == set(enriched) == {"Journal", "Cookbook", "Cosmic atlas", "Injected"}
+    assert enriched["Cosmic atlas"].score > baseline["Cosmic atlas"].score
+    assert "thèmes proches : cosmos" in enriched["Cosmic atlas"].reasons
+    assert not any(reason.startswith("thèmes proches") for reason in baseline["Cosmic atlas"].reasons)
+    assert not any(reason.startswith("thèmes proches") for reason in enriched["Injected"].reasons)
+    assert enriched["Cosmic atlas"].score > enriched["Injected"].score
+    assert enriched["Journal"].item["isbn"] == "9780140328721"
     other = _compute(meta, "B", cache=cache)
     assert "cuisine" in other.queries and "cosmos" not in other.queries
     meta.rows["A"][0].pop("public_documentary")
     after = _compute(meta, cache=cache)
     assert after.queries == before.queries
-    assert [row.item["title"] for row in after.ranked] == [row.item["title"] for row in before.ranked]
+    assert [(row.item["title"], row.score, row.reasons) for row in after.ranked] == [
+        (row.item["title"], row.score, row.reasons) for row in before.ranked
+    ]
     _compute(meta, enriched=False, cache=cache)
     assert meta.calls == [("legacy", "A"), ("documentary", "A"),
                           ("documentary", "B"), ("documentary", "A")]
