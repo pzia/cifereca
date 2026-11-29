@@ -6,9 +6,9 @@ GLib dispatch and subscription helpers are supplied by the public facade.
 from __future__ import annotations
 
 
-# A change to a transport/runtime/catalogue dependency can also affect a
-# live provider without replacing its own service. Keep the existing reconnect
-# path for those changes until the Core can admit individual source scopes.
+# These services can change the shell/registry, but only a direct provider
+# publication can authorize a configured connection. Collection children
+# have their own cache-only reconciliation subscription.
 _CONNECTION_CATEGORIES = (
     "provider.library", "provider.collection", "provider.search.stream",
     "catalog.service", "transport", "runtime.adapter", "drm.handler", "sync",
@@ -57,6 +57,16 @@ def _same_provider_snapshot(previous, current):
     )
 
 
+def _direct_provider_snapshot(snapshot):
+    if snapshot is None:
+        return None
+    manager, rows = snapshot
+    # Effective priority changes selection order, not session identity.
+    direct = [(key[:-1], service) for key, service in rows
+              if key[0] == "provider.library"]
+    return manager, tuple(sorted(direct, key=lambda row: row[0][1]))
+
+
 def plugins_changed(window) -> None:
     # Plugin-manager callbacks may outlive the MainWindow that registered
     # them. Never reconstruct detached GTK shell widgets after teardown.
@@ -71,8 +81,10 @@ def plugins_changed(window) -> None:
     current = _provider_snapshot(window.plugin_manager)
     if getattr(window, "_closed", False):
         return
-    provider_changed = not _same_provider_snapshot(
-        getattr(window, "_provider_reload_snapshot", None), current,
+    previous = getattr(window, "_provider_reload_snapshot", None)
+    provider_changed = not _same_provider_snapshot(previous, current)
+    direct_changed = not _same_provider_snapshot(
+        _direct_provider_snapshot(previous), _direct_provider_snapshot(current),
     )
     attached = True
     if provider_changed:
@@ -111,8 +123,9 @@ def plugins_changed(window) -> None:
     # A shell-only change must not submit provider-connect or the opening
     # Sync chained to its completion. Startup owns its first connection.
     # A failed attachment must not start work against unaccepted services.
-    if (provider_changed and attached
-            and getattr(window, "_source_inventory_startup_connection_seen", False)):
+    if (direct_changed and attached
+            and (getattr(window, "_source_inventory_startup_connection_seen", False)
+                 or getattr(window, "_source_inventory_startup_connection_started", False))):
         reconnect = getattr(window, "_connect_sources_if_open", None)
         if callable(reconnect):
             # The plugin reload callback is the audited consumer. Capture its
