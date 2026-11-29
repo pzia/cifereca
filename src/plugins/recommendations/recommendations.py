@@ -745,15 +745,16 @@ def _has_exact_rank_group(ranked: Any) -> bool:
 def _known_group_member(ranked: RankedCandidate, sources: tuple[str, ...] = ()):
     # This is presentation selection only. The CoreUI passive-field port
     # verifies original membership and the complete receipt before use.
-    if _known_public_c_candidate(ranked.item) and (
-            not sources or ranked.item.source_provider in sources):
+    if _known_public_c_candidate(ranked.item):
         return ranked.item
     if _has_exact_rank_group(ranked) and type(ranked.notices) is tuple:
-        for variant in ranked.notices[:256]:
-            if (type(variant) is CatalogNoticeVariant
-                    and _known_public_c_candidate(variant.item)
-                    and (not sources or variant.source_provider in sources)):
-                return variant.item
+        known = [variant for variant in ranked.notices[:256]
+                 if type(variant) is CatalogNoticeVariant
+                 and _known_public_c_candidate(variant.item)]
+        # A C primary can describe a retained alternative in another
+        # catalogue. Let the host verify/filter that exact passive field.
+        return next((v.item for v in known if v.source_provider in sources),
+                    known[0].item if known else None)
     return None
 
 
@@ -789,14 +790,19 @@ def _attested_recommendation_c_cover(
             if type(variant) is not CatalogNoticeVariant:
                 return absent
             item = variant.item
-            if (type(item) is not SearchResult
-                    or any(getattr(variant, field) != getattr(item, field)
-                           for field in ("source_provider", "source_credential",
-                                         "record_id", "docbase", "source_collection"))):
+            if type(item) is not SearchResult:
                 return absent
+            for field in ("source_provider", "source_credential",
+                          "record_id", "docbase", "source_collection"):
+                original_value, item_value = getattr(variant, field), getattr(item, field)
+                if (type(original_value) is not str or type(item_value) is not str
+                        or original_value != item_value):
+                    return absent
             members.append(item)
             sources.add(variant.source_provider)
-        if (type(ranked.sources) is not tuple or set(ranked.sources) != sources
+        if (type(ranked.sources) is not tuple
+                or any(type(source) is not str for source in ranked.sources)
+                or set(ranked.sources) != sources
                 or (catalogue_sources and sources.isdisjoint(catalogue_sources))
                 or not any(item is ranked.item for item in members)):
             return absent
@@ -2070,7 +2076,8 @@ class UxRecommendationsView:
         if state is None:
             return False
         text, sources, languages = state
-        if _has_exact_rank_group(ranked) and len(ranked.notices) > 1:
+        if (_has_exact_rank_group(ranked) and type(ranked.notices) is tuple
+                and 1 < len(ranked.notices) <= 256):
             # One member must satisfy all predicates. Never combine a
             # language/subject from A with a source facet from B.
             return any(
