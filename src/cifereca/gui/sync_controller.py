@@ -1318,10 +1318,15 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
     # Only startup_coordinator's scoped initial callback can set this flag.
     # The worker's future completion captures it, independent of a later
     # identity/profile switch or an unrelated manual opening command.
+    user_requested = (
+        control is not None
+        or getattr(self, "_opening_sync_explicit_request", False) is True
+    )
     first_opening = (
         getattr(self, "_source_inventory_startup_pending", False) is True
-        and control is None and deep is False
+        and not user_requested and deep is False
     )
+    origin = "user" if user_requested else "maintenance" if deep else "automatic"
     # Opening Sync spans every configured identity. Its Core is bound at
     # admission, independently from later account/window navigation.
     opening_service = self.service
@@ -1393,8 +1398,7 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
             try:
                 record(
                     "opening-sync", phase, (perf_counter() - started) * 1000,
-                    trigger=("user" if control is not None else
-                             "maintenance" if deep else "automatic"),
+                    trigger=origin,
                     outcome="success",
                 )
             except Exception:
@@ -1459,14 +1463,14 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
     task_label = "Vérification complète de la bibliothèque…" if deep else "Synchronisation des bibliothèques…"
     self.runner.submit(
         task_label, work, ok, err, control=control,
-        priority=TaskPriority.USER_ACTION if control is not None else (TaskPriority.MAINTENANCE if deep else TaskPriority.ACTIVE_LOAN),
+        priority=TaskPriority.USER_ACTION if user_requested else (TaskPriority.MAINTENANCE if deep else TaskPriority.ACTIVE_LOAN),
         kind="deep-sync" if deep else "opening-sync",
         with_progress=True,
         # Opening sync covers *all configured identities*: its automatic
         # shallow requests have one scope. Never coalesce a physical refresh
         # button, a deep verification, or a distinct source sync.
-        coalesce_key="opening:global:shallow" if control is None and not deep else None,
-        origin="user" if control is not None else "maintenance" if deep else "automatic",
+        coalesce_key="opening:global:shallow" if not user_requested and not deep else None,
+        origin=origin,
     )
 
 # Reader/storage targets are provided by storage.target plugins.
