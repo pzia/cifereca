@@ -56,9 +56,52 @@ def valid_local_public_c_link(
                     for ref in packet.source_refs))
 
 
+_THEMATIC_FIELDS = frozenset(("subjects", "subject", "tags", "genres", "genre",
+                              "keywords", "themes"))
+
+
+def _documentary_labels(consolidated):
+    """Literal public labels from the already decoded exact C, not a preference.
+
+    Missing declarations do not contradict an observed label. If multiple
+    sources declare a dimension, keep only the literal intersection. Never
+    select a winning supplier, merge unrelated editions, or read alternatives
+    as if they were the primary declaration.
+    """
+    subjects, series = [], []
+    for source in consolidated.sources:
+        bio = source.public_bibliography
+        if source.visibility != "public" or bio is None:
+            return {}
+        labels = set()
+        if bio.classification is not None:
+            for field, raw in bio.classification.entries:
+                if field in _THEMATIC_FIELDS:
+                    labels.update(
+                        value.strip() for value in ((raw,) if type(raw) is str else raw)
+                        if value.strip()
+                    )
+        if labels:
+            subjects.append(labels)
+        if bio.series_relation is not None and bio.series_relation.label.strip():
+            series.append({bio.series_relation.label.strip()})
+
+    out = {}
+    for field, observations in (("subjects", subjects), ("series", series)):
+        if observations:
+            agreed = tuple(sorted(set.intersection(*observations)))
+            # Omit an over-budget dimension instead of silently choosing a
+            # subset of facts. These are native descriptive labels only.
+            if (agreed and len(agreed) <= 32
+                    and sum(len(value.encode("utf-8")) for value in agreed) <= 32768):
+                out[field] = agreed
+    return out
+
+
 def project_local_origin_public_c(
     storage: Any, rows: list[dict[str, Any]], *, identity_id: str,
     documentary_only: bool = False,
+    include_public_documentary: bool = False,
 ) -> None:
     """Attach exact public C N2 proof in-place to already-built worker rows.
 
@@ -68,7 +111,8 @@ def project_local_origin_public_c(
     The separate opt-in documentary receipt is independent of EPUB cover
     priority; it never creates or changes a cover fallback on the row.
     """
-    if type(rows) is not list or type(documentary_only) is not bool:
+    if (type(rows) is not list or type(documentary_only) is not bool
+            or type(include_public_documentary) is not bool):
         return
     receipt_key = ("_public_canonical_document_link" if documentary_only
                    else "_public_canonical_cover_link")
@@ -79,6 +123,8 @@ def project_local_origin_public_c(
     for row in rows:
         if type(row) is dict:
             row.pop(receipt_key, None)
+            if include_public_documentary:
+                row.pop("public_documentary", None)
     if (len(rows) > _MAX_ROWS or type(identity_id) is not str
             or not identity_id or not rows):
         return
@@ -89,7 +135,8 @@ def project_local_origin_public_c(
         and type(row.get("artifact_id")) is str
         and type(row.get("placement_id")) is str
         and row["artifact_id"] and row["placement_id"]
-        and (documentary_only or row.get("_exact_local_cover_evidence") is None)
+        and (documentary_only or include_public_documentary
+             or row.get("_exact_local_cover_evidence") is None)
         and row.get("_library_view_owner") in (None, identity_id)
     }
     if not wanted:
@@ -245,17 +292,26 @@ def project_local_origin_public_c(
         elif not relations and len(options) == 1:
             selected[artifact] = options[0][0]
 
+    documentary_by_artifact = {}
     for row in rows:
         if (type(row) is not dict
                 or row.get("identity_id") != identity_id
-                or row.get("_library_view_owner") not in (None, identity_id)
-                or (not documentary_only and row.get("_exact_local_cover_evidence") is not None)):
+                or row.get("_library_view_owner") not in (None, identity_id)):
             continue
         artifact, placement = row.get("artifact_id"), row.get("placement_id")
         if (artifact, placement) not in wanted or (artifact, placement) not in present:
             continue
         consolidated = selected.get(artifact)
         if consolidated is None:
+            continue
+        if include_public_documentary:
+            if artifact not in documentary_by_artifact:
+                documentary_by_artifact[artifact] = _documentary_labels(consolidated)
+            labels = documentary_by_artifact[artifact]
+            if labels:
+                row["public_documentary"] = dict(labels)
+        # Even with documentary enrichment enabled, N1 keeps priority.
+        if not documentary_only and row.get("_exact_local_cover_evidence") is not None:
             continue
         row[receipt_key] = VerifiedLocalPublicCLink(
             identity_id=identity_id,

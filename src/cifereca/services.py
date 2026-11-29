@@ -3981,13 +3981,24 @@ class LibraryService:
         with InterProcessLock(acquisition_lock_file(), reentrant=True):
             return library_mutation.catalog_index_path(self, path, title=title, item_id=item_id, identity_id=identity_id, provider_id=provider_id)
 
-    def library_entries(self, *, identity_id: str | None = None, scan: bool = False) -> list[dict[str, Any]]:
+    def library_entries(self, *, identity_id: str | None = None, scan: bool = False,
+                        include_public_documentary: bool = False) -> list[dict[str, Any]]:
         """Canonical Library projection; snapshot a legacy GUI selection at admission.
 
         Modern Core, broker and TaskRunner clients already pass identity_id.
         The unchanged public facade tolerates omitted identity for legacy
         synchronous GTK callers, but its worker cannot infer navigation.
         """
+        if type(include_public_documentary) is not bool:
+            raise ValueError("library_documentary_read_only")
+        if include_public_documentary:
+            if (type(identity_id) is not str or not identity_id.strip()
+                    or scan is not False):
+                raise ValueError("library_documentary_read_only")
+            return library_projection.library_entries(
+                self, identity_id=identity_id, scan=False, logger=_TRACE_LOG,
+                include_public_documentary=True,
+            )
         admitted_identity = (
             self.current_identity.identity_id if self.current_identity is not None
             else None
