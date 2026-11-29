@@ -803,7 +803,8 @@ class CatalogNoticeVariant:
 
 
 def _remember_notice(
-    variants: dict[tuple[str, ...], CatalogNoticeVariant], item: Any
+    variants: dict[tuple[str, ...], CatalogNoticeVariant], item: Any,
+    *, exact_group: bool = False,
 ) -> None:
     """Keep distinct credential-bound catalogue records in first-seen order.
 
@@ -821,7 +822,11 @@ def _remember_notice(
         source_collection=_text(get_field(item, "source_collection", "")),
         isbn=isbn,
     )
-    if notice.has_source_coordinates:
+    if exact_group:
+        # Keep each original attested occurrence. Actions still deduplicate
+        # exact source coordinates; paint must validate every retained member.
+        key = ("attested-original", str(id(item)))
+    elif notice.has_source_coordinates:
         key = (
             "exact",
             notice.source_provider,
@@ -844,19 +849,25 @@ class RankedCandidate:
     sources: tuple[str, ...]
     query_hits: int = 0
     notices: tuple[CatalogNoticeVariant, ...] = field(default=(), repr=False)
+    # Ephemeral display/ranking identity, never an ownership or action key.
+    group_key: str = field(default="", repr=False)
 
 
-def _rrf_scores(batches: Sequence[Sequence[Any]], k: int = 60) -> tuple[dict[str, float], dict[str, int]]:
+def _rrf_scores(batches: Sequence[Sequence[Any]], k: int = 60, *, group_key=None) -> tuple[dict[str, float], dict[str, int]]:
     raw: defaultdict[str, float] = defaultdict(float)
     hits: defaultdict[str, int] = defaultdict(int)
     for batch in batches:
         seen: set[str] = set()
+        group_duplicates = 0
         for rank, item in enumerate(batch, 1):
-            key = candidate_key(item)
+            group = group_key(item) if group_key is not None else None
+            key = group or candidate_key(item)
             if key in seen:
+                # A second attested occurrence is not another position or hit.
+                group_duplicates += int(group is not None)
                 continue
             seen.add(key)
-            raw[key] += 1.0 / (k + rank)
+            raw[key] += 1.0 / (k + rank - group_duplicates)
             hits[key] += 1
     if not raw:
         return {}, {}
