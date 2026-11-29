@@ -232,6 +232,7 @@ def compute_recommendations(
     explicit_signals: tuple[ExplicitReadingSignal, ...] | None = None,
     use_saved_explicit_preferences: bool = False,
     documentary_source_policy: str = "neutral",
+    use_public_documentary: bool = False,
     snapshot_cache: LibrarySnapshotCache | None = None,
     progress: Callable[[int, int, str], None] | None = None,
     partial: Callable[[RecommendationPartial], None] | None = None,
@@ -245,8 +246,27 @@ def compute_recommendations(
     if callable(bind_catalog):
         catalog_broker = bind_catalog(catalog_broker, identity_id)
 
+    # A declared additive port is optional on old Core and test hosts.
+    # Do not keep its C evidence in the identity-only historical cache:
+    # unchanged book counts do not certify its freshness.
+    if type(use_public_documentary) is not bool:
+        raise ValueError("invalid_public_documentary_mode")
+    documentary_reader = (
+        getattr(type(metadata_broker), "library_documentary_entries", None)
+        if use_public_documentary else None
+    )
+    documentary_loaded = callable(documentary_reader)
+    if documentary_loaded:
+        snapshot_started = time.perf_counter()
+        books = list(documentary_reader(metadata_broker, identity_id=identity_id) or ())
+        snapshot_ms = (time.perf_counter() - snapshot_started) * 1000.0
+        snapshot_cached = False
+        _LOG.info(
+            "TRACE recommendations library-snapshot books=%s snapshot_ms=%.3f cached=false documentary=true",
+            len(books), snapshot_ms,
+        )
     # Persisted projection only: never trigger a filesystem scan here.
-    if snapshot_cache is None:
+    elif snapshot_cache is None:
         snapshot_started = time.perf_counter()
         books = list(
             metadata_broker.library_entries(identity_id=identity_id, scan=False) or []
@@ -310,7 +330,13 @@ def compute_recommendations(
     if (type(documentary_source_policy) is not str
             or documentary_source_policy not in ("neutral", "attested_local")):
         raise ValueError("invalid_documentary_source_policy")
-    if documentary_source_policy == "attested_local":
+    if documentary_loaded:
+        profile = build_profile(
+            books, identity_id=identity_id, explicit_signals=explicit_signals,
+            documentary_source_policy=documentary_source_policy,
+            include_public_documentary=True,
+        )
+    elif documentary_source_policy == "attested_local":
         profile = build_profile(
             books, identity_id=identity_id, explicit_signals=explicit_signals,
             documentary_source_policy="attested_local",

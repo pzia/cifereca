@@ -561,3 +561,44 @@ def test_hidden_profile_switch_is_not_delayed():
     view._identity_overview_changed()
     assert refreshes == ["other"]
     assert not view._overview_refresh_pending
+
+
+def test_first_map_unmap_before_idle_defers_initial_refresh_until_remap():
+    widget = _FakeWidget()
+    glib = _FakeGLib()
+    calls = []
+
+    class View:
+        def refresh(self):
+            calls.append(widget.get_mapped())
+
+    _refresh_on_first_map(View(), widget, glib)
+    widget.emit_map()
+    widget.mapped = False
+    assert glib.calls.pop(0)() is False
+    assert calls == []
+    widget.emit_map()
+    widget.emit_map()
+    assert len(glib.calls) == 1
+    assert glib.calls.pop(0)() is False
+    assert calls == [True]
+    widget.emit_map()
+    assert glib.calls == []
+
+
+def test_remap_before_initial_idle_keeps_single_admission():
+    widget = _FakeWidget()
+    glib = _FakeGLib()
+    calls = []
+
+    class View:
+        def refresh(self):
+            calls.append(widget.get_mapped())
+
+    _refresh_on_first_map(View(), widget, glib)
+    widget.emit_map()
+    widget.mapped = False
+    widget.emit_map()
+    assert len(glib.calls) == 1
+    assert glib.calls.pop(0)() is False
+    assert calls == [True]
