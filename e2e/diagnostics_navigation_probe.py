@@ -213,16 +213,19 @@ def compare_library_render(window, *, pairs=3):
     Timings are inclusive, measured on both paths in the same process, widget
     tree, row volume and alternating order. Interception is confined to this
     E2E fixture; it does not modify production UI or instrument every row.
-    GTK show_rows also includes native ListStore signals/callbacks, while
-    selected callbacks may be nested inside it. Do not add inclusive timings
+    GTK show_rows also includes native ListStore signals/callbacks and
+    virtual cell setup/bind/unbind. These nested timings are inclusive.
+    Do not add inclusive timings
     to claim an exclusive sum. No wall-time success gate is inferred.
     """
     import gc
+    from cifereca.gui.book_widgets import BookListCell
 
     entries = list(window._library_entries_cache)
     assert len(entries) == 563
     samples = {"baseline_u0": [], "extracted": []}
-    phases = ("row_constructor", "facets", "gtk_show_rows", "pending_selection", "selection_callback")
+    phases = ("row_constructor", "facets", "gtk_show_rows", "pending_selection",
+              "selection_callback", "cell_setup", "cell_bind", "cell_unbind")
     phase_samples = {
         name: {phase: [] for phase in phases}
         for name in samples
@@ -307,6 +310,9 @@ def compare_library_render(window, *, pairs=3):
                 instrument(window.library_page, "show_rows", "gtk_show_rows")
                 instrument(window, "_select_pending_library_item", "pending_selection")
                 instrument(window, "_library_selected", "selection_callback")
+                instrument(BookListCell, "__init__", "cell_setup")
+                instrument(BookListCell, "bind", "cell_bind")
+                instrument(BookListCell, "unbind", "cell_unbind")
                 before_gc = tuple(g["collections"] for g in gc.get_stats())
                 cpu_started = time.process_time()
                 started = time.perf_counter()
@@ -383,7 +389,7 @@ def compare_library_render(window, *, pairs=3):
         "gc_collection_deltas_by_generation": gc_collections,
         "phase_limits": (
             "Measured spans are inclusive; GTK show_rows includes signals; selection_callback "
-            "may be nested. GObject row constructors and ListStore items-changed "
+            "and virtual-cell setup/bind/unbind may be nested. GObject row constructors and ListStore items-changed "
             "are observed symmetrically, but row timing is inclusive and GC callbacks "
             "perturb timing. No frame, network or live provider "
             "latency; no causal conclusion from a single sampling campaign."
@@ -509,7 +515,8 @@ def aggregate_performance_campaign(out, manifest):
             for renderer in ("baseline_u0", "extracted"):
                 add("library.cpu." + renderer, library["process_cpu_samples_ms"][renderer], 3)
                 for phase in ("row_constructor", "facets", "gtk_show_rows",
-                              "pending_selection", "selection_callback"):
+                              "pending_selection", "selection_callback",
+                              "cell_setup", "cell_bind", "cell_unbind"):
                     add("library.phase." + renderer + "." + phase,
                         library["phase_samples_ms"][renderer][phase], 3)
             for name in ("mainwindow_constructor_ms", "library_filter_sync_ms",
@@ -537,8 +544,9 @@ def run_performance_campaign(args):
     """Private, isolated batches; never extend the functional E2E watchdog.
 
     Each capture state gets ten fresh processes with three retained warm
-    pairs per path. Preserve every attempt and raw local report. No public
-    artifact or performance gate is produced by this command.
+    pairs per path. Preserve every attempt and raw local report. Explicit
+    exact-SHA synthetic CI mode can emit a closed numeric receipt; ordinary
+    execution remains private. No performance verdict is inferred.
     """
     from run import materialize_fixture
 
