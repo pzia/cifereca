@@ -77,8 +77,10 @@ LOCAL_GUI = {
     "action_layout.py": BOOK_DETAIL,
     "action_widgets.py": BOOK_DETAIL + RECOMMENDATIONS_GTK,
     "book_facets.py": SEARCH_GTK + BOOK_DETAIL,
-    # book_detail_probe imports CoverView directly and also runs plugin-manager-scroll.
-    "book_widgets.py": SEARCH_GTK + BOOK_DETAIL + PLUGIN_SCROLL + RECOMMENDATIONS_GTK + BNF_COVERS,
+    # Book-detail and diagnostics navigation probes import the shared cells.
+    "book_widgets.py": (SEARCH_GTK + BOOK_DETAIL + PLUGIN_SCROLL + HOME
+                        + ("diagnostics-navigation-1366", "diagnostics-navigation-slow-1366")
+                        + RECOMMENDATIONS_GTK + BNF_COVERS),
     "cover_loader.py": BOOK_DETAIL + RECOMMENDATIONS_GTK + BNF_COVERS,
     "cover_preview.py": BOOK_DETAIL,
     "plugin_manager_page.py": PLUGIN_SCROLL,

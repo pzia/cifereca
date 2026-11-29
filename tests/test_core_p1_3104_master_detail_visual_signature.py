@@ -414,3 +414,49 @@ def test_select_key_focuses_exact_still_selected_row_after_independent_append():
     assert select(page, target.key) is True
     assert selection.get_selected_item() is target
     assert scrolled == [(1, 1, None)]
+
+
+def test_shrinking_unselected_model_does_not_read_discarded_native_rows():
+    _, show = production_methods()
+    page, store, selection, perf, states, counts = page_with(BookRow("old:0"))
+    for index in range(1, 563):
+        store.append(BookRow(f"old:{index}"))
+    selection.set_selected(0xFFFFFFFF)
+    reads = []
+    get_item = store.get_item
+
+    def counted(index):
+        reads.append(index)
+        return get_item(index)
+
+    store.get_item = counted
+    new = BookRow("new")
+    show(page, [new], total_count=563)
+    assert reads == []
+    assert store.items == [new] and store.splice_count == 1
+    assert selection.get_selected_item() is None
+    assert perf[-1][0] == "list.replace"
+    assert states == ["list"] and counts == [563]
+
+
+def test_dirty_unselected_search_rebinds_without_walking_old_native_model():
+    _, show = production_methods()
+    old = BookRow()
+    page, store, selection, perf, _, _ = page_with(old)
+    selection.set_selected(0xFFFFFFFF)
+    page.window.search_page = page
+    page.window._search_local_snapshot_dirty = True
+    new = BookRow()
+    reads = []
+    get_item = store.get_item
+
+    def counted(index):
+        reads.append(index)
+        return get_item(index)
+
+    store.get_item = counted
+    show(page, [new])
+    assert reads == []
+    assert store.items == [new] and store.splice_count == 1
+    assert selection.get_selected_item() is None
+    assert perf[-1][0] == "list.replace"

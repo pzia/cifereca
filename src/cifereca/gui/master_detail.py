@@ -533,7 +533,16 @@ class MasterDetailPage(Gtk.Box):
         selected = self.selection.get_selected_item()
         selected_key = selected.key if isinstance(selected, BookListItem) else None
         existing_count = self.store.get_n_items()
-        existing_rows = [self.store.get_item(index) for index in range(existing_count)]
+        dirty_search = (self is getattr(self.window, "search_page", None)
+                        and getattr(self.window, "_search_local_snapshot_dirty", False))
+        # A shrinking list cannot take the append-fast path. Without a
+        # selection there is also no old key to restore, so avoid walking
+        # the entire native model just to discard every old row.
+        needs_old_rows = selected_key is not None or (
+            not dirty_search and existing_count <= len(rows)
+        )
+        existing_rows = ([self.store.get_item(index) for index in range(existing_count)]
+                         if needs_old_rows else [])
         existing_keys = [row.key for row in existing_rows]
         new_keys = [row.key for row in rows]
 
@@ -546,8 +555,7 @@ class MasterDetailPage(Gtk.Box):
                                               and new_keys.count(selected_key) == 1))
                 and all(_same_book_row_presentation(old, new)
                         for old, new in zip(existing_rows, rows))
-                and not (self is getattr(self.window, "search_page", None)
-                         and getattr(self.window, "_search_local_snapshot_dirty", False))):
+                and not dirty_search):
             tail = rows[existing_count:]
             if tail:
                 try:
