@@ -32,3 +32,14 @@ def explicit_opening_request(window: Any):
         yield
     finally:
         window._opening_sync_explicit_request = previous
+
+
+@contextmanager
+def connection_caller(window: Any, category: str):
+    """Mark a known synchronous CoreUI entry point, not plugin-supplied prose."""
+    previous = getattr(window, "_provider_connect_caller_hint", None)
+    window._provider_connect_caller_hint = category
+    try:
+        yield
+    finally:
+        window._provider_connect_caller_hint = previous
