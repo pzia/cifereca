@@ -488,7 +488,7 @@ def build_page(host,controllers,public_providers=PUBLIC_PROVIDERS,identity_broke
         row_box.append(content)
         action=str(item.get('action') or 'open')
         if action=='sync':
-            callback=lambda _b:controller.synchronize(False)
+            callback=lambda button:controller.synchronize(False,button)
         elif action=='settings':
             callback=lambda _b,pid=item.get('provider_id'):controller.settings(pid)
         else:
