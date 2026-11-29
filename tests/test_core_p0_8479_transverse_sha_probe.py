@@ -20,7 +20,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 BASE = "7843d6e9824e5588407f4ad96575a28808e05f98"
-CANDIDATE = "87b97691a3deaaa43256d1f7168a85f8eebd056a"
+CANDIDATE = "adc4b51c7485891b9cb3cd93dae3348af399ecd9"
 BOOKS = 653
 ATTESTED = 32
 PAIRS = 20
@@ -113,9 +113,19 @@ def _candidate(db, record, title, label):
 
 
 class _OfflineCatalogue:
-    def __init__(self, storage):
-        self.delegate = CatalogBrokerImpl(NS(storage=storage))
+    def __init__(self, service):
+        self.delegate = CatalogBrokerImpl(service).for_identity("default")
         self.reads = []
+        self.group_reads = []
+
+    def public_c_ranking_group_key(self, item):
+        # The identical harness wraps the real admitted broker on both
+        # checkouts. Baseline has no consumer/port, final does.
+        reader = getattr(type(self.delegate), "public_c_ranking_group_key", None)
+        assert callable(reader)
+        key = reader(self.delegate, item)
+        self.group_reads.append((id(item), key is not None))
+        return key
 
     def searchable_providers(self):
         return ()
@@ -335,7 +345,7 @@ def _worker(root, data, expected_sha):
         _candidate(db, "atlas", "Atlas galactique", "Cosmos")
         before_rows = rows(db)
         report["corpus"] = sha256("\n".join(sorted(artifacts)).encode()).hexdigest()
-        metadata, catalog = MetadataBrokerImpl(service), _OfflineCatalogue(db)
+        metadata, catalog = MetadataBrokerImpl(service), _OfflineCatalogue(service)
         origin_reads = []
         original = library_projection._read_provider_origin_coordinates
         def counted(*args, **kwargs):
@@ -358,6 +368,7 @@ def _worker(root, data, expected_sha):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 for phase in ("cold", "warm"):
                     before_o, before_c = len(origin_reads), len(catalog.reads)
+                    before_g = len(catalog.group_reads)
                     start = perf_counter()
                     result = pool.submit(
                         compute, metadata, catalog, "default",
@@ -372,11 +383,21 @@ def _worker(root, data, expected_sha):
                     assert {b["artifact_id"] for b in result.profile_books} == artifacts
                     relevant = any(row.item.record_id == "atlas" and row.item.source_provider == "fixture-catalogue"
                                    for row in result.ranked)
+                    group_calls = catalog.group_reads[before_g:]
+                    assert len({key for key, _ in group_calls}) == len(group_calls)
+                    if expected_sha == CANDIDATE:
+                        assert group_calls and any(attested for _, attested in group_calls)
+                        assert all(row.group_key for row in result.ranked)
+                    else:
+                        assert group_calls == []
                     report["recommendations_" + phase] = {
                         "demands": 1, "worker_calls": 1, "queries": len(result.queries),
                         "origin_reads": len(origin_reads) - before_o,
                         "local_c_reads": len(catalog.reads) - before_c,
-                        "supplier_dispatch": 0, "target_relevant": int(relevant), "ms": elapsed,
+                        "supplier_dispatch": 0, "target_relevant": int(relevant),
+                        "group_key_reads": len(group_calls),
+                        "attested_group_keys": sum(attested for _, attested in group_calls),
+                        "ms": elapsed,
                     }
         assert rows(db) == before_rows and db.entitlements() == [] and db.acquisitions() == []
     finally:
@@ -435,7 +456,7 @@ def test_temporary_focus_transverse_exact_sha_ab(tmp_path, capsys):
             print("CIFERECA_8479_TRANSVERSE_AB=" + json.dumps({
                 "baseline": BASE, "candidate": CANDIDATE, "pairs": PAIRS,
                 "corpus_digest": samples["baseline"][0]["corpus"], "books": BOOKS, "exact_C": ATTESTED,
-                "scope": "controller and fake GLib/runner seams; mock HTTP in service doubles; real offline SQLite ranking; no GTK or provider",
+                "scope": "controller and fake GLib/runner seams; mock HTTP in service doubles; real scoped offline SQLite ranking including final public C group port; no GTK or provider",
                 "arms": summary,
             }, sort_keys=True), flush=True)
         for row in samples["candidate"]:
