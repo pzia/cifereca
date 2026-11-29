@@ -71,7 +71,7 @@ def test_unfiltered_recalculation_keeps_rich_generation_summary():
     assert view._progress_complete(7, finished(), None) is False
     assert view._summary.get_label() == (
         "2 recommandations à partir de 5 livres et 1 signaux"
-        " · cache 1 lot(s) · réseau 2 lot(s)"
+        " · cache 1 lot(s) · hors cache 2 lot(s)"
     )
 
 
@@ -83,7 +83,7 @@ def test_recalculation_with_retained_query_updates_visible_counter():
     assert "1 sur 2" in summary
     assert "« astronomie »" in summary
     assert "Ordre diversifié" in summary
-    assert "cache 1 lot(s) · réseau 2 lot(s)" in summary
+    assert "cache 1 lot(s) · hors cache 2 lot(s)" in summary
 
 
 def test_retained_document_facet_and_affinity_threshold_update_count():

@@ -1039,7 +1039,7 @@ class RecommendationsPlugin:
 
     def _refresh_action(self, host):
         if self._view is not None:
-            self._view.refresh()
+            self._view._refresh_explicit()
         else:
             host.toast("Ouvrez la page Recommandations pour lancer le calcul.")
 
@@ -1312,7 +1312,7 @@ class UxRecommendationsView:
 
         self._refresh_button = Gtk.Button(label="Recalculer", icon_name="view-refresh-symbolic")
         self._refresh_button.set_tooltip_text("Relancer le calcul en conservant les filtres de vue")
-        self._refresh_button.connect("clicked", lambda *_: self.refresh())
+        self._refresh_button.connect("clicked", lambda *_: self._refresh_explicit())
         controls.append(self._refresh_button)
 
         # Double opt-in: explicit plugin configuration AND an explicit click.
@@ -1420,6 +1420,8 @@ class UxRecommendationsView:
         return str(value or fallback)
 
     def _identity_overview_changed(self) -> None:
+        if getattr(self, "_disposed", False):
+            return
         # Overview notifications also cover selection, connection and capability
         # changes. Refresh recommendations for those events, but invalidate a
         # library snapshot only when the persisted library/sync projection for
@@ -1471,14 +1473,22 @@ class UxRecommendationsView:
         if not self._busy:
             self._schedule_overview_refresh()
 
+    def _overview_page_visible(self) -> bool:
+        # Legacy/headless hosts without a mapped widget retain their behaviour.
+        mapped = getattr(getattr(self, "widget", None), "get_mapped", None)
+        return bool(mapped()) if callable(mapped) else True
+
     def _schedule_overview_refresh(self) -> None:
-        if not self._overview_refresh_pending or self._active_identity_id is None:
+        if (getattr(self, "_disposed", False)
+                or not self._overview_refresh_pending
+                or self._active_identity_id is None
+                or self._busy
+                or not self._overview_page_visible()):
             return
         if self._overview_refresh_source_id:
-            try:
-                self.GLib.source_remove(self._overview_refresh_source_id)
-            except Exception:
-                pass
+            # One bounded admission window, not a trailing timer that a
+            # continuous notification stream can postpone indefinitely.
+            return
         self._overview_refresh_source_id = self.GLib.timeout_add(
             self.OVERVIEW_REFRESH_COALESCE_MS,
             self._flush_overview_refresh,
@@ -1486,9 +1496,10 @@ class UxRecommendationsView:
 
     def _flush_overview_refresh(self) -> bool:
         self._overview_refresh_source_id = 0
-        if not self._overview_refresh_pending:
+        if getattr(self, "_disposed", False) or not self._overview_refresh_pending:
             return False
-        if self._busy:
+        if self._busy or not self._overview_page_visible():
+            # Keep the dirty bit; the next map/completion can admit it.
             return False
         self._overview_refresh_pending = False
         self.refresh()
@@ -2238,7 +2249,7 @@ class UxRecommendationsView:
         return (
             "Progression du calcul : requêtes × catalogues, puis classement et diversification.\n"
             f"Diagnostic : {self._diagnostic_cache} lot(s) depuis le cache Core · "
-            f"{self._diagnostic_network} lot(s) depuis le réseau."
+            f"{self._diagnostic_network} lot(s) non signalé(s) en cache (transport non mesuré)."
         )
 
     def _set_provisional(self, active: bool) -> None:
@@ -2469,6 +2480,17 @@ class UxRecommendationsView:
                 "Aucune recommandation sélectionnée",
                 "Les détails apparaîtront après un calcul réussi.",
             )
+
+    def _refresh_explicit(self):
+        # Counts and Sync timestamps are not a complete documentary
+        # revision. A deliberate recalculation must reread the local
+        # projection even when those overview values have not changed.
+        if getattr(self, "_disposed", False):
+            return False
+        identity_id = self.selected_identity_id()
+        if identity_id:
+            self._library_snapshot_cache.invalidate(identity_id)
+        return self.refresh()
 
     def refresh(self):
         # Detached pages can still receive late identity/toolbar signals
@@ -3703,7 +3725,7 @@ class UxRecommendationsView:
         self._progress.set_fraction(1.0)
         self._progress.set_text("100 % · Terminé")
         if result.ranked:
-            suffix = f" · cache {result.cache_batches} lot(s) · réseau {result.network_batches} lot(s)"
+            suffix = f" · cache {result.cache_batches} lot(s) · hors cache {result.network_batches} lot(s)"
             if result.cache_unknown_calls:
                 suffix += f" · {result.cache_unknown_calls} cache(s) non observables"
             self._summary.set_label(self._summary.get_label() + suffix)
@@ -3815,7 +3837,14 @@ def _refresh_on_first_map(view, widget, GLib):
 
     def on_map(_widget):
         nonlocal scheduled
-        if scheduled or getattr(view, "_disposed", False):
+        if getattr(view, "_disposed", False):
+            return
+        if scheduled:
+            # Same-profile notifications received while the page was hidden
+            # remain pending. A remap without a pending notification is free.
+            resume = getattr(view, "_schedule_overview_refresh", None)
+            if callable(resume):
+                resume()
             return
         scheduled = True
         GLib.idle_add(refresh_if_active)

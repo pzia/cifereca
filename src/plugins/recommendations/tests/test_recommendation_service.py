@@ -95,7 +95,7 @@ def test_progressive_search_reports_cache_network_and_progress():
     assert events[-1][0] == events[-1][1]
     assert events[-1][2] == ""
     assert any("catalogues 1/2" in event[2] for event in events)
-    assert any("cache 1 / réseau 0" in event[2] for event in events)
+    assert any("cache 1 / hors cache 0" in event[2] for event in events)
 
 
 def test_progressive_provider_rows_are_fairly_interleaved_before_limit():
@@ -301,14 +301,16 @@ def test_service_optin_explicit_preferences_change_queries_without_rescan():
     preferred = compute_recommendations(
         metadata, catalog, "id-1", max_queries=2, snapshot_cache=cache,
         explicit_signals=(ExplicitReadingSignal(
-            "id-1", "entry:alice", "liked",
+            "id-1", "entry:bob", "liked",
         ),),
     )
-    assert ordinary.queries[:2] == ("Bob", "Alice")
-    assert preferred.queries[:2] == ("Alice", "Bob")
+    # Equal neutral weights are ordered by normalized signal, not input
+    # order. A real opt-in must still overcome that deterministic tie.
+    assert ordinary.queries[:2] == ("Alice", "Bob")
+    assert preferred.queries[:2] == ("Bob", "Alice")
     assert ordinary.books_count == preferred.books_count == 2
     assert metadata.calls == [{"identity_id": "id-1", "scan": False}]
-    assert len(catalog.queries) == 4  # Still only explicit catalogue searches.
+    assert catalog.queries == ["Alice", "Bob", "Bob", "Alice"]
 
 
 def test_cross_identity_explicit_feedback_cannot_trigger_search():
@@ -569,3 +571,27 @@ def test_c_first_does_not_alias_distinct_public_source_collections():
         }
         assert len(selected.notices) == 2
         assert all(variant.source_credential == "" for variant in selected.notices)
+
+
+def test_dispatch_trace_separates_local_c_reads_broker_calls_and_cache_batches(caplog):
+    class PublicCAndCatalogue(ProgressiveCatalog):
+        def __init__(self):
+            super().__init__()
+            self.known = []
+
+        def known_public_notices(self, query, **kwargs):
+            self.known.append(query)
+            return []
+
+    catalog = PublicCAndCatalogue()
+    with caplog.at_level(logging.INFO, logger="cifereca.plugin.recommendations"):
+        result = compute_recommendations(Metadata(), catalog, "id-1", max_queries=2)
+    n = len(result.queries)
+    assert len(catalog.calls) == len(catalog.known) == n
+    trace, = [r.getMessage() for r in caplog.records
+              if "TRACE recommendations catalogue-dispatch" in r.getMessage()]
+    assert f"broker_search_calls={n}" in trace
+    assert f"known_notice_calls={n}" in trace
+    assert f"cached_batches={n}" in trace
+    assert f"noncached_batches={n}" in trace
+    assert "legacy_observed_calls=0" in trace

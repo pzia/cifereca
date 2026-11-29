@@ -436,6 +436,13 @@ class ProfileVector:
     total_books: int
 
 
+def _query_label_order(value: str) -> tuple[bool, str, str]:
+    # Prefer an observed non-all-caps label, then a deterministic spelling.
+    # Do not synthesize labels or let a duplicate metadata projection
+    # override the first occurrence of that fact within the same book.
+    return (value.isupper(), value.casefold(), value)
+
+
 def build_profile(
     books: Sequence[Any], *,
     identity_id: str | None = None,
@@ -481,7 +488,9 @@ def build_profile(
             # weights (one liked book must not appear as two owned books).
             author_book_counts.update(book_authors.keys())
         for key, author in book_authors.items():
-            author_labels.setdefault(key, author)
+            previous = author_labels.get(key)
+            if previous is None or _query_label_order(author) < _query_label_order(previous):
+                author_labels[key] = author
         # The same descriptive fact may be projected at the top level, in
         # catalogue metadata and in EPUB metadata. Count books, not copies
         # of a fact. A title/description overlap is one lexical signal too.
@@ -493,9 +502,14 @@ def build_profile(
         book_series: set[str] = set()
         for value in series_values(book):
             key = normalize(value)
-            if key:
+            if key and key not in book_series:
+                # The first projection of a fact in one book keeps its
+                # established precedence (top-level before metadata/EPUB).
+                # Between books, choose a stable observed spelling.
                 book_series.add(key)
-                series_labels.setdefault(key, value)
+                previous = series_labels.get(key)
+                if previous is None or _query_label_order(value) < _query_label_order(previous):
+                    series_labels[key] = value
         if signal_weight:
             series.update({key: signal_weight for key in sorted(book_series)})
         book_title = get_field(book, "title", "")
@@ -667,16 +681,22 @@ def build_queries(
 ) -> tuple[str, ...]:
     profile = profile if profile is not None else build_profile(books)
 
+    def strongest(counter: Counter[str], limit: int) -> list[tuple[str, int]]:
+        # Stable admission when equally weighted facts arrive in a different
+        # order (same corpus, same budget). A reordered projection must not
+        # churn the set of catalogue queries or its cache keys.
+        return sorted(counter.items(), key=lambda pair: (-pair[1], pair[0]))[:limit]
+
     queries: list[str] = []
-    for key, _ in profile.authors.most_common(4):
+    for key, _ in strongest(profile.authors, 4):
         if key in profile.author_labels:
             queries.append(profile.author_labels[key])
-    for key, _ in profile.series.most_common(2):
+    for key, _ in strongest(profile.series, 2):
         if key in profile.series_labels:
             queries.append(profile.series_labels[key])
-    queries.extend(term for term, _ in profile.subjects.most_common(4))
+    queries.extend(term for term, _ in strongest(profile.subjects, 4))
     if len(queries) < 3:
-        terms = [term for term, _ in profile.title_terms.most_common(5)]
+        terms = [term for term, _ in strongest(profile.title_terms, 5)]
         if terms:
             queries.append(" ".join(terms[:3]))
 
