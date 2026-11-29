@@ -219,13 +219,15 @@ def compare_library_render(window, *, pairs=3):
     to claim an exclusive sum. No wall-time success gate is inferred.
     """
     import gc
-    from cifereca.gui.book_widgets import BookListCell
+    from cifereca.gui import book_widgets
+    from cifereca.gui.book_widgets import BookListCell, CoverView
 
     entries = list(window._library_entries_cache)
     assert len(entries) == 563
     samples = {"baseline_u0": [], "extracted": []}
     phases = ("row_constructor", "facets", "gtk_show_rows", "pending_selection",
-              "selection_callback", "cell_setup", "cell_bind", "cell_unbind")
+              "selection_callback", "cell_setup", "cell_bind", "cell_unbind",
+              "facet_widget", "cover_reset", "cover_bind_url", "cover_bind_document")
     phase_samples = {
         name: {phase: [] for phase in phases}
         for name in samples
@@ -313,6 +315,11 @@ def compare_library_render(window, *, pairs=3):
                 instrument(BookListCell, "__init__", "cell_setup")
                 instrument(BookListCell, "bind", "cell_bind")
                 instrument(BookListCell, "unbind", "cell_unbind")
+                if os.environ.get("CIFERECA_PERF_FIXTURE") == "1":
+                    instrument(book_widgets, "attribute_tag", "facet_widget")
+                    instrument(CoverView, "reset", "cover_reset")
+                    instrument(CoverView, "bind_url", "cover_bind_url")
+                    instrument(CoverView, "bind_document", "cover_bind_document")
                 before_gc = tuple(g["collections"] for g in gc.get_stats())
                 cpu_started = time.process_time()
                 started = time.perf_counter()
@@ -516,9 +523,12 @@ def aggregate_performance_campaign(out, manifest):
                 add("library.cpu." + renderer, library["process_cpu_samples_ms"][renderer], 3)
                 for phase in ("row_constructor", "facets", "gtk_show_rows",
                               "pending_selection", "selection_callback",
-                              "cell_setup", "cell_bind", "cell_unbind"):
+                              "cell_setup", "cell_bind", "cell_unbind",
+                              "facet_widget", "cover_reset", "cover_bind_url", "cover_bind_document"):
                     add("library.phase." + renderer + "." + phase,
                         library["phase_samples_ms"][renderer][phase], 3)
+                    add("library.calls." + renderer + "." + phase,
+                        library["phase_call_counts"][renderer][phase], 3)
             for name in ("mainwindow_constructor_ms", "library_filter_sync_ms",
                          "search_projection_sync_ms", "search_selection_sync_ms",
                          "search_selection_after_paint_ms"):
