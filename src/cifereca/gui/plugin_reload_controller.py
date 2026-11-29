@@ -124,7 +124,8 @@ def plugins_changed(window) -> None:
     # Sync chained to its completion. Startup owns its first connection.
     # A failed attachment must not start work against unaccepted services.
     if (direct_changed and attached
-            and getattr(window, "_source_inventory_startup_connection_seen", False)):
+            and (getattr(window, "_source_inventory_startup_connection_seen", False)
+                 or getattr(window, "_source_inventory_startup_connection_started", False))):
         reconnect = getattr(window, "_connect_sources_if_open", None)
         if callable(reconnect):
             # The plugin reload callback is the audited consumer. Capture its
