@@ -92,9 +92,11 @@ def attach_plugin_manager(self, manager: Any) -> list[str]:
                 "PLUGIN", "virtual service subscription", "error",
                 detail={"code": "virtual_service_subscription_failed"}, level="detailed",
             )
-    if previous_manager is not None and previous_manager is not manager:
-        # A replacement manager had no existing subscriber at publication.
-        # The worker consumes only newly published virtual children.
+    if (getattr(self, "_connection_sweep_started", False)
+            and getattr(self, "_virtual_activation_pending", None)):
+        # A synchronous attachment may accept a cached inventory before its
+        # manager notification runs (or before a new subscriber exists).
+        # Wake the existing worker; its pending child set prevents duplicates.
         self._queue_virtual_collection_refresh()
     if attached:
         self.diagnostics.add("PLUGIN", "external providers attached", "ok", detail={"providers": attached}, level="detailed")
@@ -168,7 +170,9 @@ def _drain_virtual_collection_events(self) -> None:
                 return
             self._virtual_refresh_again = False
         try:
-            self.refresh_virtual_collections(connect_changed=True)
+            self.refresh_virtual_collections(
+                connect_changed=getattr(self, "_connection_sweep_started", False),
+            )
         except Exception:
             self.diagnostics.add(
                 "PLUGIN", "virtual notification", "error",
@@ -265,6 +269,15 @@ def _connect_changed_virtual_provider(self, provider_id: str) -> None:
 
 
 def refresh_virtual_collections(self, *, connect_changed: bool=False) -> list[str]:
+    # The worker is serialized with explicit/startup sweeps. Cache-only
+    # attachment remains synchronous and never waits on provider I/O here.
+    if connect_changed:
+        with provider_activation.sweep_lock(self):
+            return _refresh_virtual_collections(self, connect_changed=True)
+    return _refresh_virtual_collections(self, connect_changed=False)
+
+
+def _refresh_virtual_collections(self, *, connect_changed: bool) -> list[str]:
     """Reconcile cached inventories without any implicit discovery HTTP.
 
     Notifications invoke this on a worker and connect only added/replaced
@@ -392,12 +405,14 @@ def refresh_virtual_collections(self, *, connect_changed: bool=False) -> list[st
         pending.intersection_update(new_mapping)
         pending.update((set(new_mapping) - set(before)) | (stale_ids & set(new_mapping)))
         self._virtual_activation_pending = pending
+        connection_attempted = False
         if connect_changed:
             for provider_id in sorted(pending):
                 # Consume the publication once, not every unrelated missing
                 # session. Explicit refresh retains the full sweep.
                 pending.discard(provider_id)
                 if self._session_key(provider_id, "__public__") not in self._sessions:
+                    connection_attempted = True
                     self._connect_changed_virtual_provider(provider_id)
         # A catalog-generation increment invalidates search cache keys even
         # when the Python adapter itself has not changed.
@@ -405,7 +420,8 @@ def refresh_virtual_collections(self, *, connect_changed: bool=False) -> list[st
             self.registry.virtual_snapshot(parent) != previous_snapshots.get(parent)
             for parent in live_parents | set(previous_snapshots)
         )
-        changed = bool(stale_ids or set(new_mapping) != set(before) or snapshots_changed)
+        changed = bool(stale_ids or set(new_mapping) != set(before)
+                       or snapshots_changed or connection_attempted)
         listeners = tuple(self._virtual_change_callbacks) if changed else ()
     for callback in listeners:
         try:
@@ -1215,6 +1231,7 @@ def _connect_configured(self, *, logger, caller_category: str,
                 and str(row.get("provider") or "").strip().lower() in publication]
     else:
         self.disconnect_configured()
+        self._connection_sweep_started = True
     all_accounts: list[Account] = []
     connected: list[str] = []
     errors: dict[str, str] = {}
