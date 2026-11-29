@@ -176,6 +176,24 @@ def connect_configured_sources(
     return False
 
 
+def _subscribe_virtual_source_projection(window, *, idle_add):
+    """Refresh source choices after a collection worker, never enqueue Sync."""
+    service = window.service
+    subscribe = getattr(service, "subscribe_virtual_sources", None)
+    if not callable(subscribe) or getattr(window, "_virtual_source_unsubscribe", None):
+        return
+
+    def changed():
+        def refresh():
+            if window.service is not service:
+                return
+            from .query_widget_factory_controller import refresh_query_providers
+            refresh_query_providers(window)
+        idle_add(once_while_open(window, refresh))
+
+    window._virtual_source_unsubscribe = subscribe(changed)
+
+
 def activate_startup_plugins(window, *, idle_add) -> bool:
     # Activation is posted to GTK after the window is presented. That
     # queued callback may fire after the user has closed the window.
@@ -189,6 +207,7 @@ def activate_startup_plugins(window, *, idle_add) -> bool:
     _TRACE_LOG.info("TRACE gui plugin-activation begin")
     started = time.perf_counter()
     try:
+        _subscribe_virtual_source_projection(window, idle_add=idle_add)
         window.plugin_manager.activate()
         if getattr(window, "_closed", False):
             return False
