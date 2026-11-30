@@ -136,8 +136,14 @@ def disposable_organizer_runtime():
                         "local", "local", "local"):
                     raise ValueError("disposable_nonlocal_account")
                 authority = _DisposableAuthority(base, core)
-                with _guard:
-                    _active[id(core.library)] = authority
+                # Registration and parent expiry share the same lock order:
+                # an opener stalled during Core construction cannot enroll
+                # authority after the allocation supervisor has exited.
+                with opener_guard:
+                    if not live or authority.base_stamp != allocation_stamp:
+                        raise ValueError("disposable_runtime_consumed")
+                    with _guard:
+                        _active[id(core.library)] = authority
                 try:
                     yield core
                 finally:
@@ -150,11 +156,11 @@ def disposable_organizer_runtime():
         finally:
             with opener_guard:
                 live = False
-            with _guard:
-                for key, authority in tuple(_active.items()):
-                    if authority.base == base:
-                        authority.live = False
-                        _active.pop(key, None)
+                with _guard:
+                    for key, authority in tuple(_active.items()):
+                        if authority.base == base:
+                            authority.live = False
+                            _active.pop(key, None)
 
 def _disposable_authority(scope, lock):
     with _guard:
