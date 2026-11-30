@@ -97,6 +97,60 @@ class Tests(unittest.TestCase):
             created_at="2026-11-27T11:00:00Z", updated_at="2026-11-27T11:00:00Z")
         return dict(issue)
 
+
+    def test_unit_plan_any_priority_and_reason(self):
+        self.staging_issue()
+        self.api.issue["body"] = "Long evidence #42 " * 100
+        for label in ("P0", "P-1", "P1", "P2", "P3"):
+            for reason in ("completed", "not_planned", "duplicate", None):
+                self.api.issue.update(labels=[{"name": label}], state_reason=reason)
+                snap = c.snapshot(self.api, 123)
+                manifest = c.unit_plan(snap)
+                pending, applied = c.unit_reconcile(manifest, snap)
+                self.assertEqual(len(pending), 2)
+                self.assertEqual(applied, 0)
+                self.assertIn("#42", pending[0][1])
+                self.assertNotIn("not-exported", str(manifest))
+        self.assertEqual(self.api.writes, [])
+
+    def test_unit_reconciliation_partial_and_drift(self):
+        self.staging_issue()
+        self.api.issue["body"] = "Long evidence #42 " * 100
+        original = c.snapshot(self.api, 123)
+        manifest = c.unit_plan(original)
+        pending, _ = c.unit_reconcile(manifest, original)
+        self.api.issue["body"] = pending[0][1]
+        remaining, applied = c.unit_reconcile(manifest, c.snapshot(self.api, 123))
+        self.assertEqual(remaining, pending[1:])
+        self.assertEqual(applied, 1)
+        self.api.comments[0]["body"] = remaining[0][1]
+        self.assertEqual(c.unit_reconcile(manifest, c.snapshot(self.api, 123)), ([], 2))
+        self.api.comments[0]["body"] = "Concurrent modification"
+        with self.assertRaisesRegex(c.Refusal, "text divergence"):
+            c.unit_reconcile(manifest, c.snapshot(self.api, 123))
+        self.api.issue["closed_at"] = "2026-11-28T12:00:00Z"
+        with self.assertRaisesRegex(c.Refusal, "generation drift"):
+            c.unit_reconcile(manifest, c.snapshot(self.api, 123))
+        self.assertEqual(self.api.writes, [])
+
+    def test_unit_preview_refusals_and_read_only(self):
+        self.staging_issue()
+        self.api.issue["body"] = "Long evidence #42 " * 100
+        result = c.unit_preview(self.api, 123)
+        self.assertLess(result["after"]["bytes"], result["before"]["bytes"])
+        self.assertFalse(result["destruction_enabled"])
+        self.assertFalse(result["authorization_verified"])
+        snap = c.snapshot(self.api, 123)
+        with self.assertRaisesRegex(c.Refusal, "protected issue"):
+            c.unit_plan(snap, excluded={123})
+        self.api.comments[0]["body"] = "ghp_" + "X" * 36
+        with self.assertRaisesRegex(c.Refusal, "possible secret"):
+            c.unit_preview(self.api, 123)
+        self.api.comments[0]["body"] = "BACKLOG-STAGING-START v1 test"
+        with self.assertRaisesRegex(c.Refusal, "existing staging"):
+            c.unit_preview(self.api, 123)
+        self.assertEqual(self.api.writes, [])
+
     def test_staging_orphan_roundtrip(self):
         event = self.staging_issue()
         original = self.api.get
