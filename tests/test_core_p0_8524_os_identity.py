@@ -57,3 +57,76 @@ def test_distinct_uid_namespace_and_preopened_descriptor():
             "import sys; assert open(sys.argv[1],'rb').read()==b'synthetic'",
             destination,
         ).returncode == 0
+
+
+def test_dac_and_lease_composition():
+    import errno
+    import fcntl
+    import signal
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    if os.geteuid() != 0:
+        pytest.skip("requires dedicated privileged synthetic test runner")
+    with TemporaryDirectory(prefix="cifereca-combined-") as directory:
+        root = Path(directory)
+        source = root / "source.epub"
+        destination = root / "destination.epub"
+        source.write_bytes(b"synthetic")
+        source.chmod(0o600)
+        def reader(code, *args, pass_fds=()):
+            return subprocess.run(
+                [sys.executable, "-c", code, *map(str, args)],
+                user=65534, group=65534, extra_groups=[],
+                pass_fds=pass_fds, timeout=5, capture_output=True,
+            )
+        denied = (
+            "import os,sys,errno\n"
+            "try: fd=os.open(sys.argv[1],int(sys.argv[2]))\n"
+            "except OSError as e: sys.exit(0 if e.errno==errno.EACCES else 2)\n"
+            "else: os.close(fd); sys.exit(3)\n"
+        )
+        fd = os.open(source, os.O_RDWR | os.O_CLOEXEC)
+        previous = signal.signal(signal.SIGIO, lambda *_: None)
+        try:
+            inherited = os.open(source, os.O_RDONLY)
+            try:
+                with subprocess.Popen(
+                    [sys.executable, "-c",
+                     "import os,sys; assert os.read(int(sys.argv[1]),9)==b'synthetic'; print('ready',flush=True); sys.stdin.read()",
+                     str(inherited)], user=65534, group=65534, extra_groups=[],
+                    pass_fds=(inherited,), stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, text=True,
+                ) as child:
+                    os.close(inherited)
+                    inherited = None
+                    try:
+                        assert child.stdout.readline() == "ready\n"
+                        with pytest.raises(OSError) as exc:
+                            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                        assert exc.value.errno == errno.EAGAIN
+                    finally:
+                        child.kill()
+                        child.wait(timeout=5)
+            finally:
+                if inherited is not None:
+                    os.close(inherited)
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            assert reader(denied, source, os.O_RDONLY).returncode == 0
+            assert reader(denied, destination, os.O_CREAT | os.O_WRONLY).returncode == 0
+            source.rename(destination)
+            assert reader(denied, destination, os.O_RDONLY).returncode == 0
+            assert reader(denied, source, os.O_CREAT | os.O_WRONLY).returncode == 0
+            assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK
+            # Revoke the grant before opening the namespace.
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+            assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_UNLCK
+        finally:
+            os.close(fd)
+            signal.signal(signal.SIGIO, previous)
+        root.chmod(0o755)
+        destination.chmod(0o644)
+        assert reader(
+            "import sys; assert open(sys.argv[1],'rb').read()==b'synthetic'",
+            destination,
+        ).returncode == 0
