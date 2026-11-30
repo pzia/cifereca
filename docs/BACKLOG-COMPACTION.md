@@ -25,6 +25,25 @@ secrets n'est pas une garantie de confidentialité.
   d'admission couvre les références entrantes actives et les preuves uniques.
   Refus en cas de doute. Ne pas traiter les anciens inventaires implicitement.
 
+## Pilote propriétaire #874 (activation séparée)
+
+L'autorisation du 30/11/2026 est limitée à #874, sans purge ni restauration.
+Le writer général reste fermé (`UNIT_WRITES_ENABLED = False`). Le pilote
+ne peut être exécuté que par dispatch propriétaire de `unit-cycle`, sous
+variable `BACKLOG_UNIT_ENABLED=true` et liste d'admission exactement égale à :
+
+```json
+[{"number":874,"manifest_sha256":"105b9cf62cd829b7ace200a883494313391bd8c651e666601b533ffdb9f67496","public_and_inactive":true}]
+```
+
+Avant fusion/activation, recevoir le `unit-preview --issues=874` en lecture
+seule sur main qualifié et vérifier l'empreinte exacte. Toute divergence
+impose un arrêt. Aucun événement de fermeture ou horaire ne peut muter
+pendant ce pilote, aucun curseur n'est écrit ; ni purge ni restore ne sont
+accessibles par le CLI mutateur. Deux dispatches distincts (pas de rerun)
+permettent de constater DONE puis l'idempotence ; fermer la variable après
+réception et conserver le staging neuf, sans nouvelle autorisation implicite.
+
 ## Collecte et réconciliation
 
 Manifeste canonique v2 (projection publique, identité stable, date de clôture,

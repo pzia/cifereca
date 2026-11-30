@@ -807,11 +807,16 @@ def unit_restore(api, stage, review, current, excluded=(), evidence_at=canonical
     return {"status": "UNIT_RESTORE_PARTIAL" if pending else "UNIT_RESTORED",
             "number": n, "pending": len(pending), "staging_retained": True}
 
-# Qualification only. Changing this constant is a distinct, reviewed activation.
+# General activation remains closed. Owner-authorized pilot #874 only.
 UNIT_WRITES_ENABLED = False
+UNIT_PILOT_ENABLED = True
+UNIT_PILOT_APPROVAL = {"number": 874,
+                       "manifest_sha256": "105b9cf62cd829b7ace200a883494313391bd8c651e666601b533ffdb9f67496",
+                       "public_and_inactive": True}
 
-def unit_workflow_context(env, current, *, manual=False):
-    require(UNIT_WRITES_ENABLED, "unit mutations not activated")
+def unit_workflow_context(env, current, *, manual=False, pilot=False):
+    require(UNIT_WRITES_ENABLED or (UNIT_PILOT_ENABLED and pilot and manual),
+            "unit mutations not activated")
     require(all(env.get(k) == v for k, v in {
         "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": REPO,
         "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
@@ -838,6 +843,15 @@ def unit_policy(raw):
         require(n not in result, "duplicate pilot approval")
         result[n] = entry
     return result
+
+def unit_pilot_admission(env, current, mode):
+    require(mode == "unit-cycle", "pilot mode refused")
+    require(env.get("BACKLOG_UNIT_ENABLED") == "true", "pilot switch closed")
+    unit_workflow_context(env, current, manual=True, pilot=True)
+    approvals = unit_policy(env.get("BACKLOG_UNIT_APPROVALS", "[]"))
+    require(approvals == {874: UNIT_PILOT_APPROVAL}, "pilot approval mismatch")
+    return approvals[874]
+
 
 def unit_cycle(api, stage, approvals, excluded, closure=None):
     """One bounded page, durable CAS cursor; the same writer handles close and sweep."""
@@ -898,17 +912,12 @@ def main(argv=None):
         token = os.environ.get("GITHUB_TOKEN", "")
         api = (WriteAPI if args.mode in ("unit-cycle", "unit-purge", "unit-restore") else ReadOnlyAPI)(token)
         if args.mode in ("unit-cycle", "unit-purge", "unit-restore"):
-            unit_workflow_context(os.environ, current, manual=args.mode != "unit-cycle")
+            approval = unit_pilot_admission(os.environ, current, args.mode)
             with tempfile.TemporaryDirectory(prefix="backlog-unit-") as directory:
                 stage = GitStage(directory, token)
                 excluded = unit_legacy_exclusions(api, stage)
-                if args.mode in ("unit-purge", "unit-restore"):
-                    operation = unit_purge if args.mode == "unit-purge" else unit_restore
-                    result = operation(api, stage, strict_json(os.environ.get("BACKLOG_UNIT_REVIEW", "")), current, excluded)
-                else:
-                    approvals = unit_policy(os.environ.get("BACKLOG_UNIT_APPROVALS", "[]"))
-                    closure = unit_event_number(os.environ) if os.environ.get("GITHUB_EVENT_NAME") == "issues" else None
-                    result = unit_cycle(api, stage, approvals, excluded, closure)
+                # No scheduler cursor, purge, restore, or other issue in the pilot.
+                result = unit_apply(api, stage, 874, approval, excluded)
         elif args.mode in ("unit-preview", "unit-scan"):
             require(bool(re.fullmatch(r"[1-9]\d*", args.issues)), "invalid unit number or page")
             with tempfile.TemporaryDirectory(prefix="backlog-unit-preview-") as directory:

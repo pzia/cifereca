@@ -416,6 +416,68 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(c.Refusal, "not activated"):
             c.unit_workflow_context({}, HEAD)
 
+    def pilot_env(self):
+        return {
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": c.REPO,
+            "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_WORKFLOW_REF": c.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
+            "GITHUB_SHA": HEAD, "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_ACTOR": "pzia", "GITHUB_TRIGGERING_ACTOR": "pzia",
+            "GITHUB_ACTOR_ID": str(c.OWNER_ID), "BACKLOG_UNIT_ENABLED": "true",
+            "BACKLOG_UNIT_APPROVALS": c.encode([c.UNIT_PILOT_APPROVAL]).decode(),
+            "GITHUB_TOKEN": "synthetic-token",
+        }
+
+    def test_pilot_admission_exact_and_manual_only(self):
+        env = self.pilot_env()
+        self.assertEqual(c.unit_pilot_admission(env, HEAD, "unit-cycle"),
+                         c.UNIT_PILOT_APPROVAL)
+        for key, value in (("GITHUB_EVENT_NAME", "schedule"),
+                           ("GITHUB_EVENT_NAME", "issues"),
+                           ("GITHUB_ACTOR", "other"),
+                           ("GITHUB_TRIGGERING_ACTOR", "other"),
+                           ("GITHUB_ACTOR_ID", "1"),
+                           ("GITHUB_REF", "refs/heads/other"),
+                           ("GITHUB_SHA", STAGE),
+                           ("GITHUB_RUN_ATTEMPT", "2"),
+                           ("BACKLOG_UNIT_ENABLED", "false"),
+                           ("BACKLOG_UNIT_APPROVALS", "[]")):
+            with self.subTest(key=key, value=value), self.assertRaises(c.Refusal):
+                c.unit_pilot_admission(dict(env, **{key: value}), HEAD, "unit-cycle")
+        for entries in ([dict(c.UNIT_PILOT_APPROVAL, number=875)],
+                        [dict(c.UNIT_PILOT_APPROVAL, manifest_sha256="b" * 64)],
+                        [c.UNIT_PILOT_APPROVAL, dict(c.UNIT_PILOT_APPROVAL, number=875)],
+                        [c.UNIT_PILOT_APPROVAL, c.UNIT_PILOT_APPROVAL]):
+            with self.subTest(entries=entries), self.assertRaises(c.Refusal):
+                c.unit_pilot_admission(dict(env, BACKLOG_UNIT_APPROVALS=c.encode(entries).decode()),
+                                       HEAD, "unit-cycle")
+        for mode in ("unit-purge", "unit-restore"):
+            with self.assertRaisesRegex(c.Refusal, "pilot mode refused"):
+                c.unit_pilot_admission(env, HEAD, mode)
+        with patch.object(c, "UNIT_PILOT_ENABLED", False), self.assertRaises(c.Refusal):
+            c.unit_pilot_admission(env, HEAD, "unit-cycle")
+        self.assertFalse(c.UNIT_WRITES_ENABLED)
+
+    def test_pilot_cli_routes_only_single_writer_without_cursor(self):
+        with patch.dict(c.os.environ, self.pilot_env(), clear=True), \
+                patch.object(c, "head", return_value=HEAD), \
+                patch.object(c, "WriteAPI") as writer, \
+                patch.object(c, "GitStage") as stage, \
+                patch.object(c, "unit_legacy_exclusions", return_value={3205, 8418}), \
+                patch.object(c, "unit_apply", return_value={"status": "UNIT_DONE"}) as apply, \
+                patch.object(c, "unit_cycle") as cycle, \
+                patch.object(c, "unit_purge") as purge, \
+                patch.object(c, "unit_restore") as restore, patch("builtins.print"):
+            self.assertEqual(c.main(["unit-cycle"]), 0)
+            apply.assert_called_once_with(writer.return_value, stage.return_value, 874,
+                                          c.UNIT_PILOT_APPROVAL, {3205, 8418})
+            for mode in ("unit-purge", "unit-restore"):
+                self.assertEqual(c.main([mode]), 2)
+            self.assertEqual(apply.call_count, 1)
+            cycle.assert_not_called()
+            purge.assert_not_called()
+            restore.assert_not_called()
+
     def test_git_transport_and_lease(self):
         with tempfile.TemporaryDirectory() as remote_dir, tempfile.TemporaryDirectory() as writer_dir:
             remote = c.GitStage(remote_dir)

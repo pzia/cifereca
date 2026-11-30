@@ -9,7 +9,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [audit, unit-preview, unit-scan, unit-cycle, unit-purge, unit-restore]
+        options: [audit, unit-preview, unit-scan, unit-cycle]
         default: audit
       issues:
         description: Issue numbers for audit, one number for preview, or scan page
@@ -51,10 +51,9 @@ jobs:
     if: >-
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 && vars.BACKLOG_UNIT_ENABLED == 'true' &&
-      (github.event_name == 'schedule' || github.event_name == 'issues' ||
-       (github.event_name == 'workflow_dispatch' &&
-        github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
-        contains(fromJSON('["unit-cycle","unit-purge","unit-restore"]'), inputs.mode)))
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
+      inputs.mode == 'unit-cycle'
     concurrency:
       group: backlog-compaction
       cancel-in-progress: false
@@ -70,9 +69,9 @@ jobs:
           persist-credentials: false
       - name: Reconcile reviewed scope
         env:
-          MODE: ${{ inputs.mode || 'unit-cycle' }}
+          MODE: ${{ inputs.mode }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
           BACKLOG_UNIT_APPROVALS: ${{ vars.BACKLOG_UNIT_APPROVALS }}
-          BACKLOG_UNIT_REVIEW: ${{ inputs.review }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
