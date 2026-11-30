@@ -99,7 +99,7 @@ def test_dataset_workflow_runs_simulation_and_its_workflow_contract(tmp_path):
 
 @pytest.mark.parametrize("name", [
     ".github/workflows/pr-ci.yml",
-    ".github/workflows/plugins-only-release.yml",
+    ".github/workflows/internal-plugin-snapshot-qualification.yml",
     ".github/workflows/release.yml",
     ".github/workflows/core-full-install.yml",
     ".github/workflows/unknown-future.yml",

@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[1] / ".github/workflows"
 NODE24_ARTIFACT_WORKFLOWS = frozenset({
     "gtk-smoke.yml",
     "package-plugins.yml",
-    "plugins-only-preview.yml",
 })
 # E2E-only v7 experiment; all other artifact upload producers stay pinned.
 EXACT_ARTIFACT_ACTIONS = {"e2e-smoke.yml": "v7.0.2"}
@@ -72,12 +71,6 @@ EXPECTED = {
         (
             "dist/cifereca-dev-plugins-${{ steps.archives.outputs.sha }}.zip",
             "dist/cifereca-plugins-all-in-one-${{ steps.archives.outputs.sha }}.zip",
-        ),
-    ),
-    "plugins-only-preview.yml": (
-        (
-            "dist/cifereca-plugins-only-preview-${{ github.run_id }}-${{ github.run_attempt }}.zip",
-            "dist/cifereca-plugins-only-preview-${{ github.run_id }}-${{ github.run_attempt }}.zip.sha256",
         ),
     ),
 }

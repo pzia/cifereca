@@ -55,7 +55,7 @@ def test_unrelated_work_stays_out_of_heavy_gtk_gate():
         "src/plugins/provider-bnf-pret/WEB.md",
         "src/plugins/provider-bnf-pret/tests/test_p1_4118_two_cover_pipeline.py",
         "docs/PLUGINS-ONLY-RELEASE.md",
-        ".github/workflows/plugins-only-release.yml",
+        ".github/workflows/internal-plugin-snapshot-qualification.yml",
         "README.md",
     )
     for path in excluded:
