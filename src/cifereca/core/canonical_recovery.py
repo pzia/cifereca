@@ -101,8 +101,8 @@ def _scope(source: SourceKey) -> list[str]:
 def _lock_ok(lock: InterProcessLock) -> bool:
     return (
         type(lock) is InterProcessLock
-        and lock._handle is not None
-        and lock.path.resolve() == acquisition_lock_file().resolve()
+        and lock.consumer_current()
+        and lock.path.resolve() == acquisition_lock_file(create=False).resolve()
     )
 
 
