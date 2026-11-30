@@ -107,13 +107,15 @@ def recovery_sandbox():
 
 
 @pytest.mark.parametrize("operation", ["rename", "classify"])
-@pytest.mark.parametrize("boundary,code,expected", [
-    ("before_commit", 41, "staged_before_commit"),
-    ("after_commit", 42, "committed_cleanup_pending"),
-    ("after_cleanup", 43, "committed_clean"),
+@pytest.mark.parametrize("boundary,code,expected,external_hold", [
+    ("before_commit", 41, "staged_before_commit", False),
+    ("after_commit", 42, "committed_cleanup_pending", False),
+    ("after_cleanup", 43, "committed_clean", False),
+    ("before_commit", 41, "staged_before_commit", True),
+    ("after_commit", 42, "committed_cleanup_pending", True),
 ])
 def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
-                                                       operation, boundary, code, expected, recovery_sandbox):
+                                                       operation, boundary, code, expected, external_hold, recovery_sandbox):
     scratch, resolve = recovery_sandbox
     repo = Path(__file__).resolve().parents[1]
     environment = {
@@ -145,6 +147,11 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
         scope = admit_organizer_review(core.library)
         assert scope is not None
         before = _snapshot(core, root)
+        if external_hold:
+            from cifereca.core.local_placement_open_guard import local_reader_lease
+            from cifereca.core.library_external_reader_hold import record_external_reader_handoff
+            with local_reader_lease() as reader:
+                record_external_reader_handoff(reader)
         with InterProcessLock(acquisition_lock_file(create=False), existing_nofollow=True) as lease:
             assert execution._execution_fence_current(scope, lease) is False
             # Reopened Core has NO disposable write authority.
@@ -212,6 +219,15 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
                 redundant = new if authoritative == old else old
                 keep_inode = authoritative.stat().st_ino
                 keep_bytes = authoritative.read_bytes()
+                if external_hold:
+                    assert not resolve(scope, lease, intent.stem,
+                        confirmed_token=intent.stem, confirmed_state=expected)
+                    assert redundant.samefile(authoritative)
+                    assert _snapshot(core, root) == before
+                    assert not list(journal.glob("*.aborted"))
+                    assert not list(journal.glob("*.complete"))
+                    assert inspect_recovery_receipts(scope, lease) == ((intent.stem, expected),)
+                    return
                 with disposable_recovery_sandbox() as (_, foreign_resolve):
                     assert not foreign_resolve(scope, lease, intent.stem,
                         confirmed_token=intent.stem, confirmed_state=expected)
