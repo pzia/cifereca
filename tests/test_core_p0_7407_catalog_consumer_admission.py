@@ -59,12 +59,17 @@ def test_real_core_catalogue_writers_refuse_concurrent_maintenance(tmp_path, mon
                     assert core.storage.placement_for_path(path) is None
                     assert path.read_bytes() == data
 
-                # Canonical publication already holds the same lease on its
-                # thread. The legitimate nested index/scan must still work
-                # and must not release the outer Maintenance/Sync lock.
+                # Strict maintenance refuses even same-thread consumers.
+                for consumer in (scan, index):
+                    with pytest.raises(LockBusyError):
+                        consumer()
+                assert maintenance.strict_current()
+        # Ordinary Sync nesting is distinct from strict maintenance.
+        with InterProcessLock(lock_path) as maintenance:
+            with ThreadPoolExecutor(max_workers=1) as pool:
                 assert index()["status"] == "indexed"
                 assert scan()["storage_schema_version"] == core.storage.schema_version()
-                assert maintenance.strict_current()
+                assert maintenance.consumer_current()
                 with pytest.raises(LockBusyError):
                     pool.submit(scan).result(timeout=5)
                 placement = core.storage.placement_for_path(path)
@@ -75,7 +80,7 @@ def test_real_core_catalogue_writers_refuse_concurrent_maintenance(tmp_path, mon
                 assert plan.facts["new_filename"] != path.name
                 with pytest.raises(Conflict, match="Bibliothèque occupée"):
                     pool.submit(broker.run, plan).result(timeout=5)
-                assert maintenance.strict_current()
+                assert maintenance.consumer_current()
                 assert path.read_bytes() == data
                 assert not path.with_name(plan.facts["new_filename"]).exists()
             placement = core.storage.placement_for_path(path)
