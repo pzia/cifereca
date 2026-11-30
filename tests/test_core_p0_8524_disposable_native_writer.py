@@ -151,3 +151,44 @@ def test_disposable_opener_expires_with_parent_allocation(monkeypatch):
         assert not list(base.iterdir())
     finally:
         base.rmdir()
+
+
+def test_disposable_registration_cannot_outlive_parent(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from cifereca.core import library_organizer_disposable as authority_module
+
+    # Keep a genuinely fresh isolated directory until Core has closed.
+    # This isolates the lifetime check from incidental filesystem removal;
+    # neither the authority nor the fence is replaced.
+    base = tmp_path.resolve() / "allocation"
+    base.mkdir(mode=0o700)
+
+    @contextmanager
+    def retained_directory():
+        yield base
+
+    monkeypatch.setattr(authority_module, "_disposable_directory", retained_directory)
+    for name in ("CONFIG", "DATA", "CACHE", "STATE"):
+        monkeypatch.setenv("XDG_" + name + "_HOME", str(base / name.lower()))
+    supervisor = disposable_organizer_runtime()
+    _, open_core = supervisor.__enter__()
+    original = authority_module._DisposableAuthority.__init__
+    expired = []
+
+    def expire_during_construction(self, *args):
+        original(self, *args)
+        supervisor.__exit__(None, None, None)
+        expired.append(self)
+
+    monkeypatch.setattr(authority_module._DisposableAuthority, "__init__",
+                        expire_during_construction)
+    try:
+        with pytest.raises(ValueError, match="disposable_runtime_consumed"):
+            with open_core():
+                pytest.fail("authority registered after supervisor exit")
+        assert len(expired) == 1
+        with authority_module._guard:
+            assert id(expired[0].core.library) not in authority_module._active
+    finally:
+        if not expired:
+            supervisor.__exit__(None, None, None)
