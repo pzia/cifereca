@@ -127,7 +127,7 @@ def _observe(scope, report, plan):
         evidence = _observe_entry(scope, entry, owner, remaining)
         if evidence is None:
             return None
-        remaining -= evidence.signature[2]
+        remaining -= evidence.signature[3]
         observed.append(evidence)
     if not scope.bound() or sqlite_source_stamp(scope.database) != stamp:
         return None
