@@ -139,3 +139,15 @@ un parcours utilisateur supporté. Aucun historique de release n'est réécrit.
 Le gate full-install vérifie aussi la migration d'un ancien package activé et
 lanceur géré sur fixture : absence du runtime courant, octets et pointeur
 inchangés, lanceur public absent, child venv présent après rollback et re-update.
+
+## Progression des dépendances Python (#8537)
+
+Dans le parcours Updater, les sous-phases fermées `pip_wheelhouse` (preuve locale),
+`pip_resolve` (dry-run, acquisition éventuelle indissociable de pip), `pip_admit`
+(vérification des candidats), `pip_install` (installation épinglée) et `pip_verify`
+(vérification des exigences après installation) émettent RUNNING puis OK ou ERROR
+avec durée observée. Une phase non exécutée ne produit pas de succès artificiel.
+Les reprises contraintes du résolveur restent visibles ; les événements n’exposent
+ni arguments, ni URL, ni sortie brute de pip. La politique de quarantaine, les
+commandes et les budgets existants sont inchangés. Aucun téléchargement distinct
+n’est déduit lorsque pip ne fournit pas cette mesure.

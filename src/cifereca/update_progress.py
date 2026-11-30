@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from time import monotonic
+from subprocess import TimeoutExpired
 from threading import Event, RLock, Thread
 from typing import Callable, Iterator, TextIO
 import secrets
@@ -26,6 +27,7 @@ STAGES = frozenset({
     "manifest_validation", "plugin_backup", "plugin_install",
     "plugin_verification", "restart", "plugin_inspect", "plugin_unpack",
     "plugin_dependencies", "plugin_enable",
+    "pip_wheelhouse", "pip_resolve", "pip_admit", "pip_install", "pip_verify",
 })
 METHODS = frozenset({
     "github", "archive", "source", "rollback", "dev_snapshot",
@@ -60,7 +62,7 @@ def failure_code(exc: BaseException) -> str:
     """Classify by exception type only; never stringify arbitrary exceptions."""
     if isinstance(exc, (KeyboardInterrupt, SystemExit)):
         return "interrupted"
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, (TimeoutError, TimeoutExpired)):
         return "timeout"
     if smoke_evidence(exc) is not None:
         code = getattr(exc, "reason_code", None)
