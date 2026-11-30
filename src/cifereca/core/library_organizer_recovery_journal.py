@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 import json
 import os
+from secrets import token_hex
 import stat
 
 from .library_inventory import _open_root
@@ -141,6 +142,7 @@ def begin_relocation(scope, lock, entry, row, size):
                 raise ValueError("organizer_journal_initial_inode")
             # Link/unlink legitimately changes ctime; all other fields stay.
             record["schema"] = 2
+            record["attempt"] = token_hex(16)
             record["source_signature"] = list(signature[:-1])
             body = _encode(record)
         token = sha256(body).hexdigest()
@@ -212,9 +214,12 @@ def _inspect(scope, record):
                        "source", "destination", "artifact", "provider", "source_item", "size"}
     schema = record.get("schema")
     if schema == 2:
-        keys.add("source_signature")
+        keys.update(("source_signature", "attempt"))
     if (set(record) != keys or type(schema) is not int or schema not in (1, 2)
-            or (schema == 2 and (type(record["source_signature"]) is not list
+            or (schema == 2 and (type(record["attempt"]) is not str
+                or len(record["attempt"]) != 32
+                or any(c not in "0123456789abcdef" for c in record["attempt"])
+                or type(record["source_signature"]) is not list
                 or len(record["source_signature"]) != 5
                 or any(type(v) is not int for v in record["source_signature"])))
             or record["identity"] != scope.identity
@@ -533,11 +538,24 @@ def resolve_disposable_recovery(scope, lock, token, *, confirmed_token, confirme
                                     current=lambda: authority.current(scope, lock))
             else:
                 owner = scope.root / scope.directory
-                parent = _open_root((owner / record["source"]).parent)
-                try:
-                    os.fsync(parent)
-                finally:
-                    os.close(parent)
+                # A crash may have happened after unlink but before its
+                # directory fsync. Persist both parent namespaces even
+                # for a clean precommit abort; a never-created destination
+                # is witnessed by its nearest existing nofollow ancestor.
+                for key in ("source", "destination"):
+                    parent_path = (owner / record[key]).parent
+                    while True:
+                        try:
+                            parent = _open_root(parent_path)
+                            break
+                        except FileNotFoundError:
+                            if parent_path == owner or not parent_path.is_relative_to(owner):
+                                raise
+                            parent_path = parent_path.parent
+                    try:
+                        os.fsync(parent)
+                    finally:
+                        os.close(parent)
                 if (_inspect(scope, record) != "unstarted"
                         or not authority.current(scope, lock)):
                     return False
