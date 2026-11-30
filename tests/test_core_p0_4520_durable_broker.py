@@ -174,10 +174,61 @@ def test_both_variant_publication_modes_contend_with_organizer(tmp_path, monkeyp
 
 @pytest.mark.parametrize("durable", [False, True])
 def test_variant_transform_rejects_source_relocated_during_transform(tmp_path, monkeypatch, durable):
-    """Move the actual fixture source with the existing writer during staging."""
+    """A non-cooperating FS/SQLite change still cannot publish a stale variant."""
+    from concurrent.futures import ThreadPoolExecutor
+    from cifereca.locking import InterProcessLock
+
+    service, broker, request = _broker(tmp_path, monkeypatch)
+    broker._durable_variant_publication = durable
+    db = service.storage
+    original = tmp_path / "library" / "Book.epub"
+    relocated = original.with_name("Author - Book.epub")
+    lock_path = tmp_path / "acquisition.lock"
+    # Both modules resolve the same isolated acquisition lock.
+    monkeypatch.setattr("cifereca.core.canonical_recovery.acquisition_lock_file", lambda: lock_path)
+    with InterProcessLock(lock_path):
+        pass
+    transformer = service.plugin_manager.transformer
+    transform = transformer.transform
+
+    def move_source():
+        # Deliberately model a non-cooperating writer in the test only.
+        # Neither the production maintenance broker nor its guard is patched.
+        import os
+        os.link(original, relocated)
+        row = db.placement_get(request.placement_id)
+        db.relocate_local_path(original, relocated, identity_id=row["identity_id"],
+                               provider_id=row["provider_id"])
+        original.unlink()
+
+    def move_after_staging(*args, **kwargs):
+        result = transform(*args, **kwargs)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(move_source).result(timeout=5)
+        return result
+
+    monkeypatch.setattr(transformer, "transform", move_after_staging)
+    try:
+        with pytest.raises(Conflict) as exc:
+            _operation(broker, request)
+        assert exc.value.code == "artifact_transform_scope_changed"
+        assert not original.exists() and relocated.read_bytes() == b"book-data"
+        assert db.placement_get(request.placement_id)["path"] == str(relocated)
+        assert len(db.placements()) == 1 and not db.artifact_variants()
+        assert journal.summarize_derived_journal(db)["count"] == 0
+        assert not relocated.with_name("Optimized.epub").exists()
+        stage = relocated.parent / ".cifereca-staging/variants"
+        assert not stage.exists() or not list(stage.iterdir())
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_variant_transform_excludes_cooperative_relocation_during_transform(tmp_path, monkeypatch, durable):
+    """Ordinary naming writer must refuse while the host consumer owns the lease."""
     from concurrent.futures import ThreadPoolExecutor
     from cifereca.artifact_runtime import LibraryMaintenanceBrokerImpl
-    from cifereca.locking import InterProcessLock
+    from cifereca.locking import InterProcessLock, LockBusyError
     from cifereca.plugin_api import LibraryMutationRequest
 
     service, broker, request = _broker(tmp_path, monkeypatch)
@@ -196,13 +247,14 @@ def test_variant_transform_rejects_source_relocated_during_transform(tmp_path, m
     def move_source():
         # This is an ordinary concurrent naming writer, not a native
         # Organizer command. The new strict lineage cannot be borrowed.
-        with InterProcessLock(lock_path) as lease:
-            maintenance = LibraryMaintenanceBrokerImpl(service)
-            plan = maintenance.plan(LibraryMutationRequest(
-                "normalize_filename", placement_id=request.placement_id))
-            result = maintenance.run(plan, Control())
-            assert result.ok and result.changed == 1 and not result.warnings
-            assert lease.consumer_current()
+        with pytest.raises(LockBusyError):
+            with InterProcessLock(lock_path):
+                pytest.fail("ordinary writer admitted during transform")
+        maintenance = LibraryMaintenanceBrokerImpl(service)
+        plan = maintenance.plan(LibraryMutationRequest(
+            "normalize_filename", placement_id=request.placement_id))
+        with pytest.raises(Conflict):
+            maintenance.run(plan, Control())
 
     def move_after_staging(*args, **kwargs):
         result = transform(*args, **kwargs)
@@ -212,14 +264,13 @@ def test_variant_transform_rejects_source_relocated_during_transform(tmp_path, m
 
     monkeypatch.setattr(transformer, "transform", move_after_staging)
     try:
-        with pytest.raises(Conflict) as exc:
-            _operation(broker, request)
-        assert exc.value.code == "artifact_transform_scope_changed"
-        assert not original.exists() and relocated.read_bytes() == b"book-data"
-        assert db.placement_get(request.placement_id)["path"] == str(relocated)
-        assert len(db.placements()) == 1 and not db.artifact_variants()
-        assert journal.summarize_derived_journal(db)["count"] == 0
-        assert not relocated.with_name("Optimized.epub").exists()
+        result = _operation(broker, request)
+        assert result.sha256 != request.source.sha256
+        assert original.read_bytes() == b"book-data" and not relocated.exists()
+        assert db.placement_get(request.placement_id)["path"] == str(original)
+        assert relocated.with_name("Optimized.epub").read_bytes() == b"book-data-optimized"
+        assert len(db.placements()) == 2 and len(db.artifact_variants()) == 1
+        assert journal.summarize_derived_journal(db)["committed_count"] == int(durable)
         stage = relocated.parent / ".cifereca-staging/variants"
         assert not stage.exists() or not list(stage.iterdir())
     finally:
