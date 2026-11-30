@@ -2416,7 +2416,7 @@ class LibraryMaintenanceBrokerImpl:
                 try:
                     if control is not None:
                         control.check_cancelled()
-                    with InterProcessLock(acquisition_lock_file(), reentrant=True) as lease:
+                    with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True) as lease:
                         if control is not None:
                             control.check_cancelled()
                         result = adopt_verified_legacy_placement(
@@ -2491,7 +2491,7 @@ class LibraryMaintenanceBrokerImpl:
                     # acquisition lock across its plan revalidation. Borrow
                     # the genuine same-thread OS lease; never drop the host
                     # lock or accept an untrusted already_locked flag.
-                    with InterProcessLock(acquisition_lock_file(), reentrant=True) as lease:
+                    with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True) as lease:
                         if control is not None: control.check_cancelled()
                         _enforce_ordinary_dedup_hold(self.service, request)
                         require_current_plan()
@@ -2679,7 +2679,7 @@ class LibraryMaintenanceBrokerImpl:
             # Serialize its current safety checks, transaction and cleanup;
             # this does not change eligibility or activate any cleanup route.
             try:
-                with InterProcessLock(acquisition_lock_file(), reentrant=True):
+                with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True):
                     if control is not None:
                         control.check_cancelled()
                     return self._run_variant_retirement(plan)
