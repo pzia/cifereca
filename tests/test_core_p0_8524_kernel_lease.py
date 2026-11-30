@@ -81,3 +81,40 @@ def test_new_reader_breaks_lease_even_through_alias(lease_file, alias):
     ).returncode == 0
     fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
     assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK
+
+
+def test_lease_is_not_a_namespace_fence(lease_file):
+    path, fd, _ = lease_file
+    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+    moved = path.with_name("moved.epub")
+    path.rename(moved)
+    path.write_bytes(b"replacement")
+    # A lease protects an inode, not the pathname or a future destination.
+    assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK
+    assert subprocess.run(
+        [sys.executable, "-c",
+         "import sys; assert open(sys.argv[1],'rb').read()==b'replacement'",
+         str(path)], timeout=5,
+    ).returncode == 0
+
+
+def test_blocking_reader_resumes_after_kernel_deadline(lease_file):
+    path, fd, notifications = lease_file
+    # Observe the actual host deadline; never modify a global sysctl.
+    with open("/proc/sys/fs/lease-break-time", encoding="ascii") as setting:
+        seconds = int(setting.read())
+    assert 0 <= seconds <= 120, "unexpected kernel lease deadline"
+    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+    with subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys; assert open(sys.argv[1],'rb').read()==b'synthetic'",
+         str(path)],
+    ) as reader:
+        try:
+            assert reader.wait(timeout=seconds + 15) == 0
+            assert notifications
+            assert fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK
+        finally:
+            if reader.poll() is None:
+                reader.kill()
+                reader.wait(timeout=5)
