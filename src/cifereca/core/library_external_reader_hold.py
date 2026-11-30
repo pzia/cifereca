@@ -10,7 +10,7 @@ import os
 import stat
 
 from ..locking import InterProcessLock
-from ..paths import acquisition_lock_file
+from .. import paths
 from .library_inventory import _open_root
 
 _MARKER = "organizer-external-reader-held"
@@ -20,7 +20,7 @@ _BODY = b"external-reader-lifetime-unverified-v1\n"
 def record_external_reader_handoff(lock):
     """Call under the ordinary consumer lease immediately before local launch."""
     if (type(lock) is not InterProcessLock
-            or lock.path != acquisition_lock_file(create=False)
+            or lock.path != paths.acquisition_lock_file(create=False)
             or not lock.consumer_current()):
         raise ValueError("external_reader_lease_unavailable")
     if os.name != "posix":
@@ -66,16 +66,31 @@ def external_reader_handoff_clear(lock):
     Absence means only no recorded Cifereca handoff in this state directory.
     It cannot by itself authorize an existing or production library.
     """
-    if (type(lock) is not InterProcessLock or not lock.strict_current()
-            or os.name != "posix"):
-        return False
     try:
+        if (type(lock) is not InterProcessLock or os.name != "posix"
+                or lock.path != paths.acquisition_lock_file(create=False)
+                or not lock.strict_current()):
+            return False
         fd = _open_root(lock.path.parent)
         try:
             try:
                 os.stat(_MARKER, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
-                return lock.strict_current()
+                # Do not accept absence in a detached or substituted state
+                # directory, nor a strict lease on another acquisition lock.
+                again = _open_root(lock.path.parent)
+                try:
+                    first, second = os.fstat(fd), os.fstat(again)
+                    if (first.st_dev, first.st_ino) != (second.st_dev, second.st_ino):
+                        return False
+                    try:
+                        os.stat(_MARKER, dir_fd=again, follow_symlinks=False)
+                    except FileNotFoundError:
+                        return (lock.path == paths.acquisition_lock_file(create=False)
+                                and lock.strict_current())
+                    return False
+                finally:
+                    os.close(again)
             return False
         finally:
             os.close(fd)
