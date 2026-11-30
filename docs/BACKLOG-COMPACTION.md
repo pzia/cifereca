@@ -1,196 +1,93 @@
-# Consolidation et capitalisation — #8195
+# Assainissement informationnel — #8564 (successeur de #8195)
 
-Le dernier arbitrage propriétaire dissocie le transfert déterministe à la clôture
-d'un P0 et la capitalisation sémantique différée à la demande. Aucun moteur LLM
-dans CI/CD, aucun chiffrement du staging. Voir [politique commune](AGENT-DELIVERY-POLICY.md#consolidation-à-la-clôture-dun-p0).
+Un ticket clos est évalué indépendamment de sa priorité et de son motif. Un
+seul exécuteur, un workflow, aucune issue de contrôle ni moteur LLM. Le gain
+informationnel prime sur l'exhaustivité historique. Les connaissances
+opérationnelles, décisions applicables, invariants et preuves indispensables
+restent protégés. Voir la [politique de livraison](AGENT-DELIVERY-POLICY.md#consolidation-des-tickets-clos).
 
 ## Qualification et limites
 
-Focus/Backlog atteste le corpus public clos dans le corps du P0, avant fermeture
-completed sous pzia, par une seule ligne :
+État livré par cette refonte : writer et rattrapage unitaires **sous garde**.
+`UNIT_WRITES_ENABLED = False` et variable `BACKLOG_UNIT_ENABLED` non activée
+par cette PR. Qualification synthétique, réception CI et autorisation
+mutatrice distincte avant pilote réel. La politique de pilotage est une liste
+bornée (100 maximum) de snapshots exacts, attestés publics, quiescents et sans
+dépendance active par Backlog, sous délégation pzia. Elle ne constitue pas
+encore une autorisation permanente de toute l'histoire. Une heuristique de
+secrets n'est pas une garantie de confidentialité.
 
-`<!-- backlog-staging-v1: 123,456 ; public -->`
+- `audit --issues=N[,N,N]` : métriques et empreintes en lecture seule.
+- `unit-preview --issues=N` : manifeste et gain prévisionnels.
+- `unit-scan --issues=PAGE` : au plus cinq candidats clos, page suivante.
+- Refus des PR, tickets ouverts/rouverts, PU, relations natives ambiguës,
+  anciens contrôles, textes transférés, corpus actifs ou exclus. La revue
+  d'admission couvre les références entrantes actives et les preuves uniques.
+  Refus en cas de doute. Ne pas traiter les anciens inventaires implicitement.
 
-Les nombres constituent le rattachement explicite au maître : toute issue fermée,
-quelle que soit sa priorité (ou son absence) et son motif de clôture, est admissible.
-`none` pour un P0 autonome. Aucun changement de priorité, motif ou relation native.
-Il ne s'agit pas d'un plan de synthèse. Ne jamais inférer les cibles de simples
-mentions #n ; aucun lien retour dans le ticket historique n'est requis.
-Les relations natives doivent être compatibles avec l'inventaire. Refuser les
-corpus déjà transférés (journal ou renvoi de compactage).
-Aucun autre agent ne modifie le corpus pendant la clôture. Le pilote reste
-borné à vingt issues (maître inclus), 8 Mio de manifeste ; au-delà, refus sans mutation.
+## Collecte et réconciliation
 
-## Staging en clair
+Manifeste canonique v2 (projection publique, identité stable, date de clôture,
+métadonnées hachées, textes et identifiants) dans un commit Git orphelin,
+`staging/backlog/issue-N-GENERATION` ; SHA-256 du manifeste et bail d'absence.
+Relecture depuis un dépôt vide avant le premier PATCH, ref exacte avant chaque
+écriture, vérification de l'état réel après. Aucun effacement de commentaire
+ou issue, aucune mutation de titre, état, relation, label ou priorité. Les
+textes longs sont remplacés uniquement si raccourcis, avec références
+explicites conservées. Pas de contenu dans les journaux CI.
 
-Une référence orpheline par P0, `staging/backlog/p0-N`, sans parent ni fusion
-dans main ; manifeste JSON canonique : corps et commentaires intégraux,
-identifiants, auteurs publics, dates, références, labels, relations natives.
-Pas de dump REST, email, secret, capture privée ou copie des pièces jointes.
-Le contrôle heuristique de secrets ne garantit pas une détection exhaustive.
-La déclaration de publicité est obligatoire. Pas de chiffrement.
+Après activation distincte, `issues.closed` traite le ticket admis ; la tâche
+horaire et `unit-cycle` rattrapent les événements perdus et les interruptions
+sur le même writer, cinq admissions par passage. Le curseur `cursor-v2`
+avance sous bail Git. Le manifeste/ref est le START durable ; la comparaison
+original/cible permet de reprendre sans rejouer un PATCH déjà effectif.
+Cinq mutations maximum par ticket et 300 requêtes REST par exécution ; échec
+transport/quota = arrêt, pas de rejeu automatique de la requête ; réconciliation
+au passage suivant. DONE authentifié seulement après vérification intégrale.
+La sérialisation des workflows ne constitue pas un CAS REST : le gel
+procédural reste obligatoire, une fenêtre concurrente résiduelle subsiste.
+Toute divergence bloque le ticket, staging conservé. Une restauration
+explicite inverse les seules cibles exactes par tranches et conserve le staging.
 
-La suppression de la ref ne garantit pas la purge physique des objets GitHub,
-ni des copies externes. Le gain logique et le gain physique sont distincts.
-Le contenu ne doit pas être publié dans les logs, artefacts ou historique main.
-
-## Prévisualisation unitaire (#8564)
-
-`python3 scripts/backlog_compaction.py unit-preview --issues=N` calcule le manifeste et les gains contextuels sur un ticket clos, sans critère de priorité ni motif de clôture. Il refuse les divergences et ne publie aucun staging ; une prévisualisation positive ne vaut ni qualification de périmètre ni autorisation de mutation. `unit-scan --issues=PAGE` examine au plus cinq tickets clos par page, sans mutation ; il renvoie la page suivante. Les deux modes relisent les inventaires des stagings v1 et du maître abandonné avant prévisualisation. La collecte v2, la persistance du curseur et la réconciliation automatique restent à intégrer. Le parcours standard v1 reste disponible pour la consolidation active.
-
-## Exécution et réception
-
-Le workflow dédié, sur fermeture completed pzia et première tentative,
-publie le manifeste dans une branche orpheline via Git avec bail
-d'absence ; relecture depuis un dépôt vide avant toute mutation.
-Ne jamais merger le staging. Les deux nettoyeurs de branches excluent
-ce namespace, y compris les suppressions forcées.
-
-Le journal START (SHA-256 et commit) précède les mutations. Les textes d'au moins 256 octets réellement raccourcissables sont remplacés par des renvois déterministes
-au P0 en conservant les références explicites, les identifiants des
-commentaires et les métadonnées. Aucun commentaire ni issue supprimé.
-Parcours standard : tranches d'au plus dix mutations, dimensionnées de façon déterministe selon le nombre d'issues et de pages de commentaires (taille inscrite dans le manifeste), avec PROGRESS et continuation explicite selon le protocole ci-dessous ; gain contextuel positif
-après START et DONE. Vérifier main, le corpus et le staging avant chaque
-mutation, relire chaque résultat. Toute erreur arrête sans reprise
-automatique ; garder le staging, y compris après échec partiel.
-Fenêtre REST non atomique ; gel procédural du corpus obligatoire.
-Expiration 24 h, aucun rerun. Le dispatch manuel est lecture seule.
-Après une écriture vérifiée, une progression de l'horodatage de l'issue
-seule est admise ; toute autre divergence arrête. Si seuls les journaux
-de fin manquent et que toutes les mutations sont déjà effectives, Backlog
-peut fermer sous pzia un contrôle sans label ni assignation nommé
-`Réception consolidation #8195 — N` avec JSON exact :
-
-```json
-{"version":1,"p0":123,"stage_sha":"<commit>","manifest_sha256":"<sha256>","main_sha":"<main>","reviewed":true}
-```
-
-La réception relit le manifeste, vérifie les textes attendus, la provenance
-publique et les relations ; elle n'écrit que DONE. Elle refuse un corpus
-incomplet, un START absent ou un rejeu. La revue Backlog couvre les
-métadonnées non présentes dans le manifeste. Aucun nettoyage de reprise.
-
-## Nouvelle consolidation après refus avant mutation
-
-Après preuve Backlog d'un refus avant toute mutation, absence de ref et de
-journaux, geler le corpus public déjà fermé et lancer le dispatch **lecture seule** du workflow avec `issues: recovery:N`.
-Il renvoie le SHA-256 du manifeste canonique sur main exact, les numéros,
-la taille du staging, le nombre de mutations et la taille de tranche, jamais
-les textes. Ne pas modifier le corpus entre cette prévisualisation et la clôture
-du contrôle. Le quota REST partagé et les latences peuvent imposer un arrêt
-sûr et une nouvelle continuation ; ne pas relancer un run.
-Fermer un nouveau contrôle propriétaire sans label ni assignation, titre
-`Nouvelle consolidation #8195 — N`, JSON exact :
-
-```json
-{"version":1,"p0":123,"main_sha":"<main>","manifest_sha256":"<sha256>","unstarted_review":true}
-```
-
-La revue explicite atteste le refus initial et l'absence de mutation ; le CLI
-vérifie l'absence de staging, de renvois et de journaux, le manifeste exact,
-le contrôle et main. Nouvelle fenêtre de 24 h liée au contrôle, pas de rerun
-ni réouverture. Exclusion des lots historiques et #8207. Toute dérive refuse.
-Les anciens manifestes standard sans `standard_batches` conservent leurs
-journaux historiques sans PROGRESS.
+Pour le pilote, variable `BACKLOG_UNIT_APPROVALS` : tableau JSON d'entrées
+`{"number":N,"manifest_sha256":"<sha256>","public_and_inactive":true}`.
+Une preuve de prévisualisation seule ne vaut pas approbation. Pas de secret
+nouveau ni de contenu historique dans les variables ou entrées de workflow.
 
 ## Capitalisation différée
 
-Sur demande, les LLM des rôles propriétaires inventorient
-`staging/backlog/p0-*`, lisent les manifestes, vérifient les empreintes
-et mutualisent les connaissances dans les documents/skills canoniques.
-La capitalisation est une obligation de moyens : conserver les connaissances
-utiles, sans couverture exhaustive. Le propriétaire accepte la perte résiduelle
-d'informations historiques non capitalisées après revue raisonnable. Backlog
-réceptionne cette revue, puis ferme completed sous
-pzia un contrôle sans label ni assignation, titre `Capitalisation #8195 — N`,
-corps JSON :
+Revue sommaire mutualisée par domaine ; produire uniquement une connaissance
+utile. Perte historique non essentielle acceptée. Backlog réceptionne puis
+autorise la purge logique, sur référence et empreintes exactes ; CI/CD exécute.
+Aucune purge d'un ticket incomplet, restauré ou divergent. Dispatch propriétaire
+`unit-purge` (ou `unit-restore` pour restaurer) avec `review` JSON exact :
 
 ```json
-{"version":1,"p0":123,"stage_sha":"<commit>","manifest_sha256":"<sha256>","main_sha":"<main>","evidence":[{"path":"AGENTS.md","sha256":"<sha256>"}],"semantic_review":true}
+{"action":"purge","number":123,"generation":"2026-11-30T12:00:00Z","stage_sha":"<commit>","manifest_sha256":"<sha256>","main_sha":"<main>","reviewed":true,"reason":"Aucune connaissance nouvelle utile après revue","evidence":[]}
 ```
 
-Le workflow vérifie le contrôle, DONE, le manifeste et les documents
-sur main. La revue sémantique est déclarative, pas une preuve par le CLI.
-Journal PURGE-START persistant avant suppression de la ref avec bail sur le
-commit exact ; journal PURGED seulement après relecture de l'absence de ref.
-Pas de purge physique garantie. Si échec, inventaire et reprise
-explicite par CI/CD, jamais rerun. Aucun chiffrement, aucune clé.
+Si une preuve documentaire est nécessaire, `evidence` contient
+`{"path":"AGENTS.md","sha256":"<sha256>"}` par fichier canonique reçu ; sinon
+le verdict motivé suffit. Le SHA main et les preuves sont revérifiés à la
+purge. Journal authentifié PURGE-START avant suppression sous bail exact,
+PURGED après absence de ref ; reprise de réception possible si interruption.
+La suppression de ref n'est pas une garantie d'effacement physique GitHub.
 
-Distinguer clôture fonctionnelle, consolidation, capitalisation et purge.
-Mesurer caractères, octets et tokens estimés ; inclure staging, nouvelles
-synthèses, documents et journaux dans le gain global. Recette synthétique avant toute déclaration de périmètre historique,
-puis pilote réel, exact HEAD ; pas de réception globale avant preuve des deux
-parcours. Le stockage physique GitHub reste hors garantie.
+Mesurer caractères, octets, tokens estimés, coût API/CI, staging résiduel,
+journaux et documentation ; le gain avant purge est contextuel seulement.
+Le reçu de purge mesure le gain textuel du ticket, pas un gain global
+documentaire ni physique.
 
-## Reprise standard (transition #8564)
+## Corpus hérités — lecture seule
 
-Les lots historiques et XL ne sont plus exécutables dans cette version : les stagings et claims restent intacts. Le [contrat v1 historique](https://github.com/pzia/cifereca/blob/0ab5a86347f43582376d044971b8a920e999e64d/docs/BACKLOG-COMPACTION.md) reste une référence de lecture, pas une autorisation de reprise.
+Parcours v1 retiré après DONE de #3205 (31 mutations attendues, cinq tickets).
+Conserver intégralement, sans reprise ni purge implicite, les deux refs :
+- `staging/backlog/p0-3205`, commit `da766c3972202064e7ca9cf9c3ba6c6f76184245`,
+  manifeste `5a04d6d5a322c1369f87793447b808f4039e2da4959ab80e40d5b7736b67f482`.
+- `staging/backlog/p0-8418`, incomplet, commit `1523236e24d474ab50d8d37808a0d6a7458d9843`,
+  manifeste `fd175c4944366101f0b0ea0c37686e659a79b838939eae1fd37c1c8badf1e568`.
 
-Après `LOT_PENDING`, fermer sous pzia un contrôle sans label ni assignation nommé
-`Poursuite consolidation #8195 — N` (N = P0 standard), avec JSON exact :
-
-```json
-{"version":1,"p0":123,"stage_sha":"<commit>","manifest_sha256":"<sha256>","main_sha":"<main>","cursor":10}
-```
-
-La reprise reconstruit le préfixe déterministe depuis le manifeste intégral, vérifie
-le journal exact, tous les textes, les relations, puis exécute au plus dix
-écritures nouvelles (taille effective fixée par le manifeste standard). Un ancien curseur ou un écart entraîne un refus sûr.
-
-Après interruption d'une tranche avant son journal PROGRESS ou DONE, conserver
-le staging et le gel. Backlog qualifie le préfixe déjà appliqué, puis ferme sous
-pzia un nouveau contrôle de même titre, avec JSON exact (version 2) :
-
-```json
-{"version":2,"p0":123,"stage_sha":"<commit>","manifest_sha256":"<sha256>","main_sha":"<main>","cursor":0,"applied":3}
-```
-
-`cursor` est le dernier curseur journalisé (0 pour START seul) ; `applied` est
-le nombre total de mutations effectivement appliquées, entre ce curseur et
-la fin de sa tranche. Le workflow vérifie séparément le journal et le préfixe
-intégral, les identités, les dates monotones des éléments modifiés,
-les relations et les empreintes. Il ne rejoue aucune mutation : il termine
-uniquement la tranche interrompue (journal seul si elle était complète).
-Une divergence, un trou, une ancienne autorisation ou une mutation hors tranche
-est refusé. Les métadonnées non présentes dans le manifeste restent à revoir
-par Backlog. Une lecture REST instable sur le seul horodatage de l'issue peut
-être relue intégralement, au plus trois scans, sans accepter d'autre dérive ;
-le snapshot renvoyé reste exact, non normalisé.
-
-DONE seulement après la dernière tranche. Aucun rerun, aucune purge avant DONE.
-
-
-## Clôture et capitalisation résiduelle #8207 (28 novembre 2026)
-
-Le chantier #8207 est abandonné (not_planned), sans reprise implicite du maître
-#8249. Bilan historique : 21/100 lots purgés ; le groupe #8418 reste incomplet.
-Journal authentifié START + PROGRESS 10, sans DONE ni PURGED. Dernier préfixe
-observé : 18/23 mutations (sondages, non réception exhaustive) ; #199, #200,
-#207, #211 et #221 encore non compactées au contrôle de clôture documentaire.
-Conserver la ref staging/backlog/p0-8418, commit
-`1523236e24d474ab50d8d37808a0d6a7458d9843`, manifeste SHA-256
-`fd175c4944366101f0b0ea0c37686e659a79b838939eae1fd37c1c8badf1e568`.
-Ne pas modifier les claims, le maître, les corps historiques ou les journaux
-pour simuler une réception. La synthèse métier est dans TEST-ORGANIZATION.md ;
-elle ne constitue pas une autorisation de purge.
-
-Retours d'expérience :
-- Les runs 46118182813 et 46118721307 ont refusé la poursuite sur changement
-  de main. Un curseur journalisé ne décrit pas nécessairement le préfixe
-  physique après interruption ; réconcilier exactement les textes, identités,
-  relations et empreintes avant toute reprise éventuellement autorisée.
-- Les contrôles successifs et les lectures REST répétées ont un coût
-  opérationnel important. Une orchestration locale pourrait réduire les
-  rebonds, mais ne dispense pas de l'autorisation et des preuves de réception.
-- La PR expérimentale #8432, fermée sans fusion, conserve les prototypes
-  d'inventaire en lecture seule, réconciliation exacte, continuation locale
-  bornée, verrou distant coopératif et checkpoints par journal. Ne pas les
-  considérer comme des commandes supportées sur main. Le verrou ne protège
-  pas contre un ancien exécuteur qui ne le respecte pas ; une migration
-  explicite et une stratégie de récupération de lease seraient nécessaires.
-  La CI 46119421887 a enregistré 37 succès et deux échecs de mocks ; correctif
-  8bd28af proposé ensuite. Aucune recette mutatrice réelle ni purge locale
-  globale n'est attestée ici.
-- Toute éventuelle réactivation relève d'un nouvel arbitrage propriétaire,
-  avec qualification de l'état réel et des preuves canoniques. Aucun
-  déclenchement automatique au titre de cette capitalisation.
+#8207 abandonné ; exclure son maître #8249, tous ses membres/contrôles et
+#8200. Les deux nettoyeurs protègent `staging/backlog/*`. Le
+[contrat v1 historique](https://github.com/pzia/cifereca/blob/0ab5a86347f43582376d044971b8a920e999e64d/docs/BACKLOG-COMPACTION.md)
+est une référence de lecture uniquement. Aucune réactivation ni dégel global.
