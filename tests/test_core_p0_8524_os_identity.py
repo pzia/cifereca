@@ -130,3 +130,34 @@ def test_dac_and_lease_composition():
             "import sys; assert open(sys.argv[1],'rb').read()==b'synthetic'",
             destination,
         ).returncode == 0
+
+
+def test_writer_must_reuse_leased_descriptor():
+    import errno
+    import fcntl
+    import signal
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix="cifereca-writer-lease-") as directory:
+        source = Path(directory) / "source.epub"
+        target = source.with_name("destination.epub")
+        source.write_bytes(b"synthetic")
+        fd = os.open(source, os.O_RDWR | os.O_CLOEXEC)
+        previous = signal.signal(signal.SIGIO, lambda *_: None)
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            # The existing writer's hardlink/unlink protocol can preserve
+            # the leased inode; its independent open for hashing cannot.
+            assert os.pread(fd, 9, 0) == b"synthetic"
+            os.link(source, target)
+            source.unlink()
+            assert os.stat(target).st_ino == os.fstat(fd).st_ino
+            assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK
+            with pytest.raises(OSError) as exc:
+                os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+            assert exc.value.errno == errno.EAGAIN
+            assert fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK
+        finally:
+            os.close(fd)
+            signal.signal(signal.SIGIO, previous)

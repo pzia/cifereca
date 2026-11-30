@@ -36,9 +36,10 @@ jobs:
           assert {c.attrib["name"] for c in cases} == {
               "test_distinct_uid_namespace_and_preopened_descriptor",
               "test_dac_and_lease_composition",
+              "test_writer_must_reuse_leased_descriptor",
           }
-          assert len(cases) == 2
+          assert len(cases) == 3
           assert all(not any(c.find(tag) is not None for tag in
                              ("skipped", "failure", "error")) for c in cases)
-          print("OS_IDENTITY_QUALIFICATION: 2 PASS, 0 SKIP")
+          print("OS_IDENTITY_QUALIFICATION: 3 PASS, 0 SKIP")
           PY
