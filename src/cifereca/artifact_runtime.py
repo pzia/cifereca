@@ -2009,6 +2009,14 @@ class LibraryMaintenanceBrokerImpl:
 
     def _run_filename_relocation(self, plan, control, *, classified_target=None):
         """Single FS/SQLite writer for naming and private reviewed classification."""
+        from .core.library_organizer_execution import _ReviewedRelocationControl
+
+        # No public TaskControl can supply a file descriptor or a grant.
+        native = (control._native_admission
+                  if type(control) is _ReviewedRelocationControl else None)
+        leased = native._file_lease if native is not None else None
+        if native is not None and native._disposable_authority is not None and leased is None:
+            raise _LibraryFilenameConflict("Lease physique absente")
         request = plan.request
         def require_current_plan():
             fresh = self.plan(request)
@@ -2092,7 +2100,7 @@ class LibraryMaintenanceBrokerImpl:
                     or not hasattr(os, "O_NOFOLLOW")):
                 raise _LibraryFilenameConflict("Empreinte source non attestée")
             try:
-                fd = os.open(
+                fd = leased.duplicate(old) if leased is not None else os.open(
                     old, os.O_RDONLY | os.O_NOFOLLOW |
                     getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
                 )
@@ -2101,8 +2109,11 @@ class LibraryMaintenanceBrokerImpl:
                     if not stat.S_ISREG(before.st_mode) or before.st_size != length:
                         raise _LibraryFilenameConflict("Fichier source modifié")
                     hasher = hashlib.sha256()
-                    while chunk := os.read(fd, 1024 * 1024):
+                    offset = 0
+                    while chunk := (os.pread(fd, 1024 * 1024, offset)
+                                    if leased is not None else os.read(fd, 1024 * 1024)):
                         hasher.update(chunk)
+                        offset += len(chunk)
                     after = os.fstat(fd)
                     named = os.stat(old, follow_symlinks=False)
                     attrs = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
@@ -2123,6 +2134,8 @@ class LibraryMaintenanceBrokerImpl:
             # a different identity/provider/edition may share those bytes.
             # Perform this check before os.replace() can change the disk.
             target = self.service.storage.placement_for_path(new)
+            if leased is not None and (target is not None or new.exists() or new.is_symlink()):
+                raise _LibraryFilenameConflict("Collision de relocation sous lease")
             if target and str(target.get("placement_id")) != str(row.get("placement_id")):
                 if not all((
                     row.get("identity_id"),
@@ -2182,6 +2195,8 @@ class LibraryMaintenanceBrokerImpl:
             if not new.exists():
                 try:
                     if classified_target is None:
+                        if leased is not None:
+                            leased.require_named(old)
                         os.link(old, new, follow_symlinks=False)
                     else:
                         from .core.library_inventory import _open_root
@@ -2233,6 +2248,8 @@ class LibraryMaintenanceBrokerImpl:
                             if (any(getattr(pinned, key) != getattr(before, key) for key in attrs)
                                     or os.fstat(source_dir).st_dev != os.fstat(target_dir).st_dev):
                                 raise _LibraryFilenameConflict("Classement hors volume ou source modifiée")
+                            if leased is not None:
+                                leased.require_named(old)
                             os.link(old.name, new.name, src_dir_fd=source_dir,
                                     dst_dir_fd=target_dir, follow_symlinks=False)
                 except FileExistsError:
@@ -2257,7 +2274,7 @@ class LibraryMaintenanceBrokerImpl:
                 with ExitStack() as descriptors:
                     directory_fd = _open_root(new.parent)
                     descriptors.callback(os.close, directory_fd)
-                    target_fd = os.open(
+                    target_fd = leased.duplicate(new) if leased is not None else os.open(
                         new.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                         dir_fd=directory_fd,
                     )
@@ -2289,7 +2306,9 @@ class LibraryMaintenanceBrokerImpl:
                 # Close the final check→BEGIN IMMEDIATE window for the
                 # native reviewed operation, without granting permission
                 # through a public TaskControl attribute or callback.
-                from .core.library_organizer_execution import _ReviewedRelocationControl
+                if leased is not None:
+                    leased.require_named(old)
+                    leased.require_named(new)
                 reviewed_stamp = {}
                 if type(control) is _ReviewedRelocationControl:
                     reviewed_stamp["_reviewed_source_stamp"] = control._stamp
@@ -2319,6 +2338,7 @@ class LibraryMaintenanceBrokerImpl:
                         if (current_placement and current_placement.get("path") == str(old)
                                 and original == (old_stat.st_dev, old_stat.st_ino)
                                 == (new_stat.st_dev, new_stat.st_ino)
+                                and (leased is None or leased.current())
                                 and (classified_target is None or
                                      (old.resolve() == old and new.resolve() == new))):
                             new.unlink()
@@ -2359,6 +2379,9 @@ class LibraryMaintenanceBrokerImpl:
                             (old.resolve() != old or new.resolve() != new))):
                     cleanup_pending = True
                 else:
+                    if leased is not None:
+                        leased.require_named(old)
+                        leased.require_named(new)
                     old.unlink()
                     if classified_target is not None:
                         with ExitStack() as descriptors:
