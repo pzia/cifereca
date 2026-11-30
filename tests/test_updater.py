@@ -898,6 +898,38 @@ def test_status_audit_reports_byte_difference_and_unreadable_payload(tmp_path, m
     assert value["transaction"]["packages"]["org.test"]["error"] == "fixture unreadable"
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFO")
+@pytest.mark.parametrize("mode", [[], ["--details"], ["--verify"]])
+def test_status_refuses_fifo_pointer_without_blocking_or_mutating(
+    tmp_path, monkeypatch, capsys, mode,
+):
+    import stat
+
+    _, _, packages, _ = _transactional_update_fixture(tmp_path, monkeypatch)
+    pointer = packages / "org.test" / "current.json"
+    pointer.unlink()
+    os.mkfifo(pointer)
+    before = pointer.lstat()
+    original_open = os.open
+
+    def guarded_open(path, flags, *args, **kwargs):
+        # Fail promptly even if a future regression forgets O_NONBLOCK:
+        # otherwise the test itself could hang indefinitely on this FIFO.
+        if path == pointer or path == str(pointer):
+            assert flags & os.O_NONBLOCK, "unsafe blocking metadata open"
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", guarded_open)
+    assert updater.main(["--status", "--json", *mode]) == 1
+    value = updater.json.loads(capsys.readouterr().out)
+    assert value["ok"] is False
+    assert value["transaction"]["packages"]["org.test"]["error"] == "unsafe_metadata"
+    if "--verify" in mode:
+        assert value["integrity"]["state"] == "unavailable"
+    after = pointer.lstat()
+    assert stat.S_ISFIFO(after.st_mode) and before.st_ino == after.st_ino
+
+
 def test_status_details_and_verify_reject_other_operations(capsys):
     for argv in (["--verify"], ["--details", "--rollback"],
                  ["--status", "--details", "--verify"],

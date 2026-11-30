@@ -32,7 +32,11 @@ def _identity(prefix: str, name: str) -> str:
 
 def _read_json_nofollow(path: Path) -> dict[str, Any]:
     """Read one bounded regular file, refusing symlinks and hardlink aliases."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    # Opening a FIFO for ordinary reading can block before fstat can refuse
+    # it. Retain the no-follow check and open non-blocking, then accept only
+    # regular files; O_NONBLOCK does not change ordinary regular-file reads.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1

@@ -29,6 +29,8 @@ pas validation de sa restauration.
 Les consommateurs de `transaction.packages.*.files/sha256/versions` doivent
 choisir explicitement `--verify` (ou `--details` pour les seules versions).
 Le statut ne modifie aucun journal, pointeur, package, cache ni génération.
+Une métadonnée d'activation spéciale (FIFO, symlink, fichier non régulier)
+est refusée, sans attendre un producteur ni réparer le pointeur.
 Les hashes aux points métier et la politique de rétention #5069 restent
 inchangés. Le statut n'est ni une commande de réparation ni un GC.
 
