@@ -366,13 +366,107 @@ def admit_native_reviewed_rename(manager, resolved, page, *, service, identity_i
         try:
             # Do not create/truncate an acquisition lock during maintenance.
             with InterProcessLock(acquisition_lock_file(create=False), existing_nofollow=True) as lock:
-                admission = _NativeRelocationAdmission(
-                    scope, plan, lock, view_current=view_current, handoff_current=current)
-                if not admission.current():
-                    return {"status": "blocked", "changed": 0}
-                return execute_reviewed_rename(
-                    scope, report, plan, shared_lock=lock, confirmed=True,
-                    still_current=admission.current, receipt_current=admission.accept_receipt)
+                return _run_native_reviewed_rename(
+                    scope, report, plan, lock, view_current=view_current,
+                    handoff_current=current)
         except Exception:
             return {"status": "blocked", "changed": 0}
     return work if live() else None
+
+
+def _run_native_reviewed_rename(scope, report, plan, lock, *, view_current,
+                                handoff_current, manifest=None, challenge=None):
+    """Single native entry point, with optional exact pilot consent.
+
+    Consent is additional evidence, not the independent execution fence.
+    Both paths retain the existing writer and transaction admission.
+    """
+    admission = _NativeRelocationAdmission(
+        scope, plan, lock, view_current=view_current, handoff_current=handoff_current)
+    if not admission.current():
+        return {"status": "blocked", "changed": 0}
+    if manifest is not None:
+        from .library_organizer_pilot_manifest import _PilotManifest
+        if (type(manifest) is not _PilotManifest
+                or manifest._scope is not scope or manifest._report is not report
+                or manifest._plan is not plan
+                or not manifest.confirm(challenge)
+                or not admission.current()):
+            return {"status": "blocked", "changed": 0}
+    return execute_reviewed_rename(
+        scope, report, plan, shared_lock=lock, confirmed=True,
+        still_current=admission.current, receipt_current=admission.accept_receipt)
+
+
+class _NativePilotConsent:
+    """Private Core handoff; one attempt, including a refused attempt."""
+
+    def __init__(self, pending, manifest, view_current):
+        from threading import Lock
+        self._pending = pending
+        self._manifest = manifest
+        self._view_current = view_current
+        self._guard = Lock()
+        self._used = False
+
+    @property
+    def entries(self):
+        return self._manifest.entries
+
+    @property
+    def challenge(self):
+        return self._manifest.challenge
+
+    def execute(self, challenge):
+        from ..locking import InterProcessLock
+        from .canonical_recovery import acquisition_lock_file
+
+        with self._guard:
+            if self._used:
+                return {"status": "blocked", "changed": 0}
+            self._used = True
+        scope, report, plan, current = self._pending
+        try:
+            with InterProcessLock(acquisition_lock_file(create=False),
+                                  existing_nofollow=True) as lock:
+                return _run_native_reviewed_rename(
+                    scope, report, plan, lock, view_current=self._view_current,
+                    handoff_current=current, manifest=self._manifest,
+                    challenge=challenge)
+        except Exception:
+            return {"status": "blocked", "changed": 0}
+
+
+def _prepare_native_pilot_rename(manager, resolved, page, *, service, identity_id,
+                                 view_current):
+    """Prepare exact consent from the installed activation on a Core worker.
+
+    No lock is retained while waiting for consent. Execution reacquires the
+    strict lease and rechecks the same manifest, plan and activation.
+    Neither this handoff nor its challenge opens the production fence.
+    """
+    from ..locking import InterProcessLock
+    from .canonical_recovery import acquisition_lock_file
+    from .library_organizer_broker import take_native_organizer_rename
+    from .library_organizer_pilot_manifest import prepare_pilot_manifest
+
+    try:
+        if not callable(view_current) or view_current() is not True:
+            return None
+        with InterProcessLock(acquisition_lock_file(create=False),
+                              existing_nofollow=True) as lock:
+            pending = take_native_organizer_rename(
+                manager, resolved, page, service=service, identity_id=identity_id)
+            if pending is None:
+                return None
+            scope, report, plan, current = pending
+            admission = _NativeRelocationAdmission(
+                scope, plan, lock, view_current=view_current, handoff_current=current)
+            if not admission.current():
+                return None
+            manifest = prepare_pilot_manifest(scope, report, plan)
+            if manifest is None or not admission.current():
+                return None
+            return _NativePilotConsent(pending, manifest, view_current)
+    except Exception:
+        return None
