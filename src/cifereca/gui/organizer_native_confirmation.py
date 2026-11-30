@@ -238,7 +238,7 @@ class NativeOrganizerConfirmation:
 
             def work():
                 from ..core import library_organizer_execution as execution
-                admit = getattr(execution, "admit_native_reviewed_rename", None)
+                admit = getattr(execution, "_prepare_native_pilot_rename", None)
                 if not callable(admit) or not current():
                     return None
                 command = admit(
