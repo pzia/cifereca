@@ -50,7 +50,7 @@ def pilot_core(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("case", [
     "exact", "wrong", "expired", "changed_bytes", "collision",
-    "sqlite_changed", "unconfirmed", "symlink",
+    "sqlite_changed", "unconfirmed", "symlink", "late_collision", "late_bytes",
 ])
 def test_manifest_is_exact_and_never_opens_production_fence(pilot_core, monkeypatch, tmp_path, case):
     core, root, source, lock_path = pilot_core
@@ -106,9 +106,18 @@ def test_manifest_is_exact_and_never_opens_production_fence(pilot_core, monkeypa
                 core.storage.catalog_entry_put({**entry, "title": "Changed"})
             after = _snapshot(core, root)
             challenge = "0" * 64 if case == "wrong" else prepared.challenge
-            assert prepared.confirm(challenge) is (case == "exact")
+            assert not prepared.entry_current(scope, confirmed, confirmed.entries[0])
+            positive = case in ("exact", "late_collision", "late_bytes")
+            assert prepared.confirm(challenge) is positive
+            assert prepared.entry_current(scope, confirmed, confirmed.entries[0]) is positive
             assert not prepared.confirm(prepared.challenge)
             assert _snapshot(core, root) == after
+            if case == "late_collision":
+                destination.write_bytes(b"occupied after consent")
+            elif case == "late_bytes":
+                source.write_bytes(b"changed after consent")
+            if case in ("late_collision", "late_bytes"):
+                assert not prepared.entry_current(scope, confirmed, confirmed.entries[0])
             assert lease.strict_current()
             assert _execution_fence_current(scope, lease) is False
 
