@@ -1036,3 +1036,50 @@ def test_github_wheelhouse_success_rechecks_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(wheelhouse_quarantine, "verify_wheelhouse", check)
     updater._prepare_github_wheelhouse(source, os.sys.executable)
     assert called == [(source / "offline-wheels", "9.9.9")]
+
+
+
+def test_retired_public_dev_launcher_migrates_and_historical_rollback_restores(tmp_path, monkeypatch):
+    root, bindir = tmp_path / "runtime", tmp_path / "bin"
+    monkeypatch.setenv("CIFERECA_BIN_DIR", str(bindir))
+    old, new = root / "releases/old", root / "releases/new"
+    for release in (old, new):
+        target = release / ".venv/bin" / updater.DEV_COMMAND
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\\nexit 0\\n")
+    marker = new / "src/cifereca/updater_public_paths.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("{}")
+    updater._replace_symlink(root / "current", old)
+    assert updater.DEV_COMMAND in updater._write_launchers(root)
+    legacy = bindir / updater.DEV_COMMAND
+    expected = legacy.read_bytes()
+    updater._replace_symlink(root / "current", new)
+    assert updater.DEV_COMMAND not in updater._write_launchers(root)
+    assert not legacy.exists()
+    assert (new / ".venv/bin" / updater.DEV_COMMAND).is_file()
+    updater._replace_symlink(root / "current", old)
+    updater._write_launchers(root)
+    assert legacy.read_bytes() == expected
+
+
+@pytest.mark.parametrize("kind", ["foreign", "symlink", "hardlink", "fifo"])
+def test_retiring_dev_launcher_preserves_nonmanaged_entries(tmp_path, monkeypatch, kind):
+    root, bindir = tmp_path / "runtime", tmp_path / "bin"
+    monkeypatch.setenv("CIFERECA_BIN_DIR", str(bindir))
+    bindir.mkdir()
+    dest = bindir / updater.DEV_COMMAND
+    external = tmp_path / "external"
+    external.write_text(updater._launcher_content(updater.DEV_COMMAND, root))
+    if kind == "foreign":
+        dest.write_text("user-owned")
+    elif kind == "symlink":
+        dest.symlink_to(external)
+    elif kind == "hardlink":
+        os.link(external, dest)
+    else:
+        os.mkfifo(dest)
+    before = dest.lstat()
+    assert not updater._retire_managed_dev_launcher(root)
+    assert dest.lstat().st_ino == before.st_ino
+    assert external.read_text() == updater._launcher_content(updater.DEV_COMMAND, root)

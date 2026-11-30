@@ -115,3 +115,22 @@ La vérification de la signature officielle par le vrai CLI est aussi
 exigée du workflow release **avant** mutation d'un draft, sans déclencher
 ce workflow pour #3205. La validation synthétique ne se substitue pas à
 cette vérification de publication.
+
+## Retrait des interfaces historiques (#8536)
+
+Le plugin de découverte et le broker de consultation sont retirés. Les
+anciens packages restent physiquement dans le magasin, avec leurs pointeurs
+et octets ; le Core courant ne les charge plus, ne les inclut plus dans les
+dépendances actives et refuse leur installation ou réactivation. Un retour
+vers le Core historique conserve son comportement et les octets nécessaires.
+Le marqueur `updater_public_paths.json` retire le wrapper autonome géré
+`cifereca-update-dev` ; seuls les octets exacts de l'ancien wrapper sont
+reconnus, les entrées utilisateur homonymes ne sont ni suivies ni supprimées.
+Le child du nouveau Core sous lease héritée traite aussi la transition depuis
+un ancien updater. Le binaire dans le venv, les appels Python internes et les
+fixtures CI de snapshots partiels restent nécessaires ; ce n'est pas une
+frontière de sécurité contre un utilisateur qui exécute du code dans son venv.
+Les publications partielles et les anciens ZIP officiels autonomes ne sont
+plus produits. Le workflow manuel de packaging de développement conserve
+ses artefacts temporaires pour les usages de test et de packaging, pas pour
+un parcours utilisateur supporté. Aucun historique de release n'est réécrit.
