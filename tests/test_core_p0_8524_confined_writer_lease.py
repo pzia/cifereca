@@ -73,12 +73,19 @@ def test_native_manifest_refuses_preopened_file(monkeypatch):
 
     original = execution._NativePilotConsent.execute
 
+    observed = []
+
     def with_reader(self, challenge):
+        if self._used:
+            return original(self, challenge)
         scope = self._pending[0]
         entry, = self.entries
         with (scope.root / scope.directory / entry.source).open("rb"):
-            return original(self, challenge)
+            result = original(self, challenge)
+            observed.append(result)
+            return result
 
     # Instrument the actual native consent boundary, not the fence or writer.
     monkeypatch.setattr(execution._NativePilotConsent, "execute", with_reader)
     exercise(monkeypatch, "reader")
+    assert observed == [{"status": "blocked", "changed": 0}]
