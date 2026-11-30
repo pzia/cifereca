@@ -10,7 +10,7 @@ import pytest
 
 from cifereca.core.library_organizer_disposable import disposable_organizer_runtime
 from cifereca.core.library_organizer_recovery_journal import (
-    begin_relocation, inspect_disposable_recovery,
+    acknowledge_clean_recovery, begin_relocation, inspect_disposable_recovery,
 )
 from cifereca.core.library_organizer_review import admit_organizer_review
 from cifereca.locking import InterProcessLock
@@ -74,3 +74,21 @@ def test_pending_journal_blocks_new_intents_and_classifies_without_mutation(monk
                     assert intent.read_bytes() == journal
                     assert not list(intent.parent.glob("*.complete"))
                     assert lease.strict_current()
+                    assert acknowledge_clean_recovery(
+                        scope, lease, token, confirmed_token="0" * 64) is False
+                    assert not list(intent.parent.glob("*.complete"))
+                    resolved = acknowledge_clean_recovery(
+                        scope, lease, token, confirmed_token=token)
+                    assert resolved is (case == "committed_clean")
+                    if resolved:
+                        receipt, = intent.parent.glob("*.complete")
+                        assert receipt.stem == token and receipt.read_text() == token
+                        assert inspect_disposable_recovery(scope, lease) == ()
+                        assert not acknowledge_clean_recovery(
+                            scope, lease, token, confirmed_token=token)
+                    else:
+                        assert not list(intent.parent.glob("*.complete"))
+                    assert _snapshot(core, root) == before
+                    assert intent.read_bytes() == journal
+                    assert lease.strict_current()
+

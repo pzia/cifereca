@@ -12,7 +12,7 @@ from .library_inventory import _open_root
 from .derived_variant_publication import _verified_variant_file
 from .library_organizer_review import _MAX_HASH_BYTES
 from .library_sqlite_freshness import sqlite_source_stamp
-from .library_organizer_disposable import _disposable_authority
+from .library_organizer_disposable import _disposable_authority, _inode, _isolated_paths
 
 _MAX_RECORDS = 128
 _MAX_RECORD_BYTES = 32768
@@ -133,34 +133,42 @@ def begin_relocation(scope, lock, entry, row, size):
         os.close(fd)
 
 
+def _seal_clean_receipt(scope, lock, fd, token, *, current):
+    """Only acknowledge a completed relocation; never move or unlink books."""
+    intents, complete = _records(fd)
+    if (set(intents) - complete != {token} or not current()
+            or not scope.bound()):
+        raise ValueError("organizer_journal_receipt_unbound")
+    record = intents[token]
+    stamp = sqlite_source_stamp(scope.database)
+    if stamp is None or _inspect(scope, record) != "committed_clean":
+        raise ValueError("organizer_journal_postcheck")
+    # Keep durable ordering even when acknowledging after a process exit.
+    owner = scope.root / scope.directory
+    parents = {(owner / record[key]).parent for key in ("source", "destination")}
+    for parent in sorted(parents):
+        parent_fd = _open_root(parent)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+    if (_inspect(scope, record) != "committed_clean"
+            or sqlite_source_stamp(scope.database) != stamp
+            or not current() or not lock.strict_current()):
+        raise ValueError("organizer_journal_postcheck")
+    _write(fd, token + ".complete", token.encode("ascii"))
+    if not current():
+        raise ValueError("organizer_journal_revoked")
+
+
 def complete_relocation(scope, lock, token):
     authority = _disposable_authority(scope, lock)
     if authority is None:
         raise ValueError("organizer_journal_authority")
     fd = _directory(authority, create=False)
     try:
-        intents, complete = _records(fd)
-        if set(intents) - complete != {token} or not authority.current(scope, lock):
-            raise ValueError("organizer_journal_receipt_unbound")
-        record = intents[token]
-        if _inspect(scope, record) != "committed_clean":
-            raise ValueError("organizer_journal_postcheck")
-        # A durable receipt must not overtake the filesystem rename's
-        # directory entries, including the old-name unlink on rename.
-        owner = scope.root / scope.directory
-        parents = {(owner / record[key]).parent for key in ("source", "destination")}
-        for parent in sorted(parents):
-            parent_fd = _open_root(parent)
-            try:
-                os.fsync(parent_fd)
-            finally:
-                os.close(parent_fd)
-        if (_inspect(scope, record) != "committed_clean"
-                or not authority.current(scope, lock)):
-            raise ValueError("organizer_journal_postcheck")
-        _write(fd, token + ".complete", token.encode("ascii"))
-        if not authority.current(scope, lock):
-            raise ValueError("organizer_journal_revoked")
+        _seal_clean_receipt(scope, lock, fd, token,
+                            current=lambda: authority.current(scope, lock))
     finally:
         os.close(fd)
 
@@ -260,3 +268,115 @@ def inspect_disposable_recovery(scope, lock):
         return None
     finally:
         os.close(fd)
+
+
+
+class _CleanReceiptScope:
+    """Recovery-only proof for an existing isolated layout, not writer enrollment.
+
+    No registry insertion and no configuration option: the bound Core supplies
+    the exact paths, and the strict lease plus pinned inodes are rechecked.
+    """
+    def __init__(self, scope, lock):
+        from pathlib import Path
+        from ..config import Config
+        from ..services import LibraryService
+        from ..storage import Storage
+        from ..locking import InterProcessLock
+        from ..paths import acquisition_lock_file
+        from .library_organizer_review import OrganizerScope
+
+        self.scope, self.lock = scope, lock
+        self.base = scope.root.parent
+        self.pid = os.getpid()
+        if (type(scope) is not OrganizerScope
+                or type(scope.service) is not LibraryService
+                or type(scope.storage) is not Storage
+                or type(scope.config) is not Config
+                or type(lock) is not InterProcessLock
+                or scope.root != self.base / "library"
+                or scope.database != self.base / "state.sqlite"
+                or Path(scope.config.path) != self.base / "config.json"
+                or scope.config.get("providers.accounts", [])
+                or not _isolated_paths(self.base)
+                or lock.path != acquisition_lock_file(create=False)
+                or not lock.path.is_relative_to(self.base / "state")
+                or not lock.strict_current() or not scope.bound()):
+            raise ValueError("organizer_recovery_scope")
+        account, = scope.service.accounts
+        if (account.provider_id, account.credential_id, account.unique_id) != (
+                "local", "local", "local"):
+            raise ValueError("organizer_recovery_account")
+        self.paths = ((self.base, True), (scope.root, True),
+                      (scope.database, False), (Path(scope.config.path), False),
+                      (self.base / "organizer-recovery", True))
+        self.stamps = tuple(_inode(p, directory=d) for p, d in self.paths)
+
+    def current(self):
+        from ..paths import acquisition_lock_file
+        try:
+            return (self.pid == os.getpid() and self.lock.strict_current()
+                    and self.lock.path == acquisition_lock_file(create=False)
+                    and self.scope.bound()
+                    and not self.scope.config.get("providers.accounts", [])
+                    and _isolated_paths(self.base)
+                    and tuple(_inode(p, directory=d) for p, d in self.paths) == self.stamps)
+        except Exception:
+            return False
+
+
+
+def inspect_recovery_receipts(scope, lock):
+    """Observe pending records on a reopened isolated Core, without writes.
+
+    A digest identifies the exact reviewed record. This receipt-only port
+    does not expose a path argument, register a runtime, or lift a fence.
+    """
+    try:
+        authority = _CleanReceiptScope(scope, lock)
+        fd = _directory(authority, create=False)
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != authority.stamps[-1]:
+                return None
+            intents, complete = _records(fd)
+            records = []
+            for token in sorted(set(intents) - complete):
+                try:
+                    state = _inspect(scope, intents[token])
+                except Exception:
+                    state = "ambiguous"
+                records.append((token, state))
+            if not authority.current():
+                return None
+            return tuple(records)
+        finally:
+            os.close(fd)
+    except Exception:
+        return None
+
+
+def acknowledge_clean_recovery(scope, lock, token, *, confirmed_token):
+    """Acknowledge one already-clean relocation in the isolated layout.
+
+    The exact journal digest is the consent coordinate. A reopened ordinary
+    Core obtains only a receipt proof, never the disposable writer authority.
+    Pending hardlinks and uncertain states are held.
+    """
+    if (type(token) is not str or type(confirmed_token) is not str
+            or token != confirmed_token or len(token) != 64
+            or any(c not in "0123456789abcdef" for c in token)):
+        return False
+    try:
+        authority = _CleanReceiptScope(scope, lock)
+        fd = _directory(authority, create=False)
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != authority.stamps[-1]:
+                return False
+            _seal_clean_receipt(scope, lock, fd, token, current=authority.current)
+            return True
+        finally:
+            os.close(fd)
+    except Exception:
+        return False
