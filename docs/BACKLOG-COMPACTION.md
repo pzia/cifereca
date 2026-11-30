@@ -34,6 +34,10 @@ La suppression de la ref ne garantit pas la purge physique des objets GitHub,
 ni des copies externes. Le gain logique et le gain physique sont distincts.
 Le contenu ne doit pas être publié dans les logs, artefacts ou historique main.
 
+## Prévisualisation unitaire (#8564)
+
+`python3 scripts/backlog_compaction.py unit-preview --issues=N` calcule le manifeste et les gains contextuels sur un ticket clos, sans critère de priorité ni motif de clôture. Il refuse les divergences et ne publie aucun staging ; une prévisualisation positive ne vaut ni qualification de périmètre ni autorisation de mutation. La collecte v2 et la réconciliation automatique restent à intégrer. Le parcours standard v1 reste disponible pour la consolidation active.
+
 ## Exécution et réception
 
 Le workflow dédié, sur fermeture completed pzia et première tentative,
@@ -118,34 +122,19 @@ synthèses, documents et journaux dans le gain global. Recette synthétique avan
 puis pilote réel, exact HEAD ; pas de réception globale avant preuve des deux
 parcours. Le stockage physique GitHub reste hors garantie.
 
-## Lots historiques sous un maître unique
+## Reprise standard (transition #8564)
 
-Créer des contrôles ouverts sans priorité ni assignation, titre `Lot consolidation #8195 — M`.
-Chaque contrôle L porte exactement `<!-- backlog-lot-v1: M ; A,B ; public -->` (un ou deux membres).
-Le maître P0 M porte une ligne `<!-- backlog-master-lot-v1: L ; A,B ; public -->` par lot,
-sans marqueur de clôture standard. Inventaire disjoint, contrôles et membres distincts,
-au plus 100 lots. Fermer le maître completed après qualification, puis fermer chaque contrôle
-completed sous pzia, séquentiellement après réception et purge du précédent. Le contrôle
-est l'ancre technique de staging, journaux, réception et purge existants ; le maître reste
-intact et son empreinte est vérifiée. Le corps du contrôle reste intact. Aucun changement
-historique de priorité, état ou relation. Chaque lot reste borné à 8 Mio de manifeste intégral et à la pagination existante ;
-le parcours standard utilise également 8 Mio. Les écritures sont fractionnées en tranches de dix,
-avec un journal PROGRESS lié à l'empreinte et au curseur. Le staging intégral reste
-présent jusqu'à DONE et capitalisation. Ne jamais purger un lot incomplet. Les journaux du
-contrôle et les renvois des membres empêchent le rejeu ; ne pas réutiliser un contrôle.
-La clôture du maître ne vaut pas réception des lots : inventorier leurs journaux.
-
-### Poursuite standard ou historique
+Les lots historiques et XL ne sont plus exécutables dans cette version : les stagings et claims restent intacts. Le [contrat v1 historique](https://github.com/pzia/cifereca/blob/0ab5a86347f43582376d044971b8a920e999e64d/docs/BACKLOG-COMPACTION.md) reste une référence de lecture, pas une autorisation de reprise.
 
 Après `LOT_PENDING`, fermer sous pzia un contrôle sans label ni assignation nommé
-`Poursuite consolidation #8195 — N` (N = P0 standard ou contrôle de lot), avec JSON exact :
+`Poursuite consolidation #8195 — N` (N = P0 standard), avec JSON exact :
 
 ```json
 {"version":1,"p0":123,"stage_sha":"<commit>","manifest_sha256":"<sha256>","main_sha":"<main>","cursor":10}
 ```
 
 La reprise reconstruit le préfixe déterministe depuis le manifeste intégral, vérifie
-le journal exact, tous les textes, les relations et le maître, puis exécute au plus dix
+le journal exact, tous les textes, les relations, puis exécute au plus dix
 écritures nouvelles (taille effective fixée par le manifeste standard). Un ancien curseur ou un écart entraîne un refus sûr.
 
 Après interruption d'une tranche avant son journal PROGRESS ou DONE, conserver
@@ -159,7 +148,7 @@ pzia un nouveau contrôle de même titre, avec JSON exact (version 2) :
 `cursor` est le dernier curseur journalisé (0 pour START seul) ; `applied` est
 le nombre total de mutations effectivement appliquées, entre ce curseur et
 la fin de sa tranche. Le workflow vérifie séparément le journal et le préfixe
-intégral, le maître, les identités, les dates monotones des éléments modifiés,
+intégral, les identités, les dates monotones des éléments modifiés,
 les relations et les empreintes. Il ne rejoue aucune mutation : il termine
 uniquement la tranche interrompue (journal seul si elle était complète).
 Une divergence, un trou, une ancienne autorisation ou une mutation hors tranche
@@ -170,53 +159,6 @@ le snapshot renvoyé reste exact, non normalisé.
 
 DONE seulement après la dernière tranche. Aucun rerun, aucune purge avant DONE.
 
-
-### Transition XL des inventaires gelés (#8207)
-
-Sur arbitrage propriétaire, un contrôle de groupe distinct, de même titre
-`Lot consolidation #8195 — M`, porte exactement :
-
-`<!-- backlog-xl-v1: M ; L1,L2,L3,L4,L5 ; public -->`
-
-Cinq contrôles consécutifs de l'inventaire maître (dix issues historiques)
-constituent le pilote ; dix contrôles consécutifs (vingt issues historiques)
-sont autorisés seulement après réception du pilote réel. Aucun changement de
-l'inventaire maître ni des lots déjà consommés. Les sources doivent comporter
-deux membres chacune ; le reliquat est traité par le protocole ordinaire.
-Avant toute réservation, vérifier les états, les journaux, les refs, la
-publicité, les relations natives et la qualification sémantique du groupe.
-Un seul groupe ou lot individuel actif ; aucun autre agent ne touche le corpus.
-
-Créer l'ancre XL ouverte, sans label ni assignation. Chaque contrôle source,
-encore ouvert, sans commentaire ni staging, reçoit **un seul** commentaire
-propriétaire exact `BACKLOG-XL-CLAIM v1 #X` (X = ancre XL), puis est fermé
-`not_planned` sous pzia, sans modifier son corps ni les membres historiques.
-Cette fermeture technique ne vaut ni consolidation ni réception. Elle ne
-déclenche pas de transfert individuel. Le workflow refuse le rejeu individuel
-d'un contrôle revendiqué et refuse les sources manquantes, divergentes,
-déjà consolidées ou revendiquées par un autre groupe. Ne jamais retirer une
-revendication pour reprendre sans arbitrage explicite et preuve de non-mutation.
-Si la réservation est interrompue, conserver l'ancre et les revendications,
-requalifier avant de compléter le même groupe ; ne pas créer un doublon.
-
-Fermer l'ancre XL completed sous pzia seulement après qualification complète.
-Le manifeste v1 ajoute `xl_controls` (liste ordonnée des contrôles sources),
-inclut l'ancre, les contrôles revendiqués et les membres historiques (16 ou
-31 snapshots) ; la limite 8 Mio et la pagination restent inchangées.
-Le staging, les journaux START/PROGRESS/DONE, les tranches de dix écritures,
-les reprises explicites et la capitalisation/purge sont ceux du lot ordinaire,
-sur l'ancre XL. Le corps et le commentaire de revendication des sources,
-tous courts, sont conservés. Le maître et les revendications sont revérifiés
-avant les écritures ; aucune fusion du staging, aucun rerun.
-Les contrôles de capitalisation restent explicites et liés au SHA exact de
-main et aux empreintes ; revue sémantique par membre, même avec une preuve
-canonique mutualisée.
-
-Compter cinq ou dix lots d'origine comme purgés uniquement après DONE,
-capitalisation, PURGED authentifié, CI SUCCESS et ref absente pour l'ancre.
-Ne pas compter les fermetures not_planned des sources comme avancement.
-Les tranches et la latence REST peuvent exiger des cycles supplémentaires ;
-mesurer leur coût réel et le gain logique, sans promettre de purge physique.
 
 ## Clôture et capitalisation résiduelle #8207 (28 novembre 2026)
 
