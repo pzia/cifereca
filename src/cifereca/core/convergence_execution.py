@@ -209,7 +209,7 @@ def execute_admitted_convergence(
         or not isinstance(library_root, Path)
         or type(shared_lock) is not InterProcessLock
         or not shared_lock.consumer_current()
-        or shared_lock.path.resolve() != acquisition_lock_file(create=False).resolve()
+        or shared_lock.path.resolve() != acquisition_lock_file().resolve()
     ):
         raise ValueError("convergence_core_admission_required")
 
