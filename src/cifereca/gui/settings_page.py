@@ -22,6 +22,7 @@ from .settings_capabilities_overview import append_settings_capability_overview
 from .settings_commit_actions import bind_settings_commit
 from .settings_destructive_cleanup import build_cleanup_settings
 from .settings_purchase_enrichment import build_purchase_enrichment_settings
+from .settings_provider_health import build_provider_health_settings
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,11 @@ def build_settings_page(self, standalone=False, *, Gtk, Adw, Gdk, TaskPriority,
     )
     application_ui.plugins_button.connect(
         "clicked", lambda _b: self.navigate("plugins"),
+    )
+
+    build_provider_health_settings(
+        self, section=sections["diagnostic"], page_lifetime=page_lifetime,
+        Gtk=Gtk, Adw=Adw,
     )
 
     sync_settings = build_sync_settings_section(
