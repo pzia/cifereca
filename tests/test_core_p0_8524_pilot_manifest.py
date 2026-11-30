@@ -5,17 +5,47 @@ import pytest
 
 from cifereca.core import library_organizer_pilot_manifest as manifest
 from cifereca.core.library_organizer_execution import _execution_fence_current
-from cifereca.core.library_organizer_plan import (
-    prepare_organizer_dry_run, confirm_organizer_dry_run,
-)
-from cifereca.core.library_organizer_review import (
-    admit_organizer_review, run_organizer_review,
-)
 from cifereca.locking import InterProcessLock
-from tests.test_core_p0_8524_pilot_consumer_contention import pilot_core, _snapshot
+from tests.test_core_p0_8524_pilot_consumer_contention import _snapshot
+from cifereca.config import Config
+from cifereca.core.runtime import CiferecaCore
+from cifereca.paths import acquisition_lock_file
+from tests.test_core_p0_2835_epub_layout import _book
+from tests.test_core_p0_3176_classified_path import TYPED
 from tests.test_core_p0_7100_installed_maintenance_packages import archive, TOOLS
 from cifereca.plugins import PackageStore, PluginManager, PluginStateStore
 from cifereca.core.library_organizer_broker import take_native_organizer_rename
+
+
+@pytest.fixture
+def pilot_core(tmp_path, monkeypatch):
+    # Match the already qualified single-owner #8507 fixture exactly.
+    for name in ("CONFIG", "DATA", "CACHE", "STATE"):
+        monkeypatch.setenv("XDG_" + name + "_HOME", str(tmp_path / name.lower()))
+    root = tmp_path / "library"
+    root.mkdir()
+    config_path = tmp_path / "config.json"
+    config = Config(config_path)
+    config.set("library.directory", str(root))
+    config.set("providers.accounts", [])
+    config.set("identities", [{"id": "A", "label": "A", "directory_name": "A"}])
+    config.save()
+    with CiferecaCore.open(
+        config_path=config_path, database_path=tmp_path / "state.sqlite",
+        builtin_ui=False, no_plugins=True, activate_plugins=False,
+        diagnostics_enabled=False,
+    ) as core:
+        owner = core.library.current_identity
+        source = root / owner.directory_name / "Acquisitions" / "opaque.epub"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(_book(TYPED).getvalue())
+        assert core.library.catalog_index_path(
+            source, title="Roman commun", item_id="isolated-local-occurrence",
+            identity_id=owner.identity_id, provider_id="local")["status"] == "indexed"
+        lock_path = acquisition_lock_file()
+        with InterProcessLock(lock_path):
+            pass
+        yield core, root, source, lock_path
 
 
 @pytest.mark.parametrize("case", [
@@ -23,9 +53,7 @@ from cifereca.core.library_organizer_broker import take_native_organizer_rename
     "sqlite_changed", "unconfirmed", "symlink",
 ])
 def test_manifest_is_exact_and_never_opens_production_fence(pilot_core, monkeypatch, tmp_path, case):
-    core, root, source, pending, lock_path = pilot_core
-    # Remove the unrelated disposable file from the contention fixture.
-    pending.unlink()
+    core, root, source, lock_path = pilot_core
     service = core.library
     placement = core.storage.placement_for_path(source)
     entry, = core.storage.catalog_entries(placement_id=placement["placement_id"])
@@ -41,7 +69,8 @@ def test_manifest_is_exact_and_never_opens_production_fence(pilot_core, monkeypa
         broker = resolved.service.broker
         page = broker.preview(identity_id="A", confirmed=True)
         page = broker.prepare_dry_run(token=page.token, confirmed=True, rename_only=True)
-        assert page is not None and page.dry_run_state == "prepared"
+        assert page is not None and page.dry_run_state == "prepared", (
+            None if page is None else (page.dry_run_state, page.dry_run_entries))
         page = broker.confirm_dry_run(token=page.token, confirmed=True)
         pending = take_native_organizer_rename(
             manager, resolved, page, service=service, identity_id="A")
