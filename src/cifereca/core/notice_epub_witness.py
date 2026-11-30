@@ -51,9 +51,25 @@ class EpubWitnessReview:
 def local_epub_witness(service, *, placement_id, scope, approved=None,
                        current=lambda: True, revalidate=False):
     pending = []
-    result = _review_local_epub(service, placement_id=placement_id, scope=scope,
-                                approved=approved, current=current,
-                                revalidate=revalidate, pending=pending)
+    from ..locking import InterProcessLock, LockBusyError
+    from ..paths import acquisition_lock_file
+
+    # Acquire before the source-context lock; hold through physical read
+    # and the witness SQL publication. Export remains outside both locks.
+    lease = InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True)
+    try:
+        lease.acquire()
+    except LockBusyError:
+        return None
+    try:
+        def reader_current():
+            return lease.consumer_current() and current()
+
+        result = _review_local_epub(service, placement_id=placement_id, scope=scope,
+                                    approved=approved, current=reader_current,
+                                    revalidate=revalidate, pending=pending)
+    finally:
+        lease.release()
     # Export after commit, outside source and SQLite locks; omit raw book.
     if pending:
         key, diagnostic, review, can_revalidate = pending[0]
