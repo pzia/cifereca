@@ -133,34 +133,42 @@ def begin_relocation(scope, lock, entry, row, size):
         os.close(fd)
 
 
+def _seal_clean_receipt(scope, lock, fd, token, *, current):
+    """Only acknowledge a completed relocation; never move or unlink books."""
+    intents, complete = _records(fd)
+    if (set(intents) - complete != {token} or not current()
+            or not scope.bound()):
+        raise ValueError("organizer_journal_receipt_unbound")
+    record = intents[token]
+    stamp = sqlite_source_stamp(scope.database)
+    if stamp is None or _inspect(scope, record) != "committed_clean":
+        raise ValueError("organizer_journal_postcheck")
+    # Keep durable ordering even when acknowledging after a process exit.
+    owner = scope.root / scope.directory
+    parents = {(owner / record[key]).parent for key in ("source", "destination")}
+    for parent in sorted(parents):
+        parent_fd = _open_root(parent)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+    if (_inspect(scope, record) != "committed_clean"
+            or sqlite_source_stamp(scope.database) != stamp
+            or not current() or not lock.strict_current()):
+        raise ValueError("organizer_journal_postcheck")
+    _write(fd, token + ".complete", token.encode("ascii"))
+    if not current():
+        raise ValueError("organizer_journal_revoked")
+
+
 def complete_relocation(scope, lock, token):
     authority = _disposable_authority(scope, lock)
     if authority is None:
         raise ValueError("organizer_journal_authority")
     fd = _directory(authority, create=False)
     try:
-        intents, complete = _records(fd)
-        if set(intents) - complete != {token} or not authority.current(scope, lock):
-            raise ValueError("organizer_journal_receipt_unbound")
-        record = intents[token]
-        if _inspect(scope, record) != "committed_clean":
-            raise ValueError("organizer_journal_postcheck")
-        # A durable receipt must not overtake the filesystem rename's
-        # directory entries, including the old-name unlink on rename.
-        owner = scope.root / scope.directory
-        parents = {(owner / record[key]).parent for key in ("source", "destination")}
-        for parent in sorted(parents):
-            parent_fd = _open_root(parent)
-            try:
-                os.fsync(parent_fd)
-            finally:
-                os.close(parent_fd)
-        if (_inspect(scope, record) != "committed_clean"
-                or not authority.current(scope, lock)):
-            raise ValueError("organizer_journal_postcheck")
-        _write(fd, token + ".complete", token.encode("ascii"))
-        if not authority.current(scope, lock):
-            raise ValueError("organizer_journal_revoked")
+        _seal_clean_receipt(scope, lock, fd, token,
+                            current=lambda: authority.current(scope, lock))
     finally:
         os.close(fd)
 
@@ -260,3 +268,29 @@ def inspect_disposable_recovery(scope, lock):
         return None
     finally:
         os.close(fd)
+
+
+def acknowledge_clean_recovery(scope, lock, token, *, confirmed_token):
+    """Acknowledge one already-clean relocation in the live disposable Core.
+
+    The exact journal digest is the consent coordinate. No record can grant
+    writer authority, and neither a stale runtime nor an ordinary Core can
+    use this entry point. Pending hardlinks and uncertain states are held.
+    """
+    if (type(token) is not str or type(confirmed_token) is not str
+            or token != confirmed_token or len(token) != 64
+            or any(c not in "0123456789abcdef" for c in token)):
+        return False
+    authority = _disposable_authority(scope, lock)
+    if authority is None or not scope.bound():
+        return False
+    try:
+        fd = _directory(authority, create=False)
+        try:
+            _seal_clean_receipt(scope, lock, fd, token,
+                                current=lambda: authority.current(scope, lock))
+            return True
+        finally:
+            os.close(fd)
+    except Exception:
+        return False
