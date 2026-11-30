@@ -172,12 +172,17 @@ def supervised_disposable_recovery():
                     or not _isolated_paths(base)):
                 raise ValueError("disposable_recovery_scope")
             recovered = True
+            from ..config import Config
             from .runtime import CiferecaCore
             for path, directory in ((base / "library", True),
                                     (base / "config.json", False),
                                     (base / "state.sqlite", False),
                                     (base / "organizer-recovery", True)):
                 _inode(path, directory=directory)
+            config = Config(base / "config.json")
+            if (config.get("library.directory") != str(base / "library")
+                    or config.get("providers.accounts", [])):
+                raise ValueError("disposable_recovery_config_changed")
             with CiferecaCore.open(
                 config_path=base / "config.json", database_path=base / "state.sqlite",
                 builtin_ui=False, no_plugins=True, activate_plugins=False,
