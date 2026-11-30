@@ -116,7 +116,9 @@ class ReadOnlyAPI:
 class WriteAPI(ReadOnlyAPI):
     """Fixed issue mutation endpoints; staging must be verified first."""
     def mark(self, pilot, marker):
-        require(marker.startswith((UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED, UNIT_RESTORE_START, UNIT_RESTORED)),
+        require(marker.startswith((UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED, UNIT_RESTORE_START, UNIT_RESTORED))
+                or (pilot == 3205 and LEGACY_3205_PURGE_ENABLED
+                    and marker.startswith((LEGACY_3205_START, LEGACY_3205_PURGED))),
                 "invalid staging marker")
         return self._request("POST", f"/issues/{number(pilot)}/comments", 201, {"body": marker})
 
@@ -374,6 +376,14 @@ class GitStage:
 
     def purge(self, n, commit):
         require(type(n) is str and n.startswith("issue-"), "legacy staging is read-only")
+        self._purge_exact(n, commit)
+
+    def purge_3205(self, commit):
+        require(LEGACY_3205_PURGE_ENABLED and commit == LEGACY_3205_COMMIT,
+                "legacy 3205 purge closed")
+        self._purge_exact(3205, commit)
+
+    def _purge_exact(self, n, commit):
         require(self.remote_head(n) == checked_sha(commit), "staging ref drift")
         ref = stage_ref(n)
         self.run("push", "--force-with-lease=" + ref + ":" + commit, self.remote, ":" + ref)
@@ -398,7 +408,16 @@ def canonical_evidence(ref, path):
             and all(part not in ("", ".", "..") for part in path.split("/")), "invalid evidence path")
     return git("show", ref + ":" + path)
 
-UNIT_EXCLUDED = frozenset({8195, 8200, 8207, 8249, 8418, 3205, 8460, 8524, 8564})
+LEGACY_3205_MEMBERS = frozenset({3205, 8534, 8535, 8536, 8537})
+LEGACY_3205_COMMIT = "da766c3972202064e7ca9cf9c3ba6c6f76184245"
+LEGACY_3205_DIGEST = "5a04d6d5a322c1369f87793447b808f4039e2da4959ab80e40d5b7736b67f482"
+LEGACY_8418_COMMIT = "1523236e24d474ab50d8d37808a0d6a7458d9843"
+LEGACY_8418_DIGEST = "fd175c4944366101f0b0ea0c37686e659a79b838939eae1fd37c1c8badf1e568"
+# Separate owner authorization required; never enabled by the #874 pilot.
+LEGACY_3205_PURGE_ENABLED = False
+LEGACY_3205_START = "BACKLOG-STAGING-3205-PURGE-START v1 "
+LEGACY_3205_PURGED = "BACKLOG-STAGING-3205-PURGED v1 "
+UNIT_EXCLUDED = frozenset({8195, 8200, 8207, 8249, 8418, 8460, 8524, 8564}) | LEGACY_3205_MEMBERS
 UNIT_PREFIX = "Corpus transféré — issue #"
 
 def unit_eligible(snap, excluded=()):
@@ -513,13 +532,166 @@ def unit_preview(api, n, excluded=()):
             "authorization_verified": False}
 
 
-def unit_legacy_exclusions(api, stage):
-    """Read existing v1 manifests without modifying a ref or legacy journal."""
+def legacy_3205_receipt():
+    return LEGACY_3205_DIGEST + " " + LEGACY_3205_COMMIT
+
+
+def legacy_3205_journals(snap):
+    """Authenticate the fixed v1 completion and any terminal extension."""
+    issue = snap["issue"]
+    require(issue["number"] == 3205 and issue["id"] == 6028807045
+            and issue["state"] == "closed" and issue["state_reason"] == "completed"
+            and issue["closed_at"] == "2026-11-30T17:45:48Z", "legacy 3205 identity drift")
+    receipt = legacy_3205_receipt()
+    base = ["BACKLOG-STAGING-START v1 " + receipt]
+    base += ["BACKLOG-STAGING-PROGRESS v1 " + receipt + " " + str(i)
+             for i in (10, 20, 30)]
+    base.append("BACKLOG-STAGING-DONE v1 " + receipt)
+    journals = [c for c in snap["comments"] if c["body"].startswith("BACKLOG-STAGING-")]
+    require(all({k: c["user"].get(k) for k in UNIT_BOT} == UNIT_BOT for c in journals),
+            "legacy 3205 unauthenticated journal")
+    markers = [c["body"] for c in journals]
+    require(markers[:5] == base, "legacy 3205 DONE mismatch")
+    tail = markers[5:]
+    if tail:
+        prefix = LEGACY_3205_START + receipt + " "
+        require(len(tail) in (1, 2) and tail[0].startswith(prefix)
+                and re.fullmatch(r"[0-9a-f]{64} [0-9a-f]{64}", tail[0][len(prefix):]),
+                "legacy 3205 invalid terminal journal")
+        if len(tail) == 2:
+            require(tail[1] == LEGACY_3205_PURGED + tail[0][len(LEGACY_3205_START):],
+                    "legacy 3205 terminal mismatch")
+    return journals, tail
+
+
+def legacy_3205_state(api):
+    """Bind the physical five-ticket state, excluding only our terminal markers."""
+    states = {n: snapshot(api, n) for n in sorted(LEGACY_3205_MEMBERS)}
+    journals, tail = legacy_3205_journals(states[3205])
+    clean = strict_json(encode(states))
+    anchor = clean["3205"]
+    terminal = {c["id"] for c in journals[5:]}
+    anchor["comments"] = [c for c in anchor["comments"] if c["id"] not in terminal]
+    anchor["issue"]["comments"] -= len(terminal)
+    anchor["issue"].pop("updated_at", None)
+    for n in states:
+        require(api.get(f"/issues/{n}/sub_issues?per_page=100&page=1") == []
+                and states[n]["issue"].get("sub_issues_summary", {}).get("total") == 0,
+                "legacy 3205 native relation drift")
+    return states, tail, sha256(encode(clean))
+
+
+def legacy_3205_target(text):
+    """Only the fixed, already-completed v1 corpus; no v1 writer or planner."""
+    if not text or len(text.encode("utf-8")) < 256:
+        return text
+    refs = sorted(set(REFERENCE.findall(text)))
+    stub = "Corpus transféré — P0 #3205 (consolidation #8195)."
+    if refs:
+        stub += "\nRéférences : " + " ".join(refs)
+    return stub if len(stub) < len(text) and len(stub.encode()) < len(text.encode()) else text
+
+
+def legacy_3205_verify(raw, states):
+    require(sha256(raw) == LEGACY_3205_DIGEST, "legacy 3205 manifest drift")
+    manifest = strict_json(raw)
+    require(manifest["version"] == 1 and manifest["repository"] == REPO
+            and manifest["p0"] == 3205 and len(manifest["snapshots"]) == 5
+            and {s["issue"]["number"] for s in manifest["snapshots"]} == LEGACY_3205_MEMBERS
+            and manifest["edges"] == {str(n): [] for n in LEGACY_3205_MEMBERS},
+            "legacy 3205 manifest scope")
+    mutations = 0
+    for original in manifest["snapshots"]:
+        n = original["issue"]["number"]
+        live = states[n]
+        seen = public_projection(live)
+        if n == 3205:
+            journals, _ = legacy_3205_journals(live)
+            journal_ids = {c["id"] for c in journals}
+            seen["comments"] = [c for c in seen["comments"] if c["id"] not in journal_ids]
+        require(len(seen["comments"]) == len(original["comments"]), "legacy 3205 comment count drift")
+        expected = strict_json(encode(original))
+        for before, after in zip([expected["issue"], *expected["comments"]],
+                                 [seen["issue"], *seen["comments"]]):
+            old = before["body"]
+            target = legacy_3205_target(old)
+            mutations += old != target
+            before["body"] = target
+            if before is expected["issue"] or target != old:
+                require(timestamp(before.pop("updated_at")) <= timestamp(after.pop("updated_at")),
+                        "legacy 3205 timestamp drift")
+        require(seen == expected, "legacy 3205 compacted state drift")
+    require(mutations == 31, "legacy 3205 mutation count mismatch")
+
+
+def legacy_3205_mark(api, before, marker):
+    response = api.mark(3205, marker)
+    require(response.get("body") == marker, "legacy 3205 journal mismatch")
+    after = snapshot(api, 3205)
+    expected_change(before, after, marker=response)
+    legacy_3205_journals(after)
+
+
+def legacy_3205_authorize(env, current, review):
+    require(LEGACY_3205_PURGE_ENABLED and env.get("BACKLOG_LEGACY_3205_ENABLED") == "true"
+            and env.get("BACKLOG_UNIT_ENABLED") != "true", "legacy 3205 purge closed")
+    unit_workflow_context(env, current, manual=True, legacy=True)
+    exact_keys(review, ("action", "number", "stage_sha", "manifest_sha256",
+                        "main_sha", "reviewed", "authorized", "reason"))
+    require(review["action"] == "legacy-3205-purge" and review["number"] == 3205
+            and review["stage_sha"] == LEGACY_3205_COMMIT
+            and review["manifest_sha256"] == LEGACY_3205_DIGEST
+            and review["main_sha"] == current and review["reviewed"] is True
+            and review["authorized"] is True and type(review["reason"]) is str
+            and 0 < len(review["reason"].strip()) <= 500, "legacy 3205 review mismatch")
+    # Bind the immutable authorization; current main is rechecked on every dispatch,
+    # including a terminal-only recovery after an unrelated main advancement.
+    return sha256(encode({k: v for k, v in review.items() if k != "main_sha"}))
+
+
+def legacy_3205_purge(api, stage, review, current, env):
+    auth = legacy_3205_authorize(env, current, review)
+    main_guard(api, current)
+    unit_legacy_exclusions(api, stage, terminal=True)
+    states, tail, digest = legacy_3205_state(api)
+    commit = stage.remote_head(3205)
+    receipt = legacy_3205_receipt() + " " + auth + " " + digest
+    start, done = LEGACY_3205_START + receipt, LEGACY_3205_PURGED + receipt
+    if commit is not None:
+        require(commit == LEGACY_3205_COMMIT and tail in ([], [start]),
+                "legacy 3205 ref or authorization drift")
+        legacy_3205_verify(stage.read_remote(3205, commit), states)
+        if not tail:
+            legacy_3205_mark(api, states[3205], start)
+        main_guard(api, current)
+        unit_legacy_exclusions(api, stage, terminal=True)
+        _, markers, after = legacy_3205_state(api)
+        require(markers == [start] and after == digest
+                and stage.remote_head(3205) == commit, "legacy 3205 concurrent edit")
+        stage.purge_3205(commit)
+    else:
+        require(tail in ([start], [start, done]), "legacy 3205 missing purge authorization")
+    require(stage.remote_head(3205) is None, "legacy 3205 ref remains")
+    main_guard(api, current)
+    unit_legacy_exclusions(api, stage, terminal=True)
+    states, markers, after = legacy_3205_state(api)
+    require(after == digest and markers in ([start], [start, done]),
+            "legacy 3205 terminal state drift")
+    if markers == [start]:
+        legacy_3205_mark(api, states[3205], done)
+    require(stage.remote_head(3205) is None, "legacy 3205 ref resurrected")
+    unit_legacy_exclusions(api, stage)
+    return {"status": "LEGACY_3205_PURGED", "number": 3205,
+            "staging_bytes": 0, "physical_erasure_proven": False}
+
+
+def unit_legacy_exclusions(api, stage, *, terminal=False):
+    """Read protected v1 manifests; absence of #3205 requires a terminal receipt."""
     excluded = set(UNIT_EXCLUDED)
     refs = stage.run("ls-remote", "--refs", stage.remote, STAGE_PREFIX + "*").splitlines()
     protected = {
-        3205: ("da766c3972202064e7ca9cf9c3ba6c6f76184245", "5a04d6d5a322c1369f87793447b808f4039e2da4959ab80e40d5b7736b67f482"),
-        8418: ("1523236e24d474ab50d8d37808a0d6a7458d9843", "fd175c4944366101f0b0ea0c37686e659a79b838939eae1fd37c1c8badf1e568"),
+        3205: (LEGACY_3205_COMMIT, LEGACY_3205_DIGEST),
+        8418: (LEGACY_8418_COMMIT, LEGACY_8418_DIGEST),
     }
     seen = set()
     require(len(refs) <= 100, "legacy staging inventory limit")
@@ -538,7 +710,14 @@ def unit_legacy_exclusions(api, stage):
                 and manifest["p0"] == n, "invalid legacy manifest")
         excluded.add(n)
         excluded.update(number(item["issue"]["number"]) for item in manifest["snapshots"])
-    require(set(protected) <= seen, "protected legacy staging missing")
+    require(8418 in seen, "protected legacy staging missing")
+    _, tail = legacy_3205_journals(snapshot(api, 3205))
+    if 3205 in seen:
+        require(not tail or (terminal and len(tail) == 1),
+                "legacy 3205 terminal journal conflict")
+    else:
+        require(len(tail) == 2 or (terminal and len(tail) == 1),
+                "protected legacy staging missing")
     # The abandoned master retains the full inventory, including untransferred members.
     master = issue_data(api, 8249)
     require(master["id"] == 6653848355 and master["updated_at"] == "2026-11-27T20:46:26Z",
@@ -814,8 +993,9 @@ UNIT_PILOT_APPROVAL = {"number": 874,
                        "manifest_sha256": "105b9cf62cd829b7ace200a883494313391bd8c651e666601b533ffdb9f67496",
                        "public_and_inactive": True}
 
-def unit_workflow_context(env, current, *, manual=False, pilot=False):
-    require(UNIT_WRITES_ENABLED or (UNIT_PILOT_ENABLED and pilot and manual),
+def unit_workflow_context(env, current, *, manual=False, pilot=False, legacy=False):
+    require(UNIT_WRITES_ENABLED or (UNIT_PILOT_ENABLED and pilot and manual)
+            or (LEGACY_3205_PURGE_ENABLED and legacy and manual),
             "unit mutations not activated")
     require(all(env.get(k) == v for k, v in {
         "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": REPO,
@@ -904,14 +1084,19 @@ def unit_event_number(env):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "unit-cycle", "unit-purge", "unit-restore"))
+    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "unit-cycle", "unit-purge", "unit-restore", "legacy-3205-purge"))
     parser.add_argument("--issues", default="")
     args = parser.parse_args(argv)
     try:
         current = head()
         token = os.environ.get("GITHUB_TOKEN", "")
-        api = (WriteAPI if args.mode in ("unit-cycle", "unit-purge", "unit-restore") else ReadOnlyAPI)(token)
-        if args.mode in ("unit-cycle", "unit-purge", "unit-restore"):
+        api = (WriteAPI if args.mode in ("unit-cycle", "unit-purge", "unit-restore", "legacy-3205-purge") else ReadOnlyAPI)(token)
+        if args.mode == "legacy-3205-purge":
+            review = strict_json(os.environ.get("BACKLOG_LEGACY_3205_REVIEW", "{}"))
+            legacy_3205_authorize(os.environ, current, review)
+            with tempfile.TemporaryDirectory(prefix="backlog-legacy-3205-") as directory:
+                result = legacy_3205_purge(api, GitStage(directory, token), review, current, os.environ)
+        elif args.mode in ("unit-cycle", "unit-purge", "unit-restore"):
             approval = unit_pilot_admission(os.environ, current, args.mode)
             with tempfile.TemporaryDirectory(prefix="backlog-unit-") as directory:
                 stage = GitStage(directory, token)

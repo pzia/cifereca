@@ -532,5 +532,209 @@ class Tests(unittest.TestCase):
             with self.assertRaises(c.Refusal):
                 api.replace_comment("8/../../main","stub")
 
+class Legacy3205Tests(unittest.TestCase):
+    def setUp(self):
+        import copy
+        from unittest.mock import Mock
+        self.copy = copy.deepcopy
+        self.api = Mock()
+        self.stage = Stage()
+        self.states = {}
+        stamp = "2026-11-30T17:45:48Z"
+        self.stamp = stamp
+        originals = []
+        for n, count in zip(sorted(c.LEGACY_3205_MEMBERS), (3, 2, 10, 6, 5)):
+            issue = {"id": 6028807045 if n == 3205 else n + 100000,
+                     "number": n, "title": "Synthetic legacy", "body": "Evidence #42 " * 100,
+                     "state": "closed", "state_reason": "completed", "comments": count,
+                     "created_at": stamp, "updated_at": stamp, "closed_at": stamp,
+                     "html_url": f"https://github.com/pzia/cifereca/issues/{n}",
+                     "labels": [{"name": "P0" if n == 3205 else "P-1"}],
+                     "sub_issues_summary": {"total": 0},
+                     "user": {"id": c.OWNER_ID, "login": "pzia"}}
+            comments = [self.comment(n, i + 1, "Repeated #42 " * 100, False)
+                        for i in range(count)]
+            self.states[n] = {"issue": issue, "comments": comments}
+            originals.append(c.public_projection(self.states[n]))
+            expected = "Corpus transféré — P0 #3205 (consolidation #8195).\nRéférences : #42"
+            issue["body"] = expected
+            for comment in comments:
+                comment["body"] = expected
+        raw = c.encode({"version": 1, "repository": c.REPO, "p0": 3205,
+                        "edges": {str(n): [] for n in self.states}, "snapshots": originals})
+        old = c.encode({"version": 1, "repository": c.REPO, "p0": 8418, "snapshots": []})
+        constants = patch.multiple(c, LEGACY_3205_COMMIT=STAGE, LEGACY_3205_DIGEST=c.sha256(raw),
+                                   LEGACY_8418_COMMIT="c" * 40, LEGACY_8418_DIGEST=c.sha256(old))
+        constants.start()
+        self.addCleanup(constants.stop)
+        self.stage.refs = {3205: (STAGE, raw), 8418: ("c" * 40, old)}
+        self.stage.purge_3205 = Mock(side_effect=lambda commit: self.stage.purge(3205, commit))
+        receipt = c.legacy_3205_receipt()
+        for marker in ["BACKLOG-STAGING-START v1 " + receipt,
+                       *["BACKLOG-STAGING-PROGRESS v1 " + receipt + " " + str(i)
+                         for i in (10, 20, 30)], "BACKLOG-STAGING-DONE v1 " + receipt]:
+            self.mark(3205, marker)
+        self.api.get.side_effect = self.get
+        self.api.mark.side_effect = self.mark
+        self.env = {
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": c.REPO,
+            "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_WORKFLOW_REF": c.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
+            "GITHUB_SHA": HEAD, "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_ACTOR": "pzia", "GITHUB_TRIGGERING_ACTOR": "pzia",
+            "GITHUB_ACTOR_ID": str(c.OWNER_ID), "BACKLOG_LEGACY_3205_ENABLED": "true",
+            "BACKLOG_UNIT_ENABLED": "false"}
+        self.review = {"action": "legacy-3205-purge", "number": 3205,
+                       "stage_sha": STAGE, "manifest_sha256": c.sha256(raw),
+                       "main_sha": HEAD, "reviewed": True, "authorized": True,
+                       "reason": "No new durable knowledge"}
+
+    def comment(self, n, cid, body, bot=True):
+        return {"id": cid, "body": body, "user": dict(c.UNIT_BOT) if bot else
+                {"id": c.OWNER_ID, "login": "pzia"},
+                "html_url": f"https://github.com/pzia/cifereca/issues/{n}#issuecomment-{cid}",
+                "created_at": self.stamp, "updated_at": self.stamp}
+
+    def mark(self, n, body):
+        self.assertEqual(n, 3205)
+        snap = self.states[n]
+        value = self.comment(n, len(snap["comments"]) + 100, body)
+        snap["comments"].append(value)
+        snap["issue"]["comments"] += 1
+        return self.copy(value)
+
+    def get(self, path):
+        if path == "/git/ref/heads/main":
+            return {"ref": "refs/heads/main", "object": {"sha": HEAD}}
+        if path == "/issues/8249":
+            return {"id": 6653848355, "number": 8249, "state": "closed",
+                    "updated_at": "2026-11-27T20:46:26Z",
+                    "body": "\n".join(f"<!-- backlog-master-lot-v1: {10000+i} ; {20000+i},{30000+i} ; public -->"
+                                      for i in range(100))}
+        parts = path.split("/")
+        snap = self.states[int(parts[2])]
+        if len(parts) == 3:
+            return self.copy(snap["issue"])
+        if parts[3].startswith("sub_issues?"):
+            return []
+        if parts[3] == "comments?per_page=100&page=1":
+            return self.copy(snap["comments"])
+        raise AssertionError(path)
+
+    def run_purge(self, review=None, env=None):
+        return c.legacy_3205_purge(self.api, self.stage, review or self.review,
+                                   HEAD, env or self.env)
+
+    def test_legacy_3205_inventory_requires_terminal_proof_and_8418(self):
+        self.assertTrue(c.LEGACY_3205_MEMBERS <= c.unit_legacy_exclusions(self.api, self.stage))
+        for n in c.LEGACY_3205_MEMBERS:
+            with self.assertRaisesRegex(c.Refusal, "protected issue"):
+                c.unit_eligible(self.states[n])
+        stored = self.stage.refs.pop(3205)
+        with self.assertRaisesRegex(c.Refusal, "protected legacy staging missing"):
+            c.unit_legacy_exclusions(self.api, self.stage)
+        self.stage.refs[3205] = stored
+        self.stage.refs.pop(8418)
+        with self.assertRaisesRegex(c.Refusal, "protected legacy staging missing"):
+            c.unit_legacy_exclusions(self.api, self.stage)
+        self.api.mark.assert_not_called()
+        self.stage.purge_3205.assert_not_called()
+
+    def test_legacy_3205_guard_refusals(self):
+        with self.assertRaisesRegex(c.Refusal, "purge closed"):
+            self.run_purge()
+        with patch.object(c, "LEGACY_3205_PURGE_ENABLED", True):
+            for field, value in (("number", 8418), ("stage_sha", "d" * 40),
+                                 ("manifest_sha256", "0" * 64), ("authorized", False),
+                                 ("reviewed", False), ("main_sha", STAGE)):
+                with self.subTest(field=field), self.assertRaises(c.Refusal):
+                    self.run_purge(dict(self.review, **{field: value}))
+            for field, value in (("GITHUB_ACTOR", "other"), ("GITHUB_RUN_ATTEMPT", "2"),
+                                 ("GITHUB_EVENT_NAME", "schedule"), ("BACKLOG_UNIT_ENABLED", "true"),
+                                 ("BACKLOG_LEGACY_3205_ENABLED", "false")):
+                with self.subTest(field=field), self.assertRaises(c.Refusal):
+                    self.run_purge(env=dict(self.env, **{field: value}))
+        self.api.mark.assert_not_called()
+        self.stage.purge_3205.assert_not_called()
+
+    def test_legacy_3205_purge_and_idempotence(self):
+        retained = self.stage.refs[8418]
+        with patch.object(c, "LEGACY_3205_PURGE_ENABLED", True):
+            self.assertEqual(self.run_purge()["status"], "LEGACY_3205_PURGED")
+            self.assertEqual(self.run_purge()["status"], "LEGACY_3205_PURGED")
+        self.assertEqual(self.api.mark.call_count, 2)
+        self.stage.purge_3205.assert_called_once_with(STAGE)
+        self.assertEqual(self.stage.refs, {8418: retained})
+        self.assertTrue(c.LEGACY_3205_MEMBERS <= c.unit_legacy_exclusions(self.api, self.stage))
+        self.api.replace_body.assert_not_called()
+        self.api.replace_comment.assert_not_called()
+        self.stage.refs.pop(8418)
+        with self.assertRaisesRegex(c.Refusal, "protected legacy staging missing"):
+            c.unit_legacy_exclusions(self.api, self.stage)
+
+    def test_legacy_3205_crash_before_or_after_delete(self):
+        for after in (False, True):
+            with self.subTest(after=after):
+                # Reset only the synthetic state for each independent interruption.
+                states, refs = self.copy(self.states), dict(self.stage.refs)
+                def interrupted(commit):
+                    if after:
+                        self.stage.purge(3205, commit)
+                    raise c.Refusal("interrupted")
+                with patch.object(c, "LEGACY_3205_PURGE_ENABLED", True):
+                    with patch.object(self.stage.purge_3205, "side_effect", interrupted):
+                        with self.assertRaisesRegex(c.Refusal, "interrupted"):
+                            self.run_purge()
+                    self.assertEqual(self.stage.remote_head(3205) is None, after)
+                    with self.assertRaises(c.Refusal):
+                        c.unit_legacy_exclusions(self.api, self.stage)
+                    self.assertEqual(self.run_purge()["status"], "LEGACY_3205_PURGED")
+                self.assertEqual(self.api.mark.call_count, 2)
+                self.states, self.stage.refs = states, refs
+                self.api.mark.reset_mock()
+
+    def test_legacy_3205_rejects_drift_and_forged_journal(self):
+        original = self.copy(self.states)
+        original_refs = dict(self.stage.refs)
+        with patch.object(c, "LEGACY_3205_PURGE_ENABLED", True):
+            for case in ("text", "reopen", "author", "ref", "8418", "done"):
+                with self.subTest(case=case):
+                    self.states, self.stage.refs = self.copy(original), dict(original_refs)
+                    if case == "text":
+                        self.states[8534]["comments"][0]["body"] = "Divergent"
+                    elif case == "reopen":
+                        self.states[8535]["issue"]["state"] = "open"
+                    elif case == "author":
+                        self.states[3205]["comments"][-1]["user"] = {"id": c.OWNER_ID, "login": "pzia"}
+                    elif case == "ref":
+                        self.stage.refs[3205] = ("d" * 40, original_refs[3205][1])
+                    elif case == "8418":
+                        self.stage.refs[8418] = (original_refs[8418][0], b"changed")
+                    else:
+                        self.states[3205]["comments"][-1]["body"] += " forged"
+                    with self.assertRaises(c.Refusal):
+                        self.run_purge()
+                    self.assertEqual(self.stage.refs.get(3205)[1], original_refs[3205][1])
+        self.api.mark.assert_not_called()
+        self.stage.purge_3205.assert_not_called()
+
+    def test_legacy_3205_git_lease_exact_only(self):
+        with tempfile.TemporaryDirectory() as remote_dir, tempfile.TemporaryDirectory() as writer_dir:
+            remote = c.GitStage(remote_dir)
+            writer = c.GitStage(writer_dir)
+            writer.remote = remote_dir
+            commit = remote.make_commit(b'{"version":1}')
+            remote.run("update-ref", c.stage_ref(3205), commit)
+            remote.run("update-ref", c.stage_ref(8418), commit)
+            with self.assertRaises(c.Refusal):
+                writer.purge_3205(commit)
+            with patch.multiple(c, LEGACY_3205_PURGE_ENABLED=True, LEGACY_3205_COMMIT=commit):
+                with self.assertRaises(c.Refusal):
+                    writer.purge_3205("d" * 40)
+                writer.purge_3205(commit)
+            self.assertIsNone(writer.remote_head(3205))
+            self.assertEqual(writer.remote_head(8418), commit)
+
+
 if __name__ == "__main__":
     unittest.main()

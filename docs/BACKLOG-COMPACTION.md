@@ -100,11 +100,32 @@ documentaire ni physique.
 ## Corpus hérités — lecture seule
 
 Parcours v1 retiré après DONE de #3205 (31 mutations attendues, cinq tickets).
-Conserver intégralement, sans reprise ni purge implicite, les deux refs :
+Conserver intégralement les deux refs jusqu'à autorisation spécifique ; aucune
+reprise ni purge implicite :
 - `staging/backlog/p0-3205`, commit `da766c3972202064e7ca9cf9c3ba6c6f76184245`,
   manifeste `5a04d6d5a322c1369f87793447b808f4039e2da4959ab80e40d5b7736b67f482`.
 - `staging/backlog/p0-8418`, incomplet, commit `1523236e24d474ab50d8d37808a0d6a7458d9843`,
   manifeste `fd175c4944366101f0b0ea0c37686e659a79b838939eae1fd37c1c8badf1e568`.
+
+Exception terminale #3205 uniquement, préparée sous garde fermée
+(`LEGACY_3205_PURGE_ENABLED = False`). Les cinq numéros #3205, #8534, #8535,
+#8536 et #8537 sont définitivement exclus, même après purge. #8418 reste
+obligatoirement présent et exact. Le parcours `legacy-3205-purge` ne peut être
+activé qu'après autorisation propriétaire distincte, sous variable dédiée
+`BACKLOG_LEGACY_3205_ENABLED=true` et garde de code qualifiée ; le pilote
+#874 doit alors être désactivé. Aucun événement automatique ne le déclenche.
+Dispatch propriétaire sur main exact, première tentative, revue Backlog
+JSON : `action=legacy-3205-purge`, `number=3205`, `stage_sha` et
+`manifest_sha256` exacts ci-dessus, `main_sha` courant, `reviewed=true`,
+`authorized=true`, `reason` motivé. Aucun document nouveau exigé si aucune
+connaissance utile nouvelle. Vérifier les 31 cibles et cinq identités,
+DONE authentifié, relations, ref et état stable ; journal START terminal
+authentifié liant revue et état physique, puis suppression sous bail exact
+et reçu PURGED. Une absence sans reçu terminal bloque toute admission ;
+après START seul, seul le dispatch terminal explicitement autorisé peut
+réconcilier la suppression ou constater la réception. Aucun autre corpus
+v1 n'est admis. La fenêtre REST non atomique impose le gel procédural.
+La purge logique n'est pas une preuve d'effacement physique.
 
 #8207 abandonné ; exclure son maître #8249, tous ses membres/contrôles et
 #8200. Les deux nettoyeurs protègent `staging/backlog/*`. Le
