@@ -36,6 +36,8 @@ class _DisposableAuthority:
         self.config = base / "config.json"
         self.root_stamp = _inode(self.root, directory=True)
         self.database_stamp = _inode(self.database, directory=False)
+        self.config_stamp = _inode(self.config, directory=False)
+        self.account, = core.library.accounts
         self.base_stamp = _inode(base, directory=True)
         self.live = True
 
@@ -54,6 +56,10 @@ class _DisposableAuthority:
                 and scope.database == self.database
                 and Path(scope.config.path) == self.config
                 and not scope.config.get("providers.accounts", [])
+                and tuple(scope.service.accounts) == (self.account,)
+                and (self.account.provider_id, self.account.credential_id,
+                     self.account.unique_id) == ("local", "local", "local")
+                and _inode(self.config, directory=False) == self.config_stamp
                 and _isolated_paths(self.base)
                 and _inode(self.base, directory=True) == self.base_stamp
                 and _inode(self.root, directory=True) == self.root_stamp
@@ -95,17 +101,22 @@ def disposable_organizer_runtime():
     """
     with _disposable_directory() as base:
         used = False
+        live = True
+        allocation_stamp = _inode(base, directory=True)
+        opener_guard = Lock()
 
         @contextmanager
         def open_core():
             nonlocal used
-            if used:
-                raise ValueError("disposable_runtime_consumed")
-            used = True
+            with opener_guard:
+                if used or not live:
+                    raise ValueError("disposable_runtime_consumed")
+                used = True
             from ..config import Config
             from .runtime import CiferecaCore
 
-            if not _isolated_paths(base) or any(base.iterdir()):
+            if (_inode(base, directory=True) != allocation_stamp
+                    or not _isolated_paths(base) or any(base.iterdir())):
                 raise ValueError("disposable_environment_not_isolated")
             root = base / "library"
             root.mkdir(mode=0o700)
@@ -125,8 +136,14 @@ def disposable_organizer_runtime():
                         "local", "local", "local"):
                     raise ValueError("disposable_nonlocal_account")
                 authority = _DisposableAuthority(base, core)
-                with _guard:
-                    _active[id(core.library)] = authority
+                # Registration and parent expiry share the same lock order:
+                # an opener stalled during Core construction cannot enroll
+                # authority after the allocation supervisor has exited.
+                with opener_guard:
+                    if not live or authority.base_stamp != allocation_stamp:
+                        raise ValueError("disposable_runtime_consumed")
+                    with _guard:
+                        _active[id(core.library)] = authority
                 try:
                     yield core
                 finally:
@@ -134,7 +151,16 @@ def disposable_organizer_runtime():
                         authority.live = False
                         _active.pop(id(core.library), None)
 
-        yield base, open_core
+        try:
+            yield base, open_core
+        finally:
+            with opener_guard:
+                live = False
+                with _guard:
+                    for key, authority in tuple(_active.items()):
+                        if authority.base == base:
+                            authority.live = False
+                            _active.pop(key, None)
 
 def _disposable_authority(scope, lock):
     with _guard:
