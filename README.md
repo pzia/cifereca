@@ -1,5 +1,7 @@
 # CIFERECA — architecture et rationalisation
 
+**Installation et mise à jour courantes (#3205) :** deux parcours uniquement, `cifereca-update` avec le ZIP officiel complet signé, ou `cifereca-update --github main` (tag ou SHA également admis). Voir [le contrat Updater et le bootstrap](docs/CORE-UPDATER-STATUS.md). Les anciennes commandes `cifereca-update-dev`, snapshots partiels et instructions de publication ci-dessous sont des archives historiques, pas des procédures utilisateur actuelles. Le moteur enfant et les fixtures de packaging demeurent internes.
+
 **Point d'entrée normatif :** [index des contrats Core / providers](docs/PROVIDER-DOCUMENT-AUTHORITY.md), avec distinction entre modèle cible, API réellement installée et notes historiques. Les anciens chapitres de livraison ci-dessous sont conservés comme archives datées.
 
 **Guide opérationnel pour développer un nouveau provider : [docs/PROVIDER-DEVELOPMENT.md](docs/PROVIDER-DEVELOPMENT.md)** — catégories, frontières Core, catalogue C / inventaire A / livraison B, multi-tenants, isolation des credentials, recettes et inclusion dans les exports Browser Recorder.

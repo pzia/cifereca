@@ -147,8 +147,10 @@ def test_official_core_release_rejects_unreviewed_assets_before_upload():
     assert "find dist -mindepth 1 -maxdepth 1" in workflow
     assert "git rev-parse --short=12 HEAD" in workflow
     assert 'test ! -L "dist/$file"' in workflow
-    for name in ("RELEASE_WHEEL", "RELEASE_DEV", "RELEASE_BUNDLE", "RELEASE_FULL"):
+    for name in ("RELEASE_WHEEL", "RELEASE_FULL"):
         assert f'dist/${name}' in workflow
-    assert 'sha256sum "$wheel" "$dev" "$bundle" "$full" > SHA256SUMS' in workflow
+    assert 'sha256sum "$wheel" "$full" > SHA256SUMS' in workflow
+    assert "RELEASE_DEV" not in workflow
+    assert "RELEASE_BUNDLE" not in workflow
     assert 'gh release upload "$RELEASE_TAG" dist/*' not in workflow
     assert "Verify downloaded Core release draft assets" in workflow

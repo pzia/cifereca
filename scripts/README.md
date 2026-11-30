@@ -57,7 +57,7 @@ dist/cifereca-plugins-all-in-one-<git-sha>.zip
 Ce bundle est un artefact de distribution : les ZIP individuels qu'il contient
 sont les packages installables.
 
-## Snapshot pour cifereca-update-dev
+## Snapshot interne pour cifereca-update-dev (CI et moteur enfant)
 
 ```bash
 python scripts/package-dev-snapshot.py
@@ -75,8 +75,7 @@ dist/cifereca-dev-plugins-<git-sha>.zip
       ...
 ```
 
-Le snapshot est **plugin-only** ; Core044 accepte explicitement un snapshot qui
-contient des plugins sans archive Core.
+Le snapshot interne est **plugin-only**. Il sert au moteur enfant du Core et aux fixtures CI, pas à une installation ou mise à jour utilisateur autonome. Les deux parcours publics sont documentés dans [CORE-UPDATER-STATUS.md](../docs/CORE-UPDATER-STATUS.md).
 
 Pour demander une validation réelle par le binaire installé :
 
@@ -87,7 +86,7 @@ python scripts/package-dev-snapshot.py --validate-with-update-dev
 Cela exécute :
 
 ```bash
-cifereca-update-dev <snapshot.zip> --dry-run --json
+<venv-jetable>/bin/cifereca-update-dev <snapshot.zip> --dry-run --json
 ```
 
 Le script échoue si le snapshot est refusé.

@@ -141,15 +141,6 @@ jobs:
           CIFERECA_SMOKE_VENV: /tmp/cifereca-release-installed
         run: CIFERECA_EXPECTED_BUILD_SHA="$GITHUB_SHA" bash scripts/ci-smoke-installed-wheel.sh dist/cifereca-*.whl
 
-      - name: Build plugin bundle
-        run: python scripts/package-all-in-one.py
-
-      - name: Build and validate development snapshot
-        run: |
-          python scripts/package-dev-snapshot.py \
-            --validate-with-update-dev \
-            --update-dev /tmp/cifereca-release-installed/bin/cifereca-update-dev
-
       - name: Validate exact Core release assets and generate SHA-256 checksums
         shell: bash
         run: |
@@ -157,12 +148,10 @@ jobs:
           version="$(tr -d '[:space:]' < VERSION)"
           sha="$(git rev-parse --short=12 HEAD)"
           wheel="cifereca-$version-py3-none-any.whl"
-          dev="cifereca-dev-plugins-$sha.zip"
-          bundle="cifereca-plugins-all-in-one-$sha.zip"
           full="cifereca-full-$version-linux-x86_64-py311-$sha.zip"
           # Refuse publishing any unreviewed archive, diagnostic dump, log
           # or profile accidentally deposited into dist by a future step.
-          mapfile -t expected < <(printf '%s\n' "$wheel" "$dev" "$bundle" "$full" | LC_ALL=C sort)
+          mapfile -t expected < <(printf '%s\n' "$wheel" "$full" | LC_ALL=C sort)
           mapfile -t actual < <(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
           if [[ "${actual[*]}" != "${expected[*]}" ]]; then
             echo 'Unexpected Core release artifact set; refusing publication.' >&2
@@ -173,12 +162,10 @@ jobs:
           done
           (
             cd dist
-            sha256sum "$wheel" "$dev" "$bundle" "$full" > SHA256SUMS
+            sha256sum "$wheel" "$full" > SHA256SUMS
           )
           {
             echo "RELEASE_WHEEL=$wheel"
-            echo "RELEASE_DEV=$dev"
-            echo "RELEASE_BUNDLE=$bundle"
             echo "RELEASE_FULL=$full"
           } >> "$GITHUB_ENV"
 
@@ -187,12 +174,12 @@ jobs:
         with:
           cosign-release: "v3.0.6"
 
-      - name: Sign and verify Core wheel and bundles
+      - name: Sign and verify Core wheel and full ZIP
         shell: bash
         run: |
           set -euo pipefail
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
-          for artifact in "dist/$RELEASE_WHEEL" "dist/$RELEASE_DEV" "dist/$RELEASE_BUNDLE" "dist/$RELEASE_FULL"; do
+          for artifact in "dist/$RELEASE_WHEEL" "dist/$RELEASE_FULL"; do
             cosign sign-blob --yes --bundle "$artifact.sigstore.json" "$artifact"
             test -s "$artifact.sigstore.json"
             cosign verify-blob "$artifact" \
@@ -245,7 +232,7 @@ jobs:
           {
             printf '# Cifereca %s\n\n' "$RELEASE_TAG"
             printf 'Distribution Core et plugins de release, construite sur le commit vérifié [%s](https://github.com/%s/commit/%s).\n\n' "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
-            printf '%s\n' '- Artefacts : wheel Core, ZIP de développement, ZIP all-in-one, ZIP complet Linux x86_64 Python 3.11, SHA256SUMS et quatre bundles de signature Sigstore.'
+            printf '%s\n' '- Artefacts : wheel Core de distribution, ZIP officiel complet Linux x86_64 Python 3.11, SHA256SUMS et deux bundles de signature Sigstore. Seul le ZIP complet est une entrée archive de l’Updater.'
             printf '%s\n\n' '- Tous les octets et signatures sont vérifiés avant publication ; consulter SHA256SUMS pour les téléchargements.'
             printf 'Inventaire de versions : [plugin-release.json](https://github.com/%s/blob/%s/src/cifereca/plugin-release.json).\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
           } > "$notes_file"
@@ -262,11 +249,9 @@ jobs:
             gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" "${create_args[@]}"
           fi
           gh release upload "$RELEASE_TAG" \
-            "dist/$RELEASE_WHEEL" "dist/$RELEASE_DEV" \
-            "dist/$RELEASE_BUNDLE" "dist/$RELEASE_FULL" "dist/SHA256SUMS" \
+            "dist/$RELEASE_WHEEL" "dist/$RELEASE_FULL" "dist/SHA256SUMS" \
             "dist/$RELEASE_WHEEL.sigstore.json" \
-            "dist/$RELEASE_DEV.sigstore.json" \
-            "dist/$RELEASE_BUNDLE.sigstore.json" "dist/$RELEASE_FULL.sigstore.json" \
+            "dist/$RELEASE_FULL.sigstore.json" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Verify downloaded Core release draft assets
@@ -290,7 +275,7 @@ jobs:
           done
           (cd "$downloaded" && sha256sum -c SHA256SUMS)
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
-          for archive in "$RELEASE_WHEEL" "$RELEASE_DEV" "$RELEASE_BUNDLE" "$RELEASE_FULL"; do
+          for archive in "$RELEASE_WHEEL" "$RELEASE_FULL"; do
             test -s "$downloaded/$archive.sigstore.json"
             cosign verify-blob "$downloaded/$archive" \
               --bundle "$downloaded/$archive.sigstore.json" \
