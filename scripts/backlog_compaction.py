@@ -26,8 +26,6 @@ REFERENCE = re.compile(r"https?://[^\s<>()\]\`]+|(?<![\w/])#\d+\b")
 MAX_PAGES = 20
 STANDARD_CORPUS_LIMIT = 20
 LOT_BATCH = 10
-XL_GROUP_SIZES = (5, 10)
-XL_CORPUS_LIMIT = 31  # anchor + ten original controls + twenty members
 LOT_STAGE_LIMIT = 8 * 1024 * 1024
 
 class Refusal(Exception):
@@ -286,88 +284,8 @@ def closure_event(env):
     return issue
 
 LOT_TITLE = "Lot consolidation #8195 — "
-LOT_SCOPE = re.compile(r"(?m)^<!-- backlog-lot-v1: ([1-9]\d*) ; ([1-9]\d*(?:,[1-9]\d*)*) ; public -->$")
-MASTER_SCOPE = re.compile(r"(?m)^<!-- backlog-master-lot-v1: ([1-9]\d*) ; ([1-9]\d*(?:,[1-9]\d*)*) ; public -->$")
-
-XL_SCOPE = re.compile(r"(?m)^<!-- backlog-xl-v1: ([1-9]\d*) ; ([1-9]\d*(?:,[1-9]\d*)*) ; public -->$")
-XL_CLAIM = "BACKLOG-XL-CLAIM v1 #"
-
-def xl_controls(issue):
-    matches = XL_SCOPE.findall(issue["body"] or "")
-    if not matches:
-        return []
-    require(len(matches) == 1 and not LOT_SCOPE.findall(issue["body"] or ""),
-            "ambiguous XL attachment")
-    master, controls = matches[0]
-    require(issue["body"] == f"<!-- backlog-xl-v1: {master} ; {controls} ; public -->",
-            "invalid XL control body")
-    controls = issue_numbers([int(n) for n in controls.split(",")], 10)
-    require(len(controls) in XL_GROUP_SIZES, "XL group must contain five or ten lots")
-    return controls
-
-def validate_xl_claim(snap, master, group, declaration):
-    issue = snap["issue"]
-    n, members = declaration
-    require(issue["number"] == int(n) and issue["title"] == LOT_TITLE + str(master)
-            and issue["body"] == f"<!-- backlog-lot-v1: {master} ; {members} ; public -->"
-            and issue["state"] == "closed" and issue["state_reason"] == "not_planned"
-            and not issue["labels"] and not issue["assignees"]
-            and issue["user"]["id"] == OWNER_ID, "invalid XL source control")
-    comments = snap["comments"]
-    require(len(comments) == 1 and comments[0]["body"] == XL_CLAIM + str(group)
-            and comments[0]["user"]["id"] == OWNER_ID
-            and comments[0]["user"]["login"] == "pzia", "missing or conflicting XL claim")
-
-def lot_attachment(api, issue):
-    selected = xl_controls(issue)
-    matches = (XL_SCOPE if selected else LOT_SCOPE).findall(issue["body"] or "")
-    require(len(matches) == 1, "invalid lot attachment")
-    master, members = matches[0]
-    master = int(master)
-    members = selected or issue_numbers([int(n) for n in members.split(",")])
-    require((selected or len(members) <= 2) and master not in members and master != issue["number"]
-            and issue["number"] not in members and 8195 not in [master, *members],
-            "invalid lot members")
-    require(issue["title"] == LOT_TITLE + str(master), "lot master title mismatch")
-    snap = snapshot(api, master)
-    closure_identity(snap["issue"])
-    require(not snap["issue"]["title"].startswith(LOT_TITLE), "nested lot master")
-    require("PU" not in {l["name"] for l in snap["issue"]["labels"]}, "suspended master")
-    require(not SCOPE.findall(snap["issue"]["body"] or ""), "mixed master modes")
-    declarations = MASTER_SCOPE.findall(snap["issue"]["body"] or "")
-    require(1 <= len(declarations) <= 100, "invalid master inventory")
-    controls = [int(n) for n, _ in declarations]
-    all_members = [int(n) for _, group in declarations for n in group.split(",")]
-    require(len(set(controls)) == len(controls) and len(set(all_members)) == len(all_members)
-            and not set(controls) & set(all_members)
-            and master not in controls + all_members and 8195 not in controls + all_members,
-            "overlapping master lots")
-    require(all(1 <= len(group.split(",")) <= 2 for _, group in declarations),
-            "invalid master lot size")
-    if selected:
-        require(issue["number"] not in controls + all_members, "XL anchor overlaps master")
-        require(all(n in controls for n in selected), "XL source not bound to master")
-        first = controls.index(selected[0])
-        require(controls[first:first + len(selected)] == selected, "XL sources must be consecutive")
-        chosen = declarations[first:first + len(selected)]
-        require(all(len(group.split(",")) == 2 for _, group in chosen), "XL source must have two members")
-        for declaration in chosen:
-            validate_xl_claim(snapshot(api, int(declaration[0])), master, issue["number"], declaration)
-        members = selected + [int(n) for _, group in chosen for n in group.split(",")]
-    else:
-        require((str(issue["number"]), ",".join(map(str, members))) in declarations,
-                "lot not bound to master")
-    return master, members, snap
-
 def closure_identity(issue):
-    if issue["title"].startswith(LOT_TITLE):
-        require("pull_request" not in issue and issue["state"] == "closed"
-                and issue["state_reason"] == "completed" and not issue["labels"]
-                and not issue["assignees"] and issue["user"]["id"] == OWNER_ID,
-                "invalid lot control")
-        timestamp(issue["closed_at"])
-        return {k: issue[k] for k in ("id", "number", "title", "body", "state",
-                                      "state_reason", "closed_at", "labels")}
+    require(not issue["title"].startswith(LOT_TITLE), "historical lot excluded")
     require("pull_request" not in issue and issue["state"] == "closed"
             and issue["state_reason"] == "completed"
             and {l["name"] for l in issue["labels"]} & PRIORITIES == {"P0"},
@@ -402,22 +320,16 @@ def collect_closure(api, event_issue, current):
     root = number(identity["number"])
     require(root != 8195, "infrastructure issue excluded")
     require("PU" not in {l["name"] for l in identity["labels"]}, "suspended P0")
-    lot = lot_attachment(api, event_issue) if identity["title"].startswith(LOT_TITLE) else None
-    if lot:
-        children = lot[1]
-        require(not SCOPE.findall(identity["body"] or ""), "mixed lot modes")
-    else:
-        matches = SCOPE.findall(identity["body"] or "")
-        require(len(matches) == 1, "missing or ambiguous public closure scope")
-        children = [] if matches[0] == "none" else [int(n) for n in matches[0].split(",")]
-    selected = xl_controls(event_issue) if lot else []
-    numbers = issue_numbers([root, *children], XL_CORPUS_LIMIT if selected else (3 if lot else STANDARD_CORPUS_LIMIT))
+    matches = SCOPE.findall(identity["body"] or "")
+    require(len(matches) == 1, "missing or ambiguous public closure scope")
+    children = [] if matches[0] == "none" else [int(n) for n in matches[0].split(",")]
+    numbers = issue_numbers([root, *children], STANDARD_CORPUS_LIMIT)
     require(8195 not in numbers, "infrastructure issue excluded")
     snapshots = {n: snapshot(api, n) for n in numbers}
     require(closure_identity(snapshots[root]["issue"]) == identity, "closure event drift")
     edges = {}
     for n, snap in snapshots.items():
-        require(n in selected or not any(c["body"].startswith(XL_CLAIM) for c in snap["comments"]),
+        require(not any(c["body"].startswith("BACKLOG-XL-CLAIM") for c in snap["comments"]),
                 "corpus claimed by XL group")
         # snapshot() already requires closed state, independently of priority/reason.
         require(not any((text or "").startswith("Corpus transféré — P0 #")
@@ -442,19 +354,9 @@ def collect_closure(api, event_issue, current):
     manifest = {"version": 1, "repository": REPO, "p0": root, "main_sha": current,
                 "edges": {str(n): edges[n] for n in sorted(edges)},
                 "snapshots": [public_projection(snapshots[n]) for n in sorted(snapshots)]}
-    if not lot:
-        manifest["standard_batches"] = True
-        manifest["batch_size"] = standard_batch_size(manifest)
-        verify_standard_journal_capacity(manifest)
-    if lot:
-        require(snapshot(api, lot[0]) == lot[2], "master inventory drift")
-        manifest["master"] = lot[0]
-        manifest["master_sha256"] = fingerprint(lot[2])
-        if selected:
-            declarations = dict(MASTER_SCOPE.findall(lot[2]["issue"]["body"] or ""))
-            for n in selected:
-                validate_xl_claim(snapshots[n], lot[0], root, (str(n), declarations[str(n)]))
-            manifest["xl_controls"] = selected
+    manifest["standard_batches"] = True
+    manifest["batch_size"] = standard_batch_size(manifest)
+    verify_standard_journal_capacity(manifest)
     require(len(encode(manifest)) <= LOT_STAGE_LIMIT, "staging corpus too large")
     return manifest
 
@@ -623,7 +525,7 @@ def lot_plan(manifest):
     for snap in manifest["snapshots"]:
         n = snap["issue"]["number"]
         old = snap["issue"]["body"]
-        new = old if n == parent and "master" in manifest else compact_text(old, parent)
+        new = compact_text(old, parent)
         if old != new:
             mutations.append((n, None, new))
         for c in snap["comments"]:
@@ -652,16 +554,20 @@ def expected_prefix(manifest, count):
             c.pop("updated_at", None)
     return result
 
+def standard_manifest(manifest):
+    require("master" not in manifest and "xl_controls" not in manifest
+            and manifest["p0"] not in (8195, 8200, 8207, 8249, 8418),
+            "protected historical staging")
+
+
 def verify_lot_prefix(api, manifest, digest, commit, count, journal_count=None):
     """Verify the entire real prefix separately from the durable journal cursor."""
+    standard_manifest(manifest)
     if journal_count is None:
         journal_count = count
     require(0 <= journal_count <= count <= journal_count + batch_size(manifest),
             "invalid partial prefix")
     parent = manifest["p0"]
-    if "master" in manifest:
-        require(fingerprint(snapshot(api, manifest["master"])) == manifest["master_sha256"],
-                "master inventory drift")
     states = {}
     originals = {s["issue"]["number"]: s for s in manifest["snapshots"]}
     for expected in expected_prefix(manifest, count):
@@ -676,11 +582,6 @@ def verify_lot_prefix(api, manifest, digest, commit, count, journal_count=None):
             require([c["body"] for c in journals] == markers
                     and all(c["author"] == {"login": "github-actions[bot]", "id": 41898282}
                             for c in journals), "lot journal or cursor mismatch")
-            if "master" in manifest:
-                master, members, _ = lot_attachment(api, snap["issue"])
-                require(master == manifest["master"] and set(members) == set(originals) - {parent}
-                        and xl_controls(snap["issue"]) == manifest.get("xl_controls", []),
-                        "lot attachment drift")
             observed["comments"] = [c for c in observed["comments"] if c not in journals]
             expected["issue"].pop("updated_at", None)
         else:
@@ -706,7 +607,7 @@ def consolidate(api, stage, event_issue, current, clock=None, recovery=None):
     parent = manifest["p0"]
     if recovery is not None:
         control, control_before, expected_digest = recovery
-        require("master" not in manifest and control not in [s["issue"]["number"] for s in manifest["snapshots"]]
+        require(control not in [s["issue"]["number"] for s in manifest["snapshots"]]
                 and sha256(encode(manifest)) == expected_digest, "recovery corpus mismatch")
     raw = encode(manifest)
     digest = sha256(raw)
@@ -719,7 +620,7 @@ def consolidate(api, stage, event_issue, current, clock=None, recovery=None):
     mutations, projected = [], []
     for n, snap in states.items():
         old = snap["issue"]["body"]
-        new = old if n == parent and "master" in manifest else compact_text(old, parent)
+        new = compact_text(old, parent)
         if old != new:
             mutations.append((n, None, new))
         projected.append(new or "")
@@ -737,9 +638,6 @@ def consolidate(api, stage, event_issue, current, clock=None, recovery=None):
     commit = None
     written = set()
     def guard():
-        if "master" in manifest:
-            require(fingerprint(snapshot(api, manifest["master"])) == manifest["master_sha256"],
-                    "master inventory drift")
         authorization = event_issue if recovery is None else control_before["issue"]
         require(clock() < timestamp(authorization["closed_at"]) + dt.timedelta(hours=24), "closure expired")
         if recovery is not None:
@@ -817,9 +715,10 @@ def continue_lot(api, stage, event_issue, current):
     require(digest == data["manifest_sha256"], "staging digest mismatch")
     manifest = strict_json(raw)
     require(manifest["version"] == 1 and manifest["repository"] == REPO and manifest["p0"] == parent
-            and ("master" in manifest or manifest.get("standard_batches") is True), "invalid lot manifest")
+            and manifest.get("standard_batches") is True, "invalid lot manifest")
+    standard_manifest(manifest)
     numbers = issue_numbers([x["issue"]["number"] for x in manifest["snapshots"]],
-                            XL_CORPUS_LIMIT if "xl_controls" in manifest else (3 if "master" in manifest else STANDARD_CORPUS_LIMIT))
+                            STANDARD_CORPUS_LIMIT)
     require(parent in numbers and control not in numbers and 8195 not in numbers, "invalid staged corpus")
     mutations = lot_plan(manifest)
     cursor = data["cursor"]
@@ -834,8 +733,6 @@ def continue_lot(api, stage, event_issue, current):
     def guard():
         main_guard(api, current)
         require(snapshot(api, control) == control_before, "continuation control changed")
-        if "master" in manifest:
-            require(fingerprint(snapshot(api, manifest["master"])) == manifest["master_sha256"], "master inventory drift")
         for n, snap in states.items():
             observed = snapshot(api, n)
             require(observed == snap or (n in written and same_after_write(snap, observed)), "corpus drift")
@@ -929,12 +826,11 @@ def canonical_evidence(ref, path):
 
 def verify_compacted_corpus(api, manifest, digest, commit, control, completed=False):
     """Verify the complete compacted projection and exact bot journals."""
+    standard_manifest(manifest)
     parent = manifest["p0"]
     originals = manifest["snapshots"]
     numbers = issue_numbers([x["issue"]["number"] for x in originals],
-                            XL_CORPUS_LIMIT if "xl_controls" in manifest else (3 if "master" in manifest else STANDARD_CORPUS_LIMIT))
-    if "master" in manifest:
-        require(fingerprint(snapshot(api, manifest["master"])) == manifest["master_sha256"], "master inventory drift")
+                            STANDARD_CORPUS_LIMIT)
     require(parent in numbers and control not in numbers and 8195 not in numbers,
             "invalid staged corpus")
     states = {}
@@ -946,12 +842,8 @@ def verify_compacted_corpus(api, manifest, digest, commit, control, completed=Fa
         projected = public_projection(snap)
         journals = [c for c in projected["comments"] if c["body"].startswith("BACKLOG-STAGING-")]
         if n == parent:
-            if "xl_controls" in manifest:
-                master, members, _ = lot_attachment(api, snap["issue"])
-                require(master == manifest["master"] and set(members) == set(numbers) - {parent}
-                        and xl_controls(snap["issue"]) == manifest["xl_controls"], "XL attachment drift")
             expected_journals = [start]
-            if "master" in manifest or manifest.get("standard_batches") is True:
+            if manifest.get("standard_batches") is True:
                 expected_journals += [progress_marker(digest, commit, i) for i in range(batch_size(manifest), len(lot_plan(manifest)), batch_size(manifest))]
             if completed:
                 expected_journals.append(DONE + digest + " " + commit)
@@ -962,8 +854,7 @@ def verify_compacted_corpus(api, manifest, digest, commit, control, completed=Fa
             require(not journals, "unexpected child journal")
         projected["comments"] = [c for c in projected["comments"] if c not in journals]
         expected = strict_json(encode(original))
-        if n != parent or "master" not in manifest:
-            expected["issue"]["body"] = compact_text(expected["issue"]["body"], parent)
+        expected["issue"]["body"] = compact_text(expected["issue"]["body"], parent)
         # Compare preserved public provenance; server timestamps are allowed to change
         # only for items which were compacted (parent also received the journal).
         if (n == parent or expected["issue"]["body"] != original["issue"]["body"]
@@ -1042,8 +933,7 @@ def purge_capitalized(api, stage, event_issue, current, evidence_at=canonical_ev
     manifest = strict_json(raw)
     require(manifest["version"] == 1 and manifest["repository"] == REPO and manifest["p0"] == parent,
             "invalid staged manifest")
-    if "master" in manifest:
-        require(fingerprint(snapshot(api, manifest["master"])) == manifest["master_sha256"], "master inventory drift")
+    standard_manifest(manifest)
     evidence = data["evidence"]
     require(type(evidence) is list and 1 <= len(evidence) <= 30, "missing canonical evidence")
     paths = set()
@@ -1067,8 +957,6 @@ def purge_capitalized(api, stage, event_issue, current, evidence_at=canonical_ev
     main_guard(api, current)
     require(snapshot(api, control) == control_before, "capitalization control changed")
     require(snapshot(api, parent) == after_start and all(snapshot(api, n) == original for n, original in states.items() if n != parent), "capitalization corpus drift")
-    if "master" in manifest:
-        require(fingerprint(snapshot(api, manifest["master"])) == manifest["master_sha256"], "master inventory drift")
     stage.purge(parent, commit)
     marker = PURGED + digest + " " + commit + " review #" + str(control)
     response = api.mark(parent, marker)
