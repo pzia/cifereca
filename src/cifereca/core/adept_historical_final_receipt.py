@@ -81,7 +81,7 @@ def observe_final_receipt(request, source, reviewed_marker, stamp):
                 return "not_observed"
             exact = bool(offers)
             chosen = offers[0] if exact else other_offers[0]
-            completed = recovery.recover_completed_delivery(
+            completed = recovery._observe_completed_delivery(
                 storage, source=source, offer_id=chosen,
                 library_root=Path(request.root), shared_lock=lock)
             if not lock.strict_current() or not live():
