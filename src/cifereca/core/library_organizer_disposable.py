@@ -15,6 +15,7 @@ from threading import Lock
 from .. import paths
 
 _active = {}
+_recovery_active = {}
 _guard = Lock()
 
 
@@ -28,6 +29,8 @@ def _inode(path, *, directory):
 
 
 class _DisposableAuthority:
+    _registry = _active
+
     def __init__(self, base, core):
         self.base, self.core = base, core
         self.pid = os.getpid()
@@ -43,7 +46,7 @@ class _DisposableAuthority:
         from ..locking import InterProcessLock
         try:
             with _guard:
-                if not self.live or _active.get(id(scope.service)) is not self:
+                if not self.live or self._registry.get(id(scope.service)) is not self:
                     return False
             return (
                 self.pid == os.getpid()
@@ -140,3 +143,68 @@ def _disposable_authority(scope, lock):
     with _guard:
         authority = _active.get(id(scope.service))
     return authority if authority is not None and authority.current(scope, lock) else None
+
+
+class _SupervisedRecoveryAuthority(_DisposableAuthority):
+    """Separate registry: never recognized by the normal writer."""
+    _registry = _recovery_active
+
+
+@contextmanager
+def supervised_disposable_recovery():
+    """Fresh allocation owned by a supervisor, surviving its worker exit.
+
+    The supervisor retains the allocation identity in memory. A forked
+    dedicated acceptance worker may open the fresh Core; only the original
+    allocating process may subsequently reopen for cleanup. Never accept
+    a caller-provided library or resurrect the writer grant.
+    """
+    with disposable_organizer_runtime() as (base, open_core):
+        creator = os.getpid()
+        allocated = _inode(base, directory=True)
+        recovered = False
+
+        @contextmanager
+        def reopen():
+            nonlocal recovered
+            if (recovered or os.getpid() != creator
+                    or _inode(base, directory=True) != allocated
+                    or not _isolated_paths(base)):
+                raise ValueError("disposable_recovery_scope")
+            recovered = True
+            from .runtime import CiferecaCore
+            for path, directory in ((base / "library", True),
+                                    (base / "config.json", False),
+                                    (base / "state.sqlite", False),
+                                    (base / "organizer-recovery", True)):
+                _inode(path, directory=directory)
+            with CiferecaCore.open(
+                config_path=base / "config.json", database_path=base / "state.sqlite",
+                builtin_ui=False, no_plugins=True, activate_plugins=False,
+                diagnostics_enabled=False,
+            ) as core:
+                account, = core.library.accounts
+                if (account.provider_id, account.credential_id, account.unique_id) != (
+                        "local", "local", "local"):
+                    raise ValueError("disposable_nonlocal_account")
+                authority = _SupervisedRecoveryAuthority(base, core)
+                with _guard:
+                    _recovery_active[id(core.library)] = authority
+                try:
+                    yield core
+                finally:
+                    with _guard:
+                        authority.live = False
+                        _recovery_active.pop(id(core.library), None)
+
+        yield base, open_core, reopen
+
+
+def _disposable_cleanup_authority(scope, lock):
+    authority = _disposable_authority(scope, lock)
+    if authority is not None:
+        return authority
+    with _guard:
+        authority = _recovery_active.get(id(scope.service))
+    return (authority if type(authority) is _SupervisedRecoveryAuthority
+            and authority.current(scope, lock) else None)
