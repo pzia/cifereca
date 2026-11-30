@@ -41,6 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "holdings_seconds": 300,
     },
     "diagnostics": {"enabled": True, "level": "normal",
+                    "provider_health_enabled": False,
                     "http_capture_include_binary": True,
                     "capture_retention_days": 90,
                     "capture_retention_bytes": 128 * 1024 * 1024,

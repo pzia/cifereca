@@ -232,14 +232,15 @@ class LibraryService:
         level = "verbose" if level == "detailed" else str(level)
         if level not in {"errors", "normal", "verbose", "trace"}:
             raise ValueError("Niveau de diagnostic inconnu")
-        draft = deepcopy(self.config)
-        draft.set("diagnostics.enabled", True)
-        draft.set("diagnostics.level", level)
-        draft.save()
-        self.config.data = draft.data
-        self.diagnostics.enabled = True
-        self.diagnostics.level = level
-        set_diagnostics_level(level)
+        with InterProcessLock(acquisition_lock_file()):
+            draft = deepcopy(self.config)
+            draft.set("diagnostics.enabled", True)
+            draft.set("diagnostics.level", level)
+            draft.save()
+            self.config.data = draft.data
+            self.diagnostics.enabled = True
+            self.diagnostics.level = level
+            set_diagnostics_level(level)
 
     def loan_download_eligibility(self, loan: Loan) -> dict[str, object]:
         """Read-only explanation of a digital-loan action's availability.
@@ -924,7 +925,7 @@ class LibraryService:
         from .identities.directory_migration import DirectoryMigration, DirectoryMigrationError
         from .core.destructive_cleanup_settings import preserve_destructive_cleanup_setting
         from .http_trace import preserve_http_capture_preference
-        old_data = deepcopy(self.config.data)
+        from .core.provider_health_settings import preserve_provider_health_preference
         draft = deepcopy(self.config); draft.data = deepcopy(data)
         rows = draft.get("identities", [])
         DirectoryMigration.validate(rows)
@@ -934,8 +935,9 @@ class LibraryService:
             raise DirectoryMigrationError("Modifiez d’abord le répertoire de l’identité, puis la racine de bibliothèque dans une opération distincte.")
         active = self.current_identity.identity_id if self.current_identity else None
         engine = self._identity_directory_engine()
-        try:
-            with InterProcessLock(acquisition_lock_file()):
+        with InterProcessLock(acquisition_lock_file()):
+            old_data = deepcopy(self.config.data)
+            try:
                 revoke_source_context(self)
                 if engine.pending():
                     engine.run()
@@ -945,7 +947,10 @@ class LibraryService:
                 # General Settings drafts are never authority to change or
                 # restore the dedicated destructive-maintenance preference.
                 self.config.data = preserve_http_capture_preference(
-                    preserve_destructive_cleanup_setting(deepcopy(data), current=self.config),
+                    preserve_provider_health_preference(
+                        preserve_destructive_cleanup_setting(deepcopy(data), current=self.config),
+                        current=self.config,
+                    ),
                     current=self.config,
                 )
                 self.config.set("identities", plan["new_identities"])
@@ -961,19 +966,22 @@ class LibraryService:
                 if plan["changes"]:
                     result["scan"] = self.catalog_scan()
                     engine.finish()
-            self.diagnostics.add("IDENTITY", "directory migration", "ok", detail=result)
-            return result
-        except Exception:
-            pending = engine.pending()
-            if not pending or pending["state"] == "planned":
-                self.config.data = preserve_http_capture_preference(
-                    preserve_destructive_cleanup_setting(old_data, current=self.config),
-                    current=self.config,
-                )
-            else:
-                self.config.set("identities", pending["new_identities"])
-                self._sync_identity_configuration()
-            raise
+            except Exception:
+                pending = engine.pending()
+                if not pending or pending["state"] == "planned":
+                    self.config.data = preserve_http_capture_preference(
+                        preserve_provider_health_preference(
+                            preserve_destructive_cleanup_setting(old_data, current=self.config),
+                            current=self.config,
+                        ),
+                        current=self.config,
+                    )
+                else:
+                    self.config.set("identities", pending["new_identities"])
+                    self._sync_identity_configuration()
+                raise
+        self.diagnostics.add("IDENTITY", "directory migration", "ok", detail=result)
+        return result
 
     def change_identity_directory(self, identity_id: str, directory_name: str, *, dry_run: bool = False):
         from copy import deepcopy

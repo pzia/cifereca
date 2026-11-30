@@ -191,4 +191,6 @@ if __name__ == "__main__":
     width = int(sys.argv[1])
     assert width in (960, 1366, 1600)
     check_native_multi_account_settings_save_reopen_delete(width)
+    from provider_health_settings_acceptance import check_provider_health_settings
+    check_provider_health_settings(width)
     print(f"P1_5540_NATIVE_ACCOUNTS_PASS:{width}", flush=True)

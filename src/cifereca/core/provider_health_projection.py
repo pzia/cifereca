@@ -53,6 +53,8 @@ class PassiveHealth:
         self._witnesses = {}
         self._lock = RLock()
         self._archive_lock = RLock()
+        self._setting_lock = RLock()
+        self._closed = False
         self._generation = 0
         self._diagnostic_nonce = uuid4().hex
         self._transitions = deque(maxlen=256)
@@ -62,6 +64,8 @@ class PassiveHealth:
         if type(enabled) is not bool:
             raise ValueError("invalid activation")
         with self._archive_lock, self._lock:
+            if enabled and self._closed:
+                raise ValueError("provider_health_closed")
             if enabled != self._enabled:
                 self._generation += 1
             self._enabled = enabled
@@ -70,6 +74,21 @@ class PassiveHealth:
                 self._witnesses.clear()
                 self._transitions.clear()
                 self._overflow = False
+
+    def setting_guard(self):
+        """Serialize consent commands and terminal shutdown, not provider reads."""
+        return self._setting_lock
+
+    def setting_state(self):
+        """Pin the transition generation even when collection is disabled."""
+        with self._lock:
+            return None if self._closed else (self._enabled, self._generation)
+
+    def close(self):
+        with self._setting_lock:
+            self.set_enabled(False)
+            with self._lock:
+                self._closed = True
 
     def lease(self):
         """Capture before an operation; stale completions must not be admitted."""
