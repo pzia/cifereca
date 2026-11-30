@@ -1077,17 +1077,119 @@ def purge_capitalized(api, stage, event_issue, current, evidence_at=canonical_ev
     return {"status": "STAGING_REFERENCE_PURGED", "p0": parent, "stage_sha": commit,
             "physical_erasure_proven": False, "semantic_equivalence_proven_by_cli": False}
 
+
+# #8564: unitary plan/reconciliation primitives. Read-only until the legacy
+# writer has completed its active corpus and the new policy is authorized.
+UNIT_EXCLUDED = frozenset({8195, 8200, 8207, 8249, 8418, 3205, 8460, 8524, 8564})
+UNIT_PREFIX = "Corpus transféré — issue #"
+
+def unit_eligible(snap, excluded=()):
+    issue = snap["issue"]
+    n = number(issue["number"])
+    require(n not in UNIT_EXCLUDED and n not in excluded, "protected issue")
+    require(issue["state"] == "closed" and "pull_request" not in issue,
+            "not a closed repository issue")
+    require("PU" not in {label["name"] for label in issue["labels"]}, "suspended issue")
+    require(not issue["title"].startswith((LOT_TITLE, CONTINUE_TITLE, PURGE_TITLE,
+            RECEIVE_TITLE, RECOVER_TITLE)), "legacy control excluded")
+    timestamp(issue["closed_at"])
+    require(not any(text.startswith(("Corpus transféré — P0 #", UNIT_PREFIX,
+                    "BACKLOG-STAGING-", "BACKLOG-XL-CLAIM")) or
+                    "<!-- backlog-" in text for text in issue_texts(snap)),
+            "existing staging, claim or declaration")
+    require(issue.get("sub_issues_summary", {}).get("total") == 0,
+            "unresolved native sub-issues")
+    return n
+
+def unit_metadata(snap):
+    """Fingerprint immutable fields without exporting raw REST metadata."""
+    issue = {k: v for k, v in snap["issue"].items()
+             if k not in ("body", "updated_at")}
+    comments = [{k: v for k, v in c.items() if k not in ("body", "updated_at")}
+                for c in snap["comments"]]
+    return fingerprint({"issue": issue, "comments": comments})
+
+def unit_replacement(text, n):
+    if not text or len(text.encode("utf-8")) < 256:
+        return text
+    refs = sorted(set(REFERENCE.findall(text)))
+    stub = UNIT_PREFIX + str(n) + " (consolidation #8564)."
+    if refs:
+        stub += "\nRéférences : " + " ".join(refs)
+    return stub if len(stub) < len(text) and len(stub.encode()) < len(text.encode()) else text
+
+def unit_plan(snap, excluded=()):
+    n = unit_eligible(snap, excluded)
+    projection = public_projection(snap)
+    originals = issue_texts(snap)
+    targets = [unit_replacement(t, n) for t in originals]
+    manifest = {"version": 2, "repository": REPO, "number": n,
+                "generation": snap["issue"]["closed_at"],
+                "metadata_sha256": unit_metadata(snap), "snapshot": projection}
+    require(len(encode(manifest)) <= LOT_STAGE_LIMIT, "staging issue too large")
+    require(metrics(targets)["bytes"] < metrics(originals)["bytes"], "no unit gain")
+    return manifest
+
+def unit_reconcile(manifest, snap):
+    """Compare every original/target, not just a journal cursor.
+    Never returns a write authorization; callers must verify staging and policy.
+    """
+    exact_keys(manifest, ("version", "repository", "number", "generation",
+                          "metadata_sha256", "snapshot"))
+    issue = snap["issue"]
+    n = number(manifest["number"])
+    require(manifest["version"] == 2 and manifest["repository"] == REPO
+            and issue["number"] == n and issue["state"] == "closed"
+            and issue["closed_at"] == manifest["generation"],
+            "unit identity or generation drift")
+    require(unit_metadata(snap) == manifest["metadata_sha256"], "unit metadata drift")
+    original = manifest["snapshot"]
+    require(original["issue"]["id"] == issue["id"]
+            and original["issue"]["number"] == n
+            and original["issue"]["closed_at"] == manifest["generation"],
+            "unit manifest identity drift")
+    require([c["id"] for c in original["comments"]] ==
+            [c["id"] for c in snap["comments"]], "unit comment identity drift")
+    texts = issue_texts(original)
+    live = issue_texts(snap)
+    pending = []
+    applied = 0
+    for cid, before, actual in zip([None, *(c["id"] for c in original["comments"])],
+                                   texts, live):
+        target = unit_replacement(before, n)
+        require(actual == before or actual == target, "unit text divergence")
+        if before == target:
+            continue
+        if actual == target:
+            applied += 1
+        else:
+            pending.append((cid, target))
+    return pending, applied
+
+def unit_preview(api, n):
+    first = snapshot(api, n)
+    manifest = unit_plan(first)
+    require(snapshot(api, n) == first, "unit snapshot drift")
+    pending, applied = unit_reconcile(manifest, first)
+    before = metrics(issue_texts(first))
+    after = metrics([unit_replacement(t, n) for t in issue_texts(first)])
+    return {"status": "UNIT_READ_ONLY_PREVIEW", "number": n,
+            "manifest_sha256": sha256(encode(manifest)), "before": before,
+            "after": after, "pending": len(pending), "applied": applied,
+            "stage_bytes": len(encode(manifest)), "destruction_enabled": False,
+            "authorization_verified": False}
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "stage-preview", "closure"))
+    parser.add_argument("mode", choices=("audit", "stage-preview", "closure", "unit-preview"))
     parser.add_argument("--issues", default="")
     args = parser.parse_args(argv)
     try:
-        event_issue = closure_event(os.environ) if args.mode != "audit" else None
+        event_issue = closure_event(os.environ) if args.mode in ("stage-preview", "closure") else None
         current = head()
         token = os.environ.get("GITHUB_TOKEN", "")
         api = (WriteAPI if args.mode == "closure" else ReadOnlyAPI)(token)
-        if args.mode != "audit":
+        if args.mode in ("stage-preview", "closure"):
             require(current == os.environ.get("GITHUB_SHA"), "checkout mismatch")
             if args.mode == "stage-preview":
                 result = local_stage_roundtrip(collect_closure(api, event_issue, current))
@@ -1100,6 +1202,9 @@ def main(argv=None):
                                  else continue_lot if event_issue["title"].startswith(CONTINUE_TITLE)
                                  else consolidate)
                     result = operation(api, stage, event_issue, current)
+        elif args.mode == "unit-preview":
+            require(bool(re.fullmatch(r"[1-9]\d*", args.issues)), "invalid unit number")
+            result = unit_preview(api, int(args.issues))
         elif re.fullmatch(r"recovery:[1-9]\d*", args.issues):
             with tempfile.TemporaryDirectory(prefix="backlog-preview-") as directory:
                 stage = GitStage(directory, token)
