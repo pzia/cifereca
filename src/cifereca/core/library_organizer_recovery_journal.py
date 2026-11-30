@@ -25,7 +25,7 @@ def _encode(record):
 
 def _name_token(name):
     token, sep, suffix = name.partition(".")
-    if (sep != "." or suffix not in ("intent", "complete")
+    if (sep != "." or suffix not in ("intent", "complete", "aborted")
             or len(token) != 64 or any(c not in "0123456789abcdef" for c in token)):
         raise ValueError("organizer_journal_unknown_member")
     return token, suffix
@@ -74,7 +74,7 @@ def _records(fd):
                 raise ValueError("organizer_journal_record")
             intents[token] = record
         else:
-            if body != token.encode("ascii"):
+            if body != token.encode("ascii") or token in complete:
                 raise ValueError("organizer_journal_receipt")
             complete.add(token)
     if not complete.issubset(intents) or len(intents) > _MAX_RECORDS:
