@@ -890,13 +890,17 @@ class LibraryService:
             )
             display_scope = observed_loan(loan)
             observation.at('adept_import')
-            result = self.import_acsm(source, identity_id=expected_identity_id,
-                                      provider_id='manual', title=title,
-                                      placement_provider_id=loan.source_provider)
-            remember_observed_import(
-                self, result, display_scope, provider_id=loan.source_provider,
-                provenance_field=observed_loan_provenance_field(loan.source_provider),
-            )
+            # The exact import receipt is also the evidence for the
+            # passive display link. Keep its pathname stable until the
+            # binding has completed; import_acsm nests the same lease.
+            with InterProcessLock(acquisition_lock_file(), reentrant=True):
+                result = self.import_acsm(source, identity_id=expected_identity_id,
+                                          provider_id='manual', title=title,
+                                          placement_provider_id=loan.source_provider)
+                remember_observed_import(
+                    self, result, display_scope, provider_id=loan.source_provider,
+                    provenance_field=observed_loan_provenance_field(loan.source_provider),
+                )
         except LoanActionError as exc:
             observation.emit('failed', exc.code)
             raise
