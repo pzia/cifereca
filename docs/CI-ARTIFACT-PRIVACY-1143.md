@@ -17,9 +17,8 @@ La politique est **refus par défaut** : aucune capture PNG, `screen.json`, trac
 | `gtk-smoke.yml` | `$RUNNER_TEMP/gtk-smoke-public/result.json` | **2 jours** | Constantes de scénario et booléens d'existence uniquement ; pas de PNG ni de rapport GTK. |
 | `gtk-e2e-on-approval.yml` | `/tmp/gtk4-debian13-rootless-offline.tar.gz`, `/tmp/SHA256SUMS` | **2 jours** | `workflow_dispatch` + confirmation humaine ; tar Debian `.deb` construit depuis une liste positive, aucun checkout, log ou profil. Lié à la campagne #1011 ; supprimer le relais après clôture de cette campagne avec accord du propriétaire. |
 | `package-plugins.yml` | Deux ZIP nommés et liés au SHA de commit | **2 jours** | Packaging Core + plugins connu, validation ZIP/SHA. Pas de wildcard `dist/**`. |
-| `plugins-only-preview.yml` | ZIP de preview nommé par run/attempt et son SHA256 | **2 jours** | Preview dédiée, pas de GitHub Release ni d'archive du répertoire de travail. |
 
-`release.yml` et `plugins-only-release.yml` utilisent **GitHub Releases** (pas `upload-artifact`) : artefacts de distribution ciblés, validations de cohérence et signature applicables, autorisation de publication distincte indispensable. Une simple PR ou un push de code n'autorise pas une nouvelle release.
+`release.yml` seul utilise **GitHub Releases** (pas `upload-artifact`) : artefacts de distribution ciblés, validations de cohérence et signature applicables, autorisation de publication distincte indispensable. Une simple PR ou un push de code n'autorise pas une nouvelle release.
 
 **Step summaries** : seul `e2e-smoke.yml` écrit explicitement `GITHUB_STEP_SUMMARY`. Il recopie exclusivement le résumé fermé déjà exporté dans `$RUNNER_TEMP/cifereca-e2e-public/summary.json`, jamais le `summary.json` brut des scénarios. Aucun chemin, URL, compte, phrase de diagnostic ou capture n'est extrait du rapport par l'exporteur.
 
@@ -42,3 +41,5 @@ Les anciens artefacts Actions ont été publiés avant la politique de deux jour
 Les tests CI vérifient le **périmètre public effectivement construit et uploadé**, sans preuve que chaque capture locale n'ait jamais contenu de données sensibles. Les futures modifications de fixtures, screenshots ou workflows doivent conserver l'isolation synthétique et la politique de **non-publication des preuves brutes**. Toute nouvelle action d'upload, nouvelle clé dans le verdict public, ou changement de rétention exige revue explicite de #1143, même si le run est manuel.
 
 Aucune release, aucun workflow_dispatch, aucune purge d'artefact ni modification de données XDG utilisateur n'est initié par ce dossier.
+
+Le workflow `internal-plugin-snapshot-qualification.yml` conserve les contre-épreuves historiques sans upload ni publication ; les workflows publics plugins-only sont retirés (#8536).

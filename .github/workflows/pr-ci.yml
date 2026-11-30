@@ -147,9 +147,9 @@ jobs:
             plugin_scope_all=true
           fi
 
-          if matches '^(src/plugins/|scripts/(plugin_packaging\.py|test_plugin_packaging\.py|verify-packaging\.py|package-all-in-one\.py|package-dev-snapshot\.py|package_partial_plugins\.py|test_partial_plugin_release\.py|ci_plugins_release_target\.py)$)'; then
+          if matches '^(src/plugins/|scripts/(plugin_packaging\.py|test_plugin_packaging\.py|verify-packaging\.py|package-all-in-one\.py|package-dev-snapshot\.py|package_partial_plugins\.py|test_partial_plugin_release\.py)$)'; then
             packaging=true
-            if plugin_runtime_changes || matches '^scripts/(plugin_packaging\.py|test_plugin_packaging\.py|verify-packaging\.py|package-all-in-one\.py|package-dev-snapshot\.py|package_partial_plugins\.py|test_partial_plugin_release\.py|ci_plugins_release_target\.py)$'; then
+            if plugin_runtime_changes || matches '^scripts/(plugin_packaging\.py|test_plugin_packaging\.py|verify-packaging\.py|package-all-in-one\.py|package-dev-snapshot\.py|package_partial_plugins\.py|test_partial_plugin_release\.py)$'; then
               plugins=true
             fi
           fi

@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "packages": [
+    "org.cifereca.dev-updater"
+  ]
+}

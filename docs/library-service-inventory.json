@@ -757,7 +757,6 @@
       "src/cifereca/updater.py",
       "src/plugins/baen/cifereca_baen.py",
       "src/plugins/baen/tests/test_public_improvements.py",
-      "src/plugins/dev-updater/tests/test_release_discovery.py",
       "src/plugins/diagnostics-page/cifereca_diagnostics_page.py",
       "src/plugins/diagnostics-page/tests/test_support_export.py",
       "src/plugins/ebooksgratuits/cifereca_ebooksgratuits.py",

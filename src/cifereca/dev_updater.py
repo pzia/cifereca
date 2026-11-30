@@ -763,6 +763,12 @@ def apply_snapshot(
                     snapshot_id=snapshot_id, snapshot_sha256=result["sha256"],
                     trusted_digest_verified=expected_sha256 is not None,
                 )
+            # An old Core can have published the legacy wrapper immediately
+            # before invoking this new child. Retire that managed wrapper
+            # only under the inherited updater lease, not in standalone CI.
+            if (getattr(updater._UPDATER_LOCK_DEPTH, "borrowed", False)
+                    and updater._current_retires_dev_launcher(updater.install_root())):
+                result["legacy_launcher_retired"] = updater._retire_managed_dev_launcher(updater.install_root())
         except (Exception, KeyboardInterrupt) as exc:
             # A cooperative Ctrl-C must restore the pre-update plugin state,
             # even when the interrupted installation already changed Core.

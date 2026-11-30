@@ -54,9 +54,9 @@ def test_docs_handoffs_release_triggers_run_zero_heavy_suites():
         "AGENTS.md",
         ".agents/roles/focus.md",
         "scripts/README.md",
-        ".github/plugins-only-release-request.json",
+        "docs/release-history/plugins-only-v0.9.44-dev.13-001-request.json",
         ".github/release-trigger",
-        ".github/workflows/plugins-only-release.yml",
+        ".github/workflows/internal-plugin-snapshot-qualification.yml",
     ):
         assert route(path) == set(), path
     assert route("docs/notes.md", "AGENTS.md") == set()

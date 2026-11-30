@@ -1,3 +1,7 @@
+# Historique — parcours plugins-only retiré (#8536)
+
+**Document conservé comme archive, non exécutable comme procédure actuelle.** Les workflows publics de preview/publication et leurs déclencheurs sont supprimés. Les commandes historiques ci-dessous ne constituent plus un parcours utilisateur. Utiliser uniquement les deux entrées [Updater](CORE-UPDATER-STATUS.md). Les preuves et fixtures internes sont conservées dans le gate PR en lecture seule.
+
 # Releases officielles plugins-only — provenance P0
 
 La publication d'une release plugins-only exige **une commande explicite**. Le

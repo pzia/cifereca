@@ -432,6 +432,39 @@ def _launcher_content(command: str, root: Path) -> str:
     return f'#!/bin/sh\nexec "{target}" "$@"\n'
 
 
+def _current_retires_dev_launcher(root: Path) -> bool:
+    # The marker is part of the verified release source, even when an older
+    # installed updater initiated the transition. Presence opts out of the
+    # historical public wrapper; the executable in the venv remains internal.
+    return os.path.lexists(root / "current/src/cifereca/updater_public_paths.json")
+
+
+def _retire_managed_dev_launcher(root: Path) -> bool:
+    """Retire only our exact old generated wrapper, never a user script."""
+    path = bin_dir() / DEV_COMMAND
+    expected = _launcher_content(DEV_COMMAND, root).encode("utf-8")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_size != len(expected)
+                    or stream.read(len(expected) + 1) != expected):
+                return False
+            now = path.lstat()
+            if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_nlink) != (
+                    info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink):
+                return False
+            path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Unreadable/foreign/special entries are not ownership evidence.
+        return False
+
+
 def _write_launchers(root: Path) -> dict[str, str]:
     if os.name == "nt":
         raise UpdateError("Le bootstrap Windows n'est pas encore implémenté dans cette release")
@@ -440,7 +473,11 @@ def _write_launchers(root: Path) -> dict[str, str]:
     directory.mkdir(parents=True, exist_ok=True)
     commands = [*PUBLIC_COMMANDS, PYTHON_COMMAND]
     dev_target = root / "current" / ".venv" / "bin" / DEV_COMMAND
-    if dev_target.is_file():
+    if _current_retires_dev_launcher(root):
+        _retire_managed_dev_launcher(root)
+    elif dev_target.is_file() and not os.path.lexists(directory / DEV_COMMAND):
+        # Historical Core rollback may restore the old managed wrapper, but
+        # must not overwrite a homonymous user script.
         commands.append(DEV_COMMAND)
     for command in commands:
         dest = directory / command
@@ -1106,8 +1143,9 @@ def _complete_transaction_restore(root: Path, path: Path, transaction: dict[str,
                 _path_from_identity(core["before_current"]), transaction,
             )
         else:
-            for command in (*PUBLIC_COMMANDS, DEV_COMMAND, PYTHON_COMMAND):
+            for command in (*PUBLIC_COMMANDS, PYTHON_COMMAND):
                 (bin_dir() / command).unlink(missing_ok=True)
+            _retire_managed_dev_launcher(root)
     except Exception as exc:
         errors.append("core")
     if not errors:

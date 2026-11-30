@@ -29,9 +29,8 @@ def test_manual_package_zip_has_short_explicit_retention():
     assert "retention-days: 2" in source
 
 
-def test_plugins_preview_zip_has_short_explicit_retention():
-    source = _workflow("plugins-only-preview.yml")
-    assert "workflow_dispatch:" in source
-    assert "cifereca-plugins-only-preview" in source
-    assert "retention-days: 2" in source
-    assert "retention-days: 14" not in source
+def test_retired_partial_preview_has_no_artifact_producer():
+    assert not (ROOT / "plugins-only-preview.yml").exists()
+    source = _workflow("internal-plugin-snapshot-qualification.yml")
+    assert "actions/upload-artifact" not in source
+    assert "workflow_dispatch:" not in source

@@ -56,9 +56,15 @@ def test_all_prs_emit_scope_outputs_even_for_docs_only_changes():
 
 def test_release_workflows_do_not_publish_on_ordinary_push():
     core = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-    plugins = (ROOT / ".github/workflows/plugins-only-release.yml").read_text(encoding="utf-8")
     assert '      - ".github/release-trigger"' in core
-    assert '      - ".github/plugins-only-release-request.json"' in plugins
     assert "  workflow_dispatch:\n" in core
-    assert "  workflow_dispatch:\n" in plugins
-    assert "name: Resolve explicitly authorized release request" in plugins
+    assert not (ROOT / ".github/workflows/plugins-only-release.yml").exists()
+    assert not (ROOT / ".github/workflows/plugins-only-preview.yml").exists()
+    assert not (ROOT / ".github/plugins-only-release-request.json").exists()
+    internal = (ROOT / ".github/workflows/internal-plugin-snapshot-qualification.yml").read_text(encoding="utf-8")
+    assert "  pull_request:" in internal
+    assert "  push:" not in internal
+    assert "workflow_dispatch:" not in internal
+    assert "contents: write" not in internal
+    assert "id-token: write" not in internal
+    assert "actions/upload-artifact" not in internal

@@ -294,6 +294,33 @@ def run_gate(source: Path) -> None:
               f"{len(broken_contributions)} broken")
         print(f"Installed inventory OK: {len(packages)} packages / {count} contributions", flush=True)
 
+        # #8536: emulate the retired package and exact launcher from an old
+        # managed installation, without importing or modifying real user data.
+        retired_id = "org.cifereca.dev-updater"
+        retired = store.version_root(retired_id, "0.1.1")
+        retired.mkdir(parents=True)
+        (retired / "cifereca-plugin.json").write_text(json.dumps({
+            "manifest": 1,
+            "package": {"id": retired_id, "version": "0.1.1",
+                        "name": "Historical update page", "publisher": "CIFERECA",
+                        "plugin_api": ">=1.4.1,<2"},
+            "plugins": [{"id": "ui.page.dev-updater", "type": "ui.page",
+                         "entrypoint": "dev_updater_page:PLUGIN", "enabled_by_default": True}],
+        }), encoding="utf-8")
+        (retired / "dev_updater_page.py").write_text(
+            "raise AssertionError('retired page imported')", encoding="utf-8")
+        store.set_active(retired_id, "0.1.1")
+        retired_root = store.package_root(retired_id)
+        retired_before = digest_tree(retired_root)
+        legacy_launcher = paths["CIFERECA_BIN_DIR"] / updater.DEV_COMMAND
+        check(not legacy_launcher.exists(), "fresh Core published retired launcher")
+        legacy_launcher.write_text(
+            updater._launcher_content(updater.DEV_COMMAND, paths["CIFERECA_INSTALL_ROOT"]),
+            encoding="utf-8")
+        legacy_launcher.chmod(0o755)
+        check(not any(row.get("package_id") == retired_id for row in inventory(cli, root)),
+              "retired page visible in installed inventory")
+
         # #2290: the clean first install is insufficient. Reproduce a second
         # full update with a real pre-existing 25-package store and one
         # intentionally disabled provider. Never alter a developer HOME.
@@ -365,6 +392,12 @@ def run_gate(source: Path) -> None:
         check(store.active_version(disabled_package) is None,
               "disabled plugin activation not restored after rollback")
         print("Real child + forced smoke failure: Core/plugins/activations rollback OK", flush=True)
+        check(not legacy_launcher.exists(), "rollback to retired-route Core republished legacy wrapper")
+        check(digest_tree(retired_root) == retired_before, "retired package mutated during rollback")
+        legacy_launcher.write_text(
+            updater._launcher_content(updater.DEV_COMMAND, paths["CIFERECA_INSTALL_ROOT"]),
+            encoding="utf-8")
+        legacy_launcher.chmod(0o755)
 
         # After proving rollback on the same source SHA and isolated XDG
         # state, a normal second update with preserved activation MUST work.
@@ -404,6 +437,13 @@ def run_gate(source: Path) -> None:
                           for row in values)
         check(contribution_identities(rows) == contribution_identities(prior_rows),
               "installed contribution identities differ after GitHub re-update")
+        check(not legacy_launcher.exists(), "legacy public launcher survived update")
+        check((new_core / ".venv/bin" / updater.DEV_COMMAND).is_file(),
+              "internal child removed with public launcher")
+        check(digest_tree(retired_root) == retired_before, "retired package bytes or pointer changed")
+        check(not any(row.get("package_id") == retired_id for row in rows),
+              "retired page reactivated after update")
+        print("Retired Dev Updater migration: historical bytes/pointer preserved, public wrapper absent, child present", flush=True)
         print("GitHub exact SHA re-update OK: Core receipt, inventory, inactive state and data", flush=True)
         measure_status_fixture(root)
 

@@ -304,7 +304,7 @@ class PluginSelectionTests(unittest.TestCase):
 
     def test_repository_graph_has_no_retired_youth_packages(self):
         graph, audited = selector.dependency_graph(ROOT)
-        self.assertEqual(audited, {"baen", "browser-recorder", "constellations", "dev-updater", "diagnostics-page", "ebooksgratuits", "epub_optimizer", "home-page", "literary-criticism", "maintenance-derived-variants", "maintenance-library-audit", "maintenance-library-organizer", "maintenance-local-origin", "maintenance-page", "metadata-age-standard", "provider-biblioaccess", "provider-bnf-catalogue", "provider-bnf-pret", "provider-gallica", "provider-gutenberg", "provider-kobo", "provider-numilog", "provider-paris", "provider-reference", "recommendations", "runtime-kobo-adept", "storage-usb", "transport-http"})
+        self.assertEqual(audited, {"baen", "browser-recorder", "constellations", "diagnostics-page", "ebooksgratuits", "epub_optimizer", "home-page", "literary-criticism", "maintenance-derived-variants", "maintenance-library-audit", "maintenance-library-organizer", "maintenance-local-origin", "maintenance-page", "metadata-age-standard", "provider-biblioaccess", "provider-bnf-catalogue", "provider-bnf-pret", "provider-gallica", "provider-gutenberg", "provider-kobo", "provider-numilog", "provider-paris", "provider-reference", "recommendations", "runtime-kobo-adept", "storage-usb", "transport-http"})
         self.assertFalse(any(name.startswith("youth-") for name in graph))
         self.assertTrue({"transport-http", "baen", "ebooksgratuits"} <= set(graph))
 
@@ -312,7 +312,7 @@ class PluginSelectionTests(unittest.TestCase):
         # Specific package proved independent. Any newly discovered consumer
         # must trigger an explicit graph audit before maintaining this scope.
         graph, audited = selector.dependency_graph(ROOT)
-        self.assertEqual(audited, {"baen", "browser-recorder", "constellations", "dev-updater", "diagnostics-page", "ebooksgratuits", "epub_optimizer", "home-page", "literary-criticism", "maintenance-derived-variants", "maintenance-library-audit", "maintenance-library-organizer", "maintenance-local-origin", "maintenance-page", "metadata-age-standard", "provider-biblioaccess", "provider-bnf-catalogue", "provider-bnf-pret", "provider-gallica", "provider-gutenberg", "provider-kobo", "provider-numilog", "provider-paris", "provider-reference", "recommendations", "runtime-kobo-adept", "storage-usb", "transport-http"})
+        self.assertEqual(audited, {"baen", "browser-recorder", "constellations", "diagnostics-page", "ebooksgratuits", "epub_optimizer", "home-page", "literary-criticism", "maintenance-derived-variants", "maintenance-library-audit", "maintenance-library-organizer", "maintenance-local-origin", "maintenance-page", "metadata-age-standard", "provider-biblioaccess", "provider-bnf-catalogue", "provider-bnf-pret", "provider-gallica", "provider-gutenberg", "provider-kobo", "provider-numilog", "provider-paris", "provider-reference", "recommendations", "runtime-kobo-adept", "storage-usb", "transport-http"})
         self.assertEqual(
             selector.affected_packages({"literary-criticism"}, graph),
             ["literary-criticism"],
@@ -359,37 +359,13 @@ class PluginSelectionTests(unittest.TestCase):
                 f"Unexpected new literary-criticism consumer: {file}",
             )
 
-    def test_audited_dev_updater_is_independent_of_other_plugin_suites(self):
-        # The opt-in releases page only imports its own helper, the Core
-        # plugin API and ordinary HTTPX/packaging dependencies; no other
-        # package consumes its ui.page.dev-updater contribution.
+    def test_retired_dev_updater_not_in_graph(self):
         graph, audited = selector.dependency_graph(ROOT)
-        self.assertIn("dev-updater", audited)
-        self.assertEqual(
-            selector.affected_packages({"dev-updater"}, graph),
-            ["dev-updater"],
-        )
-        chosen, reason = selector.select([
-            ("M", "src/plugins/dev-updater/github_releases.py"),
-        ], ROOT)
-        self.assertEqual(chosen, ["src/plugins/dev-updater"])
-        self.assertIn("dependency closure", reason)
-        # A non-audited runtime change cannot piggy-back on a selected suite.
-        for changes in (
-            [("M", "src/plugins/provider-kobo/cifereca-plugin.json")],
-            [("M", "src/plugins/dev-updater/github_releases.py"),
-             ("M", "src/plugins/provider-kobo/cifereca-plugin.json")],
-            [("M", "src/plugins/dev-updater/cifereca-plugin.json")],
-            [("D", "src/plugins/dev-updater/github_releases.py")],
-            [("R100", "src/plugins/dev-updater/github_releases.py")],
-            [("M", "src/plugins/dev-updater/tests/helper.py")],
-        ):
-            with self.subTest(changes=changes):
-                chosen, reason = selector.select(changes, ROOT)
-                self.assertEqual(chosen, [])
-                self.assertTrue(reason.startswith("full:"), reason)
+        self.assertNotIn("dev-updater", graph)
+        self.assertNotIn("dev-updater", audited)
+        self.assertFalse((ROOT / "src/plugins/dev-updater").exists())
 
-    def test_audited_dev_updater_has_no_cross_package_consumers(self):
+    def test_retired_dev_updater_has_no_cross_package_consumers(self):
         # Stop the optimization if a new package imports or references this
         # plugin directly, including in manifests, shell scripts or tests.
         # Generic ui.page registration is not a plugin-specific dependency.
@@ -400,9 +376,6 @@ class PluginSelectionTests(unittest.TestCase):
         )
         source_root = ROOT / "src/plugins"
         for file in sorted(source_root.glob("*/*")):
-            package = file.relative_to(source_root).parts[0]
-            if package == "dev-updater":
-                continue
             sources = file.rglob("*") if file.is_dir() else (file,)
             for source in sources:
                 if source.is_file() and source.suffix in {
@@ -1476,6 +1449,11 @@ if __name__ == "__main__":
 def test_current_repository_graph_covers_every_package():
     graph, audited = selector.dependency_graph(ROOT)
     assert audited == set(graph)
-    assert len(graph) >= 28
+    manifests = {path.parent.name for path in (ROOT / "src/plugins").glob("*/cifereca-plugin.json")}
+    assert set(graph) == manifests
+    assert "dev-updater" not in graph
+    # The retirement removes exactly one package; guard against accidental
+    # omission of any other shipped package, not just a stale count.
+    assert len(graph) >= 27
     assert {"maintenance-derived-variants", "maintenance-library-audit",
             "maintenance-library-organizer", "maintenance-local-origin"} <= graph["maintenance-page"]

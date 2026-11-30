@@ -1,0 +1,167 @@
+name: Qualify internal plugin snapshot transactions
+
+# Historical partial snapshots remain CI fixtures; no publication path.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/internal-plugin-snapshot-qualification.yml"
+      - "scripts/prepare-admitted-wheelhouse.py"
+      - "scripts/ci-plugins-only-runtime-gate.sh"
+      - "scripts/ci-plugins-only-historical-core-gate.sh"
+      - "scripts/test_partial_plugin_release.py"
+      - "scripts/ci_numilog_core_release_gate.py"
+      - "scripts/ci_plugins_only_receipt_gate.py"
+      - "scripts/test_ci_plugins_only_receipt_gate.py"
+      - "scripts/test_ci_numilog_core_release_gate.py"
+      - "scripts/package_partial_plugins.py"
+      - "scripts/plugin_packaging.py"
+      - "src/cifereca/dev_updater.py"
+      - "tests/test_dev_partial_plugin_updates.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: internal-plugin-snapshot-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  validate-pr:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install validation dependencies
+        run: |
+          python -m pip install --disable-pip-version-check \
+            "setuptools>=69" wheel "pytest>=8,<9" \
+            "packaging>=24,<26" "httpx>=0.28.1,<0.29"
+
+      - name: Validate packaging and strict updater tests
+        run: |
+          python scripts/verify-packaging.py
+          python -m unittest scripts.test_plugin_packaging scripts.test_partial_plugin_release scripts.test_ci_numilog_core_release_gate scripts.test_ci_plugins_only_receipt_gate
+          python -m pytest -q tests/test_dev_partial_plugin_updates.py
+
+      - name: Attest published historic Core is too old for Numilog (#2095)
+        # Read-only negative gate, no release, tag or artifact mutation.
+        shell: bash
+        run: |
+          set -euo pipefail
+          historical="$(git rev-list -n 1 'v0.9.44+dev.12')"
+          set +e
+          result="$(python -m scripts.ci_numilog_core_release_gate \
+            --package-ids 'org.cifereca.provider.numilog' \
+            --core-tag-commit "$historical")"
+          code=$?
+          set -e
+          if [[ "$code" -ne 2 || "$result" != *"does not contain all required Numilog fixes"* ]]; then
+            echo "Historic published Core compatibility refusal not attested." >&2
+            exit 1
+          fi
+
+      - name: Build deterministic PR plugins-only snapshot
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="plugins-v${version}-pr-${{ github.event.pull_request.number }}"
+          python -m scripts.package_partial_plugins \
+            --packages "org.cifereca.ui.page.diagnostics" \
+            --id "$tag" \
+            --out dist
+          archive="dist/$tag.zip"
+          test -s "$archive"
+          test -s "$archive.sha256"
+          python -m scripts.package_partial_plugins --verify "$archive"
+          (cd dist && sha256sum -c "$tag.zip.sha256")
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      # The strict Core updater refuses a source checkout without an
+      # attested offline wheelhouse (#2770). Build the same admitted wheel
+      # inventory already exercised by the full Core installation gate;
+      # never bypass the provenance check or install from unverified PyPI.
+      # The preview snapshot is already frozen above, so producer files do
+      # not change the ZIP under test.
+      - name: Prepare attested Core wheels for PR runtime gates
+        env:
+          PYTHONPATH: src
+        run: python scripts/prepare-admitted-wheelhouse.py
+
+      - name: Exercise the real plugins-only runtime gate
+        shell: bash
+        env:
+          CIFERECA_P0_GATE_ROOT: ${{ runner.temp }}/cifereca-p0-pr-gate
+        run: bash scripts/ci-plugins-only-runtime-gate.sh "${{ steps.build.outputs.archive }}"
+
+      - name: Reject strict update on a genuinely installed historic Core
+        shell: bash
+        env:
+          CIFERECA_P0_GATE_ROOT: ${{ runner.temp }}/cifereca-p0-pr-gate
+        run: bash scripts/ci-plugins-only-historical-core-gate.sh "${{ steps.build.outputs.archive }}"
+
+      # #577: a passing one-package install is not evidence of correct
+      # multi-package transactionality. This second preview runs in its own
+      # temporary XDG / install root; both packages, activation preservation,
+      # receipts and rollback must succeed before a PR can pass this gate.
+      - name: Build multi-package PR plugins-only snapshot
+        id: build-multi
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="plugins-v${version}-pr-${{ github.event.pull_request.number }}-multi"
+          python -m scripts.package_partial_plugins \
+            --packages "org.cifereca.transport.http,org.cifereca.ui.page.diagnostics" \
+            --id "$tag" --out dist
+          archive="dist/$tag.zip"
+          test -s "$archive"
+          test -s "$archive.sha256"
+          python -m scripts.package_partial_plugins --verify "$archive"
+          (cd dist && sha256sum -c "$tag.zip.sha256")
+          # Explicitly prove both packages are present in the selected ZIP.
+          python - "$archive" <<'PY'
+          import json
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              indexes = [item for item in z.namelist()
+                         if item.endswith("/cifereca-plugins-only.json")]
+              if len(indexes) != 1:
+                  raise SystemExit("Ambiguous multi-package release index")
+              index = json.loads(z.read(indexes[0]))
+              ids = {row["package_id"] for row in index["packages"]}
+              expected = {
+                  "org.cifereca.transport.http",
+                  "org.cifereca.ui.page.diagnostics",
+              }
+              if len(index["packages"]) != 2 or ids != expected:
+                  raise SystemExit("Multi-package release selection changed")
+          PY
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Exercise real multi-package install, provenance and rollback
+        shell: bash
+        env:
+          CIFERECA_P0_GATE_ROOT: ${{ runner.temp }}/cifereca-p0-pr-multi-gate
+        run: bash scripts/ci-plugins-only-runtime-gate.sh "${{ steps.build-multi.outputs.archive }}"
+
+      - name: Reject real historical Core on multi-package preview
+        shell: bash
+        env:
+          CIFERECA_P0_GATE_ROOT: ${{ runner.temp }}/cifereca-p0-pr-multi-gate
+        run: bash scripts/ci-plugins-only-historical-core-gate.sh "${{ steps.build-multi.outputs.archive }}"
