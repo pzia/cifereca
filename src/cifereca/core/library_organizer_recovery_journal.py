@@ -114,7 +114,7 @@ def _record(scope, entry, row, size):
 
 def begin_relocation(scope, lock, entry, row, size):
     authority = _disposable_authority(scope, lock)
-    if authority is None:
+    if authority is None or not scope.bound():
         raise ValueError("organizer_journal_authority")
     fd = _directory(authority, create=True)
     try:
@@ -221,13 +221,15 @@ def inspect_disposable_recovery(scope, lock):
         fd = _directory(authority, create=False)
     except FileNotFoundError:
         return () if authority.current(scope, lock) else None
+    except (OSError, ValueError, RuntimeError):
+        return None
     try:
         intents, complete = _records(fd)
         states = []
         for token in sorted(set(intents) - complete):
             try:
                 state = _inspect(scope, intents[token])
-            except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            except Exception:
                 state = "ambiguous"
             states.append((token, state))
         return tuple(states) if authority.current(scope, lock) else None
