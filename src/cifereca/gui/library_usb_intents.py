@@ -169,44 +169,48 @@ def build_library_usb_intents(
         if not still_current(button):
             return
         try:
-            owned = _selected_local_artifact(
-                window, placement_id=placement_id,
-                identity_id=identity_id,
-            )
-            if owned != artifact_id:
-                raise ValueError("local placement changed")
-            # The physical source is not copied, but a missing/symlinked
-            # local file must not silently become a positive intent.
-            service.local_book_path(placement_id, identity_id=identity_id)
-            live = storage.device_binding_get(device_id)
-            live_meta = live.get("metadata") if type(live) is dict else None
-            if (type(live) is not dict
-                    or live.get("identity_id") != identity_id
-                    or type(live_meta) is not dict
-                    or live_meta.get("usb_fingerprint") != fingerprint
-                    or live != expected_binding):
-                raise ValueError("device binding changed")
-            if storage.device_usb_send_choice(identity_id=identity_id, device_id=device_id,
-                    source_placement_id=placement_id) != choice:
-                raise ValueError("reader send choice changed")
-            selected_artifact, selected_placement, _fmt, _state = choice
-            if selected_placement != placement_id:
-                service.local_book_path(selected_placement, identity_id=identity_id)
-            saved = storage.device_placement_get(device_id, selected_artifact)
-            if ((saved.get("desired_state") if type(saved) is dict else None) != previous
-                    or (saved is not None and
-                        (saved.get("metadata") or {}).get("intent_identity_id") != identity_id)):
-                raise ValueError("previous device intent changed")
-            storage.device_usb_intent_set(
-                identity_id=identity_id, device_id=device_id,
-                artifact_id=selected_artifact, desired_state=desired,
-                source_placement_id=placement_id, expected_send_choice=choice,
-            )
-            if desired == "keep":
-                reserve = getattr(storage, "device_usb_reserve_pending_target", None)
-                if callable(reserve):
-                    reserve(identity_id=identity_id, device_id=device_id,
-                            artifact_id=selected_artifact)
+            from ..core.local_placement_open_guard import local_reader_lease
+            with local_reader_lease() as lease:
+                owned = _selected_local_artifact(
+                    window, placement_id=placement_id,
+                    identity_id=identity_id,
+                )
+                if owned != artifact_id:
+                    raise ValueError("local placement changed")
+                # The physical source is not copied, but a missing/symlinked
+                # local file must not silently become a positive intent.
+                service.local_book_path(placement_id, identity_id=identity_id)
+                live = storage.device_binding_get(device_id)
+                live_meta = live.get("metadata") if type(live) is dict else None
+                if (type(live) is not dict
+                        or live.get("identity_id") != identity_id
+                        or type(live_meta) is not dict
+                        or live_meta.get("usb_fingerprint") != fingerprint
+                        or live != expected_binding):
+                    raise ValueError("device binding changed")
+                if storage.device_usb_send_choice(identity_id=identity_id, device_id=device_id,
+                        source_placement_id=placement_id) != choice:
+                    raise ValueError("reader send choice changed")
+                selected_artifact, selected_placement, _fmt, _state = choice
+                if selected_placement != placement_id:
+                    service.local_book_path(selected_placement, identity_id=identity_id)
+                saved = storage.device_placement_get(device_id, selected_artifact)
+                if ((saved.get("desired_state") if type(saved) is dict else None) != previous
+                        or (saved is not None and
+                            (saved.get("metadata") or {}).get("intent_identity_id") != identity_id)):
+                    raise ValueError("previous device intent changed")
+                if not still_current(button) or not lease.consumer_current():
+                    raise ValueError("reader_intent_lease_revoked")
+                storage.device_usb_intent_set(
+                    identity_id=identity_id, device_id=device_id,
+                    artifact_id=selected_artifact, desired_state=desired,
+                    source_placement_id=placement_id, expected_send_choice=choice,
+                )
+                if desired == "keep":
+                    reserve = getattr(storage, "device_usb_reserve_pending_target", None)
+                    if callable(reserve):
+                        reserve(identity_id=identity_id, device_id=device_id,
+                                artifact_id=selected_artifact)
         except Exception:
             if still_current(button):
                 window.show_error(

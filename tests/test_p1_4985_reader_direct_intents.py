@@ -211,3 +211,29 @@ def test_foreign_intention_never_offers_direct_action(tmp_path):
         window._reader_items[book["key"]], Gtk=GTK,
     )
     assert actions == []
+
+
+@pytest.mark.parametrize("wish", [None, "keep", "remove"])
+def test_direct_intent_refuses_native_strict_lease_then_recovers(tmp_path, monkeypatch, wish):
+    from cifereca.locking import InterProcessLock
+    from cifereca.paths import acquisition_lock_file
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    db, book, window, actions = selected(tmp_path, wish=wish)
+    dialog = Dialog()
+    button = injected_button(window, dialog=dialog) if wish == "keep" else actions[0]
+    def click():
+        button.callbacks["clicked"](button)
+        if wish == "keep":
+            dialog.answer("remove")
+    path = acquisition_lock_file()
+    with InterProcessLock(path):
+        pass
+    before = deepcopy(db.device_placements(device_id="reader-alice"))
+    with InterProcessLock(path, existing_nofollow=True) as strict:
+        click()
+        assert strict.strict_current()
+        assert db.device_placements(device_id="reader-alice") == before
+        assert window.errors
+    click()
+    row = db.device_placement_get("reader-alice", book["artifact_id"])
+    assert row["desired_state"] == ("remove" if wish == "keep" else "keep")
