@@ -49,7 +49,13 @@ class _DisposableWriterAuthority:
         assert scope.database.resolve() == scope.database
         assert lease.path.is_relative_to(sandbox / "state")
         assert lease.path.resolve() == lease.path
-        assert not core.library.accounts
+        # Core always exposes its own local account, even with no provider
+        # plugins or configured credentials. Admit exactly that account,
+        # not a supplier account, to this disposable runtime.
+        account, = core.library.accounts
+        assert (account.provider_id, account.credential_id, account.unique_id,
+                account.identity_id, account.barcode) == (
+                    "local", "local", "local", scope.identity, "")
         self._native = execution._NativeRelocationAdmission(
             scope, plan, lease, view_current=view, handoff_current=handoff)
         self._used = False
@@ -72,7 +78,8 @@ class _DisposableWriterAuthority:
 
 
 @pytest.mark.parametrize("case", ["rename", "classify", "before_revoke", "after_revoke",
-                                  "sql_revoke", "sql_reader_busy", "sql_wrong_target"])
+                                  "sql_revoke", "sql_reader_busy", "sql_wrong_target",
+                                  "sql_success"])
 def test_real_installed_handoff_and_disposable_writer_authority(tmp_path, monkeypatch, case):
     for name in ("CONFIG", "DATA", "CACHE", "STATE"):
         monkeypatch.setenv("XDG_" + name + "_HOME", str(tmp_path / name.lower()))
@@ -189,7 +196,7 @@ def test_real_installed_handoff_and_disposable_writer_authority(tmp_path, monkey
                             writer_plan, authority, classified_target=new)
                     return writer.run(writer_plan, authority)
 
-                if case in ("sql_revoke", "sql_reader_busy", "sql_wrong_target"):
+                if case in ("sql_revoke", "sql_reader_busy", "sql_wrong_target", "sql_success"):
                     # Separately qualify the actual transaction boundary.
                     # Both names are fixture-staged; never use the production
                     # command to authorize a relocation.
@@ -209,24 +216,46 @@ def test_real_installed_handoff_and_disposable_writer_authority(tmp_path, monkey
                                 seen.append(True)
                                 view.clear()
                         sql.set_trace_callback(revoke)
+                    def transact():
+                        core.storage.relocate_local_path(
+                            old, staged, identity_id=owner.identity_id, provider_id="local",
+                            classification_root=root, classification_filename=staged.name,
+                            _reviewed_source_stamp=plan.anchor.stamp,
+                            _reviewed_admission=authority._native)
+
                     try:
-                        with pytest.raises(ValueError, match="relocate_review_authority_revoked"):
-                            core.storage.relocate_local_path(
-                                old, staged, identity_id=owner.identity_id, provider_id="local",
-                                classification_root=root, classification_filename=staged.name,
-                                _reviewed_source_stamp=plan.anchor.stamp,
-                                _reviewed_admission=authority._native)
+                        if case == "sql_success":
+                            transact()
+                        else:
+                            with pytest.raises(ValueError, match="relocate_review_authority_revoked"):
+                                transact()
                     finally:
                         sql.set_trace_callback(None)
                         if case == "sql_reader_busy":
                             reader_lock.release()
                     assert bool(seen) is (case == "sql_revoke")
-                    assert core.storage.placement_get(pid) == baseline
-                    assert core.storage.placement_for_path(new) is None
-                    assert core.storage.placement_for_path(staged) is None
                     assert old.samefile(staged) and old.read_bytes() == staged.read_bytes() == data
-                    view.set()
-                    assert not authority._native.current()
+                    if case == "sql_success":
+                        # Only the SQL boundary is being exercised here.
+                        # Keep the fixture's old hardlink; the writer's
+                        # normal cleanup has its separate positive recipe.
+                        current = core.storage.placement_get(pid)
+                        assert current["path"] == str(new)
+                        for key in ("identity_id", "artifact_id", "provider_id",
+                                    "source_item_id", "state"):
+                            assert current[key] == baseline[key]
+                        assert core.storage.placement_for_path(old) is None
+                        entry, = core.storage.catalog_entries(placement_id=pid)
+                        assert entry["metadata"]["path"] == str(new)
+                        assert current["metadata"]["relative_path"] == str(new.relative_to(root))
+                        stamp = sqlite_source_stamp(scope.database)
+                        assert stamp is not None and authority.accept_receipt(stamp)
+                    else:
+                        assert core.storage.placement_get(pid) == baseline
+                        assert core.storage.placement_for_path(new) is None
+                        assert core.storage.placement_for_path(staged) is None
+                        view.set()
+                        assert not authority._native.current()
                 elif case == "before_revoke":
                     manager.set_enabled(resolved.plugin_id, False)
                     with pytest.raises(RuntimeError, match="isolated_admission_revoked"):

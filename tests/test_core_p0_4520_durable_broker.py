@@ -131,3 +131,94 @@ def test_durable_mode_requires_admission_before_transform(tmp_path, monkeypatch)
         assert journal.summarize_derived_journal(service.storage)["count"] == 0
     finally:
         service.storage.close()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_both_variant_publication_modes_contend_with_organizer(tmp_path, monkeypatch, durable):
+    """Actual broker and storage, synthetic transformer; no positive Organizer grant."""
+    from concurrent.futures import ThreadPoolExecutor
+    from cifereca.locking import InterProcessLock
+
+    service, broker, request = _broker(tmp_path, monkeypatch)
+    broker._durable_variant_publication = durable
+    db = service.storage
+    original = tmp_path / "library" / "Book.epub"
+    final = original.with_name("Optimized.epub")
+    lock_path = tmp_path / "acquisition.lock"
+    with InterProcessLock(lock_path):
+        pass
+    baseline = (db.placements(), db.catalog_entries(), db.acquisitions(),
+                db.entitlements(), db.artifact_variants(), journal.summarize_derived_journal(db))
+    try:
+        with InterProcessLock(lock_path, existing_nofollow=True) as lease:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(Conflict) as exc:
+                    pool.submit(_operation, broker, request).result(timeout=5)
+                assert exc.value.code == "artifact_variant_publication_busy"
+            assert lease.strict_current()
+            assert (db.placements(), db.catalog_entries(), db.acquisitions(),
+                    db.entitlements(), db.artifact_variants(),
+                    journal.summarize_derived_journal(db)) == baseline
+            assert original.read_bytes() == b"book-data" and not final.exists()
+            stage = original.parent / ".cifereca-staging/variants"
+            assert not stage.exists() or not list(stage.iterdir())
+        result = _operation(broker, request)
+        assert result.sha256 != request.source.sha256
+        assert original.read_bytes() == b"book-data"
+        assert final.read_bytes() == b"book-data-optimized"
+        assert db.acquisitions() == baseline[2] and db.entitlements() == baseline[3]
+        assert journal.summarize_derived_journal(db)["committed_count"] == int(durable)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_variant_transform_rejects_source_relocated_during_transform(tmp_path, monkeypatch, durable):
+    """Move the actual fixture source with the existing writer during staging."""
+    from concurrent.futures import ThreadPoolExecutor
+    from cifereca.artifact_runtime import LibraryMaintenanceBrokerImpl
+    from cifereca.locking import InterProcessLock
+    from cifereca.plugin_api import LibraryMutationRequest
+
+    service, broker, request = _broker(tmp_path, monkeypatch)
+    broker._durable_variant_publication = durable
+    db = service.storage
+    original = tmp_path / "library" / "Book.epub"
+    relocated = original.with_name("Author - Book.epub")
+    lock_path = tmp_path / "acquisition.lock"
+    # Both modules resolve the same isolated acquisition lock.
+    monkeypatch.setattr("cifereca.core.canonical_recovery.acquisition_lock_file", lambda: lock_path)
+    with InterProcessLock(lock_path):
+        pass
+    transformer = service.plugin_manager.transformer
+    transform = transformer.transform
+
+    def move_source():
+        with InterProcessLock(lock_path, existing_nofollow=True) as lease:
+            maintenance = LibraryMaintenanceBrokerImpl(service)
+            plan = maintenance.plan(LibraryMutationRequest(
+                "normalize_filename", placement_id=request.placement_id))
+            result = maintenance.run(plan, Control())
+            assert result.ok and result.changed == 1 and not result.warnings
+            assert lease.strict_current()
+
+    def move_after_staging(*args, **kwargs):
+        result = transform(*args, **kwargs)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(move_source).result(timeout=5)
+        return result
+
+    monkeypatch.setattr(transformer, "transform", move_after_staging)
+    try:
+        with pytest.raises(Conflict) as exc:
+            _operation(broker, request)
+        assert exc.value.code == "artifact_transform_scope_changed"
+        assert not original.exists() and relocated.read_bytes() == b"book-data"
+        assert db.placement_get(request.placement_id)["path"] == str(relocated)
+        assert len(db.placements()) == 1 and not db.artifact_variants()
+        assert journal.summarize_derived_journal(db)["count"] == 0
+        assert not relocated.with_name("Optimized.epub").exists()
+        stage = relocated.parent / ".cifereca-staging/variants"
+        assert not stage.exists() or not list(stage.iterdir())
+    finally:
+        db.close()

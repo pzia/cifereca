@@ -877,27 +877,43 @@ class ArtifactExecutionBrokerImpl:
                 or _variant_file_stamp(source_path) != lease.source_stamp
                 or _variant_directory_stamp(source_path.parent) != lease.source_directory_stamp):
             raise _VariantConflict("Staging ou source déplacé", code="artifact_variant_scope_changed")
-        claimed_paths = frozenset(
-            str(row.get("path") or "") for row in self.service.storage.placements()
-        )
         current()
         with ExitStack() as publication_scope:
+            # Both publication modes compete with the same library writers.
+            # Do not enable the separate durable-publication policy here.
+            # Transformation/staging stays outside the lock; requalify the
+            # source and staging after admission, before publishing any name.
+            from .locking import InterProcessLock, LockBusyError
+            from .paths import acquisition_lock_file
+            try:
+                publication_scope.enter_context(InterProcessLock(acquisition_lock_file(), reentrant=True))
+            except LockBusyError:
+                raise _VariantConflict("Publication locale déjà en cours",
+                                       code="artifact_variant_publication_busy") from None
+            current()
+            live_source = self._source_placement(
+                source, identity_id=lease.source_identity_id,
+                placement_id=lease.source_placement_id, admitted_owner=owner,
+            )
+            if (live_source != source_placement
+                    or _variant_file_stamp(source_path) != lease.source_stamp
+                    or _variant_directory_stamp(source_path.parent) != lease.source_directory_stamp
+                    or _variant_file_stamp(path) != stage_stamp
+                    or _variant_directory_stamp(path.parent) != lease.staging_directory_stamp
+                    or _variant_directory_stamp(path.parent.parent) != lease.staging_root_stamp):
+                raise _VariantConflict("Staging ou source déplacé", code="artifact_variant_scope_changed")
+            claimed_paths = frozenset(
+                str(row.get("path") or "") for row in self.service.storage.placements()
+            )
             reservation = None
             media_format = result.output_format.format or lease.output_format.format or suffix.lstrip(".")
             transformer_version = self._version_for_plugin(transformer_plugin_id)
             profile_version = self._version_for_plugin(profile_plugin_id)
             if self._durable_variant_publication:
-                from .locking import InterProcessLock, LockBusyError
-                from .paths import acquisition_lock_file
                 from .core.derived_variant_journal import (
                     DerivedIntent, DerivedJournalConflict, reserve_derived_publication,
                 )
                 from .core.derived_variant_link import link_reserved_variant
-                try:
-                    publication_scope.enter_context(InterProcessLock(acquisition_lock_file(), reentrant=True))
-                except LockBusyError:
-                    raise _VariantConflict("Publication locale déjà en cours",
-                                           code="artifact_variant_publication_busy") from None
                 current()
                 # Choose one target BEFORE reservation. Never silently change
                 # the target of a durable receipt after a racing collision.
