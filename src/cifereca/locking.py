@@ -15,7 +15,7 @@ class LockBusyError(RuntimeError):
 class _HeldLock:
     """One real OS lock, reference-counted within its acquiring thread."""
 
-    def __init__(self, handle: IO[str], *, path: str) -> None:
+    def __init__(self, handle: IO[str], *, path: str, strict: bool) -> None:
         self.handle = handle
         self.path = path
         self.pid = os.getpid()
@@ -24,6 +24,7 @@ class _HeldLock:
         self.device = current.st_dev
         self.inode = current.st_ino
         self.references = 1
+        self.strict = strict
 
 
 def _open_existing_regular_lock(path: Path):
@@ -66,12 +67,15 @@ class InterProcessLock:
     _thread = local()
 
     def __init__(self, path: Path, *, reentrant: bool = False,
-                 existing_nofollow: bool = False):
+                 existing_nofollow: bool = False, consumer: bool = False):
         self.path = Path(path)
         self._handle: IO[str] | None = None
         self._lease: _HeldLock | None = None
         self._reentrant = reentrant
         self._existing_nofollow = existing_nofollow
+        self._consumer = consumer
+        if existing_nofollow and consumer:
+            raise ValueError("strict_lock_not_consumer")
         if existing_nofollow and reentrant:
             raise ValueError("strict_lock_not_reentrant")
 
@@ -99,7 +103,8 @@ class InterProcessLock:
             try:
                 current = os.stat(self.path)
                 valid = (
-                    held.pid == os.getpid()
+                    (not self._consumer or not held.strict)
+                    and held.pid == os.getpid()
                     and held.thread_id == get_ident()
                     and not held.handle.closed
                     and current.st_dev == held.device
@@ -146,12 +151,33 @@ class InterProcessLock:
                     os.fchmod(handle.fileno(), 0o600)
                 except OSError:
                     pass
-            self._lease = _HeldLock(handle, path=key)
+            self._lease = _HeldLock(handle, path=key, strict=self._existing_nofollow)
             registry[key] = self._lease
             self._handle = handle
         except Exception:
             handle.close()
             raise
+
+    def consumer_current(self) -> bool:
+        """Ordinary acquisition lineage, never a borrowed native strict lease.
+
+        Validate the actual owner and named inode rather than treating a live
+        Python handle (including one passed across threads) as permission.
+        """
+        held = self._lease
+        if (held is None or held.strict or held.handle.closed
+                or held.pid != os.getpid() or held.thread_id != get_ident()
+                or self._registry().get(held.path) is not held
+                or self._handle is not held.handle):
+            return False
+        try:
+            actual = os.fstat(held.handle.fileno())
+            named = os.stat(self.path)
+            return (stat.S_ISREG(actual.st_mode)
+                    and (actual.st_dev, actual.st_ino) == (named.st_dev, named.st_ino)
+                    == (held.device, held.inode))
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def strict_current(self) -> bool:
         """Recheck the current strict lease without touching lock-file bytes."""
