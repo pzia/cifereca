@@ -1122,6 +1122,21 @@ class UiPublicNoticeCoverBindingHost(UiPublicNoticeCoverHost, Protocol):
 
 
 @runtime_checkable
+class UiPublicNoticeGroupCoverBindingHost(UiPublicNoticeCoverBindingHost, Protocol):
+    """Optional exact-C group presentation, never a ranking-key join.
+
+    Supply the representative original and a bounded tuple of distinct
+    original occurrences, including that representative. CoreUI verifies
+    every member against the same native document and persisted revision
+    and current viewer. The opaque receipt is revalidated on paint/detail;
+    no IO, action capability or ownership inference.
+    """
+    def public_notice_group_cover_binding(
+        self, item: object, *, members: tuple[object, ...], identity_id: str,
+    ) -> tuple[object, object] | None: ...
+
+
+@runtime_checkable
 class UiLoadedSearchNoticeHost(UiPageHost, Protocol):
     """Optional exact-match navigation to a notice ALREADY loaded by Search.
 

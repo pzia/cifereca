@@ -132,3 +132,7 @@ référence validée et les plafonds de sélection existants ; aucun contenu
 brut, compte ou champ arbitraire supplémentaire n'est exporté. L'IA conserve
 sa frontière et son consentement distincts. La référence éphémère permet de
 relier des activités : considérer ce lien avant de transmettre un export.
+
+## Santé des fournisseurs — #8443
+
+Le consommateur présente un renvoi vers la Santé et les notifications existantes sur transition significative, sans onglet de surveillance supplémentaire ni sondage autonome. Le statut et les références sont fournis par le broker autorisé pour l'identité/scope/génération courants ; ne jamais déduire une réussite ou une rupture d'un résultat vide non qualifié, ni réutiliser une preuve d'un autre compte. L'export volontaire reste local. Voir le [contrat transverse Santé, recette et rejeu](../../../docs/HTTP-CAPTURE-INFRASTRUCTURE.md#santé-fournisseurs--contrat-transverse-8443-8182-8197-8198) pour la rétention, les témoins, le transport et la réception technique distincte du terrain.

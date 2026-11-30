@@ -59,6 +59,20 @@ class KnownPublicNoticeBroker(Protocol):
 
 
 @runtime_checkable
+class PublicNoticeRankingGroupBroker(Protocol):
+    """Optional facet on a reader-scoped catalogue broker.
+
+    Return an opaque equality key for a native, already attested public C
+    document at one revision, or None for absent/invalid evidence or a
+    revoked scope. Use only within the current ranking computation, never
+    as a possession key, action target, live lease or persisted identifier.
+    Do not reconstruct keys, merge titles, modify source rows or grant rights.
+    No I/O. Original occurrences remain available to their ordinary guards.
+    """
+    def public_c_ranking_group_key(self, item: object) -> str | None: ...
+
+
+@runtime_checkable
 class LibraryCoverAuditBroker(Protocol):
     """Optional read-only worker facet of the catalog broker (#3995).
 
@@ -139,6 +153,21 @@ class MetadataBroker(Protocol):
         """Explicit identity-bound library view, never an implicit UI profile."""
         ...
     def scan(self, **options: Any) -> Mapping[str, Any]: ...
+
+@runtime_checkable
+class LibraryDocumentaryReadBroker(Protocol):
+    """Optional worker-only extension of the ordinary metadata read.
+
+    The same owner-scoped rows may include public_documentary, a mapping
+    containing only subjects and/or series tuples of literal public labels
+    from an exactly bound local C. Missing labels mean no qualified evidence,
+    not absence of themes. Native metadata, rights and cover priority are
+    unchanged. No scan or provider calls; the snapshot is not a live lease.
+    """
+    def library_documentary_entries(
+        self, *, identity_id: str,
+    ) -> list[Mapping[str, Any]]: ...
+
 
 @runtime_checkable
 class ReconciliationBroker(Protocol):

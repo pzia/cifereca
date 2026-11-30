@@ -2647,7 +2647,10 @@ class Storage:
         return next((row for row in self.identities() if row["identity_id"] == identity_id), None)
 
     def relocate_local_path(self, old_path: Path, new_path: Path, *, identity_id: str,
-                            provider_id: str | None, classification_root: Path | None = None) -> None:
+                            provider_id: str | None, classification_root: Path | None = None,
+                            classification_filename: str | None = None,
+                            _reviewed_source_stamp: tuple | None = None,
+                            _reviewed_admission=None) -> None:
         from .core.canonical_publication import _canonical_write_transaction
 
         old_text = str(old_path.expanduser().resolve())
@@ -2656,6 +2659,22 @@ class Storage:
         # The broker may unlink the old name after this returns. WAL NORMAL
         # is insufficient if a power loss can roll back the new path.
         with _canonical_write_transaction(self) as db:
+            # The caller checked freshness before acquiring SQLite's writer
+            # reservation. Other metadata writers do not necessarily share
+            # the acquisition lease. Check the same source inside the actual
+            # BEGIN IMMEDIATE, before touching any persistent row.
+            if _reviewed_source_stamp is not None:
+                from .core.library_sqlite_freshness import sqlite_source_stamp
+                if (type(_reviewed_source_stamp) is not tuple
+                        or sqlite_source_stamp(Path(self.path)) != _reviewed_source_stamp):
+                    raise ValueError("relocate_review_source_changed")
+            if _reviewed_admission is not None:
+                from .core.library_organizer_execution import _NativeRelocationAdmission
+                if (type(_reviewed_admission) is not _NativeRelocationAdmission
+                        or not _reviewed_admission.in_transaction(
+                            db, initial=True, storage=self, identity_id=identity_id,
+                            old_path=Path(old_path), new_path=Path(new_path))):
+                    raise ValueError("relocate_review_authority_revoked")
             db.execute("SAVEPOINT relocate_local_path")
             try:
                 # A user declaration still names the OLD file and contains
@@ -2679,6 +2698,14 @@ class Storage:
                     ):
                         raise ValueError("relocate_active_declaration_requires_relink")
                 canonical_classification = classification_root is not None and provider_id is None
+                # Only the private reviewed writer supplies a changed name.
+                # A filename witness is not a permission or checkpoint migration.
+                if classification_filename is not None and (
+                        classification_root is None or canonical_classification
+                        or type(classification_filename) is not str
+                        or classification_filename != Path(new_text).name
+                        or classification_filename == Path(old_text).name):
+                    raise ValueError("relocate_classification_scope_conflict")
                 checkpoint_rows = []
                 # Reconciliation may *not* rename away an acquisition's
                 # checkpoint path and then claim that the download is absent.
@@ -2803,7 +2830,7 @@ class Storage:
                             or not old_row[4]
                             or (old_row[5] is not None if canonical_classification else not old_row[5])
                             or old_name.parent == new_name.parent
-                            or old_name.name != new_name.name):
+                            or (old_name.name != new_name.name and classification_filename is None)):
                         raise ValueError("relocate_classification_scope_conflict")
                     directory = profiles[0][0]
                     if (type(directory) is not str or not directory
@@ -2821,6 +2848,20 @@ class Storage:
                             or db.execute("SELECT state FROM placements WHERE placement_id=?",
                                           (old_row[0],)).fetchone()[0] != "present"):
                         raise ValueError("relocate_classification_scope_conflict")
+                    if classification_filename is not None:
+                        from .filename_suffixes import split_filename_suffix
+                        _, old_suffix = split_filename_suffix(old_name)
+                        _, new_suffix = split_filename_suffix(new_name)
+                        if (old_suffix != new_suffix or old_suffix.casefold() not in
+                                (".epub", ".kepub.epub", ".fxl.kepub.epub")):
+                            raise ValueError("relocate_classification_scope_conflict")
+                        source_parts = old_name.relative_to(owner).parts
+                        target_parts = new_name.relative_to(owner).parts
+                        if (len(source_parts) != 2 or source_parts[0] != "Acquisitions"
+                                or len(target_parts) != 3 or target_parts[0] not in
+                                ("Livres", "BD-Manga", "Documents")
+                                or any(part.startswith(".") or chr(92) in part for part in target_parts)):
+                            raise ValueError("relocate_classification_scope_conflict")
                     old_stat = old_name.stat(follow_symlinks=False)
                     new_stat = new_name.stat(follow_symlinks=False)
                     if (not stat.S_ISREG(old_stat.st_mode) or not stat.S_ISREG(new_stat.st_mode)
@@ -3017,6 +3058,11 @@ class Storage:
                     )
                     if changed.rowcount != 1:
                         raise ValueError("relocate_acquisition_reference_requires_relink")
+                if (_reviewed_admission is not None
+                        and not _reviewed_admission.in_transaction(
+                            db, initial=False, storage=self, identity_id=identity_id,
+                            old_path=Path(old_path), new_path=Path(new_path))):
+                    raise ValueError("relocate_review_authority_revoked")
                 db.execute("RELEASE SAVEPOINT relocate_local_path")
             except Exception:
                 db.execute("ROLLBACK TO SAVEPOINT relocate_local_path")

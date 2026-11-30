@@ -349,3 +349,54 @@ def test_canonical_bnf_origin_outweighs_older_manual_display_binding(
     assert legacy["entitlement_type"] is None
     assert len(requests) == 1  # Projection did not redeliver either artifact.
     assert service.storage.entitlements()[0]["loan_id"] == loan.id
+
+
+def test_loan_import_holds_common_lease_until_display_binding(bnf_importer, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from cifereca.core import observed_import_provenance as provenance
+    from cifereca.locking import InterProcessLock, LockBusyError
+    from cifereca.core.diagnostic_explicit_loan_action import LoanActionError
+
+    service, loan, requests = bnf_importer
+    service._persist_active_loans(loan.identity_id, [loan])
+    rights = service.storage.entitlements()
+    source = staged(service, loan)
+    lock_path = facade.acquisition_lock_file()
+    with InterProcessLock(lock_path):
+        pass
+    with InterProcessLock(lock_path, existing_nofollow=True) as lease:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(LoanActionError, match="bnf_import_failed"):
+                pool.submit(service.import_bnf_loan_acsm, source,
+                            expected_identity_id=loan.identity_id, loan=loan).result(timeout=5)
+        assert not requests and not service.storage.acquisitions()
+        assert lease.strict_current()
+    bind = provenance.remember_observed_import
+    seen = []
+
+    def competing():
+        with InterProcessLock(lock_path, existing_nofollow=True):
+            return True
+
+    def checked(*args, **kwargs):
+        # The actual import already returned, but the display receipt is
+        # not yet published. A different worker must still be excluded.
+        result = args[1]
+        assert result["status"] in ("complete", "unchanged")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(LockBusyError):
+                pool.submit(competing).result(timeout=5)
+        bind(*args, **kwargs)
+        row = service.storage.acquisition_get(result["acquisition_id"])
+        assert row["metadata"]["bnf_observed_loan"]["loan_id"] == loan.id
+        seen.append(result["status"])
+
+    monkeypatch.setattr(provenance, "remember_observed_import", checked)
+    first = service.import_bnf_loan_acsm(
+        source, expected_identity_id=loan.identity_id, loan=loan)
+    again = service.import_bnf_loan_acsm(
+        source, expected_identity_id=loan.identity_id, loan=loan)
+    assert seen == ["complete", "unchanged"] and len(requests) == 1
+    assert first["path"] == again["path"] and service.storage.entitlements() == rights
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(competing).result(timeout=5)

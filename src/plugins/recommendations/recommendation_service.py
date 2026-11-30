@@ -203,8 +203,9 @@ def _provisional_head(
             sources=tuple(sources),
             query_hits=0,
             notices=tuple(notices.values()),
+            group_key=key if key.startswith("c-group:") else "",
         )
-        for item, score, reasons, sources, notices in provisional.values()
+        for key, (item, score, reasons, sources, notices) in provisional.items()
         if score > 0.0
     )
     return heapq.nsmallest(
@@ -232,6 +233,7 @@ def compute_recommendations(
     explicit_signals: tuple[ExplicitReadingSignal, ...] | None = None,
     use_saved_explicit_preferences: bool = False,
     documentary_source_policy: str = "neutral",
+    use_public_documentary: bool = False,
     snapshot_cache: LibrarySnapshotCache | None = None,
     progress: Callable[[int, int, str], None] | None = None,
     partial: Callable[[RecommendationPartial], None] | None = None,
@@ -245,8 +247,27 @@ def compute_recommendations(
     if callable(bind_catalog):
         catalog_broker = bind_catalog(catalog_broker, identity_id)
 
+    # A declared additive port is optional on old Core and test hosts.
+    # Do not keep its C evidence in the identity-only historical cache:
+    # unchanged book counts do not certify its freshness.
+    if type(use_public_documentary) is not bool:
+        raise ValueError("invalid_public_documentary_mode")
+    documentary_reader = (
+        getattr(type(metadata_broker), "library_documentary_entries", None)
+        if use_public_documentary else None
+    )
+    documentary_loaded = callable(documentary_reader)
+    if documentary_loaded:
+        snapshot_started = time.perf_counter()
+        books = list(documentary_reader(metadata_broker, identity_id=identity_id) or ())
+        snapshot_ms = (time.perf_counter() - snapshot_started) * 1000.0
+        snapshot_cached = False
+        _LOG.info(
+            "TRACE recommendations library-snapshot books=%s snapshot_ms=%.3f cached=false documentary=true",
+            len(books), snapshot_ms,
+        )
     # Persisted projection only: never trigger a filesystem scan here.
-    if snapshot_cache is None:
+    elif snapshot_cache is None:
         snapshot_started = time.perf_counter()
         books = list(
             metadata_broker.library_entries(identity_id=identity_id, scan=False) or []
@@ -310,7 +331,13 @@ def compute_recommendations(
     if (type(documentary_source_policy) is not str
             or documentary_source_policy not in ("neutral", "attested_local")):
         raise ValueError("invalid_documentary_source_policy")
-    if documentary_source_policy == "attested_local":
+    if documentary_loaded:
+        profile = build_profile(
+            books, identity_id=identity_id, explicit_signals=explicit_signals,
+            documentary_source_policy=documentary_source_policy,
+            include_public_documentary=True,
+        )
+    elif documentary_source_policy == "attested_local":
         profile = build_profile(
             books, identity_id=identity_id, explicit_signals=explicit_signals,
             documentary_source_policy="attested_local",
@@ -330,11 +357,17 @@ def compute_recommendations(
     providers = tuple(catalog_broker.searchable_providers() or ())
     providers_ms = (time.perf_counter() - providers_started) * 1000.0
 
+    # Count broker dispatches, not HTTP requests. A non-cache batch is
+    # not proof of a transport call (offline fallback/error are possible).
+    broker_search_calls = known_notice_calls = 0
+    cache_batches = network_batches = cache_unknown_calls = 0
+
     def trace_performance(*, catalog_ms: float = 0.0, rank_ms: float = 0.0, cancelled: bool = False) -> None:
         _LOG.info(
             "TRACE recommendations performance books=%s queries=%s providers=%s "
             "snapshot_ms=%.3f snapshot_cached=%s profile_ms=%.3f providers_ms=%.3f "
-            "catalog_ms=%.3f rank_ms=%.3f total_ms=%.3f cancelled=%s",
+            "catalog_ms=%.3f rank_ms=%.3f total_ms=%.3f cancelled=%s "
+            "snapshot_policy=%s",
             len(books),
             len(queries),
             len(providers),
@@ -346,6 +379,16 @@ def compute_recommendations(
             rank_ms,
             (time.perf_counter() - total_started) * 1000.0,
             str(bool(cancelled)).lower(),
+            "documentary_fresh" if documentary_loaded else (
+                "legacy_cache" if snapshot_cache is not None else "legacy_direct"
+            ),
+        )
+        _LOG.info(
+            "TRACE recommendations catalogue-dispatch broker_search_calls=%s "
+            "known_notice_calls=%s cached_batches=%s noncached_batches=%s "
+            "legacy_observed_calls=%s",
+            broker_search_calls, known_notice_calls, cache_batches,
+            network_batches, cache_unknown_calls,
         )
 
     known_reader = getattr(catalog_broker, "known_public_notices", None)
@@ -361,7 +404,7 @@ def compute_recommendations(
 
     batches: list[list[Any]] = []
     warnings: list[str] = []
-    cache_batches = network_batches = cache_unknown_calls = results_seen = 0
+    results_seen = 0
     provider_total = max(1, len(providers))
     total_units = max(1, len(queries) * provider_total)
     progressive = getattr(catalog_broker, "search_progressive", None)
@@ -399,12 +442,32 @@ def compute_recommendations(
     # the unresolved-variant policy correctly treats each new object as
     # another occurrence and rejects the sole-edition cover.
     local_candidates: dict[tuple[str, ...], Any] = {}
+    read_group = getattr(type(catalog_broker), "public_c_ranking_group_key", None)
+    group_keys: dict[int, tuple[Any, str | None]] = {}
+
+    def group_key(item):
+        if not callable(read_group):
+            return None
+        original = group_keys.get(id(item))
+        if original is not None:
+            return original[1]
+        try:
+            opaque = read_group(catalog_broker, item)
+        except Exception:
+            opaque = None
+        key = ("c-group:" + opaque
+               if type(opaque) is str and 0 < len(opaque) <= 256
+               and opaque.isprintable() else None)
+        # Keep original alive; object id cannot be reused in this computation.
+        group_keys[id(item)] = (item, key)
+        return key
 
     def ingest_provisional(rows: list[Any]) -> None:
         for item in rows:
-            key = candidate_key(item)
             if exclude_owned and is_already_present(profile, item):
                 continue
+            group = group_key(item)
+            key = group or candidate_key(item)
             score, reasons = score_candidate_cached(
                 profile, item, score_cache, known_absent=True
             )
@@ -412,11 +475,11 @@ def compute_recommendations(
             previous = provisional.get(key)
             if previous is None:
                 notices: dict[tuple[str, ...], CatalogNoticeVariant] = {}
-                _remember_notice(notices, item)
+                _remember_notice(notices, item, exact_group=group is not None)
                 provisional[key] = (item, score, reasons, [source] if source else [], notices)
                 continue
             prev_item, prev_score, prev_reasons, sources, notices = previous
-            _remember_notice(notices, item)
+            _remember_notice(notices, item, exact_group=group is not None)
             if source and source not in sources:
                 sources.append(source)
             provisional[key] = (
@@ -466,6 +529,7 @@ def compute_recommendations(
         known_rows = []
         if callable(known_reader):
             try:
+                known_notice_calls += 1
                 raw_known = list(known_reader(
                     query, scope=scope,
                     # Public C is installation-scoped and persists without
@@ -485,6 +549,9 @@ def compute_recommendations(
                         "source_collection", "record_id", "docbase",
                         "medium", "revision_id", "isbn",
                     ))
+                    # A different witnessed C revision must not reuse the
+                    # previous original merely because its fields look equal.
+                    key += (group_key(item) or "",)
                     known_rows.append(local_candidates.setdefault(key, item))
             except Exception:
                 warnings.append("known_public_notice_read_failed")
@@ -545,11 +612,12 @@ def compute_recommendations(
                         max(0, done - 1),
                         total_units,
                         f"{query} · requête {query_index}/{len(queries)} · catalogues {min(provider_done, provider_total)}/{provider_total} · "
-                        f"{results_seen} résultats · cache {cache_batches} / réseau {network_batches}",
+                        f"{results_seen} résultats · cache {cache_batches} / hors cache {network_batches}",
                     )
                 emit_partial(query_index, provider_done)
 
             try:
+                broker_search_calls += 1
                 summary = progressive(
                     query,
                     scope=scope,
@@ -574,6 +642,7 @@ def compute_recommendations(
             batches.append([*known_rows, *rows])
         else:
             try:
+                broker_search_calls += 1
                 rows = list(catalog_broker.search(query, scope=scope, force=False) or [])
                 results_seen += len(rows)
                 cache_unknown_calls += 1
@@ -596,7 +665,7 @@ def compute_recommendations(
                 query_index * provider_total - 1,
                 total_units,
                 f"{query} · requête {query_index}/{len(queries)} terminée · {results_seen} résultats · "
-                f"cache {cache_batches} / réseau {network_batches}",
+                f"cache {cache_batches} / hors cache {network_batches}",
             )
         if was_cancelled or cancelled_or_revoked():
             was_cancelled = True
@@ -646,6 +715,7 @@ def compute_recommendations(
         exploration=exploration,
         score_cache=score_cache,
         exclude_owned=exclude_owned,
+        **({"group_key": group_key} if callable(read_group) else {}),
     )
     rank_ms = (time.perf_counter() - rank_started) * 1000.0
     if cancelled_or_revoked():

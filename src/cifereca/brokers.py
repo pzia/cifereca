@@ -111,6 +111,14 @@ class ScopedCatalogSearch:
             return []
         return CatalogBrokerImpl(self.service).known_public_notices(query, **options)
 
+    def public_c_ranking_group_key(self, item: object) -> str | None:
+        """Same admitted reader/epoch; descriptive proof, not a capability."""
+        if not self.request_scope.current(self.service):
+            return None
+        from .core.notice_c_recommendation_known import public_c_ranking_group_key
+        key = public_c_ranking_group_key(item, identity_id=self.request_scope.identity_id)
+        return key if self.request_scope.current(self.service) else None
+
 
 @dataclass(slots=True)
 class CatalogBrokerImpl:
@@ -1347,6 +1355,14 @@ class MetadataBrokerImpl:
         if type(scan) is not bool:
             raise ValueError("library_scan_flag_invalid")
         return self.service.library_entries(identity_id=identity_id, scan=scan)
+
+    def library_documentary_entries(self, *, identity_id: str) -> list[dict[str, Any]]:
+        """Optional worker-only read of exact local-origin public C labels."""
+        if (type(identity_id) is not str or not 0 < len(identity_id) <= 256
+                or identity_id != identity_id.strip() or not identity_id.isprintable()):
+            raise ValueError("identity_id_required")
+        return self.service.library_documentary_entries(identity_id=identity_id)
+
     def scan(self, **options: Any): return self.service.catalog_scan(**options)
     def reading_preference_snapshot(self, *, identity_id: str):
         """Optional Core-only opt-in feedback snapshot, active identity required.

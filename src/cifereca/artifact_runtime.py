@@ -877,27 +877,47 @@ class ArtifactExecutionBrokerImpl:
                 or _variant_file_stamp(source_path) != lease.source_stamp
                 or _variant_directory_stamp(source_path.parent) != lease.source_directory_stamp):
             raise _VariantConflict("Staging ou source déplacé", code="artifact_variant_scope_changed")
-        claimed_paths = frozenset(
-            str(row.get("path") or "") for row in self.service.storage.placements()
-        )
         current()
         with ExitStack() as publication_scope:
+            # Both publication modes compete with the same library writers.
+            # Do not enable the separate durable-publication policy here.
+            # Transformation/staging stays outside the lock; requalify the
+            # source and staging after admission, before publishing any name.
+            from .locking import InterProcessLock, LockBusyError
+            from .paths import acquisition_lock_file
+            try:
+                publication_scope.enter_context(InterProcessLock(acquisition_lock_file(), reentrant=True))
+            except LockBusyError:
+                raise _VariantConflict("Publication locale déjà en cours",
+                                       code="artifact_variant_publication_busy") from None
+            current()
+            live_source = self._source_placement(
+                source, identity_id=lease.source_identity_id,
+                placement_id=lease.source_placement_id, admitted_owner=owner,
+            )
+            # Preserve the specific historical directory-substitution
+            # refusal even when detected earlier by the common lease guard.
+            if (_variant_directory_stamp(source_path.parent) != lease.source_directory_stamp
+                    or _variant_directory_stamp(path.parent) != lease.staging_directory_stamp
+                    or _variant_directory_stamp(path.parent.parent) != lease.staging_root_stamp):
+                raise _VariantConflict("Répertoire de variante modifié",
+                                       code="artifact_variant_directory_changed")
+            if (live_source != source_placement
+                    or _variant_file_stamp(source_path) != lease.source_stamp
+                    or _variant_file_stamp(path) != stage_stamp):
+                raise _VariantConflict("Staging ou source déplacé", code="artifact_variant_scope_changed")
+            claimed_paths = frozenset(
+                str(row.get("path") or "") for row in self.service.storage.placements()
+            )
             reservation = None
             media_format = result.output_format.format or lease.output_format.format or suffix.lstrip(".")
             transformer_version = self._version_for_plugin(transformer_plugin_id)
             profile_version = self._version_for_plugin(profile_plugin_id)
             if self._durable_variant_publication:
-                from .locking import InterProcessLock, LockBusyError
-                from .paths import acquisition_lock_file
                 from .core.derived_variant_journal import (
                     DerivedIntent, DerivedJournalConflict, reserve_derived_publication,
                 )
                 from .core.derived_variant_link import link_reserved_variant
-                try:
-                    publication_scope.enter_context(InterProcessLock(acquisition_lock_file(), reentrant=True))
-                except LockBusyError:
-                    raise _VariantConflict("Publication locale déjà en cours",
-                                           code="artifact_variant_publication_busy") from None
                 current()
                 # Choose one target BEFORE reservation. Never silently change
                 # the target of a durable receipt after a racing collision.
@@ -2003,19 +2023,38 @@ class LibraryMaintenanceBrokerImpl:
         if classified_target is not None:
             classification_root = _canonical_maintenance_root(self.service)
             # Private organizer path only. No new public mutation operation.
-            # Classification is independent of naming; only the reviewed
-            # Type/Author destination may require directory provisioning.
+            # The reviewed ordinary Type/Author destination may include the
+            # freshly planned filename. Technical checkpoint relocation must
+            # keep its existing basename.
             if (control is None or type(classified_target) is not type(old)
                     or not classified_target.is_absolute()
                     or not old.is_relative_to(classification_root)
                     or not classified_target.is_relative_to(classification_root)
                     or ".." in classified_target.parts
-                    or classified_target.name != old.name
                     or classified_target.parent == old.parent
                     or classified_target.parent.resolve() != classified_target.parent
                     or classified_target.exists() or classified_target.is_symlink()
                     or self.service.storage.placement_for_path(classified_target) is not None):
                 raise _LibraryFilenameConflict("Classement non admissible")
+            if classified_target.name != old.name:
+                directory, unique = self.service.storage.exact_profile_directory_binding(
+                    row.get("identity_id"))
+                if (unique is not True or type(directory) is not str
+                        or directory in ("", ".", "..")
+                        or Path(directory).name != directory or chr(92) in directory
+                        or row.get("provider_id") is None
+                        or classified_target.name != new.name):
+                    raise _LibraryFilenameConflict("Nom de classement non admissible")
+                owner = classification_root / directory
+                if not old.is_relative_to(owner) or not classified_target.is_relative_to(owner):
+                    raise _LibraryFilenameConflict("Classement hors profil")
+                source_parts = old.relative_to(owner).parts
+                target_parts = classified_target.relative_to(owner).parts
+                if (len(source_parts) != 2 or source_parts[0] != "Acquisitions"
+                        or len(target_parts) != 3 or target_parts[0] not in
+                        ("Livres", "BD-Manga", "Documents")
+                        or any(part.startswith(".") or chr(92) in part for part in target_parts)):
+                    raise _LibraryFilenameConflict("Disposition de classement non admissible")
             new = classified_target
         # Old/restored plans must not change the reader filename convention.
         _require_epub_filename_convention(old, new)
@@ -2229,6 +2268,15 @@ class LibraryMaintenanceBrokerImpl:
                             or any(getattr(named, key) != getattr(expected, key)
                                    for key in attrs)):
                         raise _LibraryFilenameConflict("Fichier modifié avant enregistrement")
+                # Close the final check→BEGIN IMMEDIATE window for the
+                # native reviewed operation, without granting permission
+                # through a public TaskControl attribute or callback.
+                from .core.library_organizer_execution import _ReviewedRelocationControl
+                reviewed_stamp = {}
+                if type(control) is _ReviewedRelocationControl:
+                    reviewed_stamp["_reviewed_source_stamp"] = control._stamp
+                    if control._native_admission is not None:
+                        reviewed_stamp["_reviewed_admission"] = control._native_admission
                 self.service.storage.relocate_local_path(
                     old, new,
                     identity_id=str(row.get("identity_id") or ""),
@@ -2236,6 +2284,9 @@ class LibraryMaintenanceBrokerImpl:
                                  else str(row.get("provider_id") or "local")),
                     **({"classification_root": classification_root}
                        if classified_target is not None else {}),
+                    **({"classification_filename": plan.facts.get("new_filename")}
+                       if classified_target is not None and old.name != new.name else {}),
+                    **reviewed_stamp,
                 )
             except Exception:
                 # Remove our temporary name only when the DB still
@@ -2620,128 +2671,147 @@ class LibraryMaintenanceBrokerImpl:
             )
             return operation(control)
         if request.operation == "delete_variant":
-            rows = self.service.storage.artifact_variants(
-                artifact_id=request.artifact_id,
-            )
-            if not rows:
-                return LibraryMutationResult(True, 0, "Variante déjà absente")
-            if (len(rows) != 1 or not _variant_deletion_scope_safe(
-                    self.service.storage, rows[0])):
-                raise _VariantScopeConflict("Variante et source non indépendantes")
-            variant = rows[0]
-            source_id = str(variant.get("source_artifact_id") or "")
-            placements = [
-                placement for placement in self.service.storage.placements()
-                if str(placement.get("artifact_id") or "") == request.artifact_id
-            ]
-            # Multi-placement retirement needs one SQLite transaction that
-            # revalidates all references. Until that API exists, refuse this
-            # destructive action rather than allow a partially applied batch.
-            if len(placements) > 1:
-                raise _VariantScopeConflict("Variante à placements multiples")
-            evidence = self.service.storage.artifact_get(str(request.artifact_id or ""))
-            digest = evidence.get("sha256") if type(evidence) is dict else None
-            size = evidence.get("size") if type(evidence) is dict else None
-            if placements and (
-                type(digest) is not str or len(digest) != 64
-                or any(char not in "0123456789abcdef" for char in digest)
-                or str(request.artifact_id) != "sha256:" + digest
-                or type(size) is not int or size < 0
-                or not hasattr(os, "O_NOFOLLOW")
-            ):
-                raise _VariantScopeConflict("Empreinte de la variante non attestée")
-            from .core.duplicate_maintenance_guard import (
-                candidate_has_active_dependencies,
-            )
-            # A plan is not an authorization to unlink whatever bytes happen
-            # to occupy a historical path. Validate ALL placements before
-            # touching SQLite; no-follow fd binds the hash to a real inode.
-            fingerprint = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
-            verified = []
-            seen_paths = set()
-            for placement in placements:
-                placement_id = str(placement.get("placement_id") or "")
-                path = Path(str(placement.get("path") or ""))
-                if (not placement_id or not path.is_absolute()
-                        or ".." in path.parts or path in seen_paths
-                        or path.resolve() != path
-                        or candidate_has_active_dependencies(
-                            self.service.storage,
-                            placement_id=placement_id, path=str(path),
-                            removable_variant={
-                                **placement, "source_artifact_id": source_id,
-                            },
-                        )):
-                    raise _VariantScopeConflict("Références de variante non vérifiables")
-                seen_paths.add(path)
-                try:
-                    fd = os.open(
-                        path, os.O_RDONLY | os.O_NOFOLLOW |
-                        getattr(os, "O_CLOEXEC", 0) |
-                        getattr(os, "O_NONBLOCK", 0),
-                    )
-                    try:
-                        before = os.fstat(fd)
-                        if not stat.S_ISREG(before.st_mode) or before.st_size != size:
-                            raise _VariantScopeConflict("Octets de variante non vérifiés")
-                        sha = hashlib.sha256()
-                        while chunk := os.read(fd, 1024 * 1024):
-                            sha.update(chunk)
-                        after = os.fstat(fd)
-                        named = os.stat(path, follow_symlinks=False)
-                        if (sha.hexdigest() != digest
-                                or any(
-                                    getattr(before, key) != getattr(after, key)
-                                    or getattr(before, key) != getattr(named, key)
-                                    for key in fingerprint
-                                )):
-                            raise _VariantScopeConflict("Octets de variante non vérifiés")
-                    finally:
-                        os.close(fd)
-                except _VariantScopeConflict:
-                    # A verified checksum/size mismatch is an integrity
-                    # refusal, not an unavailable filesystem inspection.
-                    raise
-                except (OSError, RuntimeError):
-                    raise _VariantScopeConflict("Fichier variante non vérifiable") from None
-                verified.append((placement_id, path, named))
-            # Commit the SQLite reference changes before any physical unlink.
-            # An SQL failure leaves ALL files intact. A crash after the commit
-            # may leave an unindexed, recoverable file, never a live placement
-            # pointing to already-deleted bytes.
-            self.service.storage.artifact_variant_retire_atomic(
-                variant_id=str(variant.get("variant_id") or ""),
-                artifact_id=request.artifact_id,
-                source_artifact_id=source_id,
-                placement_id=verified[0][0] if verified else None,
-                placement_path=str(verified[0][1]) if verified else None,
-            )
-            cleanup_pending = False
-            for placement_id, path, expected in verified:
-                try:
-                    if (candidate_has_active_dependencies(
-                            self.service.storage,
-                            placement_id=placement_id, path=str(path),
-                        ) or self.service.storage.placement_for_path(path) is not None):
-                        cleanup_pending = True
-                        continue
-                    current = os.stat(path, follow_symlinks=False)
-                    if (not stat.S_ISREG(current.st_mode)
-                            or any(getattr(current, key) != getattr(expected, key)
-                                   for key in fingerprint)):
-                        cleanup_pending = True
-                        continue
-                    path.unlink()
-                except OSError:
-                    cleanup_pending = True
-            self.service.storage.artifact_delete_if_unreferenced(request.artifact_id)
-            return LibraryMutationResult(
-                True, 1, plan.summary,
-                warnings=(("Fichier variante conservé : nettoyage local à vérifier.",)
-                          if cleanup_pending else ()),
-                facts={"artifact_id": request.artifact_id},
-            )
+            from .locking import InterProcessLock, LockBusyError
+            from .paths import acquisition_lock_file
+
+            # Existing explicit retirement is a competing physical writer.
+            # Serialize its current safety checks, transaction and cleanup;
+            # this does not change eligibility or activate any cleanup route.
+            try:
+                with InterProcessLock(acquisition_lock_file(), reentrant=True):
+                    if control is not None:
+                        control.check_cancelled()
+                    return self._run_variant_retirement(plan)
+            except LockBusyError:
+                raise _VariantScopeConflict(
+                    "Bibliothèque occupée : retrait de variante indisponible"
+                ) from None
         raise UnsupportedOperation(f"Opération de maintenance non supportée: {request.operation}")
+
+    def _run_variant_retirement(self, plan):
+        request = plan.request
+        rows = self.service.storage.artifact_variants(
+            artifact_id=request.artifact_id,
+        )
+        if not rows:
+            return LibraryMutationResult(True, 0, "Variante déjà absente")
+        if (len(rows) != 1 or not _variant_deletion_scope_safe(
+                self.service.storage, rows[0])):
+            raise _VariantScopeConflict("Variante et source non indépendantes")
+        variant = rows[0]
+        source_id = str(variant.get("source_artifact_id") or "")
+        placements = [
+            placement for placement in self.service.storage.placements()
+            if str(placement.get("artifact_id") or "") == request.artifact_id
+        ]
+        # Multi-placement retirement needs one SQLite transaction that
+        # revalidates all references. Until that API exists, refuse this
+        # destructive action rather than allow a partially applied batch.
+        if len(placements) > 1:
+            raise _VariantScopeConflict("Variante à placements multiples")
+        evidence = self.service.storage.artifact_get(str(request.artifact_id or ""))
+        digest = evidence.get("sha256") if type(evidence) is dict else None
+        size = evidence.get("size") if type(evidence) is dict else None
+        if placements and (
+            type(digest) is not str or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+            or str(request.artifact_id) != "sha256:" + digest
+            or type(size) is not int or size < 0
+            or not hasattr(os, "O_NOFOLLOW")
+        ):
+            raise _VariantScopeConflict("Empreinte de la variante non attestée")
+        from .core.duplicate_maintenance_guard import (
+            candidate_has_active_dependencies,
+        )
+        # A plan is not an authorization to unlink whatever bytes happen
+        # to occupy a historical path. Validate ALL placements before
+        # touching SQLite; no-follow fd binds the hash to a real inode.
+        fingerprint = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        verified = []
+        seen_paths = set()
+        for placement in placements:
+            placement_id = str(placement.get("placement_id") or "")
+            path = Path(str(placement.get("path") or ""))
+            if (not placement_id or not path.is_absolute()
+                    or ".." in path.parts or path in seen_paths
+                    or path.resolve() != path
+                    or candidate_has_active_dependencies(
+                        self.service.storage,
+                        placement_id=placement_id, path=str(path),
+                        removable_variant={
+                            **placement, "source_artifact_id": source_id,
+                        },
+                    )):
+                raise _VariantScopeConflict("Références de variante non vérifiables")
+            seen_paths.add(path)
+            try:
+                fd = os.open(
+                    path, os.O_RDONLY | os.O_NOFOLLOW |
+                    getattr(os, "O_CLOEXEC", 0) |
+                    getattr(os, "O_NONBLOCK", 0),
+                )
+                try:
+                    before = os.fstat(fd)
+                    if not stat.S_ISREG(before.st_mode) or before.st_size != size:
+                        raise _VariantScopeConflict("Octets de variante non vérifiés")
+                    sha = hashlib.sha256()
+                    while chunk := os.read(fd, 1024 * 1024):
+                        sha.update(chunk)
+                    after = os.fstat(fd)
+                    named = os.stat(path, follow_symlinks=False)
+                    if (sha.hexdigest() != digest
+                            or any(
+                                getattr(before, key) != getattr(after, key)
+                                or getattr(before, key) != getattr(named, key)
+                                for key in fingerprint
+                            )):
+                        raise _VariantScopeConflict("Octets de variante non vérifiés")
+                finally:
+                    os.close(fd)
+            except _VariantScopeConflict:
+                # A verified checksum/size mismatch is an integrity
+                # refusal, not an unavailable filesystem inspection.
+                raise
+            except (OSError, RuntimeError):
+                raise _VariantScopeConflict("Fichier variante non vérifiable") from None
+            verified.append((placement_id, path, named))
+        # Commit the SQLite reference changes before any physical unlink.
+        # An SQL failure leaves ALL files intact. A crash after the commit
+        # may leave an unindexed, recoverable file, never a live placement
+        # pointing to already-deleted bytes.
+        self.service.storage.artifact_variant_retire_atomic(
+            variant_id=str(variant.get("variant_id") or ""),
+            artifact_id=request.artifact_id,
+            source_artifact_id=source_id,
+            placement_id=verified[0][0] if verified else None,
+            placement_path=str(verified[0][1]) if verified else None,
+        )
+        cleanup_pending = False
+        for placement_id, path, expected in verified:
+            try:
+                if (candidate_has_active_dependencies(
+                        self.service.storage,
+                        placement_id=placement_id, path=str(path),
+                    ) or self.service.storage.placement_for_path(path) is not None):
+                    cleanup_pending = True
+                    continue
+                current = os.stat(path, follow_symlinks=False)
+                if (not stat.S_ISREG(current.st_mode)
+                        or any(getattr(current, key) != getattr(expected, key)
+                               for key in fingerprint)):
+                    cleanup_pending = True
+                    continue
+                path.unlink()
+            except OSError:
+                cleanup_pending = True
+        self.service.storage.artifact_delete_if_unreferenced(request.artifact_id)
+        return LibraryMutationResult(
+            True, 1, plan.summary,
+            warnings=(("Fichier variante conservé : nettoyage local à vérifier.",)
+                      if cleanup_pending else ()),
+            facts={"artifact_id": request.artifact_id},
+        )
+
 
 
 class _UsbCanonicalExecutionRequired(UnsupportedOperation):

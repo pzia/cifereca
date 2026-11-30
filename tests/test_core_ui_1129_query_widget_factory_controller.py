@@ -128,8 +128,13 @@ def test_local_provider_label_is_authoritative_even_if_remote_lists_local():
 def test_catalog_entry_without_provider_id_maps_to_local_without_duplicate():
     window, events, calls, changed, activate, caps, create = _setup(manager=False)
     widget = create(library=True)
-    assert sum(p == "local" for p, _ in widget.providers) == 1
-    assert ("label", "local") in events
+    assert widget.providers == EXPECTED_LIBRARY_PROVIDERS
+    assert widget.providers.count(("local", "Local")) == 1
+    # The canonical local label and discovered live labels already exist.
+    # Do not resolve them again for every historical catalogue entry.
+    assert [event for event in events if event[0] == "label"] == [
+        ("label", "remote-b"),
+    ]
 
 
 def test_catalog_provider_order_stably_sorted_by_display_name():

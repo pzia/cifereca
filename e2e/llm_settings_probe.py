@@ -44,7 +44,7 @@ def main():
     parser.add_argument('--width', required=True, type=int, choices=(1366, 1600))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    fixture = SyntheticLLMFixture()
+    fixture = SyntheticLLMFixture(expected_max_tokens=256)
     restart_fixture = [None]
     requests = fixture.requests
     endpoint = fixture.endpoint
@@ -59,7 +59,8 @@ def main():
     save_started_at = [None]
     controls = {}
     cases = [(200, 'Test réussi'), (401, 'Authentification refusée'),
-             (404, 'Modèle ou endpoint introuvable'), (429, 'Service limité temporairement')]
+             (404, 'Modèle ou endpoint introuvable'), (429, 'Service limité temporairement'),
+             (402, 'Budget API ou facturation à vérifier (HTTP 402)')]
 
     def save():
         report['duration_seconds'] = round(monotonic() - started, 2)
@@ -331,7 +332,7 @@ def main():
         later(profile_roundtrip)
 
     def profile_roundtrip():
-        restart_fixture[0] = SyntheticLLMFixture()
+        restart_fixture[0] = SyntheticLLMFixture(expected_max_tokens=8)
         controls['endpoint'].set_text(restart_fixture[0].endpoint)
         controls['model'].set_text('fixture-model')
         def action(name, key):

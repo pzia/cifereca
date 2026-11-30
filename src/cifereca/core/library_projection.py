@@ -1268,7 +1268,8 @@ def _unlinked_remote_entitlement_key(entitlement: dict[str, Any],
     ).hexdigest()
 
 
-def library_entries(self, *, identity_id: str, scan: bool=False, logger) -> list[dict[str, Any]]:
+def library_entries(self, *, identity_id: str, scan: bool=False, logger,
+                    include_public_documentary: bool=False) -> list[dict[str, Any]]:
     """Canonical Library projection for a profile pinned before worker admission.
 
     Local rows are grouped by content identity (SHA-256/Artifact) rather than
@@ -1279,6 +1280,8 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger) -> list
     # perform a filesystem scan or read another profile's SQLite rows.
     if type(identity_id) is not str or not identity_id.strip():
         return []
+    if type(include_public_documentary) is not bool or (include_public_documentary and scan is not False):
+        raise ValueError("library_documentary_read_only")
     _lib_started = time.monotonic()
     logger.info("TRACE library-entries begin identity=%s filesystem_scan=%s", identity_id, "requested" if scan else "skipped")
     if scan:
@@ -1828,9 +1831,14 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger) -> list
         result.append(row)
     result.sort(key=lambda row: (str(row.get("title") or "").casefold(), str(row.get("provider_id") or "")))
     from .notice_c_local_origin_projection import project_local_origin_public_c
-    project_local_origin_public_c(
-        self.storage, result, identity_id=identity_id,
-    )
+    if include_public_documentary:
+        project_local_origin_public_c(
+            self.storage, result, identity_id=identity_id, include_public_documentary=True,
+        )
+    else:
+        project_local_origin_public_c(
+            self.storage, result, identity_id=identity_id,
+        )
     from .notice_c_purchase_library_projection import project_purchase_library_notices
     project_purchase_library_notices(self.storage, result, identity_id=identity_id)
     logger.info("TRACE library-entries end identity=%s count=%s dt=%.3fs", identity_id, len(result), time.monotonic()-_lib_started)

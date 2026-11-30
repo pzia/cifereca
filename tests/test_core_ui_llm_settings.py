@@ -102,7 +102,7 @@ def test_explicit_probe_generates_only_synthetic_request():
     assert probe_llm_connection(settings, service_factory=lambda _cfg: FakeService()) == "Test réussi"
     assert len(captures) == 1
     assert captures[0].prompt == "Test de connexion technique. Réponds uniquement OK."
-    assert captures[0].max_output_tokens == 8
+    assert captures[0].max_output_tokens == 256
     assert not any(word in captures[0].prompt.lower() for word in ("livre", "emprunt", "diagnostic"))
 
 
@@ -136,7 +136,18 @@ def test_probe_statuses_do_not_echo_backend_errors(reason, expected):
     ("busy", "busy"),
     ("unavailable", "invalid_config"),
     ("request_too_large", "invalid_request"),
-    ("invalid_response", "inconclusive"),
+    ("invalid_response", "invalid_response"),
+    ("response_too_large", "response_too_large"),
+    ("empty_response", "empty_response"),
+    ("output_limit", "output_limit"),
+    ("billing_required", "billing_required"),
+    ("request_rejected", "request_rejected"),
+    ("redirect_refused", "redirect_refused"),
+    ("server_error", "server_error"),
+    ("http_error", "http_error"),
+    ("dns_error", "dns_error"),
+    ("tls_error", "tls_error"),
+    ("connection_error", "connection_error"),
     ("SENSITIVE_REASON_not_for_logs", "inconclusive"),
 ])
 def test_typed_probe_maps_only_known_codes_and_fixed_labels(reason, expected_code):
@@ -178,7 +189,7 @@ def test_typed_probe_success_only_if_response_is_non_empty():
         BASE, service_factory=lambda _cfg: FakeService(" "),
     )
     assert (positive.status, positive.label) == ("success", "Test réussi")
-    assert empty.status == "inconclusive"
+    assert empty.status == "empty_response"
 
 
 def test_typed_probe_never_contacts_unavailable_or_unapproved_destination():
@@ -263,3 +274,71 @@ def test_saved_llm_settings_take_effect_only_after_real_core_restart(tmp_path):
 
     with CiferecaCore.open(**options) as disabled_again:
         assert disabled_again.plugins.service("llm") is None
+
+
+@pytest.mark.parametrize("limit,expected_tokens,expected_status", [
+    (8, 8, "output_limit"), (256, 256, "success"), (512, 256, "success"),
+])
+def test_probe_budget_through_real_core_with_reasoning_fixture(limit, expected_tokens, expected_status):
+    import json
+    from io import BytesIO
+    from cifereca.core.llm_service import OptionalLLMService
+    from cifereca.gui.llm_settings import probe_llm_connection_result
+
+    calls = []
+
+    def opener(request, *, timeout):
+        payload = json.loads(request.data)
+        calls.append(payload)
+        short = payload["max_tokens"] == 8
+        response = {"choices": [{"message": {
+            "content": "" if short else "OK",
+            "reasoning": "SYNTHETIC_PRIVATE_REASONING",
+        }, "finish_reason": "length" if short else "stop"}]}
+        return BytesIO(json.dumps(response).encode())
+
+    settings = {**BASE, "max_output_tokens": str(limit), "api_key_env": ""}
+    result = probe_llm_connection_result(
+        settings, service_factory=lambda cfg: OptionalLLMService(cfg, opener=opener),
+    )
+    assert result.status == expected_status
+    assert len(calls) == 1 and calls[0]["max_tokens"] == expected_tokens
+    assert "SYNTHETIC_PRIVATE_REASONING" not in repr(result)
+
+
+@pytest.mark.parametrize("content,finish,expected", [
+    (" ", "stop", "empty_response"),
+    (None, "length", "output_limit"),
+    (42, "stop", "invalid_response"),
+])
+def test_probe_distinguishes_empty_truncated_and_invalid_responses(content, finish, expected):
+    import json
+    from io import BytesIO
+    from cifereca.core.llm_service import OptionalLLMService
+    from cifereca.gui.llm_settings import probe_llm_connection_result
+
+    raw = json.dumps({"choices": [{"message": {"content": content}, "finish_reason": finish}]}).encode()
+    result = probe_llm_connection_result(
+        {**BASE, "api_key_env": ""},
+        service_factory=lambda cfg: OptionalLLMService(cfg, opener=lambda *a, **k: BytesIO(raw)),
+    )
+    assert result.status == expected
+
+
+def test_probe_exposes_only_bounded_numeric_http_status():
+    from urllib.error import HTTPError
+    from cifereca.core.llm_service import OptionalLLMService
+    from cifereca.gui.llm_settings import probe_llm_connection_result, _probe_outcome
+
+    def opener(request, *, timeout):
+        raise HTTPError(request.full_url, 402, "PRIVATE_BEARER", {}, None)
+
+    result = probe_llm_connection_result(
+        {**BASE, "api_key_env": ""},
+        service_factory=lambda cfg: OptionalLLMService(cfg, opener=opener),
+    )
+    assert result.status == "billing_required"
+    assert result.http_status == 402 and "HTTP 402" in result.label
+    assert "PRIVATE_BEARER" not in repr(result)
+    for invalid in ("PRIVATE_BEARER", True, 99, 600, 402.0):
+        assert _probe_outcome("billing_required", invalid).http_status is None

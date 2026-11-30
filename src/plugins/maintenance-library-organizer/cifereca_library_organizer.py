@@ -81,7 +81,11 @@ def display(page):
         states = {"review_only": "Avis uniquement", "relocation_held": "Déplacement bloqué",
                   "cleanup_held": "Retrait bloqué", "destination_conflict": "Collision"}
         for entry in page.dry_run_entries:
-            lines.append(f"{labels.get(entry.operation, 'Revue')} : {entry.current} → {entry.proposed}"
+            label = labels.get(entry.operation, "Revue")
+            if (entry.operation == "classify"
+                    and entry.current.rsplit("/", 1)[-1] != entry.proposed.rsplit("/", 1)[-1]):
+                label = "Classement et renommage"
+            lines.append(f"{label} : {entry.current} → {entry.proposed}"
                          f" · {states.get(entry.state, 'Bloqué')}")
     return "\n".join(lines)
 

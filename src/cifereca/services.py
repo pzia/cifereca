@@ -890,13 +890,17 @@ class LibraryService:
             )
             display_scope = observed_loan(loan)
             observation.at('adept_import')
-            result = self.import_acsm(source, identity_id=expected_identity_id,
-                                      provider_id='manual', title=title,
-                                      placement_provider_id=loan.source_provider)
-            remember_observed_import(
-                self, result, display_scope, provider_id=loan.source_provider,
-                provenance_field=observed_loan_provenance_field(loan.source_provider),
-            )
+            # The exact import receipt is also the evidence for the
+            # passive display link. Keep its pathname stable until the
+            # binding has completed; import_acsm nests the same lease.
+            with InterProcessLock(acquisition_lock_file(), reentrant=True):
+                result = self.import_acsm(source, identity_id=expected_identity_id,
+                                          provider_id='manual', title=title,
+                                          placement_provider_id=loan.source_provider)
+                remember_observed_import(
+                    self, result, display_scope, provider_id=loan.source_provider,
+                    provenance_field=observed_loan_provenance_field(loan.source_provider),
+                )
         except LoanActionError as exc:
             observation.emit('failed', exc.code)
             raise
@@ -3384,17 +3388,20 @@ class LibraryService:
             raise ProviderConfigurationError("Aucune Identity active pour l'import ACSM")
         iid = identity_id
         try:
-            # One dedicated import lock also covers two paths containing the
-            # same ACSM, and avoids re-entering the global acquisition lock
-            # when a provider delegates fulfillment to this public broker.
+            # Keep the entire receipt lifecycle (including complete reuse)
+            # outside concurrent relocation/scan. Take the common lease
+            # before the dedicated import lease; an admitted provider may
+            # already hold the common lease in this same worker thread.
             try:
-                with InterProcessLock(acquisition_lock_file().with_name("manual-acsm.lock")):
-                    result = self._import_acsm_impl(
-                        source, identity_id=iid, provider_id=provider_id,
-                        title=title, placement_provider_id=placement_provider_id,
-                    )
+                lock_path = acquisition_lock_file()
+                with InterProcessLock(lock_path, reentrant=True):
+                    with InterProcessLock(lock_path.with_name("manual-acsm.lock")):
+                        result = self._import_acsm_impl(
+                            source, identity_id=iid, provider_id=provider_id,
+                            title=title, placement_provider_id=placement_provider_id,
+                        )
             except LockBusyError:
-                raise ProviderConfigurationError("Un import ACSM est déjà en cours") from None
+                raise ProviderConfigurationError("Bibliothèque occupée : une opération est déjà en cours") from None
             outcome = "success" if result.get("status") in {"complete", "unchanged"} else "failed"
             self._record_action(iid, "import", outcome, provider_id=provider_id, facts={"status": result.get("status", "")})
             return result
@@ -3994,6 +4001,16 @@ class LibraryService:
         ) if identity_id is None else identity_id
         return library_projection.library_entries(
             self, identity_id=admitted_identity, scan=scan, logger=_TRACE_LOG,
+        )
+
+    def library_documentary_entries(self, *, identity_id: str) -> list[dict[str, Any]]:
+        """Additive read-only facade; never borrow the legacy GTK selection."""
+        if (type(identity_id) is not str or not 0 < len(identity_id) <= 256
+                or identity_id != identity_id.strip() or not identity_id.isprintable()):
+            raise ValueError("identity_id_required")
+        return library_projection.library_entries(
+            self, identity_id=identity_id, scan=False, logger=_TRACE_LOG,
+            include_public_documentary=True,
         )
 
     def library_entries_all_profiles(self) -> list[dict[str, Any]]:

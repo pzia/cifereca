@@ -32,7 +32,11 @@ def build_startup_page(window: Any) -> Gtk.Widget:
     window.startup_status = Gtk.Label(label="Initialisation…", xalign=0); window.startup_status.set_wrap(True); card.append(window.startup_status)
     actions = AdaptiveActionBar(source=card)
     window.startup_connect_button = Gtk.Button(label="Connecter les sources"); window.startup_connect_button.add_css_class("suggested-action")
-    window.startup_connect_button.connect("clicked", lambda _b: window.connect_configured_sources()); actions.append(window.startup_connect_button)
+    def connect_clicked(_button):
+        from cifereca.gui.startup_lifecycle import connection_caller
+        with connection_caller(window, "explicit_refresh"):
+            window.connect_configured_sources()
+    window.startup_connect_button.connect("clicked", connect_clicked); actions.append(window.startup_connect_button)
     settings = Gtk.Button(label="Configurer les sources"); settings.connect("clicked", lambda _b: window._open_prelogin_diagnostics()); actions.append(settings)
     card.append(actions)
     plugins = ", ".join(f"{d.display_name} ({'prêt' if d.state == 'ready' else 'squelette'})" for d in window.service.provider_descriptors()) or "aucun provider installé"

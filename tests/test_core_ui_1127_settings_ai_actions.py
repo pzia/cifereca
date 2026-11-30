@@ -408,3 +408,23 @@ def test_queued_probe_of_superseded_profile_never_calls_transport(monkeypatch):
     ui.profile_add.emit("clicked", ui.profile_add)
     assert job[1]().status == "cancelled"
     lifetime.dispose()
+
+
+def test_probe_http_status_visible_in_ui_and_trace_without_free_error_text(caplog, monkeypatch):
+    import logging
+    from cifereca.gui.llm_settings import LLMProbeResult
+
+    monkeypatch.setattr(
+        "cifereca.gui.settings_ai_actions.probe_llm_connection_result",
+        lambda *_a, **_kw: LLMProbeResult("billing_required", "PRIVATE_BEARER", 402),
+    )
+    window, ui, _life, _capture = _bind()
+    with caplog.at_level(logging.INFO, logger="cifereca"):
+        ui.test_button.emit("clicked", ui.test_button)
+        args, _kwargs = window.runner.jobs[0]
+        result = args[1]()
+        args[2](result)
+    assert "HTTP 402" in ui.status.text
+    assert "status=billing_required" in caplog.text
+    assert "status_http=402" in caplog.text
+    assert "PRIVATE_BEARER" not in ui.status.text + caplog.text

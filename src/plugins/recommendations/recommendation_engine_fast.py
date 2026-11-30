@@ -177,9 +177,20 @@ def rank_candidates_prepared(
     exploration: int = 25,
     score_cache: dict[tuple[Any, ...], tuple[float, tuple[str, ...]]] | None = None,
     exclude_owned: bool = True,
+    group_key=None,
 ) -> list[RankedCandidate]:
     """Rank against a profile built once, with cached content scores and fast MMR."""
-    rrf, query_hits = _rrf_scores(batches)
+    # Do not let an excluded original contribute a hit to an attested group.
+    # Preserve the legacy RRF policy for unattested rows.
+    if group_key is not None and exclude_owned:
+        rrf_batches = [
+            [item for item in batch
+             if group_key(item) is None or not is_already_present(profile, item)]
+            for batch in batches
+        ]
+    else:
+        rrf_batches = batches
+    rrf, query_hits = _rrf_scores(rrf_batches, group_key=group_key)
     merged: dict[str, tuple[Any, float, tuple[str, ...]]] = {}
     sources_by_key: defaultdict[str, list[str]] = defaultdict(list)
     notices_by_key: defaultdict[str, dict[tuple[str, ...], CatalogNoticeVariant]] = defaultdict(dict)
@@ -187,10 +198,11 @@ def rank_candidates_prepared(
 
     for batch in batches:
         for item in batch:
-            key = candidate_key(item)
             if exclude_owned and is_already_present(profile, item):
                 continue
-            _remember_notice(notices_by_key[key], item)
+            group = group_key(item) if group_key is not None else None
+            key = group or candidate_key(item)
+            _remember_notice(notices_by_key[key], item, exact_group=group is not None)
             source = _text(get_field(item, "source_provider", ""))
             if source and source not in sources_by_key[key]:
                 sources_by_key[key].append(source)
@@ -227,6 +239,7 @@ def rank_candidates_prepared(
                 sources=tuple(sources_by_key.get(key, ())),
                 query_hits=hits,
                 notices=tuple(notices_by_key[key].values()),
+                group_key=key if key.startswith("c-group:") else "",
             )
         )
 
@@ -239,7 +252,7 @@ def rank_candidates_prepared(
             # provider-arrival order. Two distinct attested ISBN editions or
             # source-scoped records must have a stable, documentary tiebreak.
             # candidate_key is descriptive only, never lending permission.
-            candidate_key(row.item),
+            row.group_key or candidate_key(row.item),
         )
     )
     return _mmr_fast(

@@ -119,6 +119,8 @@ def test_opening_legacy_preference_without_exact_consent_never_gets(tmp_path, mo
         own = next(row for row in result["identities"] if row["identity_id"] == "default")
         assert own["canonical_execution"]["downloaded"] == 0
         assert own["canonical_execution"]["pending"] == 1
+        assert any(row["status"] == "partial" and "canonical_pending" in row["reasons"]
+                   for row in own["source_phase_outcomes"]["items"])
         assert service.storage.placements() == []
         assert service.storage.acquisitions() == []
         assert len(reads) == 1

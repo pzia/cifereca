@@ -97,3 +97,33 @@ def test_source_revocation_inside_writer_rolls_back(rig, monkeypatch):
     assert command()["reason"] == "scope_changed"
     assert db.placement_get(pid)["state"] == "missing"
     assert new.read_bytes() == payload
+
+
+def test_confirmed_missing_relocation_cannot_enter_organizer_lease(rig):
+    from concurrent.futures import ThreadPoolExecutor
+    from cifereca.locking import InterProcessLock
+
+    db, root, old, new, pid, artifact, payload, lockpath = rig
+    service, operator = scoped(rig)
+    preview = operator.preview_relocation(placement_id=pid, candidate_path=new)
+    assert preview["status"] in ("ready", "review_required")
+    command = operator.admit_confirmation(user_confirmed=True)
+    assert callable(command)
+    baseline = db.placement_get(pid)
+    with InterProcessLock(lockpath):
+        pass
+    with InterProcessLock(lockpath, existing_nofollow=True) as lease:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(command).result(timeout=5)
+        assert result == {"status": "blocked", "reason": "acquisition_busy", "read_only": True}
+        assert lease.strict_current()
+        assert db.placement_get(pid) == baseline
+        assert not old.exists() and new.read_bytes() == payload
+    assert command()["reason"] == "confirmation_required"
+    assert operator.preview_relocation(
+        placement_id=pid, candidate_path=new)["status"] in ("ready", "review_required")
+    command = operator.admit_confirmation(user_confirmed=True)
+    assert command()["status"] == "relocated"
+    assert db.placement_get(pid)["path"] == str(new)
+    assert not old.exists() and new.read_bytes() == payload
+    assert db.entitlements() == [] and db.acquisitions() == []

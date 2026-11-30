@@ -348,3 +348,27 @@ def test_non_string_source_coordinates_cannot_enter_recommendation_identity():
     }
     assert identifier_values(row) == set()
     assert "private" not in candidate_key(row)
+
+
+def test_equal_weight_signals_have_stable_query_budget_under_reordering():
+    books = [
+        {"title": "Titre " + name, "author": name, "metadata": {"subjects": [theme]}}
+        for name, theme in (("Zoé", "voyage"), ("Bob", "histoire"), ("Alice", "science"),
+                            ("Denis", "nature"), ("Claire", "culture"))
+    ]
+    baseline = build_queries(books, max_queries=3)
+    assert baseline == ("Alice", "Bob", "Claire")
+    assert build_queries(list(reversed(books)), max_queries=3) == baseline
+
+
+def test_query_labels_keep_fact_precedence_and_stable_observed_spelling():
+    first = {"title": "Premier", "author": "Alice Martin", "series": "Archives",
+             "metadata": {"authors": ["ALICE MARTIN"], "collection": "ARCHIVES"}}
+    second = {"title": "Second", "author": "ALICE MARTIN", "series": "ARCHIVES"}
+    expected = build_profile([first, second])
+    assert expected.author_labels == {"alice martin": "Alice Martin"}
+    assert expected.series_labels == {"archives": "Archives"}
+    assert expected.authors == {"alice martin": 2}
+    assert expected.series == {"archives": 2}
+    assert build_profile([second, first]) == expected
+    assert build_queries([first, second]) == build_queries([second, first])

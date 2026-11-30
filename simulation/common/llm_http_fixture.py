@@ -7,7 +7,7 @@ import time
 
 
 class SyntheticLLMFixture:
-    def __init__(self):
+    def __init__(self, *, expected_max_tokens=8):
         self.status = 200
         self.delay = 0
         self._closed = False
@@ -28,7 +28,8 @@ class SyntheticLLMFixture:
                          and prompt == 'Test de connexion technique. Réponds uniquement OK.')
                 valid = (self.path == '/v1/chat/completions'
                          and payload.get('model') == 'fixture-model'
-                         and payload.get('max_tokens') == 8 and (plain or structured))
+                         and payload.get('max_tokens') == expected_max_tokens
+                         and (plain or structured))
                 code = fixture.status if valid else 400
                 fixture.requests.append({'status': code, 'synthetic_only': valid,
                                          'sha256': hashlib.sha256(raw).hexdigest(),

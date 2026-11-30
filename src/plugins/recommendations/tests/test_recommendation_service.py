@@ -95,7 +95,7 @@ def test_progressive_search_reports_cache_network_and_progress():
     assert events[-1][0] == events[-1][1]
     assert events[-1][2] == ""
     assert any("catalogues 1/2" in event[2] for event in events)
-    assert any("cache 1 / réseau 0" in event[2] for event in events)
+    assert any("cache 1 / hors cache 0" in event[2] for event in events)
 
 
 def test_progressive_provider_rows_are_fairly_interleaved_before_limit():
@@ -301,14 +301,16 @@ def test_service_optin_explicit_preferences_change_queries_without_rescan():
     preferred = compute_recommendations(
         metadata, catalog, "id-1", max_queries=2, snapshot_cache=cache,
         explicit_signals=(ExplicitReadingSignal(
-            "id-1", "entry:alice", "liked",
+            "id-1", "entry:bob", "liked",
         ),),
     )
-    assert ordinary.queries[:2] == ("Bob", "Alice")
-    assert preferred.queries[:2] == ("Alice", "Bob")
+    # Equal neutral weights are ordered by normalized signal, not input
+    # order. A real opt-in must still overcome that deterministic tie.
+    assert ordinary.queries[:2] == ("Alice", "Bob")
+    assert preferred.queries[:2] == ("Bob", "Alice")
     assert ordinary.books_count == preferred.books_count == 2
     assert metadata.calls == [{"identity_id": "id-1", "scan": False}]
-    assert len(catalog.queries) == 4  # Still only explicit catalogue searches.
+    assert catalog.queries == ["Alice", "Bob", "Bob", "Alice"]
 
 
 def test_cross_identity_explicit_feedback_cannot_trigger_search():
@@ -569,3 +571,71 @@ def test_c_first_does_not_alias_distinct_public_source_collections():
         }
         assert len(selected.notices) == 2
         assert all(variant.source_credential == "" for variant in selected.notices)
+
+
+def test_dispatch_trace_separates_local_c_reads_broker_calls_and_cache_batches(caplog):
+    class PublicCAndCatalogue(ProgressiveCatalog):
+        def __init__(self):
+            super().__init__()
+            self.known = []
+
+        def known_public_notices(self, query, **kwargs):
+            self.known.append(query)
+            return []
+
+    catalog = PublicCAndCatalogue()
+    with caplog.at_level(logging.INFO, logger="cifereca.plugin.recommendations"):
+        result = compute_recommendations(Metadata(), catalog, "id-1", max_queries=2)
+    n = len(result.queries)
+    assert len(catalog.calls) == len(catalog.known) == n
+    trace, = [r.getMessage() for r in caplog.records
+              if "TRACE recommendations catalogue-dispatch" in r.getMessage()]
+    assert f"broker_search_calls={n}" in trace
+    assert f"known_notice_calls={n}" in trace
+    assert f"cached_batches={n}" in trace
+    assert f"noncached_batches={n}" in trace
+    assert "legacy_observed_calls=0" in trace
+
+
+@pytest.mark.parametrize("progressive", (False, True))
+def test_public_c_group_exact_occurrences_and_legacy_homonyms(monkeypatch, progressive):
+    import recommendation_service as service
+    monkeypatch.setattr(service, "build_queries", lambda *a, **k: ("histoire", "Alice"))
+    known = {"title": "Histoire", "author": "Alice", "source_provider": "public",
+             "source_credential": "", "record_id": "one", "docbase": "book",
+             "source_collection": "notice_c_public", "metadata": {"subjects": ["histoire"]}}
+    live = {**known, "source_credential": "__public__", "source_collection": "public"}
+    other = {**live, "record_id": "two"}
+    unproven = {**live, "record_id": "three"}
+    epochs = {id(known): "edition-one-epoch-1", id(live): "edition-one-epoch-1",
+              id(other): "edition-one-epoch-2"}
+    reads = []
+    class Broker:
+        def searchable_providers(self):
+            return (("public", "Public"),)
+        def known_public_notices(self, query, **kwargs):
+            return [known]
+        def search(self, query, **kwargs):
+            return [live, other, unproven]
+        def public_c_ranking_group_key(self, item):
+            reads.append(id(item))
+            return epochs.get(id(item))
+    class Progressive(Broker):
+        def search_progressive(self, query, *, on_batch, **kwargs):
+            on_batch(SimpleNamespace(provider_id="public", results=self.search(query),
+                                     cached=True, warnings=(), error_message=""))
+            return SimpleNamespace(cancelled=False, warnings=())
+    partials = []
+    result = compute_recommendations(Metadata(), Progressive() if progressive else Broker(),
+                                     "id-1", max_queries=2, exploration=0, partial=partials.append)
+    assert len(result.ranked) == 3
+    joined, = [r for r in result.ranked if len(r.notices) == 2]
+    assert {id(n.item) for n in joined.notices} == {id(known), id(live)}
+    assert joined.query_hits == 2
+    assert {id(n.item) for r in result.ranked for n in r.notices} == {
+        id(known), id(live), id(other), id(unproven)}
+    assert len(reads) == len(set(reads)) == 4
+    for partial in partials:
+        keys = [r.group_key for r in partial.ranked if r.group_key]
+        assert len(keys) == len(set(keys))
+    assert any(r.group_key == joined.group_key for p in partials for r in p.ranked)

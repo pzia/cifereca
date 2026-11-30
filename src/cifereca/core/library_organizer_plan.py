@@ -91,17 +91,20 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
         if selected is None or selected.executable is not False:
             return None
         entries = []
+        rename_alternatives = {}
         for group in fresh["groups"]:
             for file in group["files"]:
                 current, name = file["current"], file["proposed_name"]
                 layout = file.get("classified_path_advice")
                 if group["copies"] != 1 or not current or (not name and not layout):
                     continue
-                # A final ACSM relocation preserves the existing name. The
-                # independent naming review remains available separately.
+                # Choose a single final destination for each occurrence.
+                # Finalized ACSM layout retains its name; an ordinary
+                # classified destination already includes the naming advice.
                 technical_layout = (layout and len(Path(current).parts) == 3
                                     and Path(current).parts[1].startswith("acsm-"))
-                if file["reason"] == "rename_advice_only" and (rename_only or not technical_layout):
+                rename = file["reason"] == "rename_advice_only"
+                if rename and not technical_layout:
                     plan = broker.plan(LibraryMutationRequest(
                         "normalize_filename", placement_id=file["placement"]))
                     if (plan.operation != "normalize_filename"
@@ -110,10 +113,15 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
                             or plan.changes != (Path(current).name, name)
                             or plan.facts.get("new_filename") != name):
                         return None
-                    entries.append(OrganizerDryRunEntry(
+                    if layout and not technical_layout and Path(layout).name != name:
+                        return None
+                    alternative = OrganizerDryRunEntry(
                         file["placement"], "rename", current,
-                        str(Path(current).with_name(name)), "review_only"))
-                if layout and not (rename_only and technical_layout):
+                        str(Path(current).with_name(name)), "review_only")
+                    rename_alternatives[file["placement"]] = alternative
+                    if not layout:
+                        entries.append(alternative)
+                if layout:
                     entries.append(OrganizerDryRunEntry(
                         file["placement"], "classify", current, layout, "relocation_held"))
         for choice in selected.preselected:
@@ -148,8 +156,22 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
             # This is a page-local selection, never a claim that another
             # page cannot propose the same destination or that a writer is safe.
             proposed_count = len(entries)
-            entries = tuple(e for e in entries
-                            if e.operation == "rename" and e.state == "review_only")
+            # A selected alternate is not a second operation. Preserve all
+            # conflicts of the full plan, as well as collisions specific
+            # to the alternate same-directory destinations.
+            final_conflicts = {e.placement_id for e in entries
+                               if e.state == "destination_conflict"}
+            final_targets = {}
+            for e in entries:
+                if e.operation in ("rename", "classify"):
+                    final_targets.setdefault(e.proposed, set()).add(e.placement_id)
+            alternate_entries = _mark_conflicted_page_destinations(
+                tuple(rename_alternatives.get(e.placement_id, e) for e in entries),
+                fresh["groups"])
+            entries = tuple(e for e in alternate_entries
+                            if e.operation == "rename" and e.state == "review_only"
+                            and e.placement_id not in final_conflicts
+                            and not (final_targets.get(e.proposed, set()) - {e.placement_id}))
             excluded_count = proposed_count - len(entries)
         return OrganizerDryRunPlan(scope, anchor, entries, group_index=group_index,
                                    rename_only=rename_only, excluded_count=excluded_count)

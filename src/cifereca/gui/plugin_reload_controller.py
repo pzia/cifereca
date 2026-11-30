@@ -6,6 +6,67 @@ GLib dispatch and subscription helpers are supplied by the public facade.
 from __future__ import annotations
 
 
+# These services can change the shell/registry, but only a direct provider
+# publication can authorize a configured connection. Collection children
+# have their own cache-only reconciliation subscription.
+_CONNECTION_CATEGORIES = (
+    "provider.library", "provider.collection", "provider.search.stream",
+    "catalog.service", "transport", "runtime.adapter", "drm.handler", "sync",
+)
+
+
+def _provider_snapshot(manager):
+    """Observe published connection-relevant services without provider I/O.
+
+    Retain object references to compare identity (not plugin-defined equality,
+    nor reusable object IDs). Ignore the global registry generation: it also
+    advances for unrelated UI and maintenance contributions.
+    """
+    if not callable(getattr(manager, "candidates", None)) or not callable(
+        getattr(manager, "service", None)
+    ):
+        return None
+    try:
+        rows = []
+        for category in _CONNECTION_CATEGORIES:
+            for status in manager.candidates(category):
+                descriptor = status.descriptor
+                service = manager.service(descriptor.id)
+                if service is None:
+                    continue
+                key = (
+                    category, descriptor.id, descriptor.version,
+                    descriptor.package_id, descriptor.package_version,
+                    tuple(descriptor.capabilities), status.state,
+                    status.effective_priority,
+                )
+                rows.append((key, service))
+        return manager, tuple(rows)
+    except Exception:
+        # Discovery failure is not proof of an unchanged provider set.
+        return None
+
+
+def _same_provider_snapshot(previous, current):
+    if previous is None or current is None or previous[0] is not current[0]:
+        return False
+    old, new = previous[1], current[1]
+    return len(old) == len(new) and all(
+        old_key == new_key and old_service is new_service
+        for (old_key, old_service), (new_key, new_service) in zip(old, new)
+    )
+
+
+def _direct_provider_snapshot(snapshot):
+    if snapshot is None:
+        return None
+    manager, rows = snapshot
+    # Effective priority changes selection order, not session identity.
+    direct = [(key[:-1], service) for key, service in rows
+              if key[0] == "provider.library"]
+    return manager, tuple(sorted(direct, key=lambda row: row[0][1]))
+
+
 def plugins_changed(window) -> None:
     # Plugin-manager callbacks may outlive the MainWindow that registered
     # them. Never reconstruct detached GTK shell widgets after teardown.
@@ -17,13 +78,28 @@ def plugins_changed(window) -> None:
     dispose_guided_book_reviews(window)
     if getattr(window, "_closed", False):
         return
-    try:
-        window.service.attach_plugin_manager(window.plugin_manager)
-    except Exception:
-        window.diagnostics.add(
-            "PLUGIN", "provider refresh after plugin change", "error",
-            detail={"code": "provider_refresh_failed"}, level="detailed",
-        )
+    current = _provider_snapshot(window.plugin_manager)
+    if getattr(window, "_closed", False):
+        return
+    previous = getattr(window, "_provider_reload_snapshot", None)
+    provider_changed = not _same_provider_snapshot(previous, current)
+    direct_changed = not _same_provider_snapshot(
+        _direct_provider_snapshot(previous), _direct_provider_snapshot(current),
+    )
+    attached = True
+    if provider_changed:
+        # Only a successfully attached and dispatched change establishes a
+        # new baseline. A failure must be retriable, even after a later
+        # return to the previous set of services.
+        window._provider_reload_snapshot = None
+        try:
+            window.service.attach_plugin_manager(window.plugin_manager)
+        except Exception:
+            attached = False
+            window.diagnostics.add(
+                "PLUGIN", "provider refresh after plugin change", "error",
+                detail={"code": "provider_refresh_failed"}, level="detailed",
+            )
     # A plugin hook may synchronously dispose the window while attaching or
     # rebuilding its pages. Do not resume touching detached GTK widgets.
     if getattr(window, "_closed", False):
@@ -42,9 +118,14 @@ def plugins_changed(window) -> None:
     if getattr(window, "_closed", False):
         return
     window._subscribe_cached_book_details()
-    # On a user-initiated plugin change, an enabled public provider needs
-    # a fresh session. Startup already schedules its own first connection.
-    if getattr(window, "_source_inventory_startup_connection_seen", False):
+    if getattr(window, "_closed", False):
+        return
+    # A shell-only change must not submit provider-connect or the opening
+    # Sync chained to its completion. Startup owns its first connection.
+    # A failed attachment must not start work against unaccepted services.
+    if (direct_changed and attached
+            and (getattr(window, "_source_inventory_startup_connection_seen", False)
+                 or getattr(window, "_source_inventory_startup_connection_started", False))):
         reconnect = getattr(window, "_connect_sources_if_open", None)
         if callable(reconnect):
             # The plugin reload callback is the audited consumer. Capture its
@@ -56,6 +137,8 @@ def plugins_changed(window) -> None:
                 reconnect()
             finally:
                 window._provider_connect_caller_hint = previous_caller
+    if attached and not getattr(window, "_closed", False):
+        window._provider_reload_snapshot = current
 
 
 def subscribe_cached_book_details(window, *, idle_add, subscribe_cached_book_detail_changes) -> None:

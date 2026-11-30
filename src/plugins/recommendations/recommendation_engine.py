@@ -87,7 +87,27 @@ def author_values(item: Any) -> list[str]:
 
 
 def subject_values(item: Any) -> list[str]:
-    return field_values(item, "subjects", "subject", "tags", "genres", "genre", "categories")
+    values = field_values(item, "subjects", "subject", "tags", "genres", "genre", "categories")
+    # The existing public C projection also carries explicit keywords and
+    # themes. Treat those labels as ordinary documentary subjects, never
+    # as a new preference, award, identity or entitlement signal.
+    # Only the current row's own declared text is admitted: no traversal
+    # of alternative notices, arbitrary mappings or opaque proof objects.
+    md = metadata(item)
+    epub = md.get("epub_metadata")
+    epub = epub if isinstance(epub, Mapping) else {}
+    for name in ("keywords", "themes"):
+        for raw in (get_field(item, name, None), md.get(name), epub.get(name)):
+            if type(raw) is str:
+                parts = (raw,)
+            elif type(raw) in (list, tuple) and len(raw) <= 32:
+                parts = raw
+            else:
+                continue
+            if all(type(part) is str and len(part) <= 8192
+                   and part.isprintable() for part in parts):
+                values.extend(part for part in parts if part.strip())
+    return values
 
 
 def series_values(item: Any) -> list[str]:
@@ -436,12 +456,58 @@ class ProfileVector:
     total_books: int
 
 
+def _query_label_order(value: str) -> tuple[bool, str, str]:
+    # Prefer an observed non-all-caps label, then a deterministic spelling.
+    # Do not synthesize labels or let a duplicate metadata projection
+    # override the first occurrence of that fact within the same book.
+    return (value.isupper(), value.casefold(), value)
+
+
+def _public_documentary_values(book: Any, identity_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Consume only the closed Core library facet, never candidate metadata."""
+    if type(book) is not dict or book.get("identity_id") != identity_id:
+        return (), ()
+    if book.get("state") != "local" or book.get("local") is not True:
+        return (), ()
+    artifact, placement = book.get("artifact_id"), book.get("placement_id")
+    if any(type(value) is not str or not 0 < len(value) <= 256
+           or not value.isprintable() for value in (artifact, placement)):
+        return (), ()
+    placements = book.get("placements")
+    if type(placements) not in (tuple, list) or not 0 < len(placements) <= 256:
+        return (), ()
+    matches = [row for row in placements if type(row) is dict
+               and row.get("placement_id") == placement]
+    if (len(matches) != 1 or matches[0].get("identity_id") != identity_id
+            or matches[0].get("state") != "present"):
+        return (), ()
+    facts = book.get("public_documentary")
+    if type(facts) is not dict or not facts or not facts.keys() <= {"subjects", "series"}:
+        return (), ()
+    for values in facts.values():
+        if (type(values) is not tuple or not 0 < len(values) <= 32
+                or any(type(value) is not str or not 0 < len(value) <= 8192
+                       or not value.isprintable() or value != value.strip()
+                       for value in values)
+                or sum(len(value.encode("utf-8")) for value in values) > 32768):
+            return (), ()
+    return facts.get("subjects", ()), facts.get("series", ())
+
+
 def build_profile(
     books: Sequence[Any], *,
     identity_id: str | None = None,
     explicit_signals: Sequence[ExplicitReadingSignal] | None = None,
     documentary_source_policy: str = "neutral",
+    include_public_documentary: bool = False,
 ) -> ProfileVector:
+    if type(include_public_documentary) is not bool:
+        raise ValueError("invalid_public_documentary_mode")
+    if include_public_documentary and (
+        type(identity_id) is not str or not 0 < len(identity_id) <= 256
+        or identity_id != identity_id.strip() or not identity_id.isprintable()
+    ):
+        raise ValueError("invalid_public_documentary_scope")
     if type(documentary_source_policy) is not str or documentary_source_policy not in (
         "neutral", "attested_local",
     ):
@@ -481,21 +547,37 @@ def build_profile(
             # weights (one liked book must not appear as two owned books).
             author_book_counts.update(book_authors.keys())
         for key, author in book_authors.items():
-            author_labels.setdefault(key, author)
+            previous = author_labels.get(key)
+            if previous is None or _query_label_order(author) < _query_label_order(previous):
+                author_labels[key] = author
         # The same descriptive fact may be projected at the top level, in
         # catalogue metadata and in EPUB metadata. Count books, not copies
         # of a fact. A title/description overlap is one lexical signal too.
+        public_subjects, public_series = (
+            _public_documentary_values(book, identity_id)
+            if include_public_documentary else ((), ())
+        )
         book_subjects = {
-            token for subject in subject_values(book) for token in tokens(subject)
+            token for subject in (*subject_values(book), *public_subjects)
+            for token in tokens(subject)
         }
         if signal_weight:
             subjects.update({token: signal_weight for token in sorted(book_subjects)})
         book_series: set[str] = set()
-        for value in series_values(book):
+        native_series = series_values(book)
+        # A distinct public series must not replace a native declaration.
+        # The public facet supplies a series only when the native row is silent.
+        series_labels_for_book = native_series if any(map(normalize, native_series)) else public_series
+        for value in series_labels_for_book:
             key = normalize(value)
-            if key:
+            if key and key not in book_series:
+                # The first projection of a fact in one book keeps its
+                # established precedence (top-level before metadata/EPUB).
+                # Between books, choose a stable observed spelling.
                 book_series.add(key)
-                series_labels.setdefault(key, value)
+                previous = series_labels.get(key)
+                if previous is None or _query_label_order(value) < _query_label_order(previous):
+                    series_labels[key] = value
         if signal_weight:
             series.update({key: signal_weight for key in sorted(book_series)})
         book_title = get_field(book, "title", "")
@@ -667,16 +749,22 @@ def build_queries(
 ) -> tuple[str, ...]:
     profile = profile if profile is not None else build_profile(books)
 
+    def strongest(counter: Counter[str], limit: int) -> list[tuple[str, int]]:
+        # Stable admission when equally weighted facts arrive in a different
+        # order (same corpus, same budget). A reordered projection must not
+        # churn the set of catalogue queries or its cache keys.
+        return sorted(counter.items(), key=lambda pair: (-pair[1], pair[0]))[:limit]
+
     queries: list[str] = []
-    for key, _ in profile.authors.most_common(4):
+    for key, _ in strongest(profile.authors, 4):
         if key in profile.author_labels:
             queries.append(profile.author_labels[key])
-    for key, _ in profile.series.most_common(2):
+    for key, _ in strongest(profile.series, 2):
         if key in profile.series_labels:
             queries.append(profile.series_labels[key])
-    queries.extend(term for term, _ in profile.subjects.most_common(4))
+    queries.extend(term for term, _ in strongest(profile.subjects, 4))
     if len(queries) < 3:
-        terms = [term for term, _ in profile.title_terms.most_common(5)]
+        terms = [term for term, _ in strongest(profile.title_terms, 5)]
         if terms:
             queries.append(" ".join(terms[:3]))
 
@@ -715,7 +803,8 @@ class CatalogNoticeVariant:
 
 
 def _remember_notice(
-    variants: dict[tuple[str, ...], CatalogNoticeVariant], item: Any
+    variants: dict[tuple[str, ...], CatalogNoticeVariant], item: Any,
+    *, exact_group: bool = False,
 ) -> None:
     """Keep distinct credential-bound catalogue records in first-seen order.
 
@@ -733,7 +822,11 @@ def _remember_notice(
         source_collection=_text(get_field(item, "source_collection", "")),
         isbn=isbn,
     )
-    if notice.has_source_coordinates:
+    if exact_group:
+        # Keep each original attested occurrence. Actions still deduplicate
+        # exact source coordinates; paint must validate every retained member.
+        key = ("attested-original", str(id(item)))
+    elif notice.has_source_coordinates:
         key = (
             "exact",
             notice.source_provider,
@@ -756,19 +849,25 @@ class RankedCandidate:
     sources: tuple[str, ...]
     query_hits: int = 0
     notices: tuple[CatalogNoticeVariant, ...] = field(default=(), repr=False)
+    # Ephemeral display/ranking identity, never an ownership or action key.
+    group_key: str = field(default="", repr=False)
 
 
-def _rrf_scores(batches: Sequence[Sequence[Any]], k: int = 60) -> tuple[dict[str, float], dict[str, int]]:
+def _rrf_scores(batches: Sequence[Sequence[Any]], k: int = 60, *, group_key=None) -> tuple[dict[str, float], dict[str, int]]:
     raw: defaultdict[str, float] = defaultdict(float)
     hits: defaultdict[str, int] = defaultdict(int)
     for batch in batches:
         seen: set[str] = set()
+        group_duplicates = 0
         for rank, item in enumerate(batch, 1):
-            key = candidate_key(item)
+            group = group_key(item) if group_key is not None else None
+            key = group or candidate_key(item)
             if key in seen:
+                # A second attested occurrence is not another position or hit.
+                group_duplicates += int(group is not None)
                 continue
             seen.add(key)
-            raw[key] += 1.0 / (k + rank)
+            raw[key] += 1.0 / (k + rank - group_duplicates)
             hits[key] += 1
     if not raw:
         return {}, {}

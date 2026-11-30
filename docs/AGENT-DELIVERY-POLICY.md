@@ -207,3 +207,9 @@ statut « non vérifié » ; ne pas prétendre qu'il a réussi.
   Garder les limites explicites et séparer la qualification terrain
   nécessaire du correctif démontré ; ne pas lancer des actions sensibles
   pour combler artificiellement une preuve.
+
+## Coordination des Focus parallèles
+
+Un seul Focus P0 par défaut ; sur arbitrage propriétaire explicite, deux au maximum, avec axes et dépendances déclarés dans les parents. Chaque Focus garde une seule étape active et ses propres critères de réception. Isoler branches/worktrees, environnements, fixtures et artefacts ; inventorier les fichiers et contrats partagés avant modification, coordonner les recouvrements et suspendre l'incrément en conflit. Aucun troisième Focus implicite.
+
+CI/CD sérialise les fusions, contrôle le main courant, intègre les changements concurrents et requalifie les gates applicables au HEAD exact puis au main exact post-fusion. Aucun PASS hérité d'un autre SHA. Les campagnes statistiques restent isolées sur corpus, environnement et SHA identifiés, sans charge concurrente perturbatrice ni ajustement opportuniste des seuils. Une priorité de fusion explicite ne dispense d'aucune gate. Les autorisations sensibles et les DoD restent indépendants. À la clôture, distinguer réception, consolidation et capitalisation ; geler le corpus concerné sans bloquer un axe indépendant qui ne le modifie pas. Précédents : #8443, #8459, #8465 ; l'ordonnancement courant relève des issues, pas de cette politique.

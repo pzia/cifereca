@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from time import perf_counter
 
 from recommendation_service import LibrarySnapshotCache, compute_recommendations
@@ -137,5 +138,121 @@ def test_562_book_overview_burst_reduces_complete_library_snapshots_from_three_t
     assert measurement["coalesced_snapshots"] == 1
 
 
+def measure_documentary_pairs(pairs=20):
+    """Same corpus/engine; only the declared documentary port changes.
+
+    A and B have independent caches, with cold then warm computations.
+    No transport, SQLite, rendering or performance SLA is simulated here.
+    """
+    class Metadata:
+        def __init__(self):
+            self.legacy_reads = 0
+            self.documentary_reads = 0
+            self.rows = [
+                {
+                    "title": f"Livre {index:03d}", "author": f"Auteur {index % 37:02d}",
+                    "key": f"book:{index}", "identity_id": "default",
+                    "state": "local", "local": True,
+                    "artifact_id": f"sha256:{index}", "placement_id": f"p:{index}",
+                    "placements": [{"placement_id": f"p:{index}",
+                                    "identity_id": "default", "state": "present"}],
+                    "metadata": {"subjects": ["histoire"]},
+                }
+                for index in range(653)
+            ]
+            self.enriched = [
+                {**row, "public_documentary": {"subjects": ("histoire", "cosmos"),
+                                               "series": ("Atlas céleste",)}}
+                for row in self.rows
+            ]
+
+        def library_entries(self, *, identity_id, scan):
+            assert identity_id == "default" and scan is False
+            self.legacy_reads += 1
+            return self.rows
+
+        def library_documentary_entries(self, *, identity_id):
+            assert identity_id == "default"
+            self.documentary_reads += 1
+            return self.enriched
+
+    class Catalogue:
+        def __init__(self):
+            self.calls = []
+            self.candidates = [
+                {"title": "Atlas", "source_provider": "fixture",
+                 "record_id": "atlas", "metadata": {"subjects": ["cosmos"]}},
+                {"title": "Archives", "source_provider": "fixture",
+                 "record_id": "archive", "metadata": {"subjects": ["histoire"]}},
+            ]
+
+        def searchable_providers(self):
+            return [("fixture", "Fixture")]
+
+        def search(self, query, **kwargs):
+            assert kwargs["force"] is False
+            self.calls.append(query)
+            return self.candidates
+
+    if type(pairs) is not int or not 1 <= pairs <= 100:
+        raise ValueError("invalid_pair_count")
+
+    arms = {name: {"cold": [], "warm": [], "reads": 0, "dispatches": 0}
+            for name in ("legacy", "documentary")}
+    for pair in range(pairs):
+        for name in (("legacy", "documentary") if pair % 2 == 0
+                     else ("documentary", "legacy")):
+            metadata, cache, catalog = Metadata(), LibrarySnapshotCache(), Catalogue()
+            enriched = name == "documentary"
+            arm = arms[name]
+            previous = None
+            for phase in ("cold", "warm"):
+                started = perf_counter()
+                result = compute_recommendations(
+                    metadata, catalog, "default", max_queries=8,
+                    snapshot_cache=cache, use_public_documentary=enriched,
+                    exploration=0,
+                )
+                arm[phase].append((perf_counter() - started) * 1000)
+                assert result.books_count == 653 and not result.cancelled
+                assert len(result.queries) <= 8
+                assert ("cosmos" in result.queries) is enriched
+                atlas = next(row for row in result.ranked if row.item["record_id"] == "atlas")
+                assert ("thèmes proches : cosmos" in atlas.reasons) is enriched
+                assert previous is None or previous == result.queries
+                previous = result.queries
+            assert len(catalog.calls) == 2 * len(previous)
+            assert metadata.legacy_reads == int(not enriched)
+            assert metadata.documentary_reads == 2 * int(enriched)
+            arm["reads"] += metadata.legacy_reads + metadata.documentary_reads
+            arm["dispatches"] += len(catalog.calls)
+    for arm in arms.values():
+        for phase in ("cold", "warm"):
+            values = sorted(arm[phase])
+            arm[phase] = {
+                "n": len(values),
+                "p50_ms": round(values[math.ceil(len(values) * 0.50) - 1], 3),
+                "p95_ms": round(values[math.ceil(len(values) * 0.95) - 1], 3),
+            }
+    return {
+        "books": 653, "pairs": pairs, "arms": arms,
+        "scope": "same-head flag ablation, in-memory rows, real ranking, synthetic broker; no SQLite/GTK/HTTP",
+    }
+
+
+def test_documentary_pairs_preserve_budget_and_report_fresh_reads_separately():
+    measurement = measure_documentary_pairs(pairs=2)
+    legacy = measurement["arms"]["legacy"]
+    documentary = measurement["arms"]["documentary"]
+    assert legacy["reads"] == 2
+    assert documentary["reads"] == 4
+    for arm in (legacy, documentary):
+        assert arm["cold"]["n"] == arm["warm"]["n"] == 2
+        assert arm["dispatches"] <= 2 * 2 * 8
+
+
 if __name__ == "__main__":
-    print(json.dumps(measure_snapshot_burst(), ensure_ascii=False, indent=2))
+    print(json.dumps({
+        "burst": measure_snapshot_burst(),
+        "documentary_pairs": measure_documentary_pairs(),
+    }, ensure_ascii=False, indent=2))

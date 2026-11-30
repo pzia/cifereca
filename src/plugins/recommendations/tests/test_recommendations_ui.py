@@ -494,3 +494,111 @@ def test_live_first_map_idle_refresh_runs_once_and_stops_idle_source():
     assert len(glib.calls) == 1
     assert glib.calls[0]() is False
     assert calls == ["refresh"]
+
+
+def test_hidden_overview_defers_same_profile_work_until_map():
+    rows = [{"identity_id": "default", "label": "Default", "selected": True}]
+    view, _, refreshes = _identity_reload_view(rows, active_identity="default")
+    widget = _FakeWidget()
+    view.widget = widget
+    glib = _FakeGLib()
+    _refresh_on_first_map(view, widget, glib)
+    widget.emit_map()
+    glib.calls.pop()()
+    refreshes.clear()
+
+    widget.mapped = False
+    for _ in range(10):
+        view._identity_overview_changed()
+    assert view._overview_refresh_pending
+    assert view.GLib.sources == {}
+    assert refreshes == []
+
+    widget.emit_map()
+    assert len(view.GLib.sources) == 1
+    view.GLib.run_pending()
+    assert refreshes == ["default"]
+    widget.emit_map()
+    assert view.GLib.sources == {}
+
+
+def test_overview_timer_is_bounded_and_does_not_dispatch_if_hidden_at_flush():
+    rows = [{"identity_id": "default", "selected": True}]
+    view, _, refreshes = _identity_reload_view(rows, active_identity="default")
+    widget = _FakeWidget()
+    widget.mapped = True
+    view.widget = widget
+    view._identity_overview_changed()
+    first = view._overview_refresh_source_id
+    for _ in range(10):
+        view._identity_overview_changed()
+        assert view._overview_refresh_source_id == first
+    widget.mapped = False
+    view.GLib.run_pending()
+    assert refreshes == []
+    assert view._overview_refresh_pending
+    widget.mapped = True
+    view._schedule_overview_refresh()
+    view.GLib.run_pending()
+    assert refreshes == ["default"]
+
+
+def test_explicit_recalculation_invalidates_current_snapshot_even_if_counts_unchanged():
+    rows = [{"identity_id": "default", "selected": True, "statistics": {"local_books": 1}}]
+    view, _, refreshes = _identity_reload_view(rows, active_identity="default")
+    view._refresh_explicit()
+    assert view._library_snapshot_cache.invalidations == ["default"]
+    assert refreshes == ["default"]
+
+
+def test_hidden_profile_switch_is_not_delayed():
+    rows = [{"identity_id": "default", "selected": True},
+            {"identity_id": "other", "selected": False}]
+    view, _, refreshes = _identity_reload_view(rows, active_identity="default")
+    view.widget = _FakeWidget()
+    rows[0]["selected"] = False
+    rows[1]["selected"] = True
+    view._identity_overview_changed()
+    assert refreshes == ["other"]
+    assert not view._overview_refresh_pending
+
+
+def test_first_map_unmap_before_idle_defers_initial_refresh_until_remap():
+    widget = _FakeWidget()
+    glib = _FakeGLib()
+    calls = []
+
+    class View:
+        def refresh(self):
+            calls.append(widget.get_mapped())
+
+    _refresh_on_first_map(View(), widget, glib)
+    widget.emit_map()
+    widget.mapped = False
+    assert glib.calls.pop(0)() is False
+    assert calls == []
+    widget.emit_map()
+    widget.emit_map()
+    assert len(glib.calls) == 1
+    assert glib.calls.pop(0)() is False
+    assert calls == [True]
+    widget.emit_map()
+    assert glib.calls == []
+
+
+def test_remap_before_initial_idle_keeps_single_admission():
+    widget = _FakeWidget()
+    glib = _FakeGLib()
+    calls = []
+
+    class View:
+        def refresh(self):
+            calls.append(widget.get_mapped())
+
+    _refresh_on_first_map(View(), widget, glib)
+    widget.emit_map()
+    widget.mapped = False
+    widget.emit_map()
+    assert len(glib.calls) == 1
+    assert glib.calls.pop(0)() is False
+    assert calls == [True]
