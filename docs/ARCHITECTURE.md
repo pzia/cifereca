@@ -86,6 +86,8 @@ Pour qualifier un refus Numilog legacy, chercher `local_presence_check` et l'`it
 
 **Plugins** : inventaires/SourceReference et preuves fournisseur/branche, offres et protocoles d'acquisition, prérequis ADEPT propres, adaptations exactes via cifereca.plugin_api uniquement ; transport HTTPX Core partagé sauf exceptions explicites. Pas d'import de Storage privé ni de droit fabriqué depuis une Notice.
 
+**Service IA optionnel** : le Core possède le transport LLM, l'admission et la configuration ; les plugins utilisent uniquement le service public optionnel et gardent leur fonctionnement sans IA. Une configuration active manuelle, aucune autorité métier dérivée d'une génération. Contrat et preuves : [LLM_OPTIONAL_SERVICE.md](LLM_OPTIONAL_SERVICE.md).
+
 **CoreUI** : afficher séparément état inventaire/offres disponibles (A), notices (C), copie vérifiée/liaison (B) et acquisition. Le succès de lecture distante ne prétend jamais « fichier présent » ; une erreur d'acquisition ne doit pas être présentée comme une absence de droits.
 
 Le catalogue public fournit des Notice descriptives et éventuellement un cache, **jamais une bibliothèque possédée**. Un fichier dans manual/, acsm-import/ ou other/ n'acquiert pas une origine fournisseur par son répertoire. Contrats : [PLUGIN-BOUNDARIES.md](PLUGIN-BOUNDARIES.md), [#2385](https://github.com/pzia/cifereca/issues/2385).

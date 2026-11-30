@@ -159,3 +159,27 @@ du coût éventuel et secret fourni uniquement par environnement.
 Vérifier également le refus après modification de destination et le
 fonctionnement du plugin sans IA. Ne pas mettre URL réelle, clé,
 prompt, réponse ou données de livre dans les artefacts publiés.
+
+## Réutilisation et réception du socle #8465
+
+Pour tout nouvel usage, réutiliser exclusivement `context.service("llm")` et
+les types publics `LLMRequest`, `LLMResult`, `LLMService`. Le Core possède
+l'admission, les profils, les secrets et le transport ; le plugin possède
+l'intention métier, le consentement propre à l'usage et le mode dégradé.
+Pas de client HTTP LLM ni de lecture de clé dans un plugin, pas de mutation
+bibliothèque autonome à partir d'une sortie générée. Les usages nouveaux
+restent soumis à leur propre arbitrage produit.
+
+Réutiliser `tests/test_core_llm_profiles.py`, `simulation/common/llm_http_fixture.py`
+et `e2e/llm_settings_probe.py` pour les régressions du socle : migration,
+sélection, refus avant réseau, révocation, saturation, résultats tardifs,
+redémarrage et mode sans IA. La limitation de collecte des métriques LLM
+est spécifique à ce service ; elle ne modifie pas le contrat du journal brut
+Diagnostics.
+
+Réception technique : [#8465](https://github.com/pzia/cifereca/issues/8465),
+[#8474](https://github.com/pzia/cifereca/pull/8474), main exact
+`e54f05997662337d72a31b2d0df637e08a562304`. Les preuves CI et les cinq lots
+sont indexés dans le P0. Les recettes réelles restent UNKNOWN dans
+[#8475](https://github.com/pzia/cifereca/issues/8475) (P1+PU), sans autorisation
+implicite d'accès distant ni de coût.
