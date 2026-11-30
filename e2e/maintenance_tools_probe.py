@@ -1515,8 +1515,25 @@ def main():
                                 # Verify the installed native confirmation through
                                 # the actual button and GTK response lifecycle.
                                 try:
-                                    respond(dialog, "Confirmer", lambda: until(
-                                        lambda: bool(notices), refused))
+                                    def after_first_response():
+                                        if phase == "contention":
+                                            until(lambda: bool(notices), refused)
+                                            return
+
+                                        def confirm_manifest():
+                                            exact = modal()
+                                            assert exact.get_default_response() == "cancel"
+                                            assert "sha256:" in exact.get_body()
+                                            assert fixture_evidence() == evidence and durable_counts() == before
+                                            report["checks"]["P0_8524_exact_manifest_displayed_before_execution"] = True
+                                            respond(exact, "Confirmer le manifeste", lambda: until(
+                                                lambda: bool(notices), refused))
+
+                                        until(lambda: modal() is not None
+                                              and modal().get_heading() == "Confirmer le manifeste exact ?",
+                                              confirm_manifest)
+
+                                    respond(dialog, "Confirmer", after_first_response)
                                 except Exception:
                                     if competing is not None:
                                         competing.release()
