@@ -1,8 +1,10 @@
 """Private write-ahead receipts for the disposable native relocation route.
 
 Never authorize relocation from a journal. An incomplete/ambiguous record
-blocks further writes; inspection is read-only and never unlinks a name.
+blocks further writes; inspection is read-only. Link cleanup is separately
+admitted only under a live disposable authority and exact inode witness.
 """
+from contextlib import ExitStack
 from hashlib import sha256
 import json
 import os
@@ -25,7 +27,7 @@ def _encode(record):
 
 def _name_token(name):
     token, sep, suffix = name.partition(".")
-    if (sep != "." or suffix not in ("intent", "complete")
+    if (sep != "." or suffix not in ("intent", "complete", "aborted")
             or len(token) != 64 or any(c not in "0123456789abcdef" for c in token)):
         raise ValueError("organizer_journal_unknown_member")
     return token, suffix
@@ -76,6 +78,8 @@ def _records(fd):
         else:
             if body != token.encode("ascii"):
                 raise ValueError("organizer_journal_receipt")
+            if token in complete:
+                raise ValueError("organizer_journal_multiple_receipts")
             complete.add(token)
     if not complete.issubset(intents) or len(intents) > _MAX_RECORDS:
         raise ValueError("organizer_journal_orphan")
@@ -121,7 +125,22 @@ def begin_relocation(scope, lock, entry, row, size):
         intents, complete = _records(fd)
         if set(intents) != complete or len(intents) >= _MAX_RECORDS:
             raise ValueError("organizer_recovery_required")
-        body = _encode(_record(scope, entry, row, size))
+        record = _record(scope, entry, row, size)
+        if _inspect(scope, record) != "unstarted":
+            raise ValueError("organizer_journal_initial_state")
+        owner = scope.root / scope.directory
+        old = owner / record["source"]
+        digest = record["artifact"][7:]
+        with _verified_variant_file(old, digest, expected_size=size) as check:
+            signature = check()
+            info = old.lstat()
+            if (info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or signature != check()):
+                raise ValueError("organizer_journal_initial_inode")
+            # Link/unlink legitimately changes ctime; all other fields stay.
+            record["schema"] = 2
+            record["source_signature"] = list(signature[:-1])
+            body = _encode(record)
         token = sha256(body).hexdigest()
         if not authority.current(scope, lock):
             raise ValueError("organizer_journal_revoked")
@@ -187,9 +206,16 @@ def _physical(path, digest, size):
 
 def _inspect(scope, record):
     from pathlib import Path
-    if (set(record) != {"schema", "identity", "directory", "placement", "operation",
+    keys = {"schema", "identity", "directory", "placement", "operation",
                        "source", "destination", "artifact", "provider", "source_item", "size"}
-            or record["schema"] != 1 or record["identity"] != scope.identity
+    schema = record.get("schema")
+    if schema == 2:
+        keys.add("source_signature")
+    if (set(record) != keys or type(schema) is not int or schema not in (1, 2)
+            or (schema == 2 and (type(record["source_signature"]) is not list
+                or len(record["source_signature"]) != 5
+                or any(type(v) is not int for v in record["source_signature"])))
+            or record["identity"] != scope.identity
             or record["directory"] != scope.directory
             or record["operation"] not in ("rename", "classify")
             or any(type(record[k]) is not str or not record[k]
@@ -230,6 +256,9 @@ def _inspect(scope, record):
         return "ambiguous"
     digest, size = record["artifact"][7:], record["size"]
     old_sig, new_sig = _physical(old, digest, size), _physical(new, digest, size)
+    if (schema == 2 and any(list(sig[:-1]) != record["source_signature"]
+                            for sig in (old_sig, new_sig) if sig is not None)):
+        return "ambiguous"
     if sqlite_source_stamp(scope.database) != stamp or not scope.bound():
         return "ambiguous"
     if old_sig is not None and new_sig is not None:
