@@ -99,6 +99,13 @@ def crash_native(boundary, operation):
             raise AssertionError(("native writer failed to reach interruption", result))
 
 
+@pytest.fixture
+def recovery_sandbox():
+    from cifereca.core.library_organizer_disposable_recovery import disposable_recovery_sandbox
+    with disposable_recovery_sandbox() as sandbox:
+        yield sandbox
+
+
 @pytest.mark.parametrize("operation", ["rename", "classify"])
 @pytest.mark.parametrize("boundary,code,expected", [
     ("before_commit", 41, "staged_before_commit"),
@@ -106,11 +113,12 @@ def crash_native(boundary, operation):
     ("after_cleanup", 43, "committed_clean"),
 ])
 def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
-                                                       operation, boundary, code, expected):
+                                                       operation, boundary, code, expected, recovery_sandbox):
+    scratch, resolve = recovery_sandbox
     repo = Path(__file__).resolve().parents[1]
     environment = {
         **os.environ,
-        "TMPDIR": str(tmp_path),
+        "TMPDIR": str(scratch),
         "PYTHONPATH": os.pathsep.join((str(repo / "src"), *sys.path)),
     }
     child = subprocess.run(
@@ -120,7 +128,7 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
          boundary, operation],
         cwd=repo, env=environment, capture_output=True, text=True, timeout=40)
     assert child.returncode == code, (child.stdout, child.stderr)
-    base, = tmp_path.glob("cifereca-organizer-*")
+    base, = scratch.glob("cifereca-organizer-*")
     root = base / "library"
     for name in ("CONFIG", "DATA", "CACHE", "STATE"):
         monkeypatch.setenv("XDG_" + name + "_HOME", str(base / name.lower()))
@@ -199,3 +207,41 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
             assert intent.read_bytes() == raw
             assert lease.strict_current()
 
+            if boundary != "after_cleanup":
+                from cifereca.core.library_organizer_disposable_recovery import disposable_recovery_sandbox
+                redundant = new if authoritative == old else old
+                keep_inode = authoritative.stat().st_ino
+                keep_bytes = authoritative.read_bytes()
+                with disposable_recovery_sandbox() as (_, foreign_resolve):
+                    assert not foreign_resolve(scope, lease, intent.stem,
+                        confirmed_token=intent.stem, confirmed_state=expected)
+                assert not resolve(scope, lease, intent.stem,
+                    confirmed_token="0" * 64, confirmed_state=expected)
+                assert not resolve(scope, lease, intent.stem,
+                    confirmed_token=intent.stem, confirmed_state="committed_clean")
+                extra = authoritative.with_name("third.epub")
+                os.link(authoritative, extra)
+                assert not resolve(scope, lease, intent.stem,
+                    confirmed_token=intent.stem, confirmed_state=expected)
+                extra.unlink()
+                assert _snapshot(core, root) == before
+                assert not list(journal.glob("*.aborted"))
+                assert not list(journal.glob("*.complete"))
+                assert resolve(scope, lease, intent.stem,
+                    confirmed_token=intent.stem, confirmed_state=expected)
+                assert authoritative.read_bytes() == keep_bytes
+                assert authoritative.stat().st_ino == keep_inode
+                assert not redundant.exists()
+                after = _snapshot(core, root)
+                assert after[1:] == before[1:]
+                assert set(after[0]) == set(before[0]) - {redundant.relative_to(root)}
+                suffix = "aborted" if boundary == "before_commit" else "complete"
+                receipt, = journal.glob("*." + suffix)
+                assert receipt.stem == intent.stem and receipt.read_text() == intent.stem
+                assert inspect_recovery_receipts(scope, lease) == ()
+                assert not resolve(scope, lease, intent.stem,
+                    confirmed_token=intent.stem, confirmed_state=expected)
+                assert _snapshot(core, root) == after
+                assert _disposable_authority(scope, lease) is None
+                assert execution._execution_fence_current(scope, lease) is False
+                assert lease.strict_current()
