@@ -29,17 +29,11 @@ class PluginCoverageTests(unittest.TestCase):
         self.assertFalse(any(row["e2e_gtk_verified"] for row in result["packages"]))
         self.assertIn("baen", [row["package"] for row in result["packages"] if not row["data"]])
 
-    def test_pilot_plugins_classified_without_claiming_real_e2e(self):
+    def test_retired_dev_updater_absent_from_coverage(self):
         report = plugin_coverage.build_report()
-        packages = {row["package"]: row for row in report["packages"]}
-        for name in ("dev-updater",):
-            self.assertIn(name, packages)
-            row = packages[name]
-            self.assertEqual(row["data"], [])
-            self.assertEqual(row["services"], [])
-            self.assertFalse(row["e2e_gtk_verified"])
-            self.assertTrue(row["gap"])
+        self.assertNotIn("dev-updater", [row["package"] for row in report["packages"]])
         self.assertNotIn("dev-updater", report["unclassified"])
+        self.assertNotIn("dev-updater", report["stale"])
 
     def test_all_services_profiles_include_ebooksgratuits(self):
         import datasetctl

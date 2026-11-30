@@ -51,7 +51,7 @@ class ExistingInventoryTests(unittest.TestCase):
     def test_local_plugins_do_not_require_a_fake_http_server(self):
         rows = {r["package"]: r for r in coverage.build_report()["packages"]}
         for name in ("home-page", "diagnostics-page", "epub_optimizer",
-                     "dev-updater", "runtime-kobo-adept"):
+                     "runtime-kobo-adept"):
             self.assertEqual(rows[name]["dimensions"]["http_fixture"],
                              "not_applicable", name)
         self.assertEqual(rows["provider-bnf-pret"]["dimensions"]["http_fixture"],
