@@ -1449,6 +1449,11 @@ if __name__ == "__main__":
 def test_current_repository_graph_covers_every_package():
     graph, audited = selector.dependency_graph(ROOT)
     assert audited == set(graph)
-    assert len(graph) >= 28
+    manifests = {path.parent.name for path in (ROOT / "src/plugins").glob("*/cifereca-plugin.json")}
+    assert set(graph) == manifests
+    assert "dev-updater" not in graph
+    # The retirement removes exactly one package; guard against accidental
+    # omission of any other shipped package, not just a stale count.
+    assert len(graph) >= 27
     assert {"maintenance-derived-variants", "maintenance-library-audit",
             "maintenance-library-organizer", "maintenance-local-origin"} <= graph["maintenance-page"]
