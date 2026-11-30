@@ -99,11 +99,18 @@ def _scope(source: SourceKey) -> list[str]:
 
 
 def _lock_ok(lock: InterProcessLock) -> bool:
+    # Shared legacy predicate, including native reviewed relocation.
     return (
         type(lock) is InterProcessLock
-        and lock.consumer_current()
+        and lock._handle is not None
         and lock.path.resolve() == acquisition_lock_file().resolve()
     )
+
+
+def _recovery_lock_ok(lock: InterProcessLock) -> bool:
+    # Completed delivery recovery is an ordinary acquisition consumer,
+    # not an authority to borrow the native relocation's strict lease.
+    return _lock_ok(lock) and lock.consumer_current()
 
 
 def _path_verified(storage, *, root: Path, source: SourceKey,
@@ -145,7 +152,7 @@ def record_completed_delivery_for_recovery(
     # Lazy import prevents a cycle with the executor.
     from .convergence_execution import CompletedDelivery
 
-    if (type(source) is not SourceKey or not _lock_ok(shared_lock)
+    if (type(source) is not SourceKey or not _recovery_lock_ok(shared_lock)
             or type(offer_id) is not str or not offer_id
             or len(offer_id) > 1024
             or type(completed) is not CompletedDelivery
@@ -245,7 +252,7 @@ def recover_completed_delivery(
     """
     from .convergence_execution import CompletedDelivery
 
-    if (type(source) is not SourceKey or not _lock_ok(shared_lock)
+    if (type(source) is not SourceKey or not _recovery_lock_ok(shared_lock)
             or type(offer_id) is not str or not offer_id
             or len(offer_id) > 1024):
         return None
@@ -312,7 +319,7 @@ def recover_completed_delivery(
     _require_idle_connection(storage)
     with storage._lock, storage._connect() as db:
         db.execute("BEGIN")
-        if (not _lock_ok(shared_lock) or _checkpoint(db, record_id) != row
+        if (not _recovery_lock_ok(shared_lock) or _checkpoint(db, record_id) != row
                 or not _exact_borrower_bound_in_db(db, scope)):
             raise ValueError("canonical_intake_checkpoint_changed")
     return completed
@@ -402,7 +409,7 @@ def mark_completed_delivery_published(
     artifact_id: str, shared_lock: InterProcessLock,
 ) -> None:
     """Best-effort operation journal status; canonical OriginLink is authority."""
-    if (type(source) is not SourceKey or not _lock_ok(shared_lock)
+    if (type(source) is not SourceKey or not _recovery_lock_ok(shared_lock)
             or type(offer_id) is not str
             or type(artifact_id) is not str
             or not artifact_id.startswith("sha256:")):
