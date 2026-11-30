@@ -93,6 +93,15 @@ def test_real_manifest_worker_on_disposable_core(monkeypatch, case):
                         assert core.storage.placement_for_path(old) is None
                         updated, = core.storage.catalog_entries(placement_id=row["placement_id"])
                         assert updated["metadata"]["path"] == str(new)
+                        receipts = base / "organizer-recovery"
+                        intent, = receipts.glob("*.intent")
+                        complete, = receipts.glob("*.complete")
+                        assert complete.stem == intent.stem
+                        assert complete.read_text() == intent.stem
+                        from cifereca.core.library_organizer_review import admit_organizer_review
+                        from cifereca.core.library_organizer_recovery_journal import inspect_disposable_recovery
+                        with InterProcessLock(lock_path, existing_nofollow=True) as lease:
+                            assert inspect_disposable_recovery(admit_organizer_review(service), lease) == ()
                     else:
                         assert result == {"status": "blocked", "changed": 0}
                         assert _snapshot(core, root) == before
