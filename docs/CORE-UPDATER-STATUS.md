@@ -119,7 +119,8 @@ cette vérification de publication.
 ## Retrait des interfaces historiques (#8536)
 
 Le plugin de découverte et le broker de consultation sont retirés. Les
-anciens packages restent physiquement dans le magasin, avec leurs pointeurs
+anciens packages désignés par la politique déclarative embarquée
+`retired-plugin-packages.json` restent physiquement dans le magasin, avec leurs pointeurs
 et octets ; le Core courant ne les charge plus, ne les inclut plus dans les
 dépendances actives et refuse leur installation ou réactivation. Un retour
 vers le Core historique conserve son comportement et les octets nécessaires.
@@ -134,3 +135,7 @@ Les publications partielles et les anciens ZIP officiels autonomes ne sont
 plus produits. Le workflow manuel de packaging de développement conserve
 ses artefacts temporaires pour les usages de test et de packaging, pas pour
 un parcours utilisateur supporté. Aucun historique de release n'est réécrit.
+
+Le gate full-install vérifie aussi la migration d'un ancien package activé et
+lanceur géré sur fixture : absence du runtime courant, octets et pointeur
+inchangés, lanceur public absent, child venv présent après rollback et re-update.
