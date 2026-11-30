@@ -237,7 +237,7 @@ class Tests(unittest.TestCase):
         return original, approval, Stage()
 
     def review(self, approval):
-        return {"number": 123, "generation": self.api.issue["closed_at"],
+        return {"action": "purge", "number": 123, "generation": self.api.issue["closed_at"],
                 "stage_sha": STAGE, "manifest_sha256": approval["manifest_sha256"],
                 "main_sha": HEAD, "reviewed": True, "reason": "No new durable knowledge",
                 "evidence": []}
@@ -352,6 +352,64 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(c.Refusal, "no unit gain"):
             c.unit_plan(c.snapshot(self.api, 123))
         self.assertEqual(c.unit_replacement("Unique proof", 123), "Unique proof")
+        self.assertEqual(self.api.writes, [])
+
+
+    def test_unit_restore_keeps_stage_and_refuses_divergence(self):
+        original, approval, stage = self.unit_fixture()
+        c.unit_apply(self.api, stage, 123, approval)
+        review = dict(self.review(approval), action="restore", reason="Restore exact staged originals")
+        target = self.api.comments[0]["body"]
+        self.api.comments[0]["body"] = "external edit"
+        with self.assertRaisesRegex(c.Refusal, "unit text divergence"):
+            c.unit_restore(self.api, stage, review, HEAD)
+        self.api.comments[0]["body"] = target
+        with patch.object(self.api, "replace_comment", side_effect=c.Refusal("interrupted restore")):
+            with self.assertRaisesRegex(c.Refusal, "interrupted restore"):
+                c.unit_restore(self.api, stage, review, HEAD)
+        self.assertEqual(c.unit_restore(self.api, stage, review, HEAD)["status"], "UNIT_RESTORED")
+        clean, markers = c.unit_split(c.snapshot(self.api, 123))
+        self.assertEqual(c.issue_texts(clean), c.issue_texts(original))
+        self.assertTrue(markers[-1].startswith(c.UNIT_RESTORED))
+        self.assertEqual(stage.remote_head(c.unit_key(self.api.issue)), STAGE)
+        with self.assertRaises(c.Refusal):
+            c.unit_purge(self.api, stage, self.review(approval), HEAD)
+
+    def test_unit_cycle_catches_missed_event_and_reuses_writer(self):
+        _, approval, stage = self.unit_fixture()
+        approvals = c.unit_policy(c.encode([approval]))
+        self.assertEqual(c.unit_cycle(self.api, stage, approvals, (), closure=124)["status"],
+                         "UNIT_NOT_AUTHORIZED")
+        report = c.unit_cycle(self.api, stage, approvals, ())
+        self.assertEqual(report["results"][0]["status"], "UNIT_DONE")
+        self.assertEqual(report["next_page"], 1)
+        self.assertEqual(c.unit_cycle(self.api, stage, approvals, (), closure=123)["status"], "UNIT_DONE")
+        self.assertEqual(len(self.api.writes), 3)
+        self.assertEqual(stage.published, 1)
+        self.assertIsNotNone(stage.remote_head("cursor-v2"))
+
+    def test_unit_cycle_cursor_fair_and_excluded(self):
+        stage = Stage()
+        approvals = {n: {} for n in range(101, 109)}
+        with patch.object(c, "unit_apply", return_value={"status":"UNIT_DONE"}) as apply:
+            first = c.unit_cycle(self.api, stage, approvals, {102})
+            second = c.unit_cycle(self.api, stage, approvals, {102})
+        self.assertEqual((first["page"], first["next_page"], second["page"], second["next_page"]),
+                         (1, 2, 2, 1))
+        self.assertEqual([call.args[2] for call in apply.call_args_list],
+                         [101, 103, 104, 105, 106, 107, 108])
+
+    def test_api_budget_refuses_before_transport(self):
+        api = c.ReadOnlyAPI("synthetic-token")
+        api.remaining = 0
+        with patch.object(api.opener, "open") as opener:
+            with self.assertRaisesRegex(c.Refusal, "budget exhausted"):
+                api.get("/issues/123")
+            opener.assert_not_called()
+
+    def test_legacy_inventory_absent_refuses_before_writer(self):
+        with self.assertRaisesRegex(c.Refusal, "protected legacy staging missing"):
+            c.unit_legacy_exclusions(self.api, Stage())
         self.assertEqual(self.api.writes, [])
 
     def test_unit_activation_closed(self):
