@@ -1234,6 +1234,23 @@ class ArtifactExecutionBrokerImpl:
                                        control=control)
 
     def _execute_transform(self, request, *, transformer_plugin_id="", control=None, admission=None):
+        # A returned input path alone is not a lease for the actual read.
+        # Keep the independent ordinary lease through plan, transform and
+        # publication, including cache hits and abort. Publication may nest
+        # this ordinary lineage but may never borrow a native strict lease.
+        from .locking import InterProcessLock, LockBusyError
+        from .paths import acquisition_lock_file
+        try:
+            with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True):
+                return self._execute_transform_under_lease(
+                    request, transformer_plugin_id=transformer_plugin_id,
+                    control=control, admission=admission)
+        except LockBusyError as error:
+            raise _VariantConflict("Publication locale déjà en cours",
+                                   code="artifact_variant_publication_busy") from error
+
+    def _execute_transform_under_lease(self, request, *, transformer_plugin_id="", control=None,
+                                       admission=None):
         owner, current, _transaction_current = admission or (None, lambda: None, None)
         if self._durable_variant_publication and admission is None:
             raise _VariantConflict("Confirmation de transformation requise",
@@ -3012,6 +3029,19 @@ class ArtifactRoutingBrokerImpl:
         return self._transfer(plan, control)
 
     def _transfer(self, plan, control=None, *, admitted=None):
+        # The canonical USB refusal still precedes acquisition and all I/O.
+        if _is_usb_storage_target(plan.target.target):
+            return self._transfer_under_lease(plan, control, admitted=admitted)
+        from .locking import InterProcessLock, LockBusyError
+        from .paths import acquisition_lock_file
+        try:
+            with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True):
+                return self._transfer_under_lease(plan, control, admitted=admitted)
+        except LockBusyError as error:
+            raise _VariantConflict("Bibliothèque occupée : transfert indisponible",
+                                   code="artifact_route_source_busy") from error
+
+    def _transfer_under_lease(self, plan, control=None, *, admitted=None):
         recorder = getattr(self.service, "_record_action", None)
         try:
             # A caller can hold a previously constructed (or synthetic) plan
