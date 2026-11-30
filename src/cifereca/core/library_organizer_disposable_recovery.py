@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from .duplicate_maintenance_guard import candidate_has_active_dependencies_in_db
 from .derived_variant_publication import _verified_variant_file
 from .library_inventory import _open_root
+from .library_external_reader_hold import external_reader_handoff_clear
 from .library_organizer_disposable import _inode, _isolated_paths
 from ..paths import acquisition_lock_file
 from .library_organizer_recovery_journal import (
@@ -119,13 +120,15 @@ def _remove_redundant(scope, lock, authority, record, token, state, owned):
     keep, remove = (old, new) if state == "staged_before_commit" else (new, old)
     digest, size = record["artifact"][7:], record["size"]
     stamp = sqlite_source_stamp(scope.database)
-    if stamp is None or not owned() or not authority.current():
+    if (stamp is None or not owned() or not authority.current()
+            or not external_reader_handoff_clear(lock)):
         raise ValueError("organizer_recovery_revoked")
 
     def pinned():
         # scope.bound() opens a connection and takes the storage lock;
         # use its memory guard and exact SQL binding inside BEGIN IMMEDIATE.
         return (owned() and scope.current() and lock.strict_current()
+                and external_reader_handoff_clear(lock)
                 and lock.path == acquisition_lock_file(create=False)
                 and not scope.config.get("providers.accounts", [])
                 and _isolated_paths(authority.base)
