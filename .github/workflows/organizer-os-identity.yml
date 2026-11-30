@@ -1,0 +1,52 @@
+name: Organizer OS identity qualification
+on:
+  pull_request:
+    paths:
+      - tests/test_core_p0_8524_os_identity.py
+      - .github/workflows/organizer-os-identity.yml
+permissions:
+  contents: read
+jobs:
+  privileged-synthetic:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Run exact synthetic probes as root
+        shell: bash
+        run: |
+          set -euo pipefail
+          # RUNNER_TEMP is not traversable by the distinct reader UID.
+          # Only this fresh synthetic allocation is made traversable.
+          umask 022
+          scratch="$(mktemp -d /tmp/cifereca-os-XXXXXXXX)"
+          chmod 0755 "$scratch"
+          trap 'sudo -n rm -rf -- "$scratch"' EXIT
+          python3 -m venv "$scratch/venv"
+          py="$scratch/venv/bin/python"
+          "$py" -m pip install pytest==8.3.5
+          probe=tests/test_core_p0_8524_os_identity.py
+          git hash-object "$probe"
+          # The isolated hosted runner is disposable. No library, secrets,
+          # global sysctl changes or repository write token are supplied.
+          mkdir "$scratch/probe"
+          cp "$probe" "$scratch/probe/"
+          cd "$scratch/probe"
+          sudo -n -u '#65534' "$py" -I -c 'import os; assert os.geteuid() == 65534'
+          sudo -n "$py" -m pytest -vv -rs --junitxml=result.xml "$(basename "$probe")"
+          "$py" - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("result.xml").findall(".//testcase")
+          assert {c.attrib["name"] for c in cases} == {
+              "test_distinct_uid_namespace_and_preopened_descriptor",
+              "test_dac_and_lease_composition",
+              "test_writer_must_reuse_leased_descriptor",
+          }
+          assert len(cases) == 3
+          assert all(not any(c.find(tag) is not None for tag in
+                             ("skipped", "failure", "error")) for c in cases)
+          print("OS_IDENTITY_QUALIFICATION: 3 PASS, 0 SKIP")
+          PY

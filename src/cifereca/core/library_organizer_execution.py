@@ -41,7 +41,7 @@ def _admitted_execution_current(scope, lock, still_current):
 
 
 def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=False,
-                            still_current=lambda: True, receipt_current=None):
+                            still_current=lambda: True, receipt_current=None, manifest=None):
     """Isolated recipe for exact independent relocations, never keeper.
 
     Delegate all writes to the existing maintenance broker. A postcheck
@@ -136,7 +136,8 @@ def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=Fal
                 return stopped({"status": "blocked", "changed": 0})
         result = _execute_reviewed_entry(
             scope, entry, stamp, shared_lock=shared_lock,
-            still_current=still_current, receipt_current=receipt)
+            still_current=still_current, receipt_current=receipt,
+            **({"manifest": manifest, "accepted": accepted} if manifest is not None else {}))
         if result["status"] not in ("renamed", "classified"):
             return stopped(result)
         completed += 1
@@ -166,7 +167,7 @@ class _ReviewedRelocationControl:
 
 
 def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
-                            receipt_current):
+                            receipt_current, manifest=None, accepted=None):
     from ..artifact_runtime import LibraryMaintenanceBrokerImpl
     from ..plugin_api import LibraryMutationRequest
 
@@ -231,6 +232,14 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
                 return {"status": "blocked", "changed": 0}
             lease = _RelocationFileLease(admission._disposable_authority.base, old, new)
             admission._file_lease = lease
+        if manifest is not None:
+            from .library_organizer_pilot_manifest import _PilotManifest
+            if (type(manifest) is not _PilotManifest
+                    or not shared_lock.strict_current()
+                    or not manifest.entry_current(scope, accepted, entry, _leased_file=lease)
+                    or still_current() is not True):
+                return {"status": "blocked", "changed": 0}
+        if lease is not None:
             if still_current() is not True:
                 return {"status": "blocked", "changed": 0}
             journal_token = begin_relocation(scope, shared_lock, entry, row, size)
@@ -459,7 +468,8 @@ def _run_native_reviewed_rename(scope, report, plan, lock, *, view_current,
         admission._disposable_authority = _disposable_authority(scope, lock)
     return execute_reviewed_rename(
         scope, report, plan, shared_lock=lock, confirmed=True,
-        still_current=admission.current, receipt_current=admission.accept_receipt)
+        still_current=admission.current, receipt_current=admission.accept_receipt,
+        manifest=manifest)
 
 
 class _NativePilotConsent:
