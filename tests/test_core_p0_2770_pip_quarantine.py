@@ -16,6 +16,7 @@ import pytest
 from cifereca.plugins.python_quarantine import QuarantineRejected, check_pip_report
 from cifereca.plugins.python_dependencies import PythonDependencyError, PythonDependencyManager
 from cifereca.plugins import python_dependencies as manager_module
+from cifereca.update_progress import update_operation
 
 
 NOW = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
@@ -146,7 +147,16 @@ def test_pip_dry_run_checks_every_wheel_before_any_mutating_install(monkeypatch)
     monkeypatch.setattr(manager_module, "check_pip_report", lambda report, now: (
         item["download_info"]["url"] + "#sha256=" + SHA,
     ))
-    PythonDependencyManager(allow_index=True)._pip_install(("sample-pkg>=1",), ())
+    events = []
+    with update_operation("dev_snapshot", callback=events.append):
+        PythonDependencyManager(allow_index=True)._pip_install(("sample-pkg>=1",), ())
+    assert [(e["stage"], e["status"]) for e in events if e["stage"].startswith("pip_")] == [
+        ("pip_resolve", "RUNNING"), ("pip_resolve", "OK"),
+        ("pip_admit", "RUNNING"), ("pip_admit", "OK"),
+        ("pip_install", "RUNNING"), ("pip_install", "OK"),
+    ]
+    assert all(e["duration_ms"] >= 0 for e in events if e["stage"].startswith("pip_") and e["status"] == "OK")
+    assert item["download_info"]["url"] not in repr(events)
     assert len(called) == 2
     assert "--dry-run" in called[0] and "--report" in called[0]
     assert "--only-binary=:all:" in called[0]
@@ -172,8 +182,13 @@ def test_ineligible_or_missing_pypi_proof_never_mutates_venv(monkeypatch):
         def reject(plan, now):
             raise QuarantineRejected(code)
         monkeypatch.setattr(manager_module, "check_pip_report", reject)
+        events = []
         with pytest.raises(PythonDependencyError, match="^" + code + "$"):
-            PythonDependencyManager(allow_index=True)._pip_install(("sample-pkg",), ())
+            with update_operation("dev_snapshot", callback=events.append):
+                PythonDependencyManager(allow_index=True)._pip_install(("sample-pkg",), ())
+        assert any(e["stage"] == "pip_admit" and e["status"] == "ERROR" for e in events)
+        assert not any(e["stage"] == "pip_install" for e in events)
+        assert events[-1]["outcome"] == "failed"
         assert len(commands) == 1 and "--dry-run" in commands[0]
     commands.clear()
     with pytest.raises(PythonDependencyError, match="dependency_provenance_unavailable"):
@@ -244,8 +259,70 @@ def test_no_candidate_to_change_skips_mutating_pip(monkeypatch):
         )
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(subprocess, "run", fake_pip)
-    PythonDependencyManager(allow_index=True)._pip_install(("already-installed",), ())
+    events = []
+    with update_operation("dev_snapshot", callback=events.append):
+        PythonDependencyManager(allow_index=True)._pip_install(("already-installed",), ())
     assert len(calls) == 1 and "--dry-run" in calls[0]
+    assert not any(e["stage"] == "pip_install" for e in events)
+
+
+def test_resolver_timeout_progress_is_closed_and_does_not_install(monkeypatch):
+    calls = []
+    secret = "https://private.invalid/?token=TIMEOUT"
+    def blocked(command, **kwargs):
+        calls.append(command)
+        raise subprocess.TimeoutExpired([secret], kwargs["timeout"], output=secret, stderr=secret)
+    monkeypatch.setattr(subprocess, "run", blocked)
+    events = []
+    with pytest.raises(subprocess.TimeoutExpired):
+        with update_operation("dev_snapshot", callback=events.append):
+            PythonDependencyManager(allow_index=True)._pip_install(("sample-pkg",), ())
+    assert len(calls) == 1 and "--dry-run" in calls[0]
+    assert [(e["stage"], e["status"], e.get("reason_code")) for e in events if e["stage"].startswith("pip_")] == [
+        ("pip_resolve", "RUNNING", None), ("pip_resolve", "ERROR", "timeout"),
+    ]
+    assert events[-1]["outcome"] == "failed"
+    assert secret not in repr(events)
+
+
+@pytest.mark.parametrize("outcome", ["already_satisfied", "verified", "verification_failed"])
+def test_postinstall_verification_reports_only_executed_work(monkeypatch, outcome):
+    manager = PythonDependencyManager(allow_index=False)
+    requirement = SimpleNamespace(name="sample-pkg", version=">=1")
+    monkeypatch.setattr(manager, "requirements", lambda _manifests: (requirement,))
+    monkeypatch.setattr(manager, "wheel_dirs", lambda _roots: ())
+    monkeypatch.setattr(manager_module, "_running_in_venv", lambda: True)
+    versions = {}
+    monkeypatch.setattr(manager_module, "_installed_versions", lambda: dict(versions))
+    secret = "https://private.invalid/?token=VERIFY"
+    def check(_requirement):
+        return SimpleNamespace(ok=outcome == "already_satisfied" or (bool(versions) and outcome == "verified"), message=secret)
+    monkeypatch.setattr(manager_module, "check_system_requirement", check)
+    calls = []
+    def install(requested, wheels):
+        calls.append("install")
+        versions["sample-pkg"] = ("sample-pkg", "1.2.3")
+    def restore(before, wheels):
+        calls.append("restore")
+        versions.clear()
+        versions.update(before)
+    monkeypatch.setattr(manager, "_pip_install", install)
+    monkeypatch.setattr(manager, "_restore", restore)
+    events = []
+    if outcome == "verification_failed":
+        with pytest.raises(PythonDependencyError):
+            with update_operation("dev_snapshot", callback=events.append):
+                manager.ensure(())
+        assert calls == ["install", "restore"] and not versions
+    else:
+        with update_operation("dev_snapshot", callback=events.append):
+            transaction = manager.ensure(())
+        assert transaction.changed is (outcome == "verified")
+        assert calls == (["install"] if outcome == "verified" else [])
+    phases = [e["status"] for e in events if e["stage"] == "pip_verify"]
+    assert phases == {"already_satisfied": [], "verified": ["RUNNING", "OK"],
+                      "verification_failed": ["RUNNING", "ERROR"]}[outcome]
+    assert secret not in repr(events)
 
 
 def test_rollback_reinstalls_only_through_quarantine_gate(monkeypatch):
@@ -367,9 +444,18 @@ def test_offline_plugin_install_resolves_and_installs_only_attested_file(
             )
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(subprocess, "run", fake_pip)
-    PythonDependencyManager(allow_index=False)._pip_install(
-        ("sample-pkg>=1",), (trusted, evil),
-    )
+    events = []
+    with update_operation("dev_snapshot", callback=events.append):
+        PythonDependencyManager(allow_index=False)._pip_install(
+            ("sample-pkg>=1",), (trusted, evil),
+        )
+    assert [(e["stage"], e["status"]) for e in events if e["stage"].startswith("pip_")] == [
+        ("pip_wheelhouse", "RUNNING"), ("pip_wheelhouse", "OK"),
+        ("pip_resolve", "RUNNING"), ("pip_resolve", "OK"),
+        ("pip_admit", "RUNNING"), ("pip_admit", "OK"),
+        ("pip_install", "RUNNING"), ("pip_install", "OK"),
+    ]
+    assert str(trusted) not in repr(events)
     assert len(commands) == 2
     assert "--no-index" in commands[0] and "--no-index" in commands[1]
     assert "--dry-run" in commands[0] and "--only-binary=:all:" in commands[0]
