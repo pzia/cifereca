@@ -26,6 +26,7 @@ STAGES = frozenset({
     "manifest_validation", "plugin_backup", "plugin_install",
     "plugin_verification", "restart", "plugin_inspect", "plugin_unpack",
     "plugin_dependencies", "plugin_enable",
+    "pip_wheelhouse", "pip_resolve", "pip_admit", "pip_install", "pip_verify",
 })
 METHODS = frozenset({
     "github", "archive", "source", "rollback", "dev_snapshot",

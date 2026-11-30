@@ -16,6 +16,7 @@ import pytest
 from cifereca.plugins.python_quarantine import QuarantineRejected, check_pip_report
 from cifereca.plugins.python_dependencies import PythonDependencyError, PythonDependencyManager
 from cifereca.plugins import python_dependencies as manager_module
+from cifereca.update_progress import update_operation
 
 
 NOW = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
@@ -146,7 +147,16 @@ def test_pip_dry_run_checks_every_wheel_before_any_mutating_install(monkeypatch)
     monkeypatch.setattr(manager_module, "check_pip_report", lambda report, now: (
         item["download_info"]["url"] + "#sha256=" + SHA,
     ))
-    PythonDependencyManager(allow_index=True)._pip_install(("sample-pkg>=1",), ())
+    events = []
+    with update_operation("dev_snapshot", callback=events.append):
+        PythonDependencyManager(allow_index=True)._pip_install(("sample-pkg>=1",), ())
+    assert [(e["stage"], e["status"]) for e in events if e["stage"].startswith("pip_")] == [
+        ("pip_resolve", "RUNNING"), ("pip_resolve", "OK"),
+        ("pip_admit", "RUNNING"), ("pip_admit", "OK"),
+        ("pip_install", "RUNNING"), ("pip_install", "OK"),
+    ]
+    assert all(e["duration_ms"] >= 0 for e in events if e["stage"].startswith("pip_") and e["status"] == "OK")
+    assert item["download_info"]["url"] not in repr(events)
     assert len(called) == 2
     assert "--dry-run" in called[0] and "--report" in called[0]
     assert "--only-binary=:all:" in called[0]
@@ -172,8 +182,13 @@ def test_ineligible_or_missing_pypi_proof_never_mutates_venv(monkeypatch):
         def reject(plan, now):
             raise QuarantineRejected(code)
         monkeypatch.setattr(manager_module, "check_pip_report", reject)
+        events = []
         with pytest.raises(PythonDependencyError, match="^" + code + "$"):
-            PythonDependencyManager(allow_index=True)._pip_install(("sample-pkg",), ())
+            with update_operation("dev_snapshot", callback=events.append):
+                PythonDependencyManager(allow_index=True)._pip_install(("sample-pkg",), ())
+        assert any(e["stage"] == "pip_admit" and e["status"] == "ERROR" for e in events)
+        assert not any(e["stage"] == "pip_install" for e in events)
+        assert events[-1]["outcome"] == "failed"
         assert len(commands) == 1 and "--dry-run" in commands[0]
     commands.clear()
     with pytest.raises(PythonDependencyError, match="dependency_provenance_unavailable"):
@@ -367,9 +382,18 @@ def test_offline_plugin_install_resolves_and_installs_only_attested_file(
             )
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(subprocess, "run", fake_pip)
-    PythonDependencyManager(allow_index=False)._pip_install(
-        ("sample-pkg>=1",), (trusted, evil),
-    )
+    events = []
+    with update_operation("dev_snapshot", callback=events.append):
+        PythonDependencyManager(allow_index=False)._pip_install(
+            ("sample-pkg>=1",), (trusted, evil),
+        )
+    assert [(e["stage"], e["status"]) for e in events if e["stage"].startswith("pip_")] == [
+        ("pip_wheelhouse", "RUNNING"), ("pip_wheelhouse", "OK"),
+        ("pip_resolve", "RUNNING"), ("pip_resolve", "OK"),
+        ("pip_admit", "RUNNING"), ("pip_admit", "OK"),
+        ("pip_install", "RUNNING"), ("pip_install", "OK"),
+    ]
+    assert str(trusted) not in repr(events)
     assert len(commands) == 2
     assert "--no-index" in commands[0] and "--no-index" in commands[1]
     assert "--dry-run" in commands[0] and "--only-binary=:all:" in commands[0]

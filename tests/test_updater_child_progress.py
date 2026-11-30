@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -248,11 +249,16 @@ def test_apply_child_errors_are_fixed_and_unchained(tmp_path, monkeypatch, failu
     assert captured.value.__suppress_context__
 
 
-@pytest.mark.parametrize("boundary", ["failed_exit", "timeout", "interrupted"])
+@pytest.mark.parametrize("boundary", ["failed_exit", "timeout", "interrupted", "sigint"])
 def test_real_child_is_reaped_before_transaction_restores_packages(tmp_path, monkeypatch, boundary):
     from tests.test_updater import _transactional_update_fixture, _release_with_plugin_manifest
+    if boundary == "sigint" and os.name != "posix":
+        pytest.skip("POSIX SIGINT process boundary")
     real_apply = updater._apply_release_plugin_snapshot
     root, _old, packages, _baseline = _transactional_update_fixture(tmp_path, monkeypatch)
+    marker = updater.config_dir() / "user-data-8537.json"
+    marker.write_bytes(b'{"user":"unchanged"}')
+    retry = False
     before_core = updater._symlink_target(root / "current").resolve()
     before_packages = {key: updater._package_identity(key)
                        for key in ("org.test", "org.only-b", "org.third-party")}
@@ -274,10 +280,18 @@ def test_real_child_is_reaped_before_transaction_restores_packages(tmp_path, mon
     def run(_command, *, timeout, on_line, **child_options):
         def receive(line):
             on_line(line)
-            if boundary == "interrupted":
+            if not retry and boundary == "interrupted":
                 raise KeyboardInterrupt()
+            if not retry and boundary == "sigint":
+                signal.raise_signal(signal.SIGINT)
         # Only the timeout case intentionally exceeds its deadline. Give
         # the actual child startup time under parallel CI scheduling.
+        if retry:
+            return _run(tmp_path, f'''
+                from pathlib import Path
+                Path({str(payload)!r}).write_bytes(b"successful reapplication")
+                print(\'{{"ok":true}}\', flush=True)
+            ''', on_line=receive, timeout=5, **child_options)
         return _run(tmp_path, f'''
             import sys, time, json
             from pathlib import Path
@@ -298,7 +312,7 @@ def test_real_child_is_reaped_before_transaction_restores_packages(tmp_path, mon
     monkeypatch.setattr(updater, "_restore_transaction_packages", verified_restore)
     events = []
     expected = {"failed_exit": updater.UpdateError, "timeout": TimeoutError,
-                "interrupted": KeyboardInterrupt}[boundary]
+                "interrupted": KeyboardInterrupt, "sigint": KeyboardInterrupt}[boundary]
     with pytest.raises(expected):
         with update_operation("source", callback=events.append):
             updater.install_source(source)
@@ -308,3 +322,15 @@ def test_real_child_is_reaped_before_transaction_restores_packages(tmp_path, mon
     assert [e["status"] for e in events if e["stage"] == "rollback"] == ["ROLLBACK", "OK"]
     assert [(e["plugin_index"], e["plugin_total"]) for e in events if e["stage"] == "plugin_install"] == [(2, 3)]
     assert events[-1]["outcome"] == "failed"
+    assert marker.read_bytes() == b'{"user":"unchanged"}'
+    retry = True
+    reapplied = []
+    with update_operation("source", callback=reapplied.append):
+        result = updater.install_source(source)
+    assert result["ok"] and result["plugins"]["ok"]
+    assert updater._symlink_target(root / "current").resolve() != before_core
+    assert payload.read_bytes() == b"successful reapplication"
+    assert updater._package_identity("org.third-party") == before_packages["org.third-party"]
+    assert marker.read_bytes() == b'{"user":"unchanged"}'
+    assert len(children) == 2 and all(child.poll() is not None for child in children)
+    assert reapplied[-1]["outcome"] == "success"
