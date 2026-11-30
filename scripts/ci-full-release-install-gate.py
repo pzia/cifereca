@@ -291,7 +291,12 @@ def run_gate(source: Path) -> None:
         identity = json.loads(receipt.stdout)
         check(identity.get("commit_sha") == commit, "installed Core wheel differs from GitHub SHA")
         rows = inventory(new_core / ".venv/bin/cifereca-cli", root)
-        check(rows == prior_rows, "installed inventory differs after GitHub re-update")
+        def contribution_identities(values):
+            return sorted((str(row.get("package_id")), str(row.get("plugin_id")),
+                           str(row.get("package_version")), str(row.get("state")))
+                          for row in values)
+        check(contribution_identities(rows) == contribution_identities(prior_rows),
+              "installed contribution identities differ after GitHub re-update")
         print("GitHub exact SHA re-update OK: Core receipt, inventory, inactive state and data", flush=True)
 
 

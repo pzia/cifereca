@@ -792,7 +792,11 @@ def test_status_deep_history_observation_never_reads_payload(tmp_path, monkeypat
         for j in range(10):
             version = f"{j}.0.0"
             _write_plugin_package(packages, package_id, version, b"fixture", version)
-            (packages / package_id / version / "second.bin").write_bytes(b"second")
+            directory = packages / package_id / version
+            for number in range(19):
+                (directory / f"historical-{number:02d}.bin").write_bytes(b"historical fixture")
+            with zipfile.ZipFile(directory / "archive.zip", "w") as archive:
+                archive.writestr("payload.txt", "historical archive fixture")
         identity = updater._package_identity(package_id)
         transaction["packages"][package_id] = {"before": identity, "after": identity}
     updater._save_transaction(path, transaction, "applied")
@@ -839,7 +843,7 @@ def test_status_deep_history_observation_never_reads_payload(tmp_path, monkeypat
     assert updater.main(["--status", "--verify", "--json"]) == 0
     verified = updater.json.loads(capsys.readouterr().out)
     assert verified["integrity"]["state"] == "match"
-    assert verified["integrity"]["files_hashed"] >= 21 * 21
+    assert verified["integrity"]["files_hashed"] >= 21 * 211
     assert verified["integrity"]["packages_compared"] == 23
     with capsys.disabled():
         print("UPDATER_STATUS_FIXTURE " + updater.json.dumps({
