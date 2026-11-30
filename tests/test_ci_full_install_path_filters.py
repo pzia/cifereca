@@ -77,6 +77,7 @@ def test_core_updater_and_packaging_changes_keep_the_real_rollback_gate():
             "VERSION",
             "scripts/ci-full-release-install-gate.py",
             "scripts/prepare-admitted-wheelhouse.py",
+            "scripts/package_full_release.py",
             ".github/workflows/core-full-install.yml",
         ):
             assert _routed(event, file), (event, file)

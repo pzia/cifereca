@@ -31,3 +31,30 @@ choisir explicitement `--verify` (ou `--details` pour les seules versions).
 Le statut ne modifie aucun journal, pointeur, package, cache ni génération.
 Les hashes aux points métier et la politique de rétention #5069 restent
 inchangés. Le statut n'est ni une commande de réparation ni un GC.
+
+## ZIP officiel complet (contrat candidat #8535)
+
+Le producteur assemble les entrées Git du commit exact et les wheels
+admises par le mécanisme de quarantaine existant. Le premier profil est
+Linux x86_64 / Python 3.11, correspondant au runner de release actuel ;
+les autres profils ne sont pas déclarés qualifiés par ce changement.
+L'artefact est ajouté à la liste stricte de publication et aux vérifications
+Sigstore existantes, sans nouvelle release déclenchée par ce changement.
+
+Après vérification indépendante de la signature officielle et du SHA256
+associé aux octets signés :
+
+```sh
+cifereca-update /chemin/release.zip --expected-sha256 EMPREINTE_VERIFIEE
+```
+
+L'updater ne prétend pas effectuer lui-même la vérification Sigstore :
+il vérifie l'empreinte fournie sur les octets de sa copie privée avant
+extraction, exige le manifest plugins, les sources et la wheelhouse, puis
+utilise `install_source` avec sauvegarde pré-activation. Le reçu distingue
+`caller_supplied_digest` de la provenance GitHub. Les appels internes
+historiques à `install_archive` restent possibles sans ce paramètre ;
+l'interface CLI publique l'exige. La commande `--dry-run` n'exécute ni
+pip ni activation. Le gate existant de full-install est routé vers le ZIP
+complet et conserve la preuve de rollback Core + plugins. Ce gate ne
+constitue pas encore une preuve de signature de publication réelle.

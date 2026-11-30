@@ -2,8 +2,8 @@
 """P0 #857: real full-release install plus Core rollback on injected failure.
 
 The success path retains plugin-release.json and installs all shipped plugins.
-The negative path fails after the Core switch, before plugin mutation; it tests
-Core rollback, not the distinct plugins-only transactional rollback contract.
+The negative path runs the real child and injects failure after plugin
+mutation. The transaction must restore the Core and complete plugin store.
 """
 from __future__ import annotations
 
@@ -60,6 +60,14 @@ def run_gate(source: Path) -> None:
 
         from cifereca import updater
         from cifereca.plugins import PackageStore
+        from package_full_release import build_full_release
+
+        archive = build_full_release(source, root / "full-release.zip")
+        with archive.open("rb") as stream:
+            expected_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+
+        def install():
+            return updater.install_archive(archive, expected_sha256=expected_sha256, keep=3)
 
         expected = updater._release_plugin_manifest(source)
         check(bool(expected), "missing or empty original plugin-release.json")
@@ -73,8 +81,10 @@ def run_gate(source: Path) -> None:
             path.write_bytes(value)
 
         print(f"Full release install: {len(expected)} expected packages", flush=True)
-        result = updater.install_source(source, keep=3)
+        result = install()
         check(result.get("ok") is True, f"full install not confirmed: {result}")
+        check(result.get("provenance", {}).get("sha256") == expected_sha256,
+              "archive digest missing from install provenance")
         check(isinstance(result.get("plugins"), dict) and result["plugins"].get("ok") is True,
               "release plugins installation not confirmed")
         link = paths["CIFERECA_INSTALL_ROOT"] / "current"
@@ -200,7 +210,7 @@ def run_gate(source: Path) -> None:
             updater, "run_plugin_child", side_effect=simulated_failed_smoke,
         ) as failed:
             try:
-                updater.install_source(source, keep=3)
+                install()
             except updater.ReleasePluginSmokeError as exc:
                 check(exc.reason_code == "smoke_contributions_failed",
                       "wrong sanitized child smoke failure reason")
@@ -223,7 +233,7 @@ def run_gate(source: Path) -> None:
 
         # After proving rollback on the same source SHA and isolated XDG
         # state, a normal second update with preserved activation MUST work.
-        repaired = updater.install_source(source, keep=3)
+        repaired = install()
         check(repaired.get("ok") is True and repaired["plugins"].get("ok") is True,
               "full update over previous active/inactive state did not recover")
         check(store.active_version(disabled_package) is None,
