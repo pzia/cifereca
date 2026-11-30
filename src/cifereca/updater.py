@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from functools import wraps
 import threading
 import hashlib
+import hmac
 import io
 import json
 import re
@@ -220,8 +221,12 @@ def _extract_release(archive: Path, staging: Path) -> Path:
             raise UpdateError("Archive vide")
         total = 0
         roots: set[str] = set()
+        seen: set[PurePosixPath] = set()
         for info in infos:
             p = _safe_member(info)
+            if p in seen:
+                raise UpdateError("Entrée ZIP dupliquée dans l'archive")
+            seen.add(p)
             total += int(info.file_size)
             if total > MAX_RELEASE_UNCOMPRESSED_BYTES:
                 raise UpdateError("Archive trop volumineuse après extraction")
@@ -1929,6 +1934,33 @@ def install_github(
         return result
 
 
+def _copy_verified_release_archive(archive: Path, snapshot: Path, expected_sha256: str) -> None:
+    """Bind the caller's trusted digest to the private bytes actually extracted."""
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256):
+        raise UpdateError("SHA256 attendu invalide")
+    limit = MAX_RELEASE_UNCOMPRESSED_BYTES + 16 * 1024 * 1024
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        # Non-blocking open prevents an attacker-controlled FIFO from hanging
+        # the updater before the regular-file check.
+        fd = os.open(archive, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as src:
+            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                raise UpdateError("Archive ZIP non régulière")
+            with snapshot.open("xb") as dst:
+                while chunk := src.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise UpdateError("Archive ZIP trop volumineuse")
+                    digest.update(chunk)
+                    dst.write(chunk)
+    except OSError:
+        raise UpdateError("Copie privée de l'archive impossible") from None
+    if not hmac.compare_digest(digest.hexdigest(), expected_sha256.lower()):
+        raise UpdateError("SHA256 de l'archive différent de l'empreinte attendue")
+
+
 @_serial_updater_operation
 def install_archive(
     archive: Path,
@@ -1936,6 +1968,7 @@ def install_archive(
     python: str | None = None,
     keep: int = MIN_RETAINED_RELEASES,
     dry_run: bool = False,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     if not dry_run:
         _preflight_incomplete_recovery(install_root())
@@ -1944,7 +1977,25 @@ def install_archive(
     except ArchiveNotFoundError as exc:
         raise UpdateError(str(exc)) from exc
     with tempfile.TemporaryDirectory(prefix="cifereca-update-") as tmp:
-        source = step("snapshot_extract", _extract_release, archive, Path(tmp))
+        provenance = None
+        if expected_sha256 is not None:
+            snapshot = Path(tmp) / "verified.zip"
+            step("snapshot_copy", _copy_verified_release_archive, archive, snapshot, expected_sha256)
+            archive = snapshot
+            provenance = {"type": "archive", "sha256": expected_sha256.lower(),
+                          "verification": "caller_supplied_digest"}
+        source = step("snapshot_extract", _extract_release, archive, Path(tmp) / "source")
+        if provenance is not None:
+            if not _release_plugin_manifest(source):
+                raise UpdateError("Archive officielle complète requise: manifest plugins absent")
+            if not (source / "src" / "plugins").is_dir():
+                raise UpdateError("Archive officielle complète requise: sources plugins absentes")
+            if not (source / "offline-wheels").is_dir():
+                raise UpdateError("dependency_provenance_unavailable")
+            return install_source(source, python=python, keep=keep, dry_run=dry_run,
+                                  provenance=provenance, backup_persistent=True)
+        # Historical internal snapshot consumer. Never infer trust from a
+        # self-declared manifest or adjacent checksum.
         return install_source(source, python=python, keep=keep, dry_run=dry_run)
 
 
@@ -2206,6 +2257,8 @@ def _print(value: dict[str, Any], as_json: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Updater atomique cifereca")
     p.add_argument("archive", nargs="?")
+    p.add_argument("--expected-sha256", metavar="SHA256",
+                   help="Empreinte obtenue après vérification indépendante de la signature officielle du ZIP")
     p.add_argument(
         "--github",
         nargs="?",
@@ -2254,6 +2307,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--python")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
+    if a.expected_sha256 is not None and (not a.archive or a.github is not None
+            or a.rollback or a.status or a.recovery_inspect or a.recovery_reconcile is not None
+            or a.retention_inspect or a.retention_plan or a.maintenance_transactions
+            or a.maintenance_plugins or a.maintenance_dev_backups or a.maintenance_core_backups
+            or a.maintenance_staging or a.maintenance_core_releases or a.maintenance_all or a.apply):
+        p.error("--expected-sha256 exige une installation ZIP")
     if (a.details or a.verify) and not a.status:
         p.error("--details et --verify exigent --status")
     if a.status and (a.archive or a.github is not None or a.rollback or a.dry_run
@@ -2400,7 +2459,10 @@ def main(argv: list[str] | None = None) -> int:
             if not a.archive:
                 p.error("archive ZIP requise (ou utiliser --github [branche|tag|commit])")
             with update_operation("archive", stream=sys.stderr):
-                result = install_archive(a.archive, python=a.python, keep=a.keep, dry_run=a.dry_run)
+                if a.expected_sha256 is None:
+                    raise UpdateError("ZIP officiel: --expected-sha256 vérifié requis")
+                result = install_archive(a.archive, python=a.python, keep=a.keep, dry_run=a.dry_run,
+                                         expected_sha256=a.expected_sha256)
         _print(result, a.json)
         return 1 if a.status and not result["ok"] else 0
     except KeyboardInterrupt:

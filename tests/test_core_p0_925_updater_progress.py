@@ -89,7 +89,7 @@ def test_core_cli_json_stdout_is_single_document_and_progress_stays_on_stderr(
 ):
     if method == "archive":
         monkeypatch.setattr(updater, "install_archive", lambda *a, **kw: {"ok": True, "dry_run": True})
-        args = ["archive.zip", "--dry-run", "--json"]
+        args = ["archive.zip", "--expected-sha256", "a" * 64, "--dry-run", "--json"]
     elif method == "github":
         monkeypatch.setattr(updater, "install_github", lambda *a, **kw: {"ok": True, "github_commit": "a" * 40})
         args = ["--github", "main", "--json"]

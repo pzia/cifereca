@@ -107,6 +107,55 @@ def test_archive_rejects_path_traversal(tmp_path):
             updater.install_archive(archive, dry_run=True)
 
 
+def test_archive_verified_bytes_converge_on_install_source(tmp_path, monkeypatch):
+    source = _mini_project(tmp_path / "source")
+    manifest = source / "src" / "cifereca" / "plugin-release.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"packages":{"org.test":{"version":"1"}}}')
+    (source / "src" / "plugins").mkdir()
+    (source / "src" / "plugins" / "example.txt").write_text("plugin")
+    (source / "offline-wheels").mkdir()
+    (source / "offline-wheels" / "example.whl").write_bytes(b"fixture")
+    archive = tmp_path / "release.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for path in source.rglob("*"):
+            if path.is_file():
+                z.write(path, "project/" + path.relative_to(source).as_posix())
+    expected = updater.hashlib.sha256(archive.read_bytes()).hexdigest()
+    extract = updater._extract_release
+    def replace_original_before_extraction(snapshot, staging):
+        assert snapshot != archive
+        archive.write_bytes(b"replaced")
+        return extract(snapshot, staging)
+    monkeypatch.setattr(updater, "_extract_release", replace_original_before_extraction)
+    def install(extracted, **kwargs):
+        assert (extracted / "VERSION").read_text().strip() == "9.9.9"
+        assert kwargs["provenance"] == {
+            "type": "archive", "sha256": expected, "verification": "caller_supplied_digest",
+        }
+        assert kwargs["backup_persistent"] is True
+        assert kwargs["dry_run"] is True
+        return {"ok": True}
+    monkeypatch.setattr(updater, "install_source", install)
+    assert updater.install_archive(archive, expected_sha256=expected.upper(), dry_run=True)["ok"]
+
+
+def test_archive_digest_failure_precedes_extraction_and_install(tmp_path, monkeypatch):
+    archive = tmp_path / "release.zip"
+    archive.write_bytes(b"not the expected bytes")
+    monkeypatch.setattr(updater, "_extract_release", lambda *a: pytest.fail("extraction"))
+    monkeypatch.setattr(updater, "install_source", lambda *a, **k: pytest.fail("install"))
+    for digest, message in (("x", "SHA256 attendu"), ("a" * 64, "empreinte attendue")):
+        with pytest.raises(updater.UpdateError, match=message):
+            updater.install_archive(archive, expected_sha256=digest, dry_run=True)
+
+
+def test_archive_cli_requires_verified_digest(monkeypatch, capsys):
+    monkeypatch.setattr(updater, "install_archive", lambda *a, **k: pytest.fail("install"))
+    assert updater.main(["archive.zip", "--dry-run", "--json"]) == 1
+    assert "--expected-sha256" in capsys.readouterr().out
+
+
 def test_archive_rejects_windows_drive_paths():
     info = zipfile.ZipInfo("C:/escape.txt")
     with pytest.raises(updater.UpdateError, match="Chemin interdit"):

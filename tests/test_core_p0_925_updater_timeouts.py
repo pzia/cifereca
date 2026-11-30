@@ -127,7 +127,7 @@ def test_hostile_timeout_text_never_leaks_from_core_cli(monkeypatch, capsys):
     def fail(*_args, **_kw):
         raise TimeoutError(SECRET)
     monkeypatch.setattr(updater, "install_archive", fail)
-    assert updater.main(["snapshot.zip", "--json"]) == 1
+    assert updater.main(["snapshot.zip", "--expected-sha256", "a" * 64, "--json"]) == 1
     captured = capsys.readouterr()
     assert json.loads(captured.out)["error"]["code"] == "update_error"
     assert SECRET not in captured.out + captured.err
