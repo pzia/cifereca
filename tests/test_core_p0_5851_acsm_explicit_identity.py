@@ -104,7 +104,7 @@ def test_public_facade_pins_explicit_identity_without_reading_navigation(monkeyp
         service, path, identity_id="reader-A",
     ) == {"status": "complete"}
     assert locks == [
-        (Path("acquisition.lock"), {"reentrant": True}),
+        (Path("acquisition.lock"), {"reentrant": True, "consumer": True}),
         (Path("manual-acsm.lock"), {}),
     ]
     assert calls[0][0:2] == ("import", path)
