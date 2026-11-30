@@ -253,10 +253,12 @@ def add_local_book_actions(window, detail, item, *, Gtk, Gio, ArtifactRouteReque
             return
         try:
             # Recheck placement and widget lease before launching an old action.
-            uri=window.service.local_book_path(placement_id,identity_id=identity_id).as_uri()
-            if not action_current(_button, gtk=True):
-                return
-            Gio.AppInfo.launch_default_for_uri(uri,None)
+            from ..core.local_placement_open_guard import local_reader_lease
+            with local_reader_lease() as lease:
+                uri=window.service.local_book_path(placement_id,identity_id=identity_id).as_uri()
+                if not action_current(_button, gtk=True) or not lease.consumer_current():
+                    return
+                Gio.AppInfo.launch_default_for_uri(uri,None)
         except Exception:
             if not getattr(window, '_closed', False):
                 # Launchers may return private file paths or command details.
