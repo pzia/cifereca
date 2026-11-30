@@ -15,7 +15,7 @@ from tests.test_core_p0_8507_isolated_organizer_authority import _durable_author
 from tests.test_core_p0_8524_pilot_consumer_contention import _snapshot
 
 
-@pytest.mark.parametrize("case", ["rename", "classify", "wrong", "revoked", "changed"])
+@pytest.mark.parametrize("case", ["rename", "classify", "wrong", "revoked", "changed", "config_replaced", "account_changed"])
 def test_real_manifest_worker_on_disposable_core(monkeypatch, case):
     with disposable_organizer_runtime() as (base, open_core):
         with monkeypatch.context() as environment:
@@ -79,6 +79,13 @@ def test_real_manifest_worker_on_disposable_core(monkeypatch, case):
                         view.clear()
                     if case == "changed":
                         old.write_bytes(b"changed")
+                    if case == "config_replaced":
+                        config_path = base / "config.json"
+                        replacement = base / "replacement.json"
+                        replacement.write_bytes(config_path.read_bytes())
+                        replacement.replace(config_path)
+                    if case == "account_changed":
+                        core.config.set("providers.accounts", [{"provider_id": "foreign"}])
                     before = _snapshot(core, root)
                     result = session.execute("0" * 64 if case == "wrong" else session.challenge)
                     if case in ("rename", "classify"):
@@ -103,7 +110,10 @@ def test_real_manifest_worker_on_disposable_core(monkeypatch, case):
                         with InterProcessLock(lock_path, existing_nofollow=True) as lease:
                             assert inspect_disposable_recovery(admit_organizer_review(service), lease) == ()
                     else:
-                        assert result == {"status": "blocked", "changed": 0}
+                        expected = {"status": "blocked", "changed": 0}
+                        if case in ("config_replaced", "account_changed"):
+                            expected["reason"] = "production_fence_held"
+                        assert result == expected
                         assert _snapshot(core, root) == before
                     view.set()
                     after = _snapshot(core, root)
@@ -126,3 +136,18 @@ def test_disposable_runtime_refuses_unisolated_environment_and_replay(monkeypatc
         with pytest.raises(ValueError, match="disposable_runtime_consumed"):
             with open_core():
                 pytest.fail("consumed opener replayed")
+
+
+def test_disposable_opener_expires_with_parent_allocation(monkeypatch):
+    with disposable_organizer_runtime() as (base, open_core):
+        for name in ("CONFIG", "DATA", "CACHE", "STATE"):
+            monkeypatch.setenv("XDG_" + name + "_HOME", str(base / name.lower()))
+    # Even recreation of the path cannot resurrect the factory capability.
+    base.mkdir()
+    try:
+        with pytest.raises(ValueError, match="disposable_runtime_consumed"):
+            with open_core():
+                pytest.fail("expired authority reopened")
+        assert not list(base.iterdir())
+    finally:
+        base.rmdir()
