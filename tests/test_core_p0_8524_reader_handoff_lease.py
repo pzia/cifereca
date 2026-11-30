@@ -214,3 +214,20 @@ def test_native_manifest_cannot_override_durable_external_handoff(monkeypatch):
                         assert not external_reader_handoff_clear(strict)
                 finally:
                     manager.close()
+
+
+def test_external_hold_refuses_foreign_strict_lock_and_symlink(pilot_core):
+    _, _, _, lock_path = pilot_core
+    other = lock_path.with_name("unrelated.lock")
+    with InterProcessLock(other):
+        pass
+    with InterProcessLock(other, existing_nofollow=True) as strict:
+        assert strict.strict_current()
+        assert not external_reader_handoff_clear(strict)
+    with InterProcessLock(lock_path, existing_nofollow=True) as strict:
+        assert external_reader_handoff_clear(strict)
+    marker = lock_path.parent / "organizer-external-reader-held"
+    marker.symlink_to(lock_path.parent / "absent-target")
+    with InterProcessLock(lock_path, existing_nofollow=True) as strict:
+        assert not external_reader_handoff_clear(strict)
+    assert marker.is_symlink()
