@@ -208,8 +208,8 @@ def execute_admitted_convergence(
         ))
         or not isinstance(library_root, Path)
         or type(shared_lock) is not InterProcessLock
-        or shared_lock._handle is None
-        or shared_lock.path.resolve() != acquisition_lock_file().resolve()
+        or not shared_lock.consumer_current()
+        or shared_lock.path.resolve() != acquisition_lock_file(create=False).resolve()
     ):
         raise ValueError("convergence_core_admission_required")
 
@@ -231,7 +231,8 @@ def execute_admitted_convergence(
     def current_memory() -> bool:
         """No database I/O: safe inside canonical publication's SQL lock."""
         try:
-            if (source_context_epoch(service) != admitted_epoch
+            if (not shared_lock.consumer_current()
+                    or source_context_epoch(service) != admitted_epoch
                     or service.accounts is not registered_accounts
                     or service._sessions is not sessions
                     or service.storage is not initial_storage):
