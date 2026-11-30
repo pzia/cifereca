@@ -227,8 +227,36 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
                 assert _snapshot(core, root) == before
                 assert not list(journal.glob("*.aborted"))
                 assert not list(journal.glob("*.complete"))
-                assert resolve(scope, lease, intent.stem,
+                # A path independently retained in SQLite is a veto even
+                # though the journal and the two physical names are exact.
+                core.storage.metadata_set("synthetic-recovery-dependency", str(redundant))
+                assert not resolve(scope, lease, intent.stem,
                     confirmed_token=intent.stem, confirmed_state=expected)
+                assert redundant.samefile(authoritative)
+                with core.storage._lock, core.storage._connect() as db:
+                    db.execute("DELETE FROM metadata WHERE key=?",
+                               ("synthetic-recovery-dependency",))
+                if operation == "classify":
+                    # Simulate the receipt write failing AFTER successful
+                    # redundant-name cleanup. A fresh exact state can seal
+                    # the original intent without a second unlink.
+                    from cifereca.core import library_organizer_disposable_recovery as recovery
+                    def fail_receipt(*args, **kwargs):
+                        raise OSError("synthetic recovery receipt failure")
+                    with monkeypatch.context() as fault:
+                        fault.setattr(recovery, "_write", fail_receipt)
+                        from cifereca.core import library_organizer_recovery_journal as journal_module
+                        fault.setattr(journal_module, "_write", fail_receipt)
+                        assert not resolve(scope, lease, intent.stem,
+                            confirmed_token=intent.stem, confirmed_state=expected)
+                    assert not redundant.exists()
+                    clean = "unstarted" if boundary == "before_commit" else "committed_clean"
+                    assert inspect_recovery_receipts(scope, lease) == ((intent.stem, clean),)
+                    assert resolve(scope, lease, intent.stem,
+                        confirmed_token=intent.stem, confirmed_state=clean)
+                else:
+                    assert resolve(scope, lease, intent.stem,
+                        confirmed_token=intent.stem, confirmed_state=expected)
                 assert authoritative.read_bytes() == keep_bytes
                 assert authoritative.stat().st_ino == keep_inode
                 assert not redundant.exists()
