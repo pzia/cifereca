@@ -12,23 +12,30 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Run exact synthetic probes as root
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/organizer-os-test"
-          py="$RUNNER_TEMP/organizer-os-test/bin/python"
+          # RUNNER_TEMP is not traversable by the distinct reader UID.
+          # Only this fresh synthetic allocation is made traversable.
+          umask 022
+          scratch="$(mktemp -d /tmp/cifereca-os-XXXXXXXX)"
+          chmod 0755 "$scratch"
+          trap 'sudo -n rm -rf -- "$scratch"' EXIT
+          python3 -m venv "$scratch/venv"
+          py="$scratch/venv/bin/python"
           "$py" -m pip install pytest==8.3.5
           probe=tests/test_core_p0_8524_os_identity.py
           git hash-object "$probe"
           # The isolated hosted runner is disposable. No library, secrets,
           # global sysctl changes or repository write token are supplied.
-          mkdir "$RUNNER_TEMP/organizer-probe"
-          cp "$probe" "$RUNNER_TEMP/organizer-probe/"
-          cd "$RUNNER_TEMP/organizer-probe"
+          mkdir "$scratch/probe"
+          cp "$probe" "$scratch/probe/"
+          cd "$scratch/probe"
+          sudo -n -u '#65534' "$py" -I -c 'import os; assert os.geteuid() == 65534'
           sudo -n "$py" -m pytest -vv -rs --junitxml=result.xml "$(basename "$probe")"
           "$py" - <<'PY'
           import xml.etree.ElementTree as ET
