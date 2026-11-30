@@ -6,6 +6,8 @@ import pytest
 from cifereca.core import canonical_recovery as recovery
 from cifereca.core.canonical_publication import publish_completed_acquisition
 from cifereca.storage import Storage
+from cifereca.locking import InterProcessLock
+from cifereca.paths import acquisition_lock_file
 from cifereca.core.convergence_execution import CompletedDelivery
 from tests.test_core_p0_3171_atomic_publication_v14 import new_source, register, target, SHA
 
@@ -15,12 +17,14 @@ def test_completed_delivery_transition_is_atomic_and_idempotent(tmp_path, monkey
     key, snapshot = new_source()
     offer = "synthetic-offer"
     artifact = "sha256:" + SHA
-    monkeypatch.setattr(recovery, "_lock_ok", lambda lock: True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    lease = InterProcessLock(acquisition_lock_file())
+    lease.acquire()
     try:
         with pytest.raises(ValueError, match="checkpoint_missing"):
             recovery.mark_completed_delivery_published(
                 storage, source=key, offer_id=offer, artifact_id=artifact,
-                shared_lock=object(),
+                shared_lock=lease,
             )
         with storage._lock, storage._connect() as db:
             db.execute(
@@ -35,7 +39,7 @@ def test_completed_delivery_transition_is_atomic_and_idempotent(tmp_path, monkey
         with pytest.raises(ValueError, match="checkpoint_conflict"):
             recovery.mark_completed_delivery_published(
                 storage, source=key, offer_id=offer, artifact_id=artifact,
-                shared_lock=object(),
+                shared_lock=lease,
             )
         with storage._lock, storage._connect() as db:
             assert db.execute(
@@ -48,12 +52,12 @@ def test_completed_delivery_transition_is_atomic_and_idempotent(tmp_path, monkey
         recovery.record_completed_delivery_for_recovery(
             storage, source=key, offer_id=offer,
             completed=CompletedDelivery(key, offer, path, SHA, "synthetic-receipt"),
-            library_root=tmp_path / "EBooks", shared_lock=object(),
+            library_root=tmp_path / "EBooks", shared_lock=lease,
         )
         with pytest.raises(ValueError, match="published_origin_unverified"):
             recovery.mark_completed_delivery_published(
                 storage, source=key, offer_id=offer, artifact_id=artifact,
-                shared_lock=object(),
+                shared_lock=lease,
             )
         publish_completed_acquisition(
             storage, library_root=tmp_path / "EBooks", path=path,
@@ -62,16 +66,16 @@ def test_completed_delivery_transition_is_atomic_and_idempotent(tmp_path, monkey
         )
         recovery.mark_completed_delivery_published(
             storage, source=key, offer_id=offer, artifact_id=artifact,
-            shared_lock=object(),
+            shared_lock=lease,
         )
         recovery.mark_completed_delivery_published(
             storage, source=key, offer_id=offer, artifact_id=artifact,
-            shared_lock=object(),
+            shared_lock=lease,
         )
         with pytest.raises(ValueError, match="checkpoint_conflict"):
             recovery.mark_completed_delivery_published(
                 storage, source=key, offer_id=offer,
-                artifact_id="sha256:" + "b" * 64, shared_lock=object(),
+                artifact_id="sha256:" + "b" * 64, shared_lock=lease,
             )
         with storage._lock, storage._connect() as db:
             assert db.execute(
@@ -79,6 +83,7 @@ def test_completed_delivery_transition_is_atomic_and_idempotent(tmp_path, monkey
                 "WHERE acquisition_id=?", (recovery._stage_id(key, offer),),
             ).fetchone() == ("complete", artifact)
     finally:
+        lease.release()
         storage.close()
 
 
@@ -86,14 +91,17 @@ def test_completed_delivery_transition_is_atomic_and_idempotent(tmp_path, monkey
 def test_invalid_artifact_cannot_complete_journal(tmp_path, monkeypatch, artifact):
     storage = Storage(tmp_path / "canonical.sqlite")
     key, _ = new_source()
-    monkeypatch.setattr(recovery, "_lock_ok", lambda lock: True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    lease = InterProcessLock(acquisition_lock_file())
+    lease.acquire()
     try:
         with pytest.raises(ValueError, match="invalid_published_transition"):
             recovery.mark_completed_delivery_published(
                 storage, source=key, offer_id="offer", artifact_id=artifact,
-                shared_lock=object(),
+                shared_lock=lease,
             )
     finally:
+        lease.release()
         storage.close()
 
 
@@ -109,7 +117,9 @@ def test_relocate_completed_checkpoint_preserves_canonical_history(tmp_path, mon
     owner = key.scope.identity_id
     offer = "synthetic-offer"
     artifact = "sha256:" + SHA
-    monkeypatch.setattr(recovery, "_lock_ok", lambda lock: True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    lease = InterProcessLock(acquisition_lock_file())
+    lease.acquire()
     try:
         register(storage, owner, key.scope.provider_id, key.scope.credential_id,
                  account=key.scope.account_id)
@@ -119,7 +129,7 @@ def test_relocate_completed_checkpoint_preserves_canonical_history(tmp_path, mon
         record_id = recovery.record_completed_delivery_for_recovery(
             storage, source=key, offer_id=offer,
             completed=CompletedDelivery(key, offer, old, SHA, "synthetic-receipt"),
-            library_root=root, shared_lock=object(),
+            library_root=root, shared_lock=lease,
         )
         published = publish_completed_acquisition(
             storage, library_root=root, path=old, source=key, snapshot=snapshot,
@@ -128,7 +138,7 @@ def test_relocate_completed_checkpoint_preserves_canonical_history(tmp_path, mon
         if case != "staged":
             recovery.mark_completed_delivery_published(
                 storage, source=key, offer_id=offer, artifact_id=artifact,
-                shared_lock=object(),
+                shared_lock=lease,
             )
         os.link(old, new)
         with storage._lock, storage._connect() as db:
@@ -160,11 +170,11 @@ def test_relocate_completed_checkpoint_preserves_canonical_history(tmp_path, mon
             assert storage.placement_for_path(old) is None
             old.unlink()
             recovered = recovery.recover_completed_delivery(
-                storage, source=key, offer_id=offer, library_root=root, shared_lock=object())
+                storage, source=key, offer_id=offer, library_root=root, shared_lock=lease)
             assert recovered is not None and recovered.path == new
             assert recovered.final_sha256 == SHA and recovered.receipt_ref == "synthetic-receipt"
             recovery.mark_completed_delivery_published(
-                storage, source=key, offer_id=offer, artifact_id=artifact, shared_lock=object())
+                storage, source=key, offer_id=offer, artifact_id=artifact, shared_lock=lease)
         else:
             import sqlite3
             with pytest.raises((ValueError, sqlite3.IntegrityError), match="relocate_|fixture_rollback"):
@@ -183,4 +193,5 @@ def test_relocate_completed_checkpoint_preserves_canonical_history(tmp_path, mon
             else:
                 assert after == checkpoint_before
     finally:
+        lease.release()
         storage.close()
