@@ -87,42 +87,6 @@ def _disposable_directory():
 
 
 @contextmanager
-def _open_disposable_core(base):
-    """Only callable via the fresh-directory factory below."""
-    from ..config import Config
-    from .runtime import CiferecaCore
-
-    if not _isolated_paths(base) or any(base.iterdir()):
-        raise ValueError("disposable_environment_not_isolated")
-    root = base / "library"
-    root.mkdir(mode=0o700)
-    config_path = base / "config.json"
-    config = Config(config_path)
-    config.set("library.directory", str(root))
-    config.set("providers.accounts", [])
-    config.set("identities", [{"id": "A", "label": "A", "directory_name": "A"}])
-    config.save()
-    with CiferecaCore.open(
-        config_path=config_path, database_path=base / "state.sqlite",
-        builtin_ui=False, no_plugins=True, activate_plugins=False,
-        diagnostics_enabled=False,
-    ) as core:
-        account, = core.library.accounts
-        if (account.provider_id, account.credential_id, account.unique_id) != (
-                "local", "local", "local"):
-            raise ValueError("disposable_nonlocal_account")
-        authority = _DisposableAuthority(base, core)
-        with _guard:
-            _active[id(core.library)] = authority
-        try:
-            yield core
-        finally:
-            with _guard:
-                authority.live = False
-                _active.pop(id(core.library), None)
-
-
-@contextmanager
 def disposable_organizer_runtime():
     """Yield fresh directory and one-shot opener for isolated acceptance.
 
@@ -131,16 +95,46 @@ def disposable_organizer_runtime():
     """
     with _disposable_directory() as base:
         used = False
+
         @contextmanager
         def open_core():
             nonlocal used
             if used:
                 raise ValueError("disposable_runtime_consumed")
             used = True
-            with _open_disposable_core(base) as core:
-                yield core
-        yield base, open_core
+            from ..config import Config
+            from .runtime import CiferecaCore
 
+            if not _isolated_paths(base) or any(base.iterdir()):
+                raise ValueError("disposable_environment_not_isolated")
+            root = base / "library"
+            root.mkdir(mode=0o700)
+            config_path = base / "config.json"
+            config = Config(config_path)
+            config.set("library.directory", str(root))
+            config.set("providers.accounts", [])
+            config.set("identities", [{"id": "A", "label": "A", "directory_name": "A"}])
+            config.save()
+            with CiferecaCore.open(
+                config_path=config_path, database_path=base / "state.sqlite",
+                builtin_ui=False, no_plugins=True, activate_plugins=False,
+                diagnostics_enabled=False,
+            ) as core:
+                account, = core.library.accounts
+                if (account.provider_id, account.credential_id, account.unique_id) != (
+                        "local", "local", "local"):
+                    raise ValueError("disposable_nonlocal_account")
+                authority = _DisposableAuthority(base, core)
+                with _guard:
+                    _active[id(core.library)] = authority
+                try:
+                    yield core
+                finally:
+                    with _guard:
+                        authority.live = False
+                        _active.pop(id(core.library), None)
+
+        yield base, open_core
 
 def _disposable_authority(scope, lock):
     with _guard:
