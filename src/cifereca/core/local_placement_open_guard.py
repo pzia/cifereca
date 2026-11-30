@@ -82,4 +82,16 @@ def scoped_existing_placement_path(service, placement, *, identity_id: str) -> P
         raise ValueError("local_placement_path_unavailable") from exc
 
 
-__all__ = ["scoped_existing_placement_path"]
+def local_reader_lease():
+    """Ordinary consumer lease for explicit physical reader handoff.
+
+    Hold through synchronous use or OS launch, not merely path resolution.
+    Returning from an OS launcher is NOT proof that an external reader has
+    finished using the file; the native writer fence remains closed.
+    """
+    from ..locking import InterProcessLock
+    from ..paths import acquisition_lock_file
+    return InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True)
+
+
+__all__ = ["scoped_existing_placement_path", "local_reader_lease"]
