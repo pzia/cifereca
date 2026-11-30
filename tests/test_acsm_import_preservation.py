@@ -211,3 +211,82 @@ def test_acsm_import_is_visible_to_local_library_without_rescan(importer, tmp_pa
     assert matching[0]["provider_id"] == "numilog"
     assert len(after) == len(before) + 1
 
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_import_excludes_maintenance_until_complete_receipt(
+    tmp_path, importer, monkeypatch, nested,
+):
+    """#8462: real facade, local SQLite/FS, only the DRM runtime is synthetic."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from cifereca.locking import InterProcessLock, LockBusyError
+    from cifereca.paths import acquisition_lock_file
+    from cifereca.providers import ProviderConfigurationError
+
+    service, requests = importer
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "isolated-state"))
+    source = tmp_path / "maintenance-contention.acsm"
+    original = b"<fulfillment><id>maintenance</id><format>application/pdf</format></fulfillment>"
+    source.write_bytes(original)
+    lock_path = acquisition_lock_file()
+    before = service.storage.acquisitions()
+    with InterProcessLock(lock_path):
+        pass
+
+    def contend():
+        with InterProcessLock(lock_path, existing_nofollow=True):
+            return True
+
+    probes = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with InterProcessLock(lock_path, existing_nofollow=True) as maintenance:
+            with pytest.raises(ProviderConfigurationError, match="Bibliothèque occupée"):
+                pool.submit(service.import_acsm, source, identity_id="alice").result(timeout=5)
+            assert maintenance.strict_current()
+            assert service.storage.acquisitions() == before
+            assert not requests
+            assert source.read_bytes() == original
+
+        def excluded(phase):
+            with pytest.raises(LockBusyError):
+                pool.submit(contend).result(timeout=5)
+            probes.append(phase)
+
+        original_runtime = service.execute_acquisition_request
+        def runtime(request):
+            excluded("runtime")
+            return original_runtime(request)
+        monkeypatch.setattr(service, "execute_acquisition_request", runtime)
+
+        original_update = service.storage.acquisition_update_state
+        def update(acquisition_id, status, **kwargs):
+            if status == "complete":
+                path = Path(kwargs["metadata"]["path"])
+                assert service.storage.placement_for_path(path) is not None
+                excluded("indexed_before_receipt")
+                result = original_update(acquisition_id, status, **kwargs)
+                excluded("receipt_committed")
+                return result
+            return original_update(acquisition_id, status, **kwargs)
+        monkeypatch.setattr(service.storage, "acquisition_update_state", update)
+
+        outer = (InterProcessLock(lock_path, existing_nofollow=True)
+                 if nested else nullcontext())
+        with outer as lease:
+            result = service.import_acsm(source, identity_id="alice")
+            assert result["status"] == "complete"
+            assert len(requests) == 1
+            if nested:
+                assert lease.strict_current()
+                excluded("nested_return")
+        assert pool.submit(contend).result(timeout=5) is True
+
+    assert probes == ["runtime", "indexed_before_receipt", "receipt_committed"] + (
+        ["nested_return"] if nested else [])
+    receipt = service.storage.acquisition_get(result["acquisition_id"])
+    assert receipt["status"] == "complete"
+    assert receipt["metadata"]["path"] == result["path"]
+    assert Path(result["path"]).is_file()
+    assert source.read_bytes() == original
+    assert service.import_acsm(source, identity_id="alice")["status"] == "unchanged"
+    assert len(requests) == 1

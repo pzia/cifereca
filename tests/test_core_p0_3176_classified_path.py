@@ -140,7 +140,10 @@ def test_classified_target_existing_sqlite_relocation_boundary_isolated(
 
 @pytest.mark.parametrize("case", ["success", "production_hold", "checkpoint", "collision", "sql_failure",
                                   "acsm_success", "acsm_staged", "missing_directory", "missing_directory_hold",
-                                  "acsm_reconstruct", "acsm_expired_loan", "acsm_different_sha"])
+                                  "acsm_reconstruct", "acsm_expired_loan", "acsm_different_sha",
+                                  "combined_success", "combined_hold", "combined_collision",
+                                  "combined_sql_failure", "combined_missing_directory",
+                                  "combined_checkpoint", "combined_missing_directory_hold"])
 def test_native_classification_uses_the_common_writer_and_keeps_authority(
     store, tmp_path, monkeypatch, case,
 ):
@@ -195,16 +198,19 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
         target = root / "A/numilog" / old.name
     else:
         register(store, "A", "seller", "card-A")
-        old, pid = _put_epub(store, root, "Acquisitions/Autrice - Roman commun.epub",
+        combined = case.startswith("combined_")
+        old, pid = _put_epub(store, root, "Acquisitions/" +
+                             ("old.epub" if combined else "Autrice - Roman commun.epub"),
                              metadata=TYPED, provider_id="local")
-        target = root / "A/Livres/Autrice" / old.name
-        if case not in ("missing_directory", "missing_directory_hold"):
+        target = root / "A/Livres/Autrice/Autrice - Roman commun.epub"
+        if case not in ("missing_directory", "missing_directory_hold", "combined_missing_directory",
+                        "combined_missing_directory_hold"):
             target.parent.mkdir(parents=True)
     with store._lock, store._connect() as db:
         db.execute("UPDATE placements SET metadata_json=? WHERE placement_id=?",
                    (json.dumps({"relative_path": str(old.relative_to(root)),
                                 "artifact_kind": "file"}), pid))
-    if case == "checkpoint":
+    if case in ("checkpoint", "combined_checkpoint"):
         store.acquisition_put({
             "provider_id": "local", "credential_id": "fixture-account",
             "identity_id": "A", "item_id": "fixture-checkpoint",
@@ -238,7 +244,7 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
                  _records={"organizer": NS(service=plugin, activation_brokers=resolver)})
     page = broker.preview(identity_id="A", confirmed=True)
     draft = broker.prepare_dry_run(token=page.token, confirmed=True)
-    if case == "checkpoint" and draft is None:
+    if case in ("checkpoint", "combined_checkpoint") and draft is None:
         # A dependency can already prevent a preview. Never manufacture a
         # plan just to reach the writer.
         assert old.read_bytes() == data and store.placement_get(pid) == baseline
@@ -249,12 +255,13 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
     entry, = page.dry_run_entries
     assert entry.operation == "classify" and entry.state == "relocation_held"
     assert entry.proposed == str(target.relative_to(root / "A"))
-    if case not in ("production_hold", "missing_directory_hold"):
+    if case not in ("production_hold", "missing_directory_hold", "combined_hold",
+                    "combined_missing_directory_hold"):
         monkeypatch.setattr(library_organizer_execution, "_execution_fence_current",
                             lambda scope, lock: scope.root == root and scope.storage is store)
-    if case == "collision":
+    if case in ("collision", "combined_collision"):
         target.write_bytes(b"foreign")
-    elif case == "sql_failure":
+    elif case in ("sql_failure", "combined_sql_failure"):
         def fail(*args, **kwargs):
             raise RuntimeError("synthetic SQLite failure")
         monkeypatch.setattr(store, "relocate_local_path", fail)
@@ -270,6 +277,8 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
     assert ui.open(NS(MessageDialog=Dialog))
     dialog, = Dialog.dialogs
     assert "rangement" in dialog.label
+    if case.startswith("combined_"):
+        assert "renommage" in dialog.label
     assert entry.current in dialog.body and entry.proposed in dialog.body
     assert old.read_bytes() == data and store.placement_get(pid) == baseline
     dialog.respond("apply")
@@ -277,7 +286,8 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
     runner.run()
     assert not ui.open(NS(MessageDialog=Dialog))
     if case in ("success", "acsm_success", "missing_directory", "acsm_reconstruct",
-                "acsm_expired_loan", "acsm_different_sha"):
+                "acsm_expired_loan", "acsm_different_sha",
+                "combined_success", "combined_missing_directory"):
         assert messages == ["Rangement confirmé. Relancez la revue locale."]
         assert not old.exists() and target.read_bytes() == data
         current = store.placement_get(pid)
@@ -292,11 +302,11 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
     else:
         assert messages and "confirmé" not in messages[0]
         assert old.read_bytes() == data and store.placement_get(pid) == baseline
-        if case == "collision":
+        if case in ("collision", "combined_collision"):
             assert target.read_bytes() == b"foreign"
         else:
             assert not target.exists()
-        if case == "missing_directory_hold":
+        if case in ("missing_directory_hold", "combined_missing_directory_hold"):
             assert not target.parent.exists()
     assert rows(store) == before
     if case in ("acsm_success", "acsm_reconstruct", "acsm_expired_loan", "acsm_different_sha"):

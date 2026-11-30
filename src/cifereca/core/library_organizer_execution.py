@@ -139,7 +139,7 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
         if (not old.is_relative_to(owner) or not new.is_relative_to(owner)
                 or ".." in old.parts or ".." in new.parts
                 or (not classification and old.parent != new.parent)
-                or (classification and (old.parent == new.parent or old.name != new.name
+                or (classification and (old.parent == new.parent
                     or new.parent.resolve() != new.parent))
                 or not old.is_file() or new.exists() or new.is_symlink()
                 or scope.storage.placement_for_path(new) is not None):
@@ -154,7 +154,10 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
                 or plan.destructive is not False
                 or (not classification and (plan.changes != (old.name, new.name)
                     or plan.facts.get("new_filename") != new.name))
-                or (classification and (plan.changes != (old.name, plan.facts.get("new_filename"))))
+                or (classification and (plan.changes != (old.name, plan.facts.get("new_filename"))
+                    or (old.name != new.name and (
+                        row.get("provider_id") is None
+                        or new.name != plan.facts.get("new_filename")))))
                 or not scope.bound()
                 or sqlite_source_stamp(scope.database) != stamp
                 or still_current() is not True

@@ -185,3 +185,53 @@ def test_rename_only_empty_never_has_confirmation(store, tmp_path):
     plan = prepare_organizer_dry_run(scope, page, confirmed=True, rename_only=True)
     assert plan is not None and plan.rename_only and plan.entries == () and plan.excluded_count == 2
     assert confirm_organizer_dry_run(scope, page, plan, confirmed=True) is None
+
+
+@pytest.mark.parametrize("homonyms", [False, True])
+def test_classification_with_naming_is_one_final_destination(store, tmp_path, homonyms):
+    from tests.test_core_p0_3176_classified_path import TYPED
+    from cifereca.core.library_organizer_plan import native_relocation_entries
+
+    root = tmp_path / "library"
+    register(store, "A", "seller", "card-A")
+    old, pid = _put_epub(store, root, "Acquisitions/old.epub", metadata=TYPED)
+    if homonyms:
+        _put_epub(store, root, "Acquisitions/other.epub",
+                  metadata=TYPED + '<dc:language xmlns:dc="http://purl.org/dc/elements/1.1/">fr</dc:language>')
+    scope, page = _run(_service(store, root))
+    before = rows(store)
+    plan = prepare_organizer_dry_run(scope, page, confirmed=True)
+    assert len(plan.entries) == (2 if homonyms else 1)
+    assert {e.operation for e in plan.entries} == {"classify"}
+    assert {e.proposed for e in plan.entries} == {"Livres/Autrice/Autrice - Roman commun.epub"}
+    assert {e.state for e in plan.entries} == {"destination_conflict" if homonyms else "relocation_held"}
+    assert native_relocation_entries(plan.entries) is not homonyms
+    accepted = confirm_organizer_dry_run(scope, page, plan, confirmed=True)
+    assert accepted.confirmed and not accepted.executable
+    rename_only = prepare_organizer_dry_run(scope, page, confirmed=True, rename_only=True)
+    if homonyms:
+        assert rename_only.entries == ()
+    else:
+        entry, = rename_only.entries
+        assert entry.operation == "rename" and entry.placement_id == pid
+        assert entry.proposed == "Acquisitions/Autrice - Roman commun.epub"
+    assert old.is_file() and rows(store) == before
+
+
+def test_rename_only_cannot_hide_collision_with_classified_destination(store, tmp_path):
+    from tests.test_core_p0_3176_classified_path import TYPED
+
+    root = tmp_path / "library"
+    register(store, "A", "seller", "card-A")
+    _put_epub(store, root, "Acquisitions/old.epub", metadata=TYPED)
+    _put_epub(store, root, "Livres/Autrice/other.epub",
+              metadata=TYPED + '<dc:language xmlns:dc="http://purl.org/dc/elements/1.1/">fr</dc:language>')
+    scope, page = _run(_service(store, root))
+    before = rows(store)
+    plan = prepare_organizer_dry_run(scope, page, confirmed=True)
+    assert len(plan.entries) == 2
+    assert {e.operation for e in plan.entries} == {"rename", "classify"}
+    assert {e.state for e in plan.entries} == {"destination_conflict"}
+    selected = prepare_organizer_dry_run(scope, page, confirmed=True, rename_only=True)
+    assert selected.entries == () and selected.excluded_count == 2
+    assert rows(store) == before

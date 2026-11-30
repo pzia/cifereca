@@ -162,7 +162,9 @@ class NativeOrganizerConfirmation:
         entry = entries[0]
         shown_witness = self._review_witness
         classification = entry.operation == "classify"
+        combined = classification and entry.current.rsplit("/", 1)[-1] != entry.proposed.rsplit("/", 1)[-1]
         action_label = ("lot de rangements et renommages" if len(entries) > 1
+                        else "rangement avec renommage" if combined
                         else "rangement" if classification else "renommage")
         detail = ("Chemin actuel : " + entry.current + "\n"
                   "Chemin proposé : " + entry.proposed) if len(entries) == 1 else "\n\n".join(
