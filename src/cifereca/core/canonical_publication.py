@@ -9,6 +9,7 @@ right inventory, filename, ISBN, matching SHA or a different profile.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import wraps
 from dataclasses import dataclass
 from typing import Callable
 import hashlib
@@ -101,6 +102,34 @@ def _canonical_write_transaction(storage):
             db.execute(f"PRAGMA synchronous={int(previous)}")
 
 
+def _publication_consumer(publish):
+    """Acquire the ordinary library lease even for direct Core B calls."""
+    @wraps(publish)
+    def guarded(*args, **kwargs):
+        from ..locking import InterProcessLock, LockBusyError
+        from ..paths import acquisition_lock_file
+
+        lease = InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True)
+        try:
+            lease.acquire()
+        except LockBusyError:
+            raise ValueError("canonical_publication_busy") from None
+        try:
+            previous = kwargs.get("context_current")
+            if previous is not None and not callable(previous):
+                raise ValueError("canonical_invalid_epoch_guard")
+
+            def current():
+                return lease.consumer_current() and (previous is None or previous() is True)
+
+            kwargs["context_current"] = current
+            return publish(*args, **kwargs)
+        finally:
+            lease.release()
+    return guarded
+
+
+@_publication_consumer
 def publish_completed_acquisition(
     storage,
     *,
