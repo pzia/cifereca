@@ -164,6 +164,12 @@ class PartialPluginReleaseTests(unittest.TestCase):
         self.assertNotIn("gh release create", review)
         self.assertNotIn("gh release edit", review)
 
+    def test_internal_snapshot_gate_uses_venv_entrypoint(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "scripts/ci-plugins-only-runtime-gate.sh").read_text(encoding="utf-8")
+        self.assertIn('runtime_update_dev="$CIFERECA_INSTALL_ROOT/current/.venv/bin/cifereca-update-dev"', source)
+        self.assertNotIn('runtime_update_dev="$CIFERECA_BIN_DIR/cifereca-update-dev"', source)
+
     def test_real_installed_provenance_is_checked_before_and_after_rollback(self) -> None:
         """#577: source metadata alone never passes the release runtime gate."""
         root = Path(__file__).resolve().parents[1]

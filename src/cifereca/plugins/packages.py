@@ -21,7 +21,28 @@ from cifereca.core.plugin_package_mutation_lock import package_mutation_lease
 from .errors import PackageInstallError
 from .manifest import MANIFEST_FILENAME, PluginPackageManifest, load_manifest
 
-RETIRED_DEV_UPDATER_PACKAGE = "org.cifereca.dev-updater"
+def _load_retirement_policy() -> frozenset[str]:
+    """Release-owned lifecycle data; absent/malformed policy is not admission."""
+    source = Path(__file__).resolve().parent.parent / "retired-plugin-packages.json"
+    try:
+        raw = json.loads(source.read_text(encoding="utf-8"))
+        if (type(raw) is not dict or set(raw) != {"schema", "packages"}
+                or raw["schema"] != 1 or type(raw["packages"]) is not list
+                or any(type(item) is not str or not item or item != item.strip()
+                       for item in raw["packages"])
+                or len(set(raw["packages"])) != len(raw["packages"])):
+            raise ValueError("invalid retirement policy")
+        return frozenset(raw["packages"])
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise RuntimeError("Core package retirement policy unavailable") from exc
+
+
+_RETIRED_PACKAGES = _load_retirement_policy()
+
+
+def package_is_retired(package_id: str) -> bool:
+    """One generic admission predicate, independent of provider identity."""
+    return package_id in _RETIRED_PACKAGES
 
 MAX_FILES = 5000
 MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
@@ -154,7 +175,7 @@ class PackageStore:
         for package_id in sorted(self.all_packages()):
             # Keep the physical store and pointers for historical Core rollback.
             # No current dependency or execution inventory may load this package.
-            if package_id == RETIRED_DEV_UPDATER_PACKAGE:
+            if package_is_retired(package_id):
                 continue
             try:
                 out.append(self.load(package_id))

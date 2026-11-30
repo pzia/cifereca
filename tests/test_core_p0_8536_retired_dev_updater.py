@@ -6,13 +6,17 @@ import pytest
 
 from cifereca.plugins import PackageStore, PluginStateStore
 from cifereca.plugins.manager import PluginManager
-from cifereca.plugins.packages import RETIRED_DEV_UPDATER_PACKAGE as PACKAGE_ID
+from cifereca.plugins.packages import package_is_retired
+
+PACKAGE_ID = "org.cifereca.dev-updater"
 
 # Representative historical manifest, retained only as a regression fixture.
 MANIFEST = json.loads("{\n  \"manifest\": 1,\n  \"package\": {\n    \"id\": \"org.cifereca.dev-updater\",\n    \"version\": \"0.1.1\",\n    \"name\": \"Releases développeur (consultation)\",\n    \"publisher\": \"CIFERECA\",\n    \"plugin_api\": \">=1.4.1,<2\"\n  },\n  \"plugins\": [\n    {\n      \"id\": \"ui.page.dev-updater\",\n      \"type\": \"ui.page\",\n      \"version\": \"0.1.1\",\n      \"entrypoint\": \"dev_updater_page:PLUGIN\",\n      \"display_name\": \"Releases développeur\",\n      \"description\": \"Consultation manuelle et en lecture seule des releases GitHub du dépôt configuré.\",\n      \"help_text\": \"Plugin désactivé par défaut : chaque vérification est une action explicite. Consulte les métadonnées publiques GitHub et présente le canal, le tag, les notes, les ZIP et leurs noms de preuves sans télécharger, vérifier, appliquer ou redémarrer. Pas de jeton géré, pas de réseau à l'ouverture de page. L'application et la vérification cryptographique relèvent d'un futur contrat public Core sécurisé.\",\n      \"enabled_by_default\": false,\n      \"priority\": -90,\n      \"instantiation\": \"singleton_public\",\n      \"capabilities\": [\n        \"ui.dev-updater.releases.readonly\"\n      ],\n      \"requires\": [],\n      \"recommends\": [],\n      \"requires_brokers\": [\n        \"tasks\",\n        \"httpx\"\n      ],\n      \"requires_contracts\": [],\n      \"system_requires\": [],\n      \"config_schema\": {\n        \"type\": \"object\",\n        \"x-cifereca-scope\": \"plugin\",\n        \"additionalProperties\": false,\n        \"properties\": {\n          \"repository\": {\n            \"type\": \"string\",\n            \"minLength\": 3,\n            \"maxLength\": 201,\n            \"pattern\": \"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$\",\n            \"default\": \"pzia/cifereca\",\n            \"title\": \"Dépôt GitHub public\"\n          },\n          \"channel\": {\n            \"type\": \"string\",\n            \"enum\": [\n              \"stable\",\n              \"prerelease\",\n              \"dev\"\n            ],\n            \"default\": \"stable\",\n            \"title\": \"Canal de releases\"\n          }\n        }\n      }\n    }\n  ]\n}\n")
 
 
 def test_retired_package_cannot_load_activate_or_supply_dependencies(tmp_path, monkeypatch):
+    assert package_is_retired(PACKAGE_ID)
+    assert not package_is_retired("org.example.active")
     store = PackageStore(tmp_path / "packages")
     for version in ("0.1.0", "0.1.1"):
         root = store.version_root(PACKAGE_ID, version)

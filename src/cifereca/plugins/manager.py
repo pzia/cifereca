@@ -25,7 +25,7 @@ from .configuration import PluginConfigError, PluginConfigStore, defaults_for_sc
 from .dependency import DependencyIssue, topological_order, validate_dependencies
 from .errors import DependencyError, ManifestError
 from .loader import load_entrypoint, package_namespace_conflicts
-from .packages import InstalledPackage, PackageInstaller, PackageStore, RETIRED_DEV_UPDATER_PACKAGE
+from .packages import InstalledPackage, PackageInstaller, PackageStore, package_is_retired
 
 # Permanently retired providers. Do not reactivate stale user-installed
 # packages even if an older release left them in the local PackageStore.
@@ -213,7 +213,7 @@ class PluginManager:
         for package_id in sorted(self.packages.all_packages()):
             if package_id in _RETIRED_YOUTH_SOURCE_PACKAGES:
                 continue
-            if package_id == RETIRED_DEV_UPDATER_PACKAGE:
+            if package_is_retired(package_id):
                 continue
             try:
                 packages.append(self.packages.load(package_id))
@@ -1087,7 +1087,7 @@ class PluginManager:
         package_id = manifest.package.id
         if package_id in _RETIRED_YOUTH_SOURCE_PACKAGES:
             raise ValueError("This retired youth provider can no longer be installed")
-        if package_id == RETIRED_DEV_UPDATER_PACKAGE:
+        if package_is_retired(package_id):
             raise ValueError("This retired update interface can no longer be installed")
         version = manifest.package.version
         old_active = self.packages.active_version(package_id)
@@ -1160,7 +1160,7 @@ class PluginManager:
 
     @_serialize_lifecycle
     def rollback(self, package_id: str) -> str:
-        if package_id == RETIRED_DEV_UPDATER_PACKAGE:
+        if package_is_retired(package_id):
             raise ValueError("This retired update interface cannot be activated")
         pointer = self.packages.pointer(package_id)
         current = pointer.get("active")
@@ -1201,7 +1201,7 @@ class PluginManager:
 
     @_serialize_lifecycle
     def set_active_package_version(self, package_id: str, version: str) -> None:
-        if package_id == RETIRED_DEV_UPDATER_PACKAGE:
+        if package_is_retired(package_id):
             raise ValueError("This retired update interface cannot be activated")
         old_active = self.packages.active_version(package_id)
         package = self.packages.load(package_id, version)
@@ -1249,7 +1249,7 @@ class PluginManager:
 
         rows: list[dict[str, Any]] = []
         for package_id in sorted(package_ids):
-            if package_id == RETIRED_DEV_UPDATER_PACKAGE:
+            if package_is_retired(package_id):
                 # Historical bytes/pointers remain visible to the physical store,
                 # not to current executable package management.
                 continue

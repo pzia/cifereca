@@ -51,7 +51,8 @@ if not result.get("ok") or not result.get("current"):
     raise SystemExit(f"isolated Core-only install failed: {result}")
 PY
 
-runtime_update_dev="$CIFERECA_BIN_DIR/cifereca-update-dev"
+# Internal entry point, not the retired public launcher.
+runtime_update_dev="$CIFERECA_INSTALL_ROOT/current/.venv/bin/cifereca-update-dev"
 if ! "$runtime_update_dev" --help | grep -q -- '--require-plugins-only'; then
   echo "strict plugins-only updater support is missing from installed runtime" >&2
   exit 1
