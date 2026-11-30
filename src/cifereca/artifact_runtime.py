@@ -2368,11 +2368,20 @@ class LibraryMaintenanceBrokerImpl:
             from .locking import InterProcessLock, LockBusyError
             from .paths import acquisition_lock_file
 
-            # The legacy/public naming entry is a writer as well. It must
-            # compete with native Maintenance and publication, never bypass
-            # their shared lease. An admitted same-thread caller may nest.
+            # Only the actual native reviewed control may use the strict
+            # lease it already owns. The public maintenance entry must not
+            # obtain a reentrant alias of that lease, even in the same thread.
+            from .core.library_organizer_execution import (
+                _ReviewedRelocationControl, _NativeRelocationAdmission,
+            )
+            if (type(control) is _ReviewedRelocationControl
+                    and type(control._native_admission) is _NativeRelocationAdmission
+                    and control._scope.service is self.service
+                    and control._lock.strict_current()):
+                control.check_cancelled()
+                return self._run_filename_relocation(plan, control)
             try:
-                with InterProcessLock(acquisition_lock_file(), reentrant=True):
+                with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True):
                     return self._run_filename_relocation(plan, control)
             except LockBusyError:
                 raise _LibraryFilenameConflict(
