@@ -54,6 +54,8 @@ def test_sync_admission_rejects_strict_lineage_before_get(rig, borrowed):
                 deliver=lambda *_: pytest.fail("strict lease cannot authorize GET"),
             )
 
+    with InterProcessLock(lock_path):
+        pass
     with InterProcessLock(lock_path, existing_nofollow=True) as strict:
         if borrowed:
             with InterProcessLock(lock_path, reentrant=True) as nested:
