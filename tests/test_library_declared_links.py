@@ -372,3 +372,37 @@ def test_disabling_connection_between_preview_and_confirmation_fails_closed(rig)
     assert not records(service)
     assert not rows(service, 'acquisition_ledger')
     assert not rows(service, 'placements')
+
+
+def test_confirmed_declaration_and_withdrawal_contend_with_organizer(rig):
+    from concurrent.futures import ThreadPoolExecutor
+    from cifereca.locking import InterProcessLock
+
+    service, book, _, _, _ = rig
+    data = book.read_bytes()
+    lock_path = engine.acquisition_lock_file()
+    with InterProcessLock(lock_path):
+        pass
+    for withdraw in (False, True):
+        overrides = {"revoke": relation_id} if withdraw else {}
+        preview = call(rig, **overrides)
+        before = rows(service, "metadata")
+        rights = rows(service, "entitlements")
+        placements = rows(service, "placements")
+        with InterProcessLock(lock_path, existing_nofollow=True) as lease:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(DeclarationRejected, match="acquisition_busy"):
+                    pool.submit(call, rig, **overrides,
+                                confirmation=preview.plan_token).result(timeout=5)
+            assert lease.strict_current()
+            assert rows(service, "metadata") == before
+            assert rows(service, "entitlements") == rights
+            assert rows(service, "placements") == placements
+            assert book.read_bytes() == data
+        result = call(rig, **overrides, confirmation=preview.plan_token)
+        assert result.status == ("revoked" if withdraw else "declared")
+        assert result.changed == 1
+        relation_id = result.relation_id
+        assert rows(service, "entitlements") == rights
+        assert rows(service, "placements") == placements
+        assert book.read_bytes() == data

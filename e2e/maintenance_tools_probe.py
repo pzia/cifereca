@@ -1400,7 +1400,7 @@ def main():
                                        if isinstance(node, Gtk.Button)
                                        and node.get_label() == "Confirmer l’opération…")
                             assert not native.get_visible()
-                            combined_mode = False
+                            phase = "contention"
 
                             def find_candidate():
                                 assert page_visible(1) and prepare.get_sensitive()
@@ -1408,7 +1408,7 @@ def main():
 
                             def prepare_candidate():
                                 assert prepare.get_sensitive()
-                                selection = "all" if combined_mode else "rename-only"
+                                selection = "all" if phase == "combined" else "rename-only"
                                 selector.set_active_id(selection)
                                 assert selector.get_active_id() == selection
                                 prepare.emit("clicked")
@@ -1437,7 +1437,7 @@ def main():
                                     name = service.preview_library_filename(title=f"Roman témoin {i}",
                                         author="Autrice témoin", extension="epub")
                                     assert name in body
-                                    if combined_mode:
+                                    if phase == "combined":
                                         assert f"Livres/Autrice témoin/{name}" in body
                                     else:
                                         assert f"Acquisitions/{name}" in body
@@ -1465,25 +1465,46 @@ def main():
                                     notices.append(message)
                                     return original_toast(message, *args, **kwargs)
                                 host_window.toast = toast
+                                # The GTK main thread owns a real competing lease
+                                # during the first confirmation. The native worker
+                                # must refuse before policy admission, not report
+                                # the stronger production-hold receipt.
+                                competing = None
+                                if phase == "contention":
+                                    competing = InterProcessLock(
+                                        acquisition_lock_file(create=False),
+                                        existing_nofollow=True)
+                                    competing.acquire()
+
                                 def refused():
-                                    nonlocal combined_mode
+                                    nonlocal phase
                                     host_window.toast = original_toast
-                                    # Distinguish a fresh, exact plan and live strict
-                                    # lease reaching the closed production policy
-                                    # from an earlier generic admission refusal.
-                                    assert notices == [
-                                        "Revue et portée vérifiées ; exécution suspendue par la garde Core."
-                                    ]
-                                    report["checks"]["P0_7407_real_native_admission_before_policy_hold"] = True
+                                    if competing is not None:
+                                        try:
+                                            assert competing.strict_current()
+                                        finally:
+                                            competing.release()
+                                        assert notices == [
+                                            "Lot de rangements et renommages indisponible ou refusé. Relancez la revue."
+                                        ]
+                                        report["checks"]["P0_8507_native_lock_contention_refusal"] = True
+                                    else:
+                                        # Exact live admission reaches the actual
+                                        # closed production policy, not a generic
+                                        # failure before the worker's lease.
+                                        assert notices == [
+                                            "Revue et portée vérifiées ; exécution suspendue par la garde Core."
+                                        ]
+                                        report["checks"]["P0_7407_real_native_admission_before_policy_hold"] = True
+                                        report["checks"]["P0_3176_real_native_rename_production_hold"] = True
+                                        report["checks"]["P0_7407_real_native_batch_production_hold"] = True
                                     assert not native.get_sensitive()
                                     assert fixture_evidence() == evidence and durable_counts() == before
-                                    report["checks"]["P0_3176_real_native_rename_production_hold"] = True
-                                    report["checks"]["P0_7407_real_native_batch_production_hold"] = True
-                                    if combined_mode:
+                                    if phase == "combined":
                                         report["checks"]["P0_8463_combined_classification_production_hold"] = True
                                         step(index + 1)
                                     else:
-                                        combined_mode = True
+                                        phase = "rename" if phase == "contention" else "combined"
                                         revise, = (node for node in walk(outer)
                                                    if isinstance(node, Gtk.Button)
                                                    and node.get_label() == "Modifier la sélection")
@@ -1493,8 +1514,14 @@ def main():
                                               and not native.get_visible(), prepare_candidate)
                                 # Verify the installed native confirmation through
                                 # the actual button and GTK response lifecycle.
-                                respond(dialog, "Confirmer", lambda: until(
-                                    lambda: bool(notices), refused))
+                                try:
+                                    respond(dialog, "Confirmer", lambda: until(
+                                        lambda: bool(notices), refused))
+                                except Exception:
+                                    if competing is not None:
+                                        competing.release()
+                                    host_window.toast = original_toast
+                                    raise
 
                             find_candidate()
 

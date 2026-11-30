@@ -45,6 +45,21 @@ def test_canonical_relink_for_unrecognized_provider_is_exact(store, tmp_path, mo
         relink_verified_canonical(store, **{**arguments, "provider_id": "kobo"})
     preview = relink_verified_canonical(store, **arguments)
     assert preview["status"] == "preview" and preview["changed"] == 0
+    # A legitimate confirmed relink cannot pass a strict Organizer lease.
+    from concurrent.futures import ThreadPoolExecutor
+    from cifereca.locking import InterProcessLock
+    lock_path = tmp_path / "relink.lock"
+    with InterProcessLock(lock_path):
+        pass
+    baseline = store.placement_get(published.placement_id)
+    with InterProcessLock(lock_path, existing_nofollow=True) as lease:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(CanonicalRelinkRejected, match="canonical_relink_busy"):
+                pool.submit(relink_verified_canonical, store, **arguments,
+                            confirmation=preview["plan_token"]).result(timeout=5)
+        assert lease.strict_current()
+        assert store.placement_get(published.placement_id) == baseline
+        assert moved.read_bytes() == BYTES and not old.exists()
     done = relink_verified_canonical(
         store, **arguments, confirmation=preview["plan_token"],
     )
