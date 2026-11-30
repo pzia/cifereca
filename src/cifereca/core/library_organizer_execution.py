@@ -1,7 +1,7 @@
 """#3176/#7407 isolated bounded relocation receipt using the existing Core writer.
 
-No production activation: the independent consumer/maintenance fence has
-not been qualified. Neither a confirmed dry-run nor a caller flag lifts it.
+No production activation: the ordinary consumer/maintenance fence remains
+closed. A separate Core-owned disposable runtime may qualify the real writer.
 """
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +17,23 @@ from .library_sqlite_freshness import sqlite_source_stamp
 
 def _execution_fence_current(scope, lock):
     return False
+
+
+def _admitted_execution_current(scope, lock, still_current):
+    # The ordinary production fence remains closed. The only additional
+    # positive route is a live Core-owned disposable runtime plus the exact
+    # native admission that consumed a manifest. No caller-supplied predicate
+    # or confirmation flag constitutes that independent grant.
+    if _execution_fence_current(scope, lock) is True:
+        return True
+    owner = getattr(still_current, "__self__", None)
+    return (
+        type(owner) is _NativeRelocationAdmission
+        and getattr(still_current, "__func__", None) is _NativeRelocationAdmission.current
+        and owner._scope is scope and owner._lock is lock
+        and owner._disposable_authority is not None
+        and owner._disposable_authority.current(scope, lock)
+    )
 
 
 def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=False,
@@ -59,7 +76,7 @@ def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=Fal
         # mutate. Only the actual strict native lease can produce this hold
         # receipt, and a changed scope/plan never produces it. This is NOT
         # consumer exclusivity or a production authorization.
-        fence = _execution_fence_current(scope, shared_lock)
+        fence = _admitted_execution_current(scope, shared_lock, still_current)
         if fence is not True:
             if (fence is False and shared_lock.strict_current()
                     and still_current() is True and scope.bound()):
@@ -92,7 +109,7 @@ def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=Fal
         if index:
             try:
                 if (still_current() is not True or not _lock_ok(shared_lock)
-                        or not _execution_fence_current(scope, shared_lock)
+                        or not _admitted_execution_current(scope, shared_lock, still_current)
                         or sqlite_source_stamp(scope.database) != stamp):
                     return stopped({"status": "blocked", "changed": 0})
                 anchor = replace(accepted.anchor, stamp=stamp)
@@ -139,7 +156,7 @@ class _ReviewedRelocationControl:
     def check_cancelled(self):
         if (self._still_current() is not True or not self._scope.bound()
                 or not _lock_ok(self._lock)
-                or not _execution_fence_current(self._scope, self._lock)
+                or not _admitted_execution_current(self._scope, self._lock, self._still_current)
                 or sqlite_source_stamp(self._scope.database) != self._stamp):
             raise RuntimeError("organizer_review_revoked")
 
@@ -181,7 +198,7 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
                 or sqlite_source_stamp(scope.database) != stamp
                 or still_current() is not True
                 or not _lock_ok(shared_lock)
-                or not _execution_fence_current(scope, shared_lock)):
+                or not _admitted_execution_current(scope, shared_lock, still_current)):
             return {"status": "blocked", "changed": 0}
         # The reviewed placement identifies bytes, not merely a filename.
         # Bound the final physical check by the same review budget.
@@ -227,7 +244,7 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
         if (sqlite_source_stamp(scope.database) != post_stamp
                 or receipt_current(post_stamp) is not True or not scope.bound()
                 or not _lock_ok(shared_lock)
-                or not _execution_fence_current(scope, shared_lock)):
+                or not _admitted_execution_current(scope, shared_lock, still_current)):
             return {"status": "recovery_required", "changed": None}
         return {"status": "classified" if classification else "renamed", "changed": 1}
     except Exception:
@@ -249,6 +266,7 @@ class _NativeRelocationAdmission:
         self._handoff_current = handoff_current
         self._stamp = plan.anchor.stamp
         self._revoked = False
+        self._disposable_authority = None
 
     def _check(self, stamp, *, db=None, initial=True):
         from ..locking import InterProcessLock
@@ -260,6 +278,8 @@ class _NativeRelocationAdmission:
             valid = (type(self._lock) is InterProcessLock
                      and self._lock.path == acquisition_lock_file(create=False)
                      and self._lock.strict_current()
+                     and (self._disposable_authority is None
+                          or self._disposable_authority.current(self._scope, self._lock))
                      and type(self._plan) is OrganizerDryRunPlan
                      and self._plan.scope is self._scope
                      and self._plan.anchor.scope is self._scope
@@ -393,6 +413,8 @@ def _run_native_reviewed_rename(scope, report, plan, lock, *, view_current,
                 or not manifest.confirm(challenge)
                 or not admission.current()):
             return {"status": "blocked", "changed": 0}
+        from .library_organizer_disposable import _disposable_authority
+        admission._disposable_authority = _disposable_authority(scope, lock)
     return execute_reviewed_rename(
         scope, report, plan, shared_lock=lock, confirmed=True,
         still_current=admission.current, receipt_current=admission.accept_receipt)
