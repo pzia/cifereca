@@ -110,7 +110,10 @@ def test_real_manifest_worker_on_disposable_core(monkeypatch, case):
                         with InterProcessLock(lock_path, existing_nofollow=True) as lease:
                             assert inspect_disposable_recovery(admit_organizer_review(service), lease) == ()
                     else:
-                        assert result == {"status": "blocked", "changed": 0}
+                        expected = {"status": "blocked", "changed": 0}
+                        if case in ("config_replaced", "account_changed"):
+                            expected["reason"] = "production_fence_held"
+                        assert result == expected
                         assert _snapshot(core, root) == before
                     view.set()
                     after = _snapshot(core, root)
