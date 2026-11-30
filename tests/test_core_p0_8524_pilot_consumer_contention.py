@@ -65,7 +65,8 @@ def _snapshot(core, root):
 @pytest.mark.parametrize("consumer", [
     "scan", "index", "transfer", "import", "relink",
 ])
-def test_consumer_refuses_while_strict_worker_owns_common_lease(pilot_core, consumer):
+@pytest.mark.parametrize("other_thread", [False, True])
+def test_consumer_refuses_while_strict_worker_owns_common_lease(pilot_core, consumer, other_thread):
     core, root, source, pending, lock_path = pilot_core
     service = core.library
     placement = core.storage.placement_for_path(source)["placement_id"]
@@ -73,8 +74,8 @@ def test_consumer_refuses_while_strict_worker_owns_common_lease(pilot_core, cons
     lock_bytes = lock_path.read_bytes()
 
     def contend():
-        # No mock of flock, consumer, storage or mutation method. The lock
-        # owner is a different thread, so reentrant acquisition cannot apply.
+        # Real consumers must refuse both foreign-thread contention and
+        # same-thread borrowing of the native strict lease.
         if consumer == "scan":
             with pytest.raises(LockBusyError):
                 service.catalog_scan()
@@ -105,7 +106,10 @@ def test_consumer_refuses_while_strict_worker_owns_common_lease(pilot_core, cons
     with ThreadPoolExecutor(max_workers=1) as pool:
         with InterProcessLock(lock_path, existing_nofollow=True) as lease:
             assert lease.strict_current()
-            pool.submit(contend).result(timeout=10)
+            if other_thread:
+                pool.submit(contend).result(timeout=10)
+            else:
+                contend()
             assert lease.strict_current()
             assert lock_path.read_bytes() == lock_bytes
             # Failed import may record diagnostic telemetry; compare actual
@@ -121,3 +125,28 @@ def test_consumer_refuses_while_strict_worker_owns_common_lease(pilot_core, cons
         assert result["status"] == "indexed"
         assert core.storage.placement_for_path(pending) is not None
         assert source.read_bytes() == before[0][source.relative_to(root)]
+
+
+def test_public_normalize_does_not_borrow_native_lease(pilot_core):
+    from cifereca.artifact_runtime import LibraryMaintenanceBrokerImpl, _LibraryFilenameConflict
+    from cifereca.plugin_api import LibraryMutationRequest
+
+    core, root, source, _, lock_path = pilot_core
+    row = core.storage.placement_for_path(source)
+    entry, = core.storage.catalog_entries(placement_id=row["placement_id"])
+    core.storage.catalog_entry_put({**entry, "title": "Roman commun", "author": "Autrice"})
+    writer = LibraryMaintenanceBrokerImpl(core.library)
+    plan = writer.plan(LibraryMutationRequest(
+        "normalize_filename", placement_id=row["placement_id"]))
+    before = _snapshot(core, root)
+    lock_bytes = lock_path.read_bytes()
+    with InterProcessLock(lock_path, existing_nofollow=True) as strict:
+        with pytest.raises(_LibraryFilenameConflict, match="Bibliothèque occupée"):
+            writer.run(plan)
+        assert _snapshot(core, root) == before
+        assert strict.strict_current() and lock_path.read_bytes() == lock_bytes
+    with InterProcessLock(lock_path) as ordinary:
+        assert ordinary.consumer_current()
+        result = writer.run(plan)
+        assert result.ok is True
+        assert ordinary.consumer_current()

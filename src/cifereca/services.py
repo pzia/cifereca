@@ -894,7 +894,7 @@ class LibraryService:
             # The exact import receipt is also the evidence for the
             # passive display link. Keep its pathname stable until the
             # binding has completed; import_acsm nests the same lease.
-            with InterProcessLock(acquisition_lock_file(), reentrant=True):
+            with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True):
                 result = self.import_acsm(source, identity_id=expected_identity_id,
                                           provider_id='manual', title=title,
                                           placement_provider_id=loan.source_provider)
@@ -3402,7 +3402,7 @@ class LibraryService:
             # already hold the common lease in this same worker thread.
             try:
                 lock_path = acquisition_lock_file()
-                with InterProcessLock(lock_path, reentrant=True):
+                with InterProcessLock(lock_path, reentrant=True, consumer=True):
                     with InterProcessLock(lock_path.with_name("manual-acsm.lock")):
                         result = self._import_acsm_impl(
                             source, identity_id=iid, provider_id=provider_id,
@@ -3981,7 +3981,7 @@ class LibraryService:
         # Catalogue reconciliation is a writer, including a cover refresh.
         # It must not observe a relocation halfway through its FS/SQLite
         # transition. Sync may already own this lease in the same thread.
-        with InterProcessLock(acquisition_lock_file(), reentrant=True):
+        with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True):
             return library_mutation.catalog_scan(self, repair_misnamed=repair_misnamed, force_covers=force_covers)
 
     def catalog_entries(self, *, state: str | None = None) -> list[dict[str, Any]]:
@@ -3993,7 +3993,7 @@ class LibraryService:
     ) -> dict[str, Any]:
         # Targeted indexing also publishes SQLite placement/catalogue state.
         # Refuse a concurrent maintenance/publication owner before touching FS.
-        with InterProcessLock(acquisition_lock_file(), reentrant=True):
+        with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True):
             return library_mutation.catalog_index_path(self, path, title=title, item_id=item_id, identity_id=identity_id, provider_id=provider_id)
 
     def library_entries(self, *, identity_id: str | None = None, scan: bool = False) -> list[dict[str, Any]]:

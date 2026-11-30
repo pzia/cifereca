@@ -194,13 +194,15 @@ def test_variant_transform_rejects_source_relocated_during_transform(tmp_path, m
     transform = transformer.transform
 
     def move_source():
-        with InterProcessLock(lock_path, existing_nofollow=True) as lease:
+        # This is an ordinary concurrent naming writer, not a native
+        # Organizer command. The new strict lineage cannot be borrowed.
+        with InterProcessLock(lock_path) as lease:
             maintenance = LibraryMaintenanceBrokerImpl(service)
             plan = maintenance.plan(LibraryMutationRequest(
                 "normalize_filename", placement_id=request.placement_id))
             result = maintenance.run(plan, Control())
             assert result.ok and result.changed == 1 and not result.warnings
-            assert lease.strict_current()
+            assert lease.consumer_current()
 
     def move_after_staging(*args, **kwargs):
         result = transform(*args, **kwargs)
