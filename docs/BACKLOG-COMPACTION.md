@@ -36,7 +36,7 @@ Le contenu ne doit pas être publié dans les logs, artefacts ou historique main
 
 ## Prévisualisation unitaire (#8564)
 
-`python3 scripts/backlog_compaction.py unit-preview --issues=N` calcule le manifeste et les gains contextuels sur un ticket clos, sans critère de priorité ni motif de clôture. Il refuse les divergences et ne publie aucun staging ; une prévisualisation positive ne vaut ni qualification de périmètre ni autorisation de mutation. La collecte v2 et la réconciliation automatique restent à intégrer. Le parcours standard v1 reste disponible pour la consolidation active.
+`python3 scripts/backlog_compaction.py unit-preview --issues=N` calcule le manifeste et les gains contextuels sur un ticket clos, sans critère de priorité ni motif de clôture. Il refuse les divergences et ne publie aucun staging ; une prévisualisation positive ne vaut ni qualification de périmètre ni autorisation de mutation. `unit-scan --issues=PAGE` examine au plus cinq tickets clos par page, sans mutation ; il renvoie la page suivante. Les deux modes relisent les inventaires des stagings v1 et du maître abandonné avant prévisualisation. La collecte v2, la persistance du curseur et la réconciliation automatique restent à intégrer. Le parcours standard v1 reste disponible pour la consolidation active.
 
 ## Exécution et réception
 
