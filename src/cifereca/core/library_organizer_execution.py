@@ -20,7 +20,7 @@ def _execution_fence_current(scope, lock):
 
 
 def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=False,
-                            still_current=lambda: True, receipt_current=None):
+                            still_current=lambda: True, receipt_current=None, manifest=None):
     """Isolated recipe for exact independent relocations, never keeper.
 
     Delegate all writes to the existing maintenance broker. A postcheck
@@ -112,6 +112,13 @@ def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=Fal
                         or pending_facts(current_page) != pending_facts(page)):
                     return stopped({"status": "blocked", "changed": 0})
             except Exception:
+                return stopped({"status": "blocked", "changed": 0})
+        if manifest is not None:
+            from .library_organizer_pilot_manifest import _PilotManifest
+            if (type(manifest) is not _PilotManifest
+                    or not shared_lock.strict_current()
+                    or not manifest.entry_current(scope, accepted, entry)
+                    or still_current() is not True):
                 return stopped({"status": "blocked", "changed": 0})
         result = _execute_reviewed_entry(
             scope, entry, stamp, shared_lock=shared_lock,
@@ -395,7 +402,8 @@ def _run_native_reviewed_rename(scope, report, plan, lock, *, view_current,
             return {"status": "blocked", "changed": 0}
     return execute_reviewed_rename(
         scope, report, plan, shared_lock=lock, confirmed=True,
-        still_current=admission.current, receipt_current=admission.accept_receipt)
+        still_current=admission.current, receipt_current=admission.accept_receipt,
+        manifest=manifest)
 
 
 class _NativePilotConsent:
