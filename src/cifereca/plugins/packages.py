@@ -21,6 +21,8 @@ from cifereca.core.plugin_package_mutation_lock import package_mutation_lease
 from .errors import PackageInstallError
 from .manifest import MANIFEST_FILENAME, PluginPackageManifest, load_manifest
 
+RETIRED_DEV_UPDATER_PACKAGE = "org.cifereca.dev-updater"
+
 MAX_FILES = 5000
 MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 
@@ -150,6 +152,10 @@ class PackageStore:
     def active_packages(self) -> list[InstalledPackage]:
         out: list[InstalledPackage] = []
         for package_id in sorted(self.all_packages()):
+            # Keep the physical store and pointers for historical Core rollback.
+            # No current dependency or execution inventory may load this package.
+            if package_id == RETIRED_DEV_UPDATER_PACKAGE:
+                continue
             try:
                 out.append(self.load(package_id))
             except Exception:
