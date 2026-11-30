@@ -171,9 +171,17 @@ que des commentaires répétitifs ; ne pas committer un journal sur `main`.
 Ne pas fermer un ticket à la seule ouverture de la PR, ni laisser une issue
 livrée ouverte pour une recette exploratoire différée.
 
-## Consolidation à la clôture d'un P0
+## Consolidation des tickets clos
 
-À chaque clôture P0 par Focus ou Backlog, après preuve fonctionnelle, qualifier et geler le corpus clos, déclarer son inventaire public dans le P0 (toutes issues rattachées fermées, sans filtre de priorité ni de motif de clôture) selon le [runbook #8195](BACKLOG-COMPACTION.md), puis fermer completed. CI/CD consolide automatiquement après transfert distant vérifié ; aucun nettoyage en cas d'ambiguïté ou de dérive. La capitalisation sémantique est différée à la demande : les LLM des rôles propriétaires mutualisent les connaissances dans les documents/skills canoniques, réceptionnent puis autorisent la purge logique du staging. Distinguer clôture fonctionnelle, consolidation, capitalisation, purge et gain global. Aucun nouveau moteur LLM, transfert intégral vérifié avant allègement, capitalisation au mieux avec perte résiduelle historique acceptée après revue, aucun archivage permanent ni fusion du staging dans main. Le parcours standard est borné à 20 issues maître inclus et fractionné en tranches dimensionnées d’au plus dix mutations, avec continuation explicite et vérification du préfixe. Toute anomalie conserve le staging ; une nouvelle consolidation après refus sans mutation exige un contrôle propriétaire distinct et une revue du corpus exact. Recette synthétique et pilote réel avant réception globale.
+La [consolidation unitaire #8564](BACKLOG-COMPACTION.md) remplace la collecte
+par maître P0 : évaluation à la fermeture indépendamment de la priorité,
+rattrapage borné, staging vérifié avant tout compactage. Aucune issue de
+contrôle, aucun transfert des corpus actifs ou protégés. Distinguer clôture
+fonctionnelle, compactage, revue et purge. La capitalisation mutualisée est
+opportuniste ; perte historique non essentielle acceptée après revue Backlog.
+La purge exige l'état compacté exact, les empreintes et l'autorisation
+Backlog ; pas de document nouveau sans valeur. Garde de production fermée
+avant réception synthétique et autorisation distincte du pilote réel.
 
 ## Revue de clôture : retour utilisateur et `PU`
 
