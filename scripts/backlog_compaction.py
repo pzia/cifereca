@@ -376,7 +376,7 @@ RECOVER_TITLE = "Nouvelle consolidation #8195 — "
 
 def stage_ref(n):
     if type(n) is str:
-        require(bool(re.fullmatch(r"issue-[1-9]\d*-[0-9a-f]{64}", n)), "invalid unit staging key")
+        require(n == "cursor-v2" or bool(re.fullmatch(r"issue-[1-9]\d*-[0-9a-f]{64}", n)), "invalid unit staging key")
         return "refs/heads/staging/backlog/" + n
     return STAGE_PREFIX + str(number(n))
 
@@ -453,6 +453,15 @@ class GitStage:
             verifier.remote = self.remote
             require(verifier.read_remote(n, commit) == raw, "remote staging verification failed")
         return commit
+
+    def advance_cursor(self, previous, page):
+        key = "cursor-v2"
+        require(self.remote_head(key) == previous, "cursor ref drift")
+        raw = encode({"version": 2, "repository": REPO, "next_page": page})
+        commit = self.make_commit(raw)
+        ref = stage_ref(key)
+        self.run("push", "--force-with-lease=" + ref + ":" + (previous or ""), self.remote, commit + ":" + ref)
+        require(self.read_remote(key, commit) == raw, "cursor verification failed")
 
     def purge(self, n, commit):
         require(self.remote_head(n) == checked_sha(commit), "staging ref drift")
@@ -1021,7 +1030,10 @@ def unit_plan(snap, excluded=()):
                 "generation": snap["issue"]["closed_at"],
                 "metadata_sha256": unit_metadata(snap), "snapshot": projection}
     require(len(encode(manifest)) <= LOT_STAGE_LIMIT, "staging issue too large")
-    require(metrics(targets)["bytes"] < metrics(originals)["bytes"], "no unit gain")
+    # Count durable DONE and purge receipts; temporary staging is reported separately.
+    journal_overhead = 560
+    require(all(metrics(originals)[k] - metrics(targets)[k] > journal_overhead
+                for k in ("bytes", "characters")), "no unit gain")
     return manifest
 
 def unit_reconcile(manifest, snap):
@@ -1300,16 +1312,96 @@ def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_e
         unit_mark(api, n, after, purged)
     return {"status": "UNIT_PURGED", "number": n, "physical_erasure_proven": False}
 
+
+# Qualification only. Changing this constant is a distinct, reviewed activation.
+UNIT_WRITES_ENABLED = False
+
+def unit_workflow_context(env, current, *, manual=False):
+    require(UNIT_WRITES_ENABLED, "unit mutations not activated")
+    require(all(env.get(k) == v for k, v in {
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": REPO,
+        "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_WORKFLOW_REF": REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
+        "GITHUB_SHA": current,
+    }.items()), "invalid unit workflow context")
+    if manual:
+        require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                and env.get("GITHUB_ACTOR") == env.get("GITHUB_TRIGGERING_ACTOR") == "pzia"
+                and env.get("GITHUB_ACTOR_ID") == str(OWNER_ID), "unauthorized unit review")
+    else:
+        require(env.get("GITHUB_EVENT_NAME") in ("schedule", "issues", "workflow_dispatch"),
+                "invalid unit event")
+        if env.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            unit_workflow_context(env, current, manual=True)
+
+def unit_policy(raw):
+    value = strict_json(raw)
+    require(type(value) is list and len(value) <= 100, "invalid pilot approval list")
+    result = {}
+    for entry in value:
+        n = number(entry["number"])
+        unit_authorized(n, entry, ())
+        require(n not in result, "duplicate pilot approval")
+        result[n] = entry
+    return result
+
+def unit_cycle(api, stage, approvals, excluded, closure=None):
+    """One bounded page, durable CAS cursor; the same writer handles close and sweep."""
+    if closure is not None:
+        n = number(closure)
+        return (unit_apply(api, stage, n, approvals[n], excluded)
+                if n in approvals and n not in excluded else
+                {"status": "UNIT_NOT_AUTHORIZED", "number": n})
+    previous = stage.remote_head("cursor-v2")
+    page = 1
+    if previous:
+        raw = stage.read_remote("cursor-v2", previous)
+        cursor = strict_json(raw)
+        exact_keys(cursor, ("version", "repository", "next_page"))
+        require(encode(cursor) == raw and cursor["version"] == 2
+                and cursor["repository"] == REPO, "invalid unit cursor")
+        page = cursor["next_page"]
+    require(type(page) is int and 1 <= page <= 9999, "invalid scan page")
+    candidates = api.get("/issues?state=closed&sort=created&direction=asc&per_page=5&page=" + str(page))
+    require(type(candidates) is list and len(candidates) <= 5, "invalid closed issue page")
+    ids = [number(item["number"]) for item in candidates]
+    require(len(ids) == len(set(ids)), "duplicate issue candidate")
+    results = []
+    for item in candidates:
+        n = item["number"]
+        if "pull_request" in item or n not in approvals or n in excluded:
+            continue
+        try:
+            results.append(unit_apply(api, stage, n, approvals[n], excluded))
+        except Refusal as exc:
+            if str(exc) not in UNIT_SCAN_REFUSALS | {"unit approval drift",
+                    "unit identity or generation drift", "other generation or ref drift",
+                    "unit metadata drift", "unit text divergence", "unit journal state conflict"}:
+                raise
+            results.append({"number": n, "status": "REFUSED", "reason": str(exc)})
+    next_page = page + 1 if len(candidates) == 5 and page < 9999 else 1
+    stage.advance_cursor(previous, next_page)
+    return {"status": "UNIT_CYCLE", "page": page, "next_page": next_page, "results": results}
+
+def unit_event_number(env):
+    with open(env.get("GITHUB_EVENT_PATH", ""), "rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    require(len(raw) <= 1024 * 1024, "closure event too large")
+    event = strict_json(raw)
+    require(event["action"] == "closed" and event["repository"]["full_name"] == REPO
+            and "pull_request" not in event["issue"], "invalid unit closure event")
+    return number(event["issue"]["number"])
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "stage-preview", "closure", "unit-preview", "unit-scan"))
+    parser.add_argument("mode", choices=("audit", "stage-preview", "closure", "unit-preview", "unit-scan", "unit-cycle", "unit-purge"))
     parser.add_argument("--issues", default="")
     args = parser.parse_args(argv)
     try:
         event_issue = closure_event(os.environ) if args.mode in ("stage-preview", "closure") else None
         current = head()
         token = os.environ.get("GITHUB_TOKEN", "")
-        api = (WriteAPI if args.mode == "closure" else ReadOnlyAPI)(token)
+        api = (WriteAPI if args.mode in ("closure", "unit-cycle", "unit-purge") else ReadOnlyAPI)(token)
         if args.mode in ("stage-preview", "closure"):
             require(current == os.environ.get("GITHUB_SHA"), "checkout mismatch")
             if args.mode == "stage-preview":
@@ -1323,6 +1415,17 @@ def main(argv=None):
                                  else continue_lot if event_issue["title"].startswith(CONTINUE_TITLE)
                                  else consolidate)
                     result = operation(api, stage, event_issue, current)
+        elif args.mode in ("unit-cycle", "unit-purge"):
+            unit_workflow_context(os.environ, current, manual=args.mode == "unit-purge")
+            with tempfile.TemporaryDirectory(prefix="backlog-unit-") as directory:
+                stage = GitStage(directory, token)
+                excluded = unit_legacy_exclusions(api, stage)
+                if args.mode == "unit-purge":
+                    result = unit_purge(api, stage, strict_json(os.environ.get("BACKLOG_UNIT_REVIEW", "")), current, excluded)
+                else:
+                    approvals = unit_policy(os.environ.get("BACKLOG_UNIT_APPROVALS", "[]"))
+                    closure = unit_event_number(os.environ) if os.environ.get("GITHUB_EVENT_NAME") == "issues" else None
+                    result = unit_cycle(api, stage, approvals, excluded, closure)
         elif args.mode in ("unit-preview", "unit-scan"):
             require(bool(re.fullmatch(r"[1-9]\d*", args.issues)), "invalid unit number or page")
             with tempfile.TemporaryDirectory(prefix="backlog-unit-preview-") as directory:
