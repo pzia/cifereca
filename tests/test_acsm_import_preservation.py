@@ -270,14 +270,14 @@ def test_import_excludes_maintenance_until_complete_receipt(
             return original_update(acquisition_id, status, **kwargs)
         monkeypatch.setattr(service.storage, "acquisition_update_state", update)
 
-        outer = (InterProcessLock(lock_path, existing_nofollow=True)
+        outer = (InterProcessLock(lock_path)
                  if nested else nullcontext())
         with outer as lease:
             result = service.import_acsm(source, identity_id="alice")
             assert result["status"] == "complete"
             assert len(requests) == 1
             if nested:
-                assert lease.strict_current()
+                assert lease.consumer_current()
                 excluded("nested_return")
         assert pool.submit(contend).result(timeout=5) is True
 
