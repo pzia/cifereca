@@ -9,6 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from cifereca.core.local_placement_open_guard import local_reader_lease
+from cifereca.core.library_external_reader_hold import (
+    external_reader_handoff_clear, record_external_reader_handoff,
+)
 from cifereca.core.notice_epub_witness import (
     EpubWitnessProposal, PARSER, local_epub_witness,
 )
@@ -37,6 +40,8 @@ def test_explicit_launch_refuses_native_lease_and_holds_ordinary_lease(
 
     def launch(uri, _context):
         assert uri == source.as_uri()
+        marker = lock_path.parent / "organizer-external-reader-held"
+        assert marker.read_bytes() == b"external-reader-lifetime-unverified-v1\n"
         with pytest.raises(LockBusyError):
             with InterProcessLock(lock_path, existing_nofollow=True):
                 pytest.fail("strict writer admitted during OS handoff")
@@ -63,6 +68,7 @@ def test_explicit_launch_refuses_native_lease_and_holds_ordinary_lease(
     assert _snapshot(core, root) == before
     with InterProcessLock(lock_path, existing_nofollow=True) as strict:
         assert strict.strict_current()
+        assert not external_reader_handoff_clear(strict)
 
 
 @pytest.mark.parametrize("other_thread", [False, True])
@@ -114,3 +120,38 @@ def test_reader_lineage_is_not_borrowable_by_native_writer(pilot_core):
             with local_reader_lease():
                 pytest.fail("consumer borrowed native strict lease")
         assert strict.strict_current()
+
+
+def test_external_hold_survives_process_boundary_and_refuses_unknown_marker(pilot_core):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    _, _, _, lock_path = pilot_core
+    with InterProcessLock(lock_path, existing_nofollow=True) as strict:
+        assert external_reader_handoff_clear(strict)
+    with local_reader_lease() as reader:
+        record_external_reader_handoff(reader)
+        record_external_reader_handoff(reader)
+    # A new process with a new genuine flock must still see the hold.
+    repo = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "from pathlib import Path; import sys; "
+         "from cifereca.locking import InterProcessLock; "
+         "from cifereca.core.library_external_reader_hold import external_reader_handoff_clear; "
+         "lock=InterProcessLock(Path(sys.argv[1]),existing_nofollow=True); "
+         "lock.acquire(); assert not external_reader_handoff_clear(lock); lock.release()",
+         str(lock_path)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(repo / "src"), *sys.path))},
+        cwd=repo, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    marker = lock_path.parent / "organizer-external-reader-held"
+    marker.write_bytes(b"corrupt")
+    with InterProcessLock(lock_path, existing_nofollow=True) as strict:
+        assert not external_reader_handoff_clear(strict)
+    with local_reader_lease() as reader:
+        with pytest.raises(ValueError, match="external_reader_hold_invalid"):
+            record_external_reader_handoff(reader)
+    assert marker.read_bytes() == b"corrupt"
