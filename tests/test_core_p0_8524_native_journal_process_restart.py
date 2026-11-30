@@ -18,6 +18,7 @@ from cifereca.core.library_organizer_disposable import disposable_organizer_runt
 from cifereca.core.library_organizer_review import admit_organizer_review
 from cifereca.core.library_organizer_recovery_journal import (
     _inspect, _records, acknowledge_clean_recovery, inspect_disposable_recovery,
+    inspect_recovery_receipts,
 )
 from cifereca.core.library_inventory import _open_root
 from cifereca.core.runtime import CiferecaCore
@@ -172,6 +173,12 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
             # never gains the independent native writer grant.
             from cifereca.core.library_organizer_disposable import _disposable_authority
             assert _disposable_authority(scope, lease) is None
+            assert inspect_recovery_receipts(scope, lease) == ((intent.stem, expected),)
+            with monkeypatch.context() as environment:
+                environment.setenv('XDG_CACHE_HOME', str(tmp_path / 'outside'))
+                assert inspect_recovery_receipts(scope, lease) is None
+                assert not acknowledge_clean_recovery(
+                    scope, lease, intent.stem, confirmed_token=intent.stem)
             assert not acknowledge_clean_recovery(
                 scope, lease, intent.stem, confirmed_token="0" * 64)
             resolved = acknowledge_clean_recovery(
@@ -184,6 +191,8 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
                     scope, lease, intent.stem, confirmed_token=intent.stem)
             else:
                 assert not list(journal.glob("*.complete"))
+            assert inspect_recovery_receipts(scope, lease) == (
+                () if resolved else ((intent.stem, expected),))
             assert _disposable_authority(scope, lease) is None
             assert execution._execution_fence_current(scope, lease) is False
             assert _snapshot(core, root) == before
