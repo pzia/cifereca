@@ -132,6 +132,25 @@ def test_error_reason_and_duration_are_strictly_allowlisted():
     assert SECRET not in repr(events)
 
 
+def test_pip_subphases_relay_without_child_arguments(tmp_path):
+    events = []
+    with update_operation("archive", callback=events.append):
+        result = _run(tmp_path, f'''
+            import json, sys
+            for stage in ("pip_wheelhouse", "pip_resolve", "pip_admit", "pip_install", "pip_verify"):
+                print(json.dumps({{"schema":"cifereca.update.progress/1", "stage":stage,
+                    "status":"OK", "duration_ms":42, "arguments":{SECRET!r},
+                    "transaction_ref":{SECRET!r}}}), file=sys.stderr, flush=True)
+            print('{{"ok":true}}', flush=True)
+        ''', on_line=child_progress_receiver())
+    assert result.returncode == 0
+    phases = [e for e in events if e["stage"].startswith("pip_")]
+    assert [e["stage"] for e in phases] == ["pip_wheelhouse", "pip_resolve", "pip_admit", "pip_install", "pip_verify"]
+    assert all(e["status"] == "OK" and e["duration_ms"] >= 42 for e in phases)
+    assert len({e["transaction_ref"] for e in events}) == 1
+    assert SECRET not in repr(events)
+
+
 def test_timeout_reaps_child_before_returning_to_rollback(tmp_path, monkeypatch):
     children = []
     real_popen = subprocess.Popen
@@ -328,6 +347,10 @@ def test_real_child_is_reaped_before_transaction_restores_packages(tmp_path, mon
     with update_operation("source", callback=reapplied.append):
         result = updater.install_source(source)
     assert result["ok"] and result["plugins"]["ok"]
+    journal = updater._read_transaction(Path(result["transaction"]))
+    assert journal["state"] == "applied"
+    assert journal["packages"]["org.test"]["before"] == before_packages["org.test"]
+    assert journal["packages"]["org.test"]["after"] == updater._package_identity("org.test")
     assert updater._symlink_target(root / "current").resolve() != before_core
     assert payload.read_bytes() == b"successful reapplication"
     assert updater._package_identity("org.third-party") == before_packages["org.third-party"]
