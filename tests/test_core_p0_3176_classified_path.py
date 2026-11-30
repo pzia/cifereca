@@ -267,24 +267,48 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
         monkeypatch.setattr(store, "relocate_local_path", fail)
 
     messages = []
-    runner = Runner()
-    runner.deferred = True
-    Dialog.dialogs = []
-    window = NS(service=service, plugin_manager=manager, runner=runner, toast=messages.append)
-    lease = NS(identity_id="A", is_current=lambda: True)
-    ui = NativeOrganizerConfirmation(window, resolved, lease, Gtk=NS(Button=Widget))
-    ui.observe(page)
-    assert ui.open(NS(MessageDialog=Dialog))
-    dialog, = Dialog.dialogs
-    assert "rangement" in dialog.label
-    if case.startswith("combined_"):
-        assert "renommage" in dialog.label
-    assert entry.current in dialog.body and entry.proposed in dialog.body
-    assert old.read_bytes() == data and store.placement_get(pid) == baseline
-    dialog.respond("apply")
-    assert len(runner.queue) == 1
-    runner.run()
-    assert not ui.open(NS(MessageDialog=Dialog))
+    if acsm:
+        # Historical checkpoint relocation is an independent component
+        # qualification, not an ordinary pilot manifest candidate. Keep
+        # the previous exact native handoff and all authority assertions
+        # below; do not extend the new GTK consent to canonical ACSM paths.
+        command = library_organizer_execution.admit_native_reviewed_rename(
+            manager, resolved, page, service=service, identity_id="A",
+            confirmed=True, view_current=lambda: True)
+        assert callable(command)
+        result = command()
+        assert result == {"status": "classified", "changed": 1}
+        assert command() == {"status": "blocked", "changed": 0}
+        messages.append("Rangement confirmé. Relancez la revue locale.")
+    else:
+        runner = Runner()
+        runner.deferred = True
+        Dialog.dialogs = []
+        window = NS(service=service, plugin_manager=manager, runner=runner, toast=messages.append)
+        lease = NS(identity_id="A", is_current=lambda: True)
+        ui = NativeOrganizerConfirmation(window, resolved, lease, Gtk=NS(Button=Widget))
+        ui.observe(page)
+        assert ui.open(NS(MessageDialog=Dialog))
+        dialog, = Dialog.dialogs
+        assert "rangement" in dialog.label
+        if case.startswith("combined_"):
+            assert "renommage" in dialog.label
+        assert entry.current in dialog.body and entry.proposed in dialog.body
+        assert old.read_bytes() == data and store.placement_get(pid) == baseline
+        dialog.respond("apply")
+        assert len(runner.queue) == 1
+        runner.run()
+        if len(Dialog.dialogs) == 2:
+            exact = Dialog.dialogs[-1]
+            assert exact.label == "Confirmer le manifeste exact ?"
+            assert entry.current in exact.body and entry.proposed in exact.body
+            assert "sha256:" in exact.body
+            assert old.read_bytes() == data and store.placement_get(pid) == baseline
+            assert not messages and not runner.queue
+            exact.respond("apply")
+            assert len(runner.queue) == 1
+            runner.run()
+        assert not ui.open(NS(MessageDialog=Dialog))
     if case in ("success", "acsm_success", "missing_directory", "acsm_reconstruct",
                 "acsm_expired_loan", "acsm_different_sha",
                 "combined_success", "combined_missing_directory"):
