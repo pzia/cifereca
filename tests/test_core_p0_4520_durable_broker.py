@@ -177,7 +177,7 @@ def test_variant_transform_rejects_source_relocated_during_transform(tmp_path, m
     """Move the actual fixture source with the existing writer during staging."""
     from concurrent.futures import ThreadPoolExecutor
     from cifereca.artifact_runtime import LibraryMaintenanceBrokerImpl
-    from cifereca.locking import InterProcessLock
+    from cifereca.locking import InterProcessLock, LockBusyError
     from cifereca.plugin_api import LibraryMutationRequest
 
     service, broker, request = _broker(tmp_path, monkeypatch)
@@ -196,7 +196,7 @@ def test_variant_transform_rejects_source_relocated_during_transform(tmp_path, m
     def move_source():
         # This is an ordinary concurrent naming writer, not a native
         # Organizer command. The new strict lineage cannot be borrowed.
-        with InterProcessLock(lock_path) as lease:
+        with InterProcessLock(lock_path, reentrant=True, consumer=True) as lease:
             maintenance = LibraryMaintenanceBrokerImpl(service)
             plan = maintenance.plan(LibraryMutationRequest(
                 "normalize_filename", placement_id=request.placement_id))
@@ -207,7 +207,11 @@ def test_variant_transform_rejects_source_relocated_during_transform(tmp_path, m
     def move_after_staging(*args, **kwargs):
         result = transform(*args, **kwargs)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(move_source).result(timeout=5)
+            with pytest.raises(LockBusyError):
+                pool.submit(move_source).result(timeout=5)
+        # Same-thread ordinary nesting remains possible. Preserve the
+        # separate source-freshness regression even in that case.
+        move_source()
         return result
 
     monkeypatch.setattr(transformer, "transform", move_after_staging)
