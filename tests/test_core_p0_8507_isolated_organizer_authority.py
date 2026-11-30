@@ -194,7 +194,9 @@ def test_real_installed_handoff_and_disposable_writer_authority(tmp_path, monkey
                     if entry.operation == "classify":
                         return writer._run_filename_relocation(
                             writer_plan, authority, classified_target=new)
-                    return writer.run(writer_plan, authority)
+                    # This historical test-only authority exercises the common
+                    # writer directly; it is not the native public admission.
+                    return writer._run_filename_relocation(writer_plan, authority)
 
                 if case in ("sql_revoke", "sql_reader_busy", "sql_wrong_target", "sql_success"):
                     # Separately qualify the actual transaction boundary.
