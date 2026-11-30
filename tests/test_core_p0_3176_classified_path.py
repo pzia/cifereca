@@ -164,6 +164,7 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
     root = tmp_path / "library"
     lock_path = tmp_path / "acquisition.lock"
     monkeypatch.setattr(canonical_recovery, "acquisition_lock_file", lambda **_kw: lock_path)
+    monkeypatch.setattr("cifereca.paths.acquisition_lock_file", lambda **_kw: lock_path)
     with InterProcessLock(lock_path):
         pass
     acsm = case.startswith("acsm_")

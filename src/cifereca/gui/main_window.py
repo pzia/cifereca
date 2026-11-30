@@ -1748,6 +1748,10 @@ class MainWindow(Adw.ApplicationWindow):
                 if (self.service.current_identity is not current
                         or not lease.consumer_current()):
                     raise ValueError('Contexte local modifié')
+                from ..core.library_external_reader_hold import record_external_reader_handoff
+                record_external_reader_handoff(lease)
+                if self.service.current_identity is not current or not lease.consumer_current():
+                    raise ValueError('Contexte local modifié')
                 Gio.AppInfo.launch_default_for_uri(uri, None)
         except Exception:
             # Missing/foreign Placements and OS launch failures may contain
@@ -2189,13 +2193,27 @@ class MainWindow(Adw.ApplicationWindow):
 
     def open_downloads_folder(self) -> None:
         try:
-            Gio.AppInfo.launch_default_for_uri(self.service.default_downloads_dir().as_uri(), None)
+            from ..core.local_placement_open_guard import local_reader_lease
+            from ..core.library_external_reader_hold import record_external_reader_handoff
+            with local_reader_lease() as lease:
+                uri = self.service.default_downloads_dir().as_uri()
+                record_external_reader_handoff(lease)
+                if not lease.consumer_current():
+                    raise ValueError("Contexte local modifié")
+                Gio.AppInfo.launch_default_for_uri(uri, None)
         except Exception as exc:
             self.show_error(str(exc), "Impossible d'ouvrir le dossier")
 
     def open_library_folder(self) -> None:
         try:
-            Gio.AppInfo.launch_default_for_uri(self.service.library_dir().as_uri(), None)
+            from ..core.local_placement_open_guard import local_reader_lease
+            from ..core.library_external_reader_hold import record_external_reader_handoff
+            with local_reader_lease() as lease:
+                uri = self.service.library_dir().as_uri()
+                record_external_reader_handoff(lease)
+                if not lease.consumer_current():
+                    raise ValueError("Contexte local modifié")
+                Gio.AppInfo.launch_default_for_uri(uri, None)
         except Exception as exc:
             self.show_error(str(exc), "Impossible d'ouvrir la bibliothèque locale")
 
