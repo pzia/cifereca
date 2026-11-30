@@ -11,6 +11,7 @@ import pytest
 from cifereca.core.library_organizer_disposable import disposable_organizer_runtime
 from cifereca.core.library_organizer_recovery_journal import (
     acknowledge_clean_recovery, begin_relocation, inspect_disposable_recovery,
+    resolve_disposable_recovery,
 )
 from cifereca.core.library_organizer_review import admit_organizer_review
 from cifereca.locking import InterProcessLock
@@ -92,3 +93,20 @@ def test_pending_journal_blocks_new_intents_and_classifies_without_mutation(monk
                     assert intent.read_bytes() == journal
                     assert lease.strict_current()
 
+
+                    if case == "unstarted":
+                        # Abort the exact clean precommit intent, not the
+                        # source itself. A future review of the unchanged
+                        # file must obtain a different journal digest.
+                        assert resolve_disposable_recovery(
+                            scope, lease, token, confirmed_token=token,
+                            confirmed_state="unstarted")
+                        assert (intent.parent / (token + ".aborted")).read_text() == token
+                        assert inspect_disposable_recovery(scope, lease) == ()
+                        retry = begin_relocation(scope, lease, entry, row, len(body))
+                        assert retry != token
+                        assert inspect_disposable_recovery(scope, lease) == ((retry, "unstarted"),)
+                        assert not resolve_disposable_recovery(
+                            scope, lease, retry, confirmed_token=token,
+                            confirmed_state="unstarted")
+                        assert _snapshot(core, root) == before
