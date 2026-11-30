@@ -886,7 +886,8 @@ class ArtifactExecutionBrokerImpl:
             from .locking import InterProcessLock, LockBusyError
             from .paths import acquisition_lock_file
             try:
-                publication_scope.enter_context(InterProcessLock(acquisition_lock_file(), reentrant=True))
+                publication_scope.enter_context(InterProcessLock(
+                    acquisition_lock_file(), reentrant=True, consumer=True))
             except LockBusyError:
                 raise _VariantConflict("Publication locale déjà en cours",
                                        code="artifact_variant_publication_busy") from None
