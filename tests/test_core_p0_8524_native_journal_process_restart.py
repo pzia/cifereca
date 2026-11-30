@@ -4,6 +4,7 @@ The child creates its own fresh disposable Core. The parent reopens only that
 fixture as an ordinary (held) Core and reads the journal classifier under a
 fresh strict lease. Restart must never re-enroll the old writer authority.
 """
+from contextlib import nullcontext
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -36,8 +37,9 @@ def _isolate(base):
         os.environ["XDG_" + name + "_HOME"] = str(base / name.lower())
 
 
-def crash_native(boundary, operation):
-    with disposable_organizer_runtime() as (base, open_core):
+def crash_native(boundary, operation, *, allocated=None):
+    with (disposable_organizer_runtime() if allocated is None
+          else nullcontext(allocated)) as (base, open_core):
         _isolate(base)
         with open_core() as core:
             service = core.library
@@ -199,3 +201,103 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
             assert intent.read_bytes() == raw
             assert lease.strict_current()
 
+
+
+def supervise_crash_recovery(boundary, operation, fault):
+    """Dedicated process owns allocation; only worker exits at real boundary."""
+    from cifereca.core.library_organizer_disposable import (
+        _disposable_authority, _disposable_cleanup_authority,
+        supervised_disposable_recovery,
+    )
+    from cifereca.core.library_organizer_recovery_journal import resolve_disposable_recovery
+    from tests.test_core_p0_8507_isolated_organizer_authority import _durable_authority
+
+    with supervised_disposable_recovery() as (base, open_core, reopen):
+        _isolate(base)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                crash_native(boundary, operation, allocated=(base, open_core))
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+            os._exit(90)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == (41 if boundary == "before_commit" else 42)
+        journal = base / "organizer-recovery"
+        intent, = journal.glob("*.intent")
+        body = intent.read_bytes()
+        with reopen() as core:
+            scope = admit_organizer_review(core.library)
+            expected = ("staged_before_commit" if boundary == "before_commit"
+                        else "committed_cleanup_pending")
+            with InterProcessLock(acquisition_lock_file(create=False), existing_nofollow=True) as lease:
+                assert _disposable_authority(scope, lease) is None
+                assert _disposable_cleanup_authority(scope, lease) is not None
+                assert inspect_recovery_receipts(scope, lease) == ((intent.stem, expected),)
+                fd = _open_root(journal)
+                try:
+                    records, done = _records(fd)
+                    assert not done
+                    record = records[intent.stem]
+                finally:
+                    os.close(fd)
+                assert record["schema"] == 2
+                owner = scope.root / scope.directory
+                old, new = owner / record["source"], owner / record["destination"]
+                keep, extra = (old, new) if boundary == "before_commit" else (new, old)
+                assert old.samefile(new)
+                if fault == "third_link":
+                    os.link(keep, keep.with_name("unrelated.epub"))
+                elif fault == "dependency":
+                    core.storage.metadata_set("organizer-test-independent-reference", str(extra))
+                elif fault == "replacement":
+                    data = keep.read_bytes()
+                    extra.unlink()
+                    keep.unlink()
+                    keep.write_bytes(data)
+                    os.link(keep, extra)
+                before = _snapshot(core, scope.root)
+                rights = _durable_authority(core.storage)
+                assert not resolve_disposable_recovery(
+                    scope, lease, intent.stem, confirmed_token="0" * 64, confirmed_state=expected)
+                assert not resolve_disposable_recovery(
+                    scope, lease, intent.stem, confirmed_token=intent.stem,
+                    confirmed_state="committed_clean")
+                assert _snapshot(core, scope.root) == before
+                result = resolve_disposable_recovery(
+                    scope, lease, intent.stem, confirmed_token=intent.stem, confirmed_state=expected)
+                assert result is (fault == "none")
+                if fault == "none":
+                    assert keep.is_file() and not extra.exists()
+                    assert sha256(keep.read_bytes()).hexdigest() == record["artifact"][7:]
+                    assert core.storage.placement_get(record["placement"])["path"] == str(keep)
+                    suffix = "aborted" if boundary == "before_commit" else "complete"
+                    assert (journal / (intent.stem + "." + suffix)).read_text() == intent.stem
+                    assert inspect_recovery_receipts(scope, lease) == ()
+                    assert not resolve_disposable_recovery(
+                        scope, lease, intent.stem, confirmed_token=intent.stem, confirmed_state=expected)
+                else:
+                    assert _snapshot(core, scope.root) == before
+                    assert not list(journal.glob("*.complete")) and not list(journal.glob("*.aborted"))
+                assert _durable_authority(core.storage) == rights
+                assert intent.read_bytes() == body
+                assert _disposable_authority(scope, lease) is None
+                assert execution._execution_fence_current(scope, lease) is False
+                assert lease.strict_current()
+
+
+@pytest.mark.parametrize("operation", ["rename", "classify"])
+@pytest.mark.parametrize("boundary", ["before_commit", "after_commit"])
+@pytest.mark.parametrize("fault", ["none", "third_link", "dependency", "replacement"])
+def test_supervised_process_exit_recovery_never_reenrolls_writer(tmp_path, operation, boundary, fault):
+    repo = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; from tests.test_core_p0_8524_native_journal_process_restart "
+         "import supervise_crash_recovery; supervise_crash_recovery(*sys.argv[1:])",
+         boundary, operation, fault],
+        cwd=repo, env={**os.environ, "TMPDIR": str(tmp_path),
+                       "PYTHONPATH": os.pathsep.join((str(repo / "src"), *sys.path))},
+        capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, (result.stdout, result.stderr)
