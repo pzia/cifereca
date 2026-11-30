@@ -7,14 +7,18 @@ mutation. The transaction must restore the Core and complete plugin store.
 """
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from unittest import mock
+import zipfile
 
 
 def check(ok: bool, description: str) -> None:
@@ -41,6 +45,109 @@ def inventory(cli: Path, directory: Path) -> list[dict]:
     parsed = json.loads(result.stdout)
     check(isinstance(parsed, list), "plugin list is not a JSON array")
     return parsed
+
+
+def measure_status_fixture(parent: Path) -> None:
+    """Emit measured status costs without relying on pytest worker stdout.
+
+    A separate synthetic store only: no installed runtime is altered.
+    The legacy projection substitutes the prior complete package identity
+    for each nominal observation, with the same CLI and JSON envelope.
+    """
+    from cifereca import updater
+
+    with tempfile.TemporaryDirectory(prefix="status-fixture-", dir=parent) as tmp:
+        fixture = Path(tmp)
+        env = {
+            "CIFERECA_INSTALL_ROOT": str(fixture / "runtime"),
+            "CIFERECA_BIN_DIR": str(fixture / "bin"),
+            "XDG_DATA_HOME": str(fixture / "data"),
+            "XDG_CONFIG_HOME": str(fixture / "config"),
+            "XDG_STATE_HOME": str(fixture / "state"),
+            "XDG_CACHE_HOME": str(fixture / "cache"),
+        }
+        with mock.patch.dict(os.environ, env):
+            runtime = updater.install_root()
+            old = runtime / "releases/1.0.0-old"
+            current = runtime / "releases/1.0.0-current"
+            for release, sha in ((old, "a" * 40), (current, "b" * 40)):
+                release.mkdir(parents=True)
+                updater._write_json_atomic(release / ".cifereca-install.json", {
+                    "version": "1.0.0", "provenance": {"commit": sha},
+                })
+            (runtime / "current").symlink_to(current)
+            (runtime / "previous").symlink_to(old)
+            records = {}
+            package_root = updater._plugin_packages_root()
+            for index in range(21):
+                package_id = f"org.fixture.{index:02d}"
+                package = package_root / package_id
+                for version in range(10):
+                    directory = package / f"{version}.0.0"
+                    directory.mkdir(parents=True)
+                    for number in range(20):
+                        (directory / f"payload-{number:02d}.bin").write_bytes(b"fixture bytes")
+                    with zipfile.ZipFile(directory / "archive.zip", "w") as archive:
+                        archive.writestr("payload.txt", "historical archive fixture")
+                updater._write_json_atomic(package / "current.json", {"active": "9.0.0"})
+                identity = updater._package_identity(package_id)
+                records[package_id] = {"before": identity, "after": identity}
+            transaction = {
+                "schema": updater.TRANSACTION_SCHEMA, "id": "status-fixture",
+                "state": "applied", "packages": records,
+            }
+            path = updater._transaction_path(runtime, transaction["id"])
+            updater._save_transaction(path, transaction, "applied")
+            updater._write_json_atomic(current / updater.TRANSACTION_FILE, {
+                "schema": 1, "id": transaction["id"],
+            })
+
+            def measure(args):
+                files = []
+                original = Path.read_bytes
+
+                def counted(path):
+                    files.append(path)
+                    return original(path)
+
+                out = io.StringIO()
+                with mock.patch.object(Path, "read_bytes", counted), redirect_stdout(out):
+                    start = time.perf_counter()
+                    code = updater.main(["--status", *args, "--json"])
+                    elapsed = time.perf_counter() - start
+                value = json.loads(out.getvalue())
+                check(code == 0 and value["ok"], "status fixture failed")
+                return value, {
+                    "stdout_bytes": len(out.getvalue().encode("utf-8")),
+                    "payload_files_read": len(files),
+                    "elapsed_seconds": round(elapsed, 6),
+                }
+
+            with mock.patch.object(updater, "_package_observation",
+                                   lambda package_id, **kwargs: updater._package_identity(package_id)):
+                _, legacy = measure([])
+            with mock.patch.object(updater, "_package_identity",
+                                   side_effect=AssertionError("nominal status called identity")):
+                observed_value, observed = measure([])
+                details_value, details = measure(["--details"])
+            audit_value, audit = measure(["--verify"])
+            expected_files = 21 * (10 * 21 + 1)
+            check(legacy["payload_files_read"] == expected_files, "wrong legacy fixture count")
+            check(observed["payload_files_read"] == details["payload_files_read"] == 0,
+                  "nominal status read installed payload")
+            check(observed["stdout_bytes"] < legacy["stdout_bytes"], "status not compact")
+            check(observed_value["transaction"]["package_count"] == 21, "status inventory incomplete")
+            check(details_value["transaction"]["packages"]["org.fixture.00"]["version_count"] == 10,
+                  "status details lost historical versions")
+            check(audit_value["integrity"]["state"] == "match", "status audit did not match")
+            check(audit["payload_files_read"] == audit_value["integrity"]["files_hashed"] == expected_files,
+                  "audit file coverage incomplete")
+            print("UPDATER_STATUS_FIXTURE " + json.dumps({
+                "packages": 21, "versions_per_package": 10, "archives": 210,
+                "legacy_projection": legacy, "observed": observed,
+                "details": details, "verify": audit,
+                "verified_files_hashed": expected_files,
+            }, sort_keys=True), flush=True)
 
 
 def run_gate(source: Path) -> None:
@@ -298,6 +405,7 @@ def run_gate(source: Path) -> None:
         check(contribution_identities(rows) == contribution_identities(prior_rows),
               "installed contribution identities differ after GitHub re-update")
         print("GitHub exact SHA re-update OK: Core receipt, inventory, inactive state and data", flush=True)
+        measure_status_fixture(root)
 
 
 if __name__ == "__main__":

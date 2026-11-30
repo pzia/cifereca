@@ -70,11 +70,18 @@ GitHub vérifie le HEAD réellement détaché contre le SHA résolu avant
 admission des dépendances ; un SHA explicite ne peut pas être remplacé par
 un autre SHA retourné par l'API.
 
-La mesure de statut sur fixture compare le coût exact de l'ancien travail
-d'identité (lecture/hachage de chaque fichier et JSON des identités) à
-la sortie CLI observée. La durée du premier est celle du travail
-d'identité seul, non celle d'une invocation historique complète ;
-la mesure ne prétend pas reproduire la machine utilisateur.
+Le test unitaire compare le coût de l'ancien travail d'identité à
+la sortie CLI observée. Le gate full-install émet en plus
+`UPDATER_STATUS_FIXTURE` directement sur stdout, hors pytest-xdist :
+21 packages, 210 versions, 210 ZIP, 4431 fichiers (pointeurs inclus).
+Il mesure les quatre appels CLI JSON sur la même fixture : ancienne
+projection reconstituée par substitution de l'identité complète dans
+le même statut, observation nominale, détails, audit. Il vérifie
+zéro lecture de payload et aucun appel au moteur d'identité en nominal
+et détails, ainsi que la couverture SHA intégrale en audit. Les
+durées incluent l'enveloppe CLI et ne sont ni un chronométrage du
+binaire historique exact, ni une mesure sur la machine utilisateur.
+Aucun seuil temporel fragile ; l'identité du HEAD est portée par le run.
 
 ### Installation neuve sans updater préexistant
 
