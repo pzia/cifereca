@@ -325,6 +325,37 @@ class _CleanReceiptScope:
             return False
 
 
+
+def inspect_recovery_receipts(scope, lock):
+    """Observe pending records on a reopened isolated Core, without writes.
+
+    A digest identifies the exact reviewed record. This receipt-only port
+    does not expose a path argument, register a runtime, or lift a fence.
+    """
+    try:
+        authority = _CleanReceiptScope(scope, lock)
+        fd = _directory(authority, create=False)
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != authority.stamps[-1]:
+                return None
+            intents, complete = _records(fd)
+            records = []
+            for token in sorted(set(intents) - complete):
+                try:
+                    state = _inspect(scope, intents[token])
+                except Exception:
+                    state = "ambiguous"
+                records.append((token, state))
+            if not authority.current():
+                return None
+            return tuple(records)
+        finally:
+            os.close(fd)
+    except Exception:
+        return None
+
+
 def acknowledge_clean_recovery(scope, lock, token, *, confirmed_token):
     """Acknowledge one already-clean relocation in the isolated layout.
 
