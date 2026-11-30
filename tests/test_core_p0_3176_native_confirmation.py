@@ -27,10 +27,20 @@ def test_native_dialog_admits_only_exact_confirmed_single_rename(monkeypatch, ca
     def admit(m, r, p, **kwargs):
         assert m is manager and r is resolved and p is page
         assert kwargs["service"] is service and kwargs["identity_id"] == "A"
-        assert kwargs["confirmed"] is True and kwargs["view_current"]()
+        assert kwargs["view_current"]()
         calls.append(p)
-        return lambda: {"status": "blocked", "changed": 0}
-    monkeypatch.setattr(execution, "admit_native_reviewed_rename", admit, raising=False)
+        from cifereca.core.library_organizer_pilot_manifest import _ManifestEntry
+        manifest = NS(entries=(_ManifestEntry("placement", "rename", "old.epub",
+            "new.epub", "sha256:" + "a" * 64, "local", "occurrence", (), ()),),
+            challenge="b" * 64)
+        return execution._NativePilotConsent(None, manifest, kwargs["view_current"])
+    monkeypatch.setattr(execution, "_prepare_native_pilot_rename", admit, raising=False)
+    executed = []
+    def execute(session, challenge):
+        assert challenge == "b" * 64 and session._view_current()
+        executed.append(challenge)
+        return {"status": "blocked", "changed": 0}
+    monkeypatch.setattr(execution._NativePilotConsent, "execute", execute)
     ui = NativeOrganizerConfirmation(window, resolved, lease, Gtk=NS(Button=Widget))
     assert not ui.button.visible and not runner.queue
     if case == "other_plan":
@@ -61,6 +71,15 @@ def test_native_dialog_admits_only_exact_confirmed_single_rename(monkeypatch, ca
     assert not runner.queue
     if case == "apply":
         assert not ui.open(NS(MessageDialog=Dialog))
+        exact = Dialog.dialogs[-1]
+        assert exact is not dialog and exact.label == "Confirmer le manifeste exact ?"
+        assert "sha256:" + "a" * 64 in exact.body and "b" * 64 not in exact.body
+        assert not executed and not messages
+        exact.respond("apply")
+        exact.respond("apply")
+        assert len(runner.queue) == 1
+        runner.run()
+        assert executed == ["b" * 64]
         assert "refusé" in messages[0]
     else:
         assert not messages
@@ -232,7 +251,7 @@ def test_native_dialog_is_revoked_and_closed_on_organizer_disposal(
     def forbidden(*args, **kwargs):
         calls.append((args, kwargs))
         pytest.fail("Revoked dialog must not admit Core work")
-    monkeypatch.setattr(execution, "admit_native_reviewed_rename", forbidden)
+    monkeypatch.setattr(execution, "_prepare_native_pilot_rename", forbidden)
     def close(dialog):
         closed.append(dialog)
         if closure == "raises":
@@ -272,7 +291,7 @@ def test_native_confirmation_handles_activation_lease_exception_without_core_wor
     def forbidden(*_args, **_kwargs):
         pytest.fail("Revoked native review cannot admit Core execution")
 
-    monkeypatch.setattr(execution, "admit_native_reviewed_rename", forbidden)
+    monkeypatch.setattr(execution, "_prepare_native_pilot_rename", forbidden)
     lease = NS(identity_id="A", is_current=current)
     window = NS(service=object(), plugin_manager=object(),
                 runner=runner, toast=messages.append)
@@ -313,7 +332,7 @@ def test_refresh_closes_superseded_native_dialog_and_old_apply_is_inert(monkeypa
     window = NS(service=object(), plugin_manager=object(), runner=runner,
                 toast=lambda _message: pytest.fail("Stale native review cannot notify"))
     monkeypatch.setattr(
-        execution, "admit_native_reviewed_rename",
+        execution, "_prepare_native_pilot_rename",
         lambda *_a, **_k: calls.append("admitted"),
     )
     entry = OrganizerDryRunAdvice("rename", "old.epub", "new.epub", "review_only")
@@ -397,7 +416,7 @@ def test_disposed_native_widget_cannot_rearm_from_late_observation(
             "rename", "old.epub", "new.epub", "review_only"),),
     )
     monkeypatch.setattr(
-        execution, "admit_native_reviewed_rename",
+        execution, "_prepare_native_pilot_rename",
         lambda *_args, **_kwargs: pytest.fail("Disposed widget cannot admit Core"),
     )
     ui = NativeOrganizerConfirmation(window, object(), lease, Gtk=NS(Button=Widget))
@@ -438,7 +457,7 @@ def test_native_confirmation_never_presents_unsafe_owner_identity(
             "rename", "old.epub", "new.epub", "review_only"),),
     )
     monkeypatch.setattr(
-        execution, "admit_native_reviewed_rename",
+        execution, "_prepare_native_pilot_rename",
         lambda *_a, **_k: pytest.fail("Unsafe owner cannot admit Core"),
     )
     ui = NativeOrganizerConfirmation(window, object(), lease, Gtk=NS(Button=Widget))
@@ -465,7 +484,7 @@ def test_native_confirmed_rename_cannot_switch_identity_after_mount(
             "rename", "old.epub", "new.epub", "review_only"),),
     )
     monkeypatch.setattr(
-        execution, "admit_native_reviewed_rename",
+        execution, "_prepare_native_pilot_rename",
         lambda *_a, **_k: pytest.fail("Changed owner cannot admit Core"),
     )
     ui = NativeOrganizerConfirmation(window, object(), lease, Gtk=NS(Button=Widget))
@@ -497,7 +516,7 @@ def test_old_native_dialog_response_cannot_clear_new_modal_after_refresh(
     window = NS(service=object(), plugin_manager=object(), runner=runner,
                 toast=lambda _: pytest.fail("Stale dialog must not deliver a result"))
     monkeypatch.setattr(
-        execution, "admit_native_reviewed_rename",
+        execution, "_prepare_native_pilot_rename",
         lambda *_a, **_k: pytest.fail("Stale dialog must not admit Core"),
     )
     entry = OrganizerDryRunAdvice("rename", "old.epub", "new.epub", "review_only")
@@ -536,7 +555,7 @@ def test_disposed_native_organizer_cannot_remount_from_late_worker_result(monkey
     runner.deferred = True
     calls = []
     monkeypatch.setattr(
-        execution, "admit_native_reviewed_rename",
+        execution, "_prepare_native_pilot_rename",
         lambda *_args, **_kwargs: calls.append("admission"),
     )
     lease = NS(identity_id="A", is_current=lambda: True)
@@ -574,7 +593,7 @@ def test_disposed_native_organizer_ignores_late_valid_review_even_if_lease_is_li
     runner.deferred = True
     calls = []
     monkeypatch.setattr(
-        execution, "admit_native_reviewed_rename",
+        execution, "_prepare_native_pilot_rename",
         lambda *_args, **_kwargs: calls.append("unexpected"),
     )
     window = NS(service=object(), plugin_manager=object(), runner=runner,
@@ -665,7 +684,7 @@ def test_native_consent_witness_rejects_in_place_dto_mutation(
                 toast=messages.append)
     lease = NS(identity_id="A", is_current=lambda: True)
     monkeypatch.setattr(
-        execution, "admit_native_reviewed_rename",
+        execution, "_prepare_native_pilot_rename",
         lambda *_a, **_k: pytest.fail("Changed review cannot admit Core"),
     )
     entry = OrganizerDryRunAdvice("rename", "old.epub", "new.epub", "review_only")
@@ -722,7 +741,7 @@ def test_native_review_revokes_changed_dry_run_context_after_dialog(
                 toast=lambda _: pytest.fail("Changed review cannot notify"))
     lease = NS(identity_id="A", is_current=lambda: True)
     monkeypatch.setattr(
-        execution, "admit_native_reviewed_rename",
+        execution, "_prepare_native_pilot_rename",
         lambda *_a, **_k: pytest.fail("Changed review cannot admit Core"),
     )
     page = OrganizerPageAdvice(

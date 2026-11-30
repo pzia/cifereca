@@ -107,7 +107,7 @@ class NativeOrganizerConfirmation:
                  and len({entry.proposed for entry in entries}) == len(entries)
                  and not ({entry.current for entry in entries} &
                           {entry.proposed for entry in entries})
-                 and callable(getattr(execution, "admit_native_reviewed_rename", None))
+                 and callable(getattr(execution, "_prepare_native_pilot_rename", None))
                  and self._lease_current())
         # A newly displayed or revoked DTO supersedes the exact consent
         # shown in a mounted native dialog. Dismiss it now, not only on
@@ -179,7 +179,8 @@ class NativeOrganizerConfirmation:
                 "Profil : " + self._identity_id + "\n"
                 + detail + "\n\n"
                 + effects + ", sans suppression de doublon ni changement de droit. "
-                "La confirmation ne lève pas les gardes Core ; si elles ne sont pas "
+                "La première confirmation prépare le manifeste exact. "
+                "La seconde confirmation ne lève pas les gardes Core ; si elles ne sont pas "
                 "qualifiées, aucune modification ne sera exécutée.")
             dialog.set_body_use_markup(False)
             dialog.add_response("cancel", "Annuler")
@@ -237,14 +238,14 @@ class NativeOrganizerConfirmation:
 
             def work():
                 from ..core import library_organizer_execution as execution
-                admit = getattr(execution, "admit_native_reviewed_rename", None)
+                admit = getattr(execution, "_prepare_native_pilot_rename", None)
                 if not callable(admit) or not current():
                     return None
                 command = admit(
                     self.window.plugin_manager, self.resolved, page,
                     service=self.window.service, identity_id=self._identity_id,
-                    confirmed=True, view_current=current)
-                return command() if callable(command) and current() else None
+                    view_current=current)
+                return command if current() else None
 
             def completed(result):
                 if not current():
@@ -263,9 +264,15 @@ class NativeOrganizerConfirmation:
                     "recovery_required": "Reprise nécessaire. Relancez la vérification ; ne supprimez aucun fichier.",
                 }.get(status, action_label.capitalize() + " indisponible ou refusé. Relancez la revue."))
 
+            def prepared(session):
+                if not current():
+                    return
+                if not self._confirm_manifest(Adw, page, session, current, completed):
+                    completed(None)
+
             try:
                 self.window.runner.submit(
-                    "Confirmation de " + action_label + " local", work, completed,
+                    "Préparation du manifeste local", work, prepared,
                     lambda _error: completed(None), priority=TaskPriority.MAINTENANCE,
                     kind="maintenance-plan", origin="user")
             except Exception:
@@ -290,3 +297,86 @@ class NativeOrganizerConfirmation:
             self.button.set_sensitive(self._current(page) and page is not self._used)
             return False
         return True
+
+
+    def _confirm_manifest(self, Adw, page, session, current, completed):
+        """Present the exact Core witness, never a second DTO authorization."""
+        from ..core.library_organizer_execution import _NativePilotConsent
+        from ..core.library_organizer_pilot_manifest import _ManifestEntry
+        if type(session) is not _NativePilotConsent or not current() or self._dialog is not None:
+            return False
+        dialog = None
+        try:
+            entries = session.entries
+            challenge = session.challenge
+            if (type(entries) is not tuple or not 1 <= len(entries) <= 4
+                    or any(type(entry) is not _ManifestEntry for entry in entries)
+                    or tuple((e.operation, e.source, e.destination) for e in entries)
+                    != tuple((e.operation, e.current, e.proposed) for e in page.dry_run_entries)
+                    or type(challenge) is not str or len(challenge) != 64
+                    or any(ch not in "0123456789abcdef" for ch in challenge)
+                    or any(not self._displayable_path(value)
+                           for entry in entries
+                           for value in (entry.source, entry.destination, entry.artifact,
+                                         entry.provider, entry.source_item))
+                    or any(not e.artifact.startswith("sha256:") or len(e.artifact) != 71
+                           or any(ch not in "0123456789abcdef" for ch in e.artifact[7:])
+                           for e in entries)):
+                return False
+            body = "\n\n".join(
+                str(i) + ". " + entry.source + "\n→ " + entry.destination
+                + "\nEmpreinte : " + entry.artifact
+                + "\nProvenance : " + entry.provider + " / " + entry.source_item
+                for i, entry in enumerate(entries, 1))
+            dialog = Adw.MessageDialog.new(
+                self.window, "Confirmer le manifeste exact ?",
+                "Profil : " + self._identity_id + "\n\n" + body
+                + "\n\nValidité maximale : 120 secondes. Arrêt au premier refus. "
+                "La garde Core reste indépendante du consentement.")
+            dialog.set_body_use_markup(False)
+            dialog.add_response("cancel", "Annuler")
+            dialog.add_response("apply", "Confirmer le manifeste")
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+            if not current() or self._dialog is not None:
+                dialog.close()
+                return False
+            self._dialog = dialog
+            answered = False
+
+            def response(_dialog, response_id):
+                nonlocal answered
+                if answered:
+                    return
+                answered = True
+                if self._dialog is not dialog:
+                    return
+                self._dialog = None
+                if response_id != "apply" or not current():
+                    return
+
+                def work():
+                    if not current() or session.entries != entries or session.challenge != challenge:
+                        return None
+                    return session.execute(challenge)
+
+                try:
+                    self.window.runner.submit(
+                        "Exécution du manifeste local", work, completed,
+                        lambda _error: completed(None), priority=TaskPriority.MAINTENANCE,
+                        kind="maintenance-plan", origin="user")
+                except Exception:
+                    completed(None)
+
+            dialog.connect("response", response)
+            dialog.present()
+            return True
+        except Exception:
+            if self._dialog is dialog:
+                self._dialog = None
+            if dialog is not None:
+                try:
+                    dialog.close()
+                except Exception:
+                    pass
+            return False
