@@ -23,6 +23,7 @@ DOCS = ("AGENTS.md", *(".agents/roles/" + n + ".md" for n in
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REFERENCE = re.compile(r"https?://[^\s<>()\]\`]+|(?<![\w/])#\d+\b")
 MAX_PAGES = 20
+MAX_API_REQUESTS = 300
 STAGE_LIMIT = 8 * 1024 * 1024
 
 class Refusal(Exception):
@@ -80,6 +81,7 @@ class ReadOnlyAPI:
     def __init__(self, token):
         require(bool(token), "missing read token")
         self.token = token
+        self.remaining = MAX_API_REQUESTS
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def get(self, path):
@@ -90,6 +92,8 @@ class ReadOnlyAPI:
         return self._request("GET", path, 200)
 
     def _request(self, method, path, status, payload=None):
+        require(self.remaining > 0, "API request budget exhausted")
+        self.remaining -= 1
         req = urllib.request.Request(API + path, method=method,
             data=None if payload is None else encode(payload), headers={
             "Authorization": "Bearer " + self.token,
@@ -358,6 +362,7 @@ class GitStage:
 
     def advance_cursor(self, previous, page):
         key = "cursor-v2"
+        require(type(page) is int and 1 <= page <= 9999, "invalid scan page")
         require(self.remote_head(key) == previous, "cursor ref drift")
         raw = encode({"version": 2, "repository": REPO, "next_page": page})
         commit = self.make_commit(raw)
@@ -661,7 +666,9 @@ def unit_apply(api, stage, n, approval, excluded=()):
         live, pending, applied, journals = guard(live)
     return {"status": "UNIT_PARTIAL" if pending else "UNIT_DONE",
             "number": n, "stage_sha": commit, "manifest_sha256": sha256(raw),
-            "pending": len(pending), "applied": applied, "staging_bytes": len(raw)}
+            "pending": len(pending), "applied": applied, "staging_bytes": len(raw),
+            "before": metrics(issue_texts(manifest["snapshot"])),
+            "after": metrics(issue_texts(live)), "global_gain_proven": False}
 
 def unit_compacted_digest(clean):
     # Issue timestamp changes on journal writes; all other fields remain bound.
@@ -699,11 +706,13 @@ def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_e
     done = UNIT_DONE + receipt
     purged = UNIT_PURGED + receipt
     observed = stage.remote_head(key)
+    before = None
     if observed is not None:
         require(observed == commit, "purge ref drift")
         raw, manifest = unit_bound_stage(stage, key, commit)
         require(sha256(raw) == review["manifest_sha256"], "purge manifest drift")
         pending, _ = unit_reconcile(manifest, clean)
+        before = metrics(issue_texts(manifest["snapshot"]))
         require(not pending and journals in ([done], [done, start]), "unit not received")
         if journals == [done]:
             live = unit_mark(api, n, live, start)
@@ -719,8 +728,13 @@ def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_e
     require(unit_compacted_digest(clean) == start.rsplit(" ", 1)[1]
             and journals in ([done, start], [done, start, purged]), "purge receipt drift")
     if journals == [done, start]:
-        unit_mark(api, n, after, purged)
-    return {"status": "UNIT_PURGED", "number": n, "physical_erasure_proven": False}
+        after = unit_mark(api, n, after, purged)
+    result = {"status": "UNIT_PURGED", "number": n, "physical_erasure_proven": False}
+    if before is not None:
+        final = metrics(issue_texts(after))
+        result.update(before=before, after=final, staging_bytes=0,
+                      text_gain={k: before[k] - final[k] for k in before})
+    return result
 
 
 # Qualification only. Changing this constant is a distinct, reviewed activation.
@@ -774,14 +788,14 @@ def unit_cycle(api, stage, approvals, excluded, closure=None):
                 and cursor["repository"] == REPO, "invalid unit cursor")
         page = cursor["next_page"]
     require(type(page) is int and 1 <= page <= 9999, "invalid scan page")
-    candidates = api.get("/issues?state=closed&sort=created&direction=asc&per_page=5&page=" + str(page))
-    require(type(candidates) is list and len(candidates) <= 5, "invalid closed issue page")
-    ids = [number(item["number"]) for item in candidates]
-    require(len(ids) == len(set(ids)), "duplicate issue candidate")
+    # For the pilot, the reviewed scope itself is the durable candidate set.
+    # Cycle the bounded approvals, not thousands of unrelated closed issues.
+    ids = sorted(approvals)
+    pages = (len(ids) + 4) // 5
+    page = (page - 1) % pages + 1
     results = []
-    for item in candidates:
-        n = item["number"]
-        if "pull_request" in item or n not in approvals or n in excluded:
+    for n in ids[(page - 1)*5:page*5]:
+        if n in excluded:
             continue
         try:
             results.append(unit_apply(api, stage, n, approvals[n], excluded))
@@ -791,7 +805,7 @@ def unit_cycle(api, stage, approvals, excluded, closure=None):
                     "unit metadata drift", "unit text divergence", "unit journal state conflict"}:
                 raise
             results.append({"number": n, "status": "REFUSED", "reason": str(exc)})
-    next_page = page + 1 if len(candidates) == 5 and page < 9999 else 1
+    next_page = page + 1 if page < pages else 1
     stage.advance_cursor(previous, next_page)
     return {"status": "UNIT_CYCLE", "page": page, "next_page": next_page, "results": results}
 
