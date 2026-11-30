@@ -14,7 +14,8 @@ from tempfile import TemporaryDirectory
 from .duplicate_maintenance_guard import candidate_has_active_dependencies_in_db
 from .derived_variant_publication import _verified_variant_file
 from .library_inventory import _open_root
-from .library_organizer_disposable import _inode
+from .library_organizer_disposable import _inode, _isolated_paths
+from ..paths import acquisition_lock_file
 from .library_organizer_recovery_journal import (
     _CleanReceiptScope, _directory, _inspect, _records, _seal_clean_receipt, _write,
 )
@@ -125,6 +126,9 @@ def _remove_redundant(scope, lock, authority, record, token, state, owned):
         # scope.bound() opens a connection and takes the storage lock;
         # use its memory guard and exact SQL binding inside BEGIN IMMEDIATE.
         return (owned() and scope.current() and lock.strict_current()
+                and lock.path == acquisition_lock_file(create=False)
+                and not scope.config.get("providers.accounts", [])
+                and _isolated_paths(authority.base)
                 and tuple(_inode(p, directory=d) for p, d in authority.paths)
                     == authority.stamps)
 
@@ -169,6 +173,10 @@ def _remove_redundant(scope, lock, authority, record, token, state, owned):
                         or (ka.st_dev, ka.st_ino) != k[:2]
                         or (ra.st_dev, ra.st_ino) != k[:2]
                         or ka.st_nlink != 2 or ra.st_nlink != 2
+                        or (os.fstat(keep_fd).st_dev, os.fstat(keep_fd).st_ino)
+                            != _inode(keep.parent, directory=True)
+                        or (os.fstat(remove_fd).st_dev, os.fstat(remove_fd).st_ino)
+                            != _inode(remove.parent, directory=True)
                         or not pinned()):
                     raise ValueError("organizer_recovery_inode_changed")
                 # The exact verified alias only, under pinned directories.
