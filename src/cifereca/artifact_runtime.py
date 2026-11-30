@@ -1242,6 +1242,35 @@ class ArtifactExecutionBrokerImpl:
             control = _NullTaskControl()
         control.check_cancelled()
         current()
+        # The source pathname is borrowed by the transformer for its
+        # complete synchronous call, not just for the final publication.
+        # Ordinary nested publication may borrow this same owning lease.
+        from .locking import InterProcessLock, LockBusyError
+        from .paths import acquisition_lock_file
+        with ExitStack() as consumer_scope:
+            try:
+                consumer = consumer_scope.enter_context(InterProcessLock(
+                    acquisition_lock_file(), reentrant=True, consumer=True))
+            except LockBusyError:
+                raise _VariantConflict("Bibliothèque occupée : transformation indisponible",
+                                       code="artifact_variant_publication_busy") from None
+            if not consumer.consumer_current():
+                raise _VariantConflict("Lease de transformation révoquée",
+                                       code="artifact_variant_publication_busy")
+            return self._execute_transform_owned(
+                request, transformer_plugin_id=transformer_plugin_id,
+                control=control, admission=admission, consumer=consumer)
+
+    def _execute_transform_owned(self, request, *, transformer_plugin_id,
+                                 control, admission, consumer):
+        owner, admitted_current, _transaction_current = admission or (None, lambda: None, None)
+        def current():
+            if not consumer.consumer_current():
+                raise _VariantConflict("Lease de transformation révoquée",
+                                       code="artifact_variant_publication_busy")
+            admitted_current()
+
+        current()
         plugin_id, transformer = self._select_transformer(request, transformer_plugin_id)
         current()
         # Validate the current source bytes before considering an existing
@@ -3022,54 +3051,70 @@ class ArtifactRoutingBrokerImpl:
                     "Transfert USB non autorisé : utiliser la synchronisation "
                     "USB canonique avec droits et confirmation vérifiés."
                 )
-            if control is not None: control.check_cancelled(); control.report(current=0,total=1,message=plan.summary)
-            manager=getattr(self.service,"plugin_manager",None)
-            if manager is None: raise RuntimeError("plugin manager unavailable")
-            resolved=next((r for r in manager.services("storage.target") if r.plugin_id == plan.target.plugin_id and r.registry_generation == plan.target.registry_generation),None)
-            if resolved is None: raise Conflict("La cible a changé depuis la planification", code="storage_target_generation_changed")
-            if admitted is None:
-                lease=self.execution.input_lease(plan.request.artifact)
-                if (plan.request.identity_id is not None
-                        and plan.request.identity_id != lease.source_identity_id):
-                    raise _VariantConflict("Profil source distinct",
-                                           code="artifact_source_identity_mismatch")
-            else:
-                owner, pid, current, exact_target, pinned_target_service = admitted
-                current()
-                if resolved.service is not pinned_target_service:
-                    raise _VariantConflict("La cible a changé",
-                                           code="storage_target_generation_changed")
-                lease=self.execution._input_lease(
-                    plan.request.artifact, identity_id=owner, placement_id=pid,
-                    admitted_owner=owner,
-                )
-                exact_target()
-                # No navigation is consulted after admission. But a changed
-                # source inode or target generation still blocks the write.
-                if (_variant_file_stamp(lease.path) != lease.source_stamp
-                        or _variant_directory_stamp(lease.path.parent)
-                           != lease.source_directory_stamp):
-                    raise _VariantConflict("Placement source modifié",
-                                           code="artifact_route_scope_changed")
-            importer=getattr(resolved.service,"import_artifact",None)
-            if not callable(importer): raise UnsupportedOperation("La cible ne supporte pas import_artifact")
-            result=importer(ArtifactInput(path=lease.path,artifact_id=plan.request.artifact.artifact_id,title="",format=plan.request.artifact.format.format,sha256=plan.request.artifact.sha256),plan.target.target.target_id,filename=plan.filename)
-            destination=Path(result.path)
-            if not destination.is_file(): raise NotFound("La cible n'a pas matérialisé le fichier", code="storage_transfer_missing")
-            copied_sha=sha256_file(destination)
-            if plan.request.artifact.sha256 and copied_sha != plan.request.artifact.sha256: raise Conflict("Checksum cible différent", code="storage_transfer_checksum_mismatch")
-            if admitted is not None:
-                exact_target()
-                if (_variant_file_stamp(lease.path) != lease.source_stamp
-                        or _variant_directory_stamp(lease.path.parent)
-                           != lease.source_directory_stamp):
-                    raise _VariantConflict("Placement source modifié",
-                                           code="artifact_route_scope_changed")
-            placement_id=self.service.storage.placement_put({"artifact_id":plan.request.artifact.artifact_id,"path":str(destination),"identity_id":lease.source_identity_id,"provider_id":"storage","state":"present","last_seen_at":int(time.time()),"metadata":{"placement_kind":"storage","storage_target_id":plan.target.target.target_id,"storage_plugin_id":plan.target.plugin_id,"relative_path":str(result.relative_path)}})
-            row=self.service.storage.placement_get(placement_id); placement=_placement_ref(row) if row else None
-            if control is not None: control.report(current=1,total=1,message="Transfert terminé")
-            if callable(recorder): recorder(plan.request.identity_id, "transfer", "success", plugin_id=plan.target.plugin_id, facts={"target_id": plan.target.target.target_id, "artifact_id": plan.request.artifact.artifact_id})
-            return ArtifactTransferResult(True,plan.request.artifact,plan.target,placement,str(result.relative_path),facts={"sha256":copied_sha})
+            from .locking import InterProcessLock, LockBusyError
+            from .paths import acquisition_lock_file
+            with ExitStack() as consumer_scope:
+                try:
+                    consumer = consumer_scope.enter_context(InterProcessLock(
+                        acquisition_lock_file(), reentrant=True, consumer=True))
+                except LockBusyError:
+                    raise _VariantConflict("Bibliothèque occupée : transfert indisponible",
+                                           code="artifact_route_busy") from None
+                if not consumer.consumer_current():
+                    raise _VariantConflict("Lease de transfert révoquée",
+                                           code="artifact_route_busy")
+                if control is not None: control.check_cancelled(); control.report(current=0,total=1,message=plan.summary)
+                manager=getattr(self.service,"plugin_manager",None)
+                if manager is None: raise RuntimeError("plugin manager unavailable")
+                resolved=next((r for r in manager.services("storage.target") if r.plugin_id == plan.target.plugin_id and r.registry_generation == plan.target.registry_generation),None)
+                if resolved is None: raise Conflict("La cible a changé depuis la planification", code="storage_target_generation_changed")
+                if admitted is None:
+                    lease=self.execution.input_lease(plan.request.artifact)
+                    if (plan.request.identity_id is not None
+                            and plan.request.identity_id != lease.source_identity_id):
+                        raise _VariantConflict("Profil source distinct",
+                                               code="artifact_source_identity_mismatch")
+                else:
+                    owner, pid, current, exact_target, pinned_target_service = admitted
+                    current()
+                    if resolved.service is not pinned_target_service:
+                        raise _VariantConflict("La cible a changé",
+                                               code="storage_target_generation_changed")
+                    lease=self.execution._input_lease(
+                        plan.request.artifact, identity_id=owner, placement_id=pid,
+                        admitted_owner=owner,
+                    )
+                    exact_target()
+                    # No navigation is consulted after admission. But a changed
+                    # source inode or target generation still blocks the write.
+                    if (_variant_file_stamp(lease.path) != lease.source_stamp
+                            or _variant_directory_stamp(lease.path.parent)
+                               != lease.source_directory_stamp):
+                        raise _VariantConflict("Placement source modifié",
+                                               code="artifact_route_scope_changed")
+                importer=getattr(resolved.service,"import_artifact",None)
+                if not callable(importer): raise UnsupportedOperation("La cible ne supporte pas import_artifact")
+                if not consumer.consumer_current():
+                    raise _VariantConflict("Lease de transfert révoquée", code="artifact_route_busy")
+                result=importer(ArtifactInput(path=lease.path,artifact_id=plan.request.artifact.artifact_id,title="",format=plan.request.artifact.format.format,sha256=plan.request.artifact.sha256),plan.target.target.target_id,filename=plan.filename)
+                destination=Path(result.path)
+                if not destination.is_file(): raise NotFound("La cible n'a pas matérialisé le fichier", code="storage_transfer_missing")
+                copied_sha=sha256_file(destination)
+                if plan.request.artifact.sha256 and copied_sha != plan.request.artifact.sha256: raise Conflict("Checksum cible différent", code="storage_transfer_checksum_mismatch")
+                if admitted is not None:
+                    exact_target()
+                    if (_variant_file_stamp(lease.path) != lease.source_stamp
+                            or _variant_directory_stamp(lease.path.parent)
+                               != lease.source_directory_stamp):
+                        raise _VariantConflict("Placement source modifié",
+                                               code="artifact_route_scope_changed")
+                if not consumer.consumer_current():
+                    raise _VariantConflict("Lease de transfert révoquée", code="artifact_route_busy")
+                placement_id=self.service.storage.placement_put({"artifact_id":plan.request.artifact.artifact_id,"path":str(destination),"identity_id":lease.source_identity_id,"provider_id":"storage","state":"present","last_seen_at":int(time.time()),"metadata":{"placement_kind":"storage","storage_target_id":plan.target.target.target_id,"storage_plugin_id":plan.target.plugin_id,"relative_path":str(result.relative_path)}})
+                row=self.service.storage.placement_get(placement_id); placement=_placement_ref(row) if row else None
+                if control is not None: control.report(current=1,total=1,message="Transfert terminé")
+                if callable(recorder): recorder(plan.request.identity_id, "transfer", "success", plugin_id=plan.target.plugin_id, facts={"target_id": plan.target.target.target_id, "artifact_id": plan.request.artifact.artifact_id})
+                return ArtifactTransferResult(True,plan.request.artifact,plan.target,placement,str(result.relative_path),facts={"sha256":copied_sha})
         except Exception as exc:
             if callable(recorder): recorder(plan.request.identity_id, "transfer", "failed", plugin_id=plan.target.plugin_id, facts={"target_id": plan.target.target.target_id, "error": type(exc).__name__})
             raise
