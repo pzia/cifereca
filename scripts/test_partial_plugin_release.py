@@ -13,7 +13,6 @@ from scripts.package_partial_plugins import (
     verify_partial_snapshot,
 )
 from scripts.plugin_packaging import PackagingError, validate_dev_snapshot
-from scripts.ci_plugins_release_target import ReleaseTargetRefused, validate as validate_release_target
 from scripts.test_plugin_packaging import make_plugin
 
 
@@ -126,101 +125,13 @@ class PartialPluginReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(PackagingError, "requises ensemble"):
                     verify_partial_snapshot(archive, **kwargs)
 
-    def test_official_release_verifies_signed_source_before_publishing(self) -> None:
-        """Regression #787: sidecar-only publication must not be possible."""
-        workflow = (
-            Path(__file__).resolve().parents[1]
-            / ".github/workflows/plugins-only-release.yml"
-        ).read_text(encoding="utf-8")
-        release_job = workflow.split("\n  release:\n", 1)[1]
-        steps = (
-            "name: Sign plugins-only ZIP with Sigstore keyless",
-            "name: Verify signed provenance before publishing",
-            "name: Create or update draft GitHub Release",
-            "name: Publish completed plugins-only release",
-        )
-        positions = [release_job.index(step) for step in steps]
-        self.assertEqual(positions, sorted(positions))
-        verification = release_job[positions[1]:positions[2]]
-        for evidence in (
-            'sha256sum -c "$RELEASE_TAG.zip.sha256"',
-            'cosign verify-blob "$archive"',
-            '--bundle "$archive.sigstore.json"',
-            '--certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/plugins-only-release.yml@refs/heads/main"',
-            '--certificate-oidc-issuer "https://token.actions.githubusercontent.com"',
-            '--certificate-github-workflow-repository "$GITHUB_REPOSITORY"',
-            '--certificate-github-workflow-ref "refs/heads/main"',
-            '--certificate-github-workflow-sha "$GITHUB_SHA"',
-            "set -euo pipefail",
-        ):
-            self.assertIn(evidence, verification)
-        self.assertNotIn("|| true", verification)
-
-    def test_official_release_request_is_explicit_and_scoped(self) -> None:
-        workflow = (
-            Path(__file__).resolve().parents[1]
-            / ".github/workflows/plugins-only-release.yml"
-        ).read_text(encoding="utf-8")
-        self.assertIn('branches: [main]', workflow)
-        self.assertIn('".github/plugins-only-release-request.json"', workflow)
-        self.assertIn("name: Resolve explicitly authorized release request", workflow)
-        self.assertIn("name: Verify downloaded draft artifact and repeat P0 gates", workflow)
-        release_job = workflow.split("\n  release:\n", 1)[1]
-        self.assertLess(
-            release_job.index("name: Verify downloaded draft artifact and repeat P0 gates"),
-            release_job.index("name: Publish completed plugins-only release"),
-        )
-        # Untagged GitHub drafts are addressed by immutable release/asset IDs.
-        self.assertIn('https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset_id', release_job)
-        self.assertIn('len(rows) != 3', release_job)
-        self.assertNotIn('gh release download "$RELEASE_TAG"', release_job)
-        self.assertIn('cosign verify-blob "$artifact_dir/$RELEASE_TAG.zip"', release_job)
-        self.assertNotIn("actions/attest@v4", release_job)
-        self.assertIn('bash scripts/ci-plugins-only-runtime-gate.sh "$artifact_dir/$RELEASE_TAG.zip"', release_job)
-        self.assertIn('bash scripts/ci-plugins-only-historical-core-gate.sh "$artifact_dir/$RELEASE_TAG.zip"', release_job)
-
-    def test_official_publication_requires_an_existing_real_core_release(self) -> None:
-        """P0 #787: same version in main is not proof of a distributed Core."""
-        root = Path(__file__).resolve().parents[1]
-        workflow = (root / ".github/workflows/plugins-only-release.yml").read_text(encoding="utf-8")
-        runtime_gate = (root / "scripts/ci-plugins-only-runtime-gate.sh").read_text(encoding="utf-8")
-        release_job = workflow.split("\n  release:\n", 1)[1]
-        published = release_job.index("name: Require published Core and validate the actual distributed wheel")
-        built = release_job.index("name: Build selected official plugins-only snapshot")
-        exercised = release_job.index("name: Exercise real strict install, incompatible refusal and rollback")
-        signed = release_job.index("name: Sign plugins-only ZIP with Sigstore keyless")
-        drafted = release_job.index("name: Create or update draft GitHub Release")
-        self.assertLess(built, published)
-        self.assertLess(published, exercised)
-        self.assertLess(exercised, signed)
-        self.assertLess(signed, drafted)
-        gate = release_job[published:exercised]
-        for required in (
-            'gh api "repos/$GITHUB_REPOSITORY/releases/tags/$core_tag"',
-            'gh release download "$core_tag"',
-            '--pattern "$wheel" --pattern "SHA256SUMS"',
-            'git archive "$core_tag"',
-            'git merge-base --is-ancestor "$tag_sha" "$GITHUB_SHA"',
-            'assets[0].get("digest") != "sha256:" + digest',
-            'release.get("target_commitish") != commit',
-            '"$core_dir/venv/bin/cifereca-update-dev" --help',
-            "grep -q -- '--require-plugins-only'",
-            "grep -q -- '--expected-sha256'",
-            'echo "CIFERECA_P0_CORE_SOURCE=$core_dir/source" >> "$GITHUB_ENV"',
-        ):
-            self.assertIn(required, gate)
-        self.assertIn('os.environ.get("CIFERECA_P0_CORE_SOURCE")', runtime_gate)
-        self.assertNotIn("|| true", gate)
-
     def test_pr_gate_exercises_real_two_package_transaction(self) -> None:
         """#577: multi-selection must run real strict updater and rollback."""
         root = Path(__file__).resolve().parents[1]
-        workflow = (root / ".github/workflows/plugins-only-release.yml").read_text(
+        workflow = (root / ".github/workflows/internal-plugin-snapshot-qualification.yml").read_text(
             encoding="utf-8"
         )
-        review = workflow.split("\n  validate-pr:\n", 1)[1].split(
-            "\n  preflight-request:\n", 1
-        )[0]
+        review = workflow.split("\n  validate-pr:\n", 1)[1]
         single = review.index("name: Exercise the real plugins-only runtime gate")
         multi = review.index("name: Build multi-package PR plugins-only snapshot")
         multi_gate = review.index(
@@ -253,10 +164,10 @@ class PartialPluginReleaseTests(unittest.TestCase):
         self.assertNotIn("gh release create", review)
         self.assertNotIn("gh release edit", review)
 
-    def test_real_installed_provenance_is_checked_before_sign_and_after_rollback(self) -> None:
+    def test_real_installed_provenance_is_checked_before_and_after_rollback(self) -> None:
         """#577: source metadata alone never passes the release runtime gate."""
         root = Path(__file__).resolve().parents[1]
-        workflow = (root / ".github/workflows/plugins-only-release.yml").read_text(encoding="utf-8")
+        workflow = (root / ".github/workflows/internal-plugin-snapshot-qualification.yml").read_text(encoding="utf-8")
         gate = (root / "scripts/ci-plugins-only-runtime-gate.sh").read_text(encoding="utf-8")
         command = "python -m scripts.ci_plugins_only_receipt_gate"
         self.assertEqual(gate.count(command), 2)
@@ -264,57 +175,15 @@ class PartialPluginReleaseTests(unittest.TestCase):
         self.assertIn('--store "$store_root"', gate)
         self.assertLess(gate.index(command), gate.index("before_incompatible="))
         self.assertGreater(gate.rindex(command), gate.index("before_rollback="))
-        review = workflow.split("\n  validate-pr:\n", 1)[1].split("\n  preflight-request:\n", 1)[0]
-        release = workflow.split("\n  release:\n", 1)[1]
-        self.assertIn("scripts.test_ci_plugins_only_receipt_gate", review)
-        self.assertIn("scripts.test_ci_plugins_only_receipt_gate", release)
+        self.assertIn("scripts.test_ci_plugins_only_receipt_gate", workflow)
         self.assertIn("scripts/ci_plugins_only_receipt_gate.py", workflow)
-        self.assertLess(
-            release.index("name: Exercise real strict install"),
-            release.index("name: Sign plugins-only ZIP"),
-        )
-        self.assertLess(
-            release.index("name: Verify downloaded draft artifact and repeat P0 gates"),
-            release.index("name: Publish completed plugins-only release"),
-        )
-
-    def test_plugins_only_draft_is_bound_to_exact_source_commit(self) -> None:
-        tag, sha = "plugins-v0.9.44+dev.12-002", "a" * 40
-        exact = {"tag_name": tag, "draft": True, "target_commitish": sha}
-        validate_release_target(exact, tag, sha)
-        for invalid in (
-            dict(exact, target_commitish="b" * 40),
-            dict(exact, tag_name="plugins-v0.9.44+dev.12-001"),
-            dict(exact, draft=False),
-            dict(exact, draft="true"),
-            {},
-            None,
-        ):
-            with self.subTest(invalid=invalid):
-                with self.assertRaises(ReleaseTargetRefused):
-                    validate_release_target(invalid, tag, sha)
-        for bad_tag, bad_sha in ((tag + ";exit", sha), (tag, "main")):
-            with self.assertRaises(ReleaseTargetRefused):
-                validate_release_target(exact, bad_tag, bad_sha)
-
-    def test_release_checks_source_before_asset_mutation_and_publication(self) -> None:
-        workflow = (
-            Path(__file__).resolve().parents[1]
-            / ".github/workflows/plugins-only-release.yml"
-        ).read_text(encoding="utf-8")
-        release_job = workflow.split("\n  release:\n", 1)[1]
-        validator = "python3 scripts/ci_plugins_release_target.py"
-        self.assertEqual(release_job.count(validator), 4)
-        self.assertLess(
-            release_job.index(validator),
-            release_job.index("https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$draft_id/assets"),
-        )
-        self.assertNotIn("gh release upload", release_job)
-        self.assertLess(
-            release_job.index("name: Recheck immutable draft target before publication"),
-            release_job.index("name: Publish completed plugins-only release"),
-        )
-        self.assertIn('"scripts/ci_plugins_release_target.py"', workflow)
+        self.assertNotIn("workflow_dispatch:", workflow)
+        self.assertNotIn("  push:", workflow)
+        self.assertNotIn("contents: write", workflow)
+        self.assertNotIn("id-token: write", workflow)
+        self.assertNotIn("actions/upload-artifact", workflow)
+        self.assertNotIn("gh release create", workflow)
+        self.assertNotIn("gh release edit", workflow)
 
     def test_modified_embedded_metadata_is_detected(self) -> None:
         original = self.build("org.cifereca.provider.alpha")
