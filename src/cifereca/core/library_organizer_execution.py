@@ -24,6 +24,9 @@ def _admitted_execution_current(scope, lock, still_current):
     # positive route is a live Core-owned disposable runtime plus the exact
     # native admission that consumed a manifest. No caller-supplied predicate
     # or confirmation flag constitutes that independent grant.
+    from .library_external_reader_hold import external_reader_handoff_clear
+    if not external_reader_handoff_clear(lock):
+        return False
     if _execution_fence_current(scope, lock) is True:
         return True
     owner = getattr(still_current, "__self__", None)
