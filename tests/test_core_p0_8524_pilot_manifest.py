@@ -90,8 +90,8 @@ def test_manifest_is_exact_and_never_opens_production_fence(pilot_core, monkeypa
             observed, = prepared.entries
             assert observed.placement == placement["placement_id"]
             assert observed.artifact == placement["artifact_id"]
-            assert observed.source == str(source.relative_to(root / "A"))
-            destination = root / "A" / observed.destination
+            assert observed.source == str(source.relative_to(root / scope.directory))
+            destination = root / scope.directory / observed.destination
             assert destination != source and not destination.exists()
             assert _snapshot(core, root) == before
             if case == "expired":
