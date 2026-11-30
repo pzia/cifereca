@@ -9,6 +9,7 @@ evidence, not a proof of a positive production command or all consumers.
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+import os
 
 import pytest
 
@@ -16,6 +17,7 @@ from cifereca.artifact_runtime import LibraryMaintenanceBrokerImpl
 from cifereca.config import Config
 from cifereca.core import library_organizer_execution as execution
 from cifereca.core.library_organizer_broker import take_native_organizer_rename
+from cifereca.core.local_origin_epub_evidence import read_epub_description
 from cifereca.core.library_organizer_plan import confirm_organizer_dry_run
 from cifereca.core.library_sqlite_freshness import sqlite_source_stamp
 from cifereca.core.runtime import CiferecaCore
@@ -69,7 +71,8 @@ class _DisposableWriterAuthority:
         return self._used and self._native.accept_receipt(stamp)
 
 
-@pytest.mark.parametrize("case", ["rename", "classify", "before_revoke", "after_revoke"])
+@pytest.mark.parametrize("case", ["rename", "classify", "before_revoke", "after_revoke",
+                                  "sql_revoke", "sql_reader_busy", "sql_wrong_target"])
 def test_real_installed_handoff_and_disposable_writer_authority(tmp_path, monkeypatch, case):
     for name in ("CONFIG", "DATA", "CACHE", "STATE"):
         monkeypatch.setenv("XDG_" + name + "_HOME", str(tmp_path / name.lower()))
@@ -90,12 +93,23 @@ def test_real_installed_handoff_and_disposable_writer_authority(tmp_path, monkey
         owner = service.current_identity
         old = root / owner.directory_name / "Acquisitions" / "opaque.epub"
         old.parent.mkdir(parents=True, exist_ok=True)
-        data = _book(TYPED).getvalue()
+        stream = _book(TYPED)
+        assert read_epub_description(stream) == ("Roman commun", ("Autrice",))
+        data = stream.getvalue()
         old.write_bytes(data)
+        # A local occurrence needs an exact source-item binding. An indexed
+        # path alone is intentionally insufficient for native admission.
         assert service.catalog_index_path(
-            old, identity_id=owner.identity_id, provider_id="local")["status"] == "indexed"
+            old, title="Roman commun", item_id="isolated-local-occurrence",
+            identity_id=owner.identity_id, provider_id="local")["status"] == "indexed"
         baseline = core.storage.placement_for_path(old)
         pid = baseline["placement_id"]
+        assert baseline["source_item_id"] == "isolated-local-occurrence"
+        entry, = core.storage.catalog_entries(placement_id=pid)
+        assert entry["item_id"] == baseline["source_item_id"]
+        # Explicit fixture description, independently attested by its OPF.
+        # This qualification is not a test of enrichment heuristics.
+        core.storage.catalog_entry_put({**entry, "title": "Roman commun", "author": "Autrice"})
         before = _durable_authority(core.storage)
         lock_path = acquisition_lock_file()
         with InterProcessLock(lock_path):
@@ -119,7 +133,8 @@ def test_real_installed_handoff_and_disposable_writer_authority(tmp_path, monkey
                 assert page is not None
                 page = broker.prepare_dry_run(
                     token=page.token, confirmed=True, rename_only=case == "rename")
-                assert page is not None
+                assert page is not None and page.dry_run_state == "prepared", (
+                    None if page is None else (page.dry_run_state, page.dry_run_entries))
                 page = broker.confirm_dry_run(token=page.token, confirmed=True)
                 assert page is not None and not page.mutation_authorized
                 entry, = page.dry_run_entries
@@ -174,7 +189,45 @@ def test_real_installed_handoff_and_disposable_writer_authority(tmp_path, monkey
                             writer_plan, authority, classified_target=new)
                     return writer.run(writer_plan, authority)
 
-                if case == "before_revoke":
+                if case in ("sql_revoke", "sql_reader_busy", "sql_wrong_target"):
+                    # Separately qualify the actual transaction boundary.
+                    # Both names are fixture-staged; never use the production
+                    # command to authorize a relocation.
+                    staged = (new.with_name("unreviewed.epub")
+                              if case == "sql_wrong_target" else new)
+                    staged.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(old, staged)
+                    sql = core.storage._connect()
+                    seen = []
+                    reader_lock = manager._records[resolved.plugin_id].activation_brokers._scoped[
+                        "library.organizer.read"]._reader._lock
+                    if case == "sql_reader_busy":
+                        assert reader_lock.acquire(blocking=False)
+                    elif case == "sql_revoke":
+                        def revoke(statement):
+                            if statement.lstrip().upper().startswith("UPDATE PLACEMENTS SET PATH="):
+                                seen.append(True)
+                                view.clear()
+                        sql.set_trace_callback(revoke)
+                    try:
+                        with pytest.raises(ValueError, match="relocate_review_authority_revoked"):
+                            core.storage.relocate_local_path(
+                                old, staged, identity_id=owner.identity_id, provider_id="local",
+                                classification_root=root, classification_filename=staged.name,
+                                _reviewed_source_stamp=plan.anchor.stamp,
+                                _reviewed_admission=authority._native)
+                    finally:
+                        sql.set_trace_callback(None)
+                        if case == "sql_reader_busy":
+                            reader_lock.release()
+                    assert bool(seen) is (case == "sql_revoke")
+                    assert core.storage.placement_get(pid) == baseline
+                    assert core.storage.placement_for_path(new) is None
+                    assert core.storage.placement_for_path(staged) is None
+                    assert old.samefile(staged) and old.read_bytes() == staged.read_bytes() == data
+                    view.set()
+                    assert not authority._native.current()
+                elif case == "before_revoke":
                     manager.set_enabled(resolved.plugin_id, False)
                     with pytest.raises(RuntimeError, match="isolated_admission_revoked"):
                         run_writer()

@@ -130,6 +130,11 @@ class _ReviewedRelocationControl:
     def __init__(self, scope, lock, stamp, still_current):
         self._scope, self._lock = scope, lock
         self._stamp, self._still_current = stamp, still_current
+        owner = getattr(still_current, "__self__", None)
+        self._native_admission = (
+            owner if type(owner) is _NativeRelocationAdmission
+            and getattr(still_current, "__func__", None) is _NativeRelocationAdmission.current
+            else None)
 
     def check_cancelled(self):
         if (self._still_current() is not True or not self._scope.bound()
@@ -245,7 +250,7 @@ class _NativeRelocationAdmission:
         self._stamp = plan.anchor.stamp
         self._revoked = False
 
-    def _check(self, stamp):
+    def _check(self, stamp, *, db=None, initial=True):
         from ..locking import InterProcessLock
         from .canonical_recovery import acquisition_lock_file
 
@@ -262,10 +267,19 @@ class _NativeRelocationAdmission:
                      and self._plan.executable is False
                      and native_relocation_entries(self._plan.entries)
                      and self._view_current() is True
-                     and self._handoff_current(receipt_stamp=stamp) is True
-                     and self._scope.bound()
-                     and sqlite_source_stamp(self._scope.database) == stamp
+                     and self._handoff_current(receipt_stamp=stamp, memory_only=db is not None) is True
+                     and (self._scope.bound() if db is None else self._scope.current())
+                     and (not initial or sqlite_source_stamp(self._scope.database) == stamp)
                      and self._lock.strict_current())
+            if valid and db is not None:
+                # The connection already holds BEGIN IMMEDIATE. No nested
+                # Storage call or lock inversion is allowed at this boundary.
+                valid = (
+                    db.in_transaction
+                    and db.execute("SELECT directory_name FROM identities WHERE identity_id=? LIMIT 2",
+                                   (self._scope.identity,)).fetchall() == [(self._scope.directory,)]
+                    and db.execute("SELECT identity_id FROM identities WHERE directory_name=? LIMIT 2",
+                                   (self._scope.directory,)).fetchall() == [(self._scope.identity,)])
         except Exception:
             valid = False
         if not valid:
@@ -274,6 +288,28 @@ class _NativeRelocationAdmission:
 
     def current(self):
         return self._check(self._stamp)
+
+    def in_transaction(self, db, *, initial, storage, identity_id, old_path, new_path):
+        try:
+            if (storage is not self._scope.storage or identity_id != self._scope.identity
+                    or type(initial) is not bool
+                    or not self._check(self._stamp, db=db, initial=initial)):
+                raise ValueError("review_scope_changed")
+            owner = self._scope.root / self._scope.directory
+            matches = [entry for entry in self._plan.entries
+                       if owner / entry.current == old_path and owner / entry.proposed == new_path]
+            if len(matches) != 1:
+                raise ValueError("review_entry_changed")
+            expected = old_path if initial else new_path
+            if db.execute(
+                    "SELECT placement_id FROM placements WHERE path=? AND identity_id=? "
+                    "AND state='present' LIMIT 2", (str(expected), identity_id)
+            ).fetchall() != [(matches[0].placement_id,)]:
+                raise ValueError("review_placement_changed")
+            return True
+        except Exception:
+            self._revoked = True
+            return False
 
     def accept_receipt(self, stamp):
         # The writer supplies the postcheck stamp, not the plugin or UI.

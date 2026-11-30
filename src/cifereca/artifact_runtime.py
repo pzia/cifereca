@@ -2252,8 +2252,11 @@ class LibraryMaintenanceBrokerImpl:
                 # native reviewed operation, without granting permission
                 # through a public TaskControl attribute or callback.
                 from .core.library_organizer_execution import _ReviewedRelocationControl
-                reviewed_stamp = ({"_reviewed_source_stamp": control._stamp}
-                                  if type(control) is _ReviewedRelocationControl else {})
+                reviewed_stamp = {}
+                if type(control) is _ReviewedRelocationControl:
+                    reviewed_stamp["_reviewed_source_stamp"] = control._stamp
+                    if control._native_admission is not None:
+                        reviewed_stamp["_reviewed_admission"] = control._native_admission
                 self.service.storage.relocate_local_path(
                     old, new,
                     identity_id=str(row.get("identity_id") or ""),

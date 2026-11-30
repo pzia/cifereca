@@ -236,28 +236,33 @@ class LibraryOrganizerReadBrokerImpl:
 
         revoked = False
 
-        def current(*, receipt_stamp=None):
+        def current(*, receipt_stamp=None, memory_only=False):
             nonlocal revoked
-            # The default private handoff retains exact precommit freshness.
-            # Only the native postcommit receipt supplies its independently
-            # captured new stamp; the lifetime and binding remain mandatory.
-            expected = stamp if receipt_stamp is None else receipt_stamp
-            with self._lock:
+            # In SQLite's write transaction never wait for the review lock:
+            # another preview may hold it while waiting for Storage. The
+            # transaction separately verifies the profile binding and stamp.
+            if not self._lock.acquire(blocking=not memory_only):
+                revoked = True
+                return False
+            try:
                 if revoked:
                     return False
+                expected = stamp if receipt_stamp is None else receipt_stamp
                 active = self._active
                 try:
                     valid = (active is not None and active[0] is scope
                              and active[1] is report and active[2] == stamp
                              and active[3] is page
                              and _native_review_witness(page) == witness
-                             and scope.bound()
-                             and sqlite_source_stamp(scope.database) == expected)
+                             and (scope.current() if memory_only else
+                                  scope.bound() and sqlite_source_stamp(scope.database) == expected))
                 except Exception:
                     valid = False
                 if not valid:
                     revoked = True
-                return valid
+                return valid and not revoked
+            finally:
+                self._lock.release()
 
         return scope, report, plan, current
 
@@ -345,15 +350,20 @@ def take_native_organizer_rename(manager, resolved, page, *, service, identity_i
 
         revoked = threading.Event()
 
-        def still_current(*, receipt_stamp=None):
+        def still_current(*, receipt_stamp=None, memory_only=False):
             if revoked.is_set():
                 return False
             try:
-                with resolver._lock:
+                if not resolver._lock.acquire(blocking=not memory_only):
+                    revoked.set()
+                    return False
+                try:
                     registered = resolver._scoped.get("library.organizer.read") is lease
+                finally:
+                    resolver._lock.release()
                 valid = (registered and live() and resolver.current() is True
                          and lease._reader is reader and lease._current() is True
-                         and current(receipt_stamp=receipt_stamp) is True)
+                         and current(receipt_stamp=receipt_stamp, memory_only=memory_only) is True)
             except Exception:
                 valid = False
             if not valid:
