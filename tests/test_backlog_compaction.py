@@ -1,10 +1,8 @@
-import datetime as dt
 import tempfile
 import unittest
 from unittest.mock import patch
 from scripts import backlog_compaction as c
 
-NOW = dt.datetime(2026, 11, 27, 12, 0, tzinfo=dt.timezone.utc)
 HEAD = "a" * 40
 STAGE = "b" * 40
 
@@ -60,24 +58,38 @@ class API:
 
 class Stage:
     def __init__(self):
-        self.commit = None
-        self.raw = None
+        self.refs = {}
+        self.remote = "synthetic"
         self.published = 0
 
-    def remote_head(self, n):
-        return self.commit
+    def run(self, *args):
+        import fnmatch
+        assert args[:3] == ("ls-remote", "--refs", self.remote)
+        return b"".join((commit + "\t" + c.stage_ref(key) + "\n").encode()
+                        for key, (commit, raw) in self.refs.items()
+                        if fnmatch.fnmatch(c.stage_ref(key), args[3]))
 
-    def publish(self, n, raw):
+    def remote_head(self, key):
+        return self.refs.get(key, (None, None))[0]
+
+    def publish(self, key, raw):
+        c.require(self.remote_head(key) is None, "staging already exists")
         self.published += 1
-        self.raw, self.commit = raw, STAGE
+        self.refs[key] = (STAGE, raw)
         return STAGE
 
-    def read_remote(self, n, commit):
-        c.require(self.commit == commit, "staging changed")
-        return self.raw
+    def read_remote(self, key, commit):
+        c.require(self.remote_head(key) == commit, "staging changed")
+        return self.refs[key][1]
 
-    def purge(self, n, commit):
-        self.commit = None
+    def purge(self, key, commit):
+        c.require(self.remote_head(key) == commit, "staging changed")
+        del self.refs[key]
+
+    def advance_cursor(self, previous, page):
+        c.require(self.remote_head("cursor-v2") == previous, "cursor ref drift")
+        self.refs["cursor-v2"] = (STAGE, c.encode({"version": 2, "repository": c.REPO, "next_page": page}))
+
 
 class Tests(unittest.TestCase):
     def setUp(self):
@@ -85,7 +97,7 @@ class Tests(unittest.TestCase):
 
     def staging_issue(self):
         issue = dict(self.api.issue)
-        issue.update(id=100, title="Synthetic P0", body="Evidence\n<!-- backlog-staging-v1: none ; public -->",
+        issue.update(id=100, title="Synthetic issue", body="Long evidence #42 " * 100,
                      state_reason="completed", created_at="2026-11-27T11:00:00Z",
                      updated_at="2026-11-27T12:00:00Z", closed_at="2026-11-27T12:00:00Z",
                      html_url="https://github.com/pzia/cifereca/issues/123",
@@ -171,292 +183,6 @@ class Tests(unittest.TestCase):
                 c.unit_scan(self.api, 1)
         self.assertEqual(self.api.writes, [])
 
-    def test_staging_orphan_roundtrip(self):
-        event = self.staging_issue()
-        original = self.api.get
-        def get(path):
-            return [] if "/sub_issues?" in path else original(path)
-        with patch.object(self.api, "get", side_effect=get):
-            manifest = c.collect_closure(self.api, event, HEAD)
-        self.assertNotIn("not-exported", str(manifest))
-        self.assertEqual(manifest["snapshots"][0]["comments"][0]["body"], self.api.comments[0]["body"])
-        result = c.local_stage_roundtrip(manifest)
-        self.assertEqual(result["status"], "STAGING_LOCAL_ROUNDTRIP_ONLY")
-        self.assertFalse(result["destruction_enabled"])
-        self.assertEqual(self.api.writes, [])
-
-    def test_staging_refuses_ambiguous_or_missing_scope(self):
-        event = self.staging_issue()
-        for body in ("No scope", event["body"] + "\n" + event["body"]):
-            with self.subTest(body=body), self.assertRaisesRegex(c.Refusal, "scope"):
-                c.collect_closure(self.api, dict(event, body=body), HEAD)
-        self.assertEqual(self.api.writes, [])
-
-    def test_staging_refuses_possible_secret(self):
-        event = self.staging_issue()
-        self.api.comments[0]["body"] = "ghp_" + "X" * 36
-        original = self.api.get
-        with patch.object(self.api, "get", side_effect=lambda path: [] if "/sub_issues?" in path else original(path)):
-            with self.assertRaisesRegex(c.Refusal, "possible secret"):
-                c.collect_closure(self.api, event, HEAD)
-        self.assertEqual(self.api.writes, [])
-
-    def test_staging_refuses_unlisted_native_child(self):
-        event = self.staging_issue()
-        original = self.api.get
-        with patch.object(self.api, "get", side_effect=lambda path: [{"number": 124}] if "/sub_issues?" in path else original(path)):
-            with self.assertRaisesRegex(c.Refusal, "unresolved native"):
-                c.collect_closure(self.api, event, HEAD)
-        self.assertEqual(self.api.writes, [])
-
-    def test_closed_members_any_priority_or_reason(self):
-        event = self.staging_issue()
-        event["body"] = self.api.issue["body"] = "<!-- backlog-staging-v1: 42 ; public -->"
-        original = self.api.get
-        for reason in ("completed", "not_planned", "duplicate", None):
-            for labels in ([], [{"name": "P0"}], [{"name": "P2"}, {"name": "PU"}]):
-                child = dict(self.api.issue, number=42, id=42, body="Historical evidence",
-                             comments=0, state_reason=reason, labels=labels)
-                def get(path):
-                    if "/sub_issues?" in path:
-                        return []
-                    if path == "/issues/42":
-                        return dict(child)
-                    return original(path)
-                with self.subTest(reason=reason, labels=labels), patch.object(self.api, "get", side_effect=get):
-                    manifest = c.collect_closure(self.api, event, HEAD)
-                    self.assertEqual(manifest["snapshots"][0]["issue"]["state_reason"], reason)
-                    self.assertEqual(manifest["snapshots"][0]["issue"]["labels"], sorted(l["name"] for l in labels))
-                    child["state"] = "open"
-                    with self.assertRaisesRegex(c.Refusal, "unexpected issue state"):
-                        c.collect_closure(self.api, event, HEAD)
-                    child["state"] = "closed"
-                    child["body"] = "Corpus transféré — P0 #99 (consolidation #8195)."
-                    with self.assertRaisesRegex(c.Refusal, "already transferred"):
-                        c.collect_closure(self.api, event, HEAD)
-        self.assertEqual(self.api.writes, [])
-
-    def test_historical_lot_refused(self):
-        event = self.staging_issue()
-        event["title"] = c.LOT_TITLE + "8249"
-        with self.assertRaisesRegex(c.Refusal, "historical lot excluded"):
-            c.collect_closure(self.api, event, HEAD)
-        for manifest in ({"p0": 8418}, {"p0": 123, "master": 8249},
-                         {"p0": 123, "xl_controls": [1, 2]}):
-            with self.assertRaisesRegex(c.Refusal, "protected historical staging"):
-                c.standard_manifest(manifest)
-        self.assertEqual(self.api.writes, [])
-
-    def test_standard_prefix_plan_and_replay_cursor(self):
-        event, stage = self.consolidation_fixture()
-        original = c.public_projection(c.snapshot(self.api, 123))
-        manifest = {"p0": 123, "snapshots": [original]}
-        plan = c.lot_plan(manifest)
-        self.assertEqual(len(plan), 2)
-        prefix = c.expected_prefix(manifest, 1)
-        self.assertEqual(prefix[0]["issue"]["body"], plan[0][2])
-        self.assertEqual(prefix[0]["comments"][0]["body"], original["comments"][0]["body"])
-        with self.assertRaisesRegex(c.Refusal, "cursor"):
-            c.expected_prefix(manifest, 3)
-
-    def test_standard_twenty_and_continuation(self):
-        for size in (1, 3, 5, 20, 21):
-            with self.subTest(size=size):
-                self.exercise_standard(size)
-
-    def test_standard_interrupted_at_each_boundary(self):
-        for boundary in (0, 3, 10, 13, 20, 23, 30, 33, 39):
-            with self.subTest(boundary=boundary):
-                self.assertEqual(self.exercise_standard(20, boundary), 39)
-
-    def exercise_standard(self, size, boundary=None):
-        self.api = API()
-        event = self.staging_issue()
-        members = list(range(200, 200 + size - 1))
-        event["body"] = "Evidence #42 " * 100 + "\n<!-- backlog-staging-v1: " + (
-            ",".join(map(str, members)) or "none") + " ; public -->"
-        issues = {123: dict(event, comments=0)}
-        comments = {123: []}
-        template = self.api.comments[0]
-        for n in members:
-            issues[n] = dict(event, number=n, id=n, labels=[], comments=1,
-                             body="Historical evidence #123 " * 100)
-            comments[n] = [dict(template, id=1000+n, body="Repeated proof #123 " * 100)]
-        def get(path):
-            if path == "/git/ref/heads/main":
-                return {"ref":"refs/heads/main","object":{"sha":HEAD}}
-            parts = path.split("/")
-            n = int(parts[2])
-            if len(parts) == 3:
-                return dict(issues[n])
-            if parts[3].startswith("sub_issues?"):
-                return []
-            return [dict(x) for x in comments[n]]
-        def mark(n, body):
-            value = dict(template, id=3000+len(comments[n]), body=body,
-                         user={"id":41898282,"login":"github-actions[bot]"})
-            comments[n].append(value)
-            issues[n]["comments"] += 1
-            return dict(value)
-        writes = []
-        interrupted = False
-        def check_interrupt():
-            nonlocal interrupted
-            if boundary is not None and not interrupted and len(writes) == boundary:
-                interrupted = True
-                raise c.Refusal("simulated standard interruption")
-        def replace_body(n, body):
-            check_interrupt()
-            writes.append((n, None))
-            issues[n]["body"] = body
-        def replace_comment(cid, body):
-            check_interrupt()
-            writes.append((None, cid))
-            next(x for rows in comments.values() for x in rows if x["id"] == cid)["body"] = body
-        def guarded_mark(n, body):
-            if body.startswith((c.PROGRESS, c.DONE)):
-                check_interrupt()
-            return mark(n, body)
-        stage = Stage()
-        with patch.object(self.api, "get", side_effect=get), \
-             patch.object(self.api, "mark", side_effect=guarded_mark), \
-             patch.object(self.api, "replace_body", side_effect=replace_body), \
-             patch.object(self.api, "replace_comment", side_effect=replace_comment):
-            if size == 21:
-                with self.assertRaisesRegex(c.Refusal, "corpus issue limit"):
-                    c.consolidate(self.api, stage, issues[123], HEAD, clock=lambda: NOW)
-                self.assertEqual(stage.published, 0)
-                return
-            control = 900
-            def resume(cursor, applied=None):
-                nonlocal control
-                control += 1
-                data = {"version":1,"p0":123,"stage_sha":STAGE,
-                        "manifest_sha256":c.sha256(stage.raw),"main_sha":HEAD,"cursor":cursor}
-                if applied is not None:
-                    data.update(version=2, applied=applied)
-                issues[control] = dict(event, number=control, id=control, labels=[],
-                    assignees=[], comments=0, title=c.CONTINUE_TITLE+"123",
-                    body=c.encode(data).decode())
-                comments[control] = []
-                result = c.continue_lot(self.api, stage, issues[control], HEAD)
-                with self.assertRaises(c.Refusal):
-                    c.continue_lot(self.api, stage, issues[control], HEAD)
-                return result
-            def recover(cursor):
-                self.assertEqual(len(writes), boundary)
-                self.assertEqual(stage.commit, STAGE)
-                # Refuse a divergent unmodified text before applying another write.
-                n = members[-1]
-                prior = issues[n]["title"]
-                issues[n]["title"] = "External drift"
-                with self.assertRaisesRegex(c.Refusal, "divergent"):
-                    resume(cursor, boundary)
-                issues[n]["title"] = prior
-                self.assertEqual(len(writes), boundary)
-                return resume(cursor, boundary)
-            try:
-                result = c.consolidate(self.api, stage, dict(issues[123]), HEAD, clock=lambda: NOW)
-            except c.Refusal as exc:
-                self.assertEqual(str(exc), "simulated standard interruption")
-                result = recover(0)
-            while result["status"] == "LOT_PENDING":
-                cursor = result["cursor"]
-                try:
-                    result = resume(cursor)
-                except c.Refusal as exc:
-                    self.assertEqual(str(exc), "simulated standard interruption")
-                    result = recover(cursor)
-            self.assertEqual(result["status"], "STAGED_AND_COMPACTED")
-            manifest = c.strict_json(stage.raw)
-            self.assertEqual(len(manifest["snapshots"]), size)
-            c.verify_compacted_corpus(self.api, manifest, c.sha256(stage.raw), STAGE, 999, completed=True)
-            self.assertEqual(len(writes), size * 2 - 1)
-            self.assertEqual(len(set(writes)), len(writes))
-            return len(writes)
-
-    def test_recovery_preview_and_fresh_control(self):
-        event, stage = self.consolidation_fixture()
-        original_get = self.api.get
-        clock = lambda: NOW + dt.timedelta(days=2)
-        with patch.object(self.api, "get", side_effect=lambda path: [] if "/sub_issues?" in path else original_get(path)):
-            preview = c.recovery_preview(self.api, stage, 123, HEAD)
-            self.assertEqual(preview["status"], "READ_ONLY_RECOVERY_PREVIEW")
-            self.assertFalse(preview["destruction_enabled"])
-            self.assertEqual(preview["issues"], [123])
-            self.assertEqual(self.api.writes, [])
-            self.assertEqual(stage.published, 0)
-            data = {"version":1, "p0":123, "main_sha":HEAD,
-                    "manifest_sha256":preview["manifest_sha256"], "unstarted_review":True}
-            control = dict(event, number=999, id=999, labels=[], assignees=[], comments=0,
-                           title=c.RECOVER_TITLE+"123", body=c.encode(data).decode(),
-                           closed_at=clock().strftime("%Y-%m-%dT%H:%M:%SZ"))
-            self.api.pilot = control
-            for key, bad in (("main_sha", "b"*40), ("manifest_sha256", "0"*64),
-                             ("unstarted_review", False)):
-                self.api.pilot["body"] = c.encode(dict(data, **{key:bad})).decode()
-                with self.assertRaises(c.Refusal):
-                    c.recover_unstarted(self.api, stage, dict(self.api.pilot), HEAD, clock=clock)
-            self.api.pilot["body"] = c.encode(data).decode()
-            self.api.comments[0]["body"] += " drift"
-            with self.assertRaisesRegex(c.Refusal, "recovery corpus mismatch"):
-                c.recover_unstarted(self.api, stage, dict(control), HEAD, clock=clock)
-            self.api.comments[0]["body"] = self.api.comments[0]["body"][:-6]
-            self.assertEqual(self.api.writes, [])
-            self.assertEqual(stage.published, 0)
-            result = c.recover_unstarted(self.api, stage, dict(control), HEAD, clock=clock)
-            self.assertEqual(result["status"], "STAGED_AND_COMPACTED")
-            with self.assertRaises(c.Refusal):
-                c.recover_unstarted(self.api, stage, dict(control), HEAD, clock=clock)
-            with self.assertRaises(c.Refusal):
-                c.recovery_preview(self.api, stage, 123, HEAD)
-            self.assertEqual(stage.published, 1)
-
-    def test_standard_journal_pagination_capacity_before_staging(self):
-        event, stage = self.consolidation_fixture()
-        original_get = self.api.get
-        template = self.api.comments[0]
-        self.api.comments = [dict(template, id=1000+i, body="Short evidence")
-                             for i in range(99)]
-        self.api.issue["comments"] = len(self.api.comments)
-        def get(path):
-            if "/sub_issues?" in path:
-                return []
-            return original_get(path)
-        # One page with a maximum of 99 returned comments; reserve the four
-        # initial/final and purge markers before creating the staging ref.
-        with patch.object(c, "MAX_PAGES", 1), patch.object(self.api, "get", side_effect=get):
-            with self.assertRaisesRegex(c.Refusal, "journal"):
-                c.consolidate(self.api, stage, dict(self.api.issue), HEAD, clock=lambda: NOW)
-        self.assertEqual(self.api.writes, [])
-        self.assertEqual(stage.published, 0)
-        self.api.comments = self.api.comments[:95]
-        self.api.issue["comments"] = 95
-        with patch.object(c, "MAX_PAGES", 1), patch.object(self.api, "get", side_effect=get):
-            manifest = c.collect_closure(self.api, dict(self.api.issue), HEAD)
-        self.assertEqual(len(manifest["snapshots"][0]["comments"]), 95)
-
-    def test_legacy_standard_manifest_without_progress(self):
-        event, stage = self.consolidation_fixture()
-        original_get = self.api.get
-        with patch.object(self.api, "get", side_effect=lambda path: [] if "/sub_issues?" in path else original_get(path)):
-            manifest = c.collect_closure(self.api, event, HEAD)
-            manifest.pop("standard_batches")
-            manifest.pop("batch_size")
-            raw = c.encode(manifest)
-            digest = c.sha256(raw)
-            stage.publish(123, raw)
-            self.api.mark(123, c.START + digest + " " + STAGE)
-            for n, cid, body in c.lot_plan(manifest):
-                if cid is None:
-                    self.api.replace_body(n, body)
-                else:
-                    self.api.replace_comment(cid, body)
-            self.api.mark(123, c.DONE + digest + " " + STAGE)
-            self.assertIn(123, c.verify_compacted_corpus(
-                self.api, manifest, digest, STAGE, 999, completed=True))
-            self.assertFalse(any(row["body"].startswith(c.PROGRESS) for row in self.api.comments))
-
     def test_snapshot_retries_only_stable_timestamp_drift(self):
         self.staging_issue()
         original = self.api.get
@@ -501,122 +227,161 @@ class Tests(unittest.TestCase):
         self.assertNotIn(text, str(report))
 
 
-    def consolidation_fixture(self):
-        event = self.staging_issue()
-        self.api.issue["body"] = "Evidence #42 " * 100 + "\n<!-- backlog-staging-v1: none ; public -->"
-        event = dict(self.api.issue)
-        stage = Stage()
-        return event, stage
 
-    def execute(self, event, stage):
-        original = self.api.get
-        with patch.object(self.api, "get", side_effect=lambda path: [] if "/sub_issues?" in path else original(path)):
-            return c.consolidate(self.api, stage, event, HEAD, clock=lambda: NOW)
+    def unit_fixture(self):
+        self.staging_issue()
+        original = c.snapshot(self.api, 123)
+        manifest = c.unit_plan(original)
+        approval = {"number": 123, "manifest_sha256": c.sha256(c.encode(manifest)),
+                    "public_and_inactive": True}
+        return original, approval, Stage()
 
-    def test_remote_roundtrip_and_replay(self):
-        event, stage = self.consolidation_fixture()
-        original_comment = self.api.comments[0]["body"]
-        report = self.execute(event, stage)
-        self.assertEqual(report["status"], "STAGED_AND_COMPACTED")
-        self.assertGreater(report["context_gain"]["bytes"], 0)
-        self.assertEqual(c.strict_json(stage.raw)["snapshots"][0]["comments"][0]["body"], original_comment)
+    def review(self, approval):
+        return {"number": 123, "generation": self.api.issue["closed_at"],
+                "stage_sha": STAGE, "manifest_sha256": approval["manifest_sha256"],
+                "main_sha": HEAD, "reviewed": True, "reason": "No new durable knowledge",
+                "evidence": []}
+
+    def test_unit_apply_and_duplicate_event(self):
+        original, approval, stage = self.unit_fixture()
+        report = c.unit_apply(self.api, stage, 123, approval)
+        self.assertEqual(report["status"], "UNIT_DONE")
+        self.assertEqual(report["applied"], 2)
+        self.assertEqual(self.api.writes, [("body", 123), ("comment", 8), ("mark", 123)])
+        key = c.unit_key(self.api.issue)
+        stored = c.strict_json(stage.read_remote(key, STAGE))
+        self.assertEqual(stored["snapshot"], c.public_projection(original))
         self.assertIn("#42", self.api.issue["body"])
-        self.assertEqual(self.api.comments[0]["id"], 8)
-        self.assertEqual(self.api.writes, [("mark", 123), ("body", 123), ("comment", 8), ("mark", 123)])
-        with self.assertRaises(c.Refusal):
-            self.execute(event, stage)
+        self.assertEqual(c.unit_apply(self.api, stage, 123, approval)["status"], "UNIT_DONE")
+        self.assertEqual(stage.published, 1)
+        self.assertEqual(len(self.api.writes), 3)
 
-    def test_remote_verification_failure_no_mutation(self):
-        event, stage = self.consolidation_fixture()
+    def test_unit_stage_verification_and_approval_before_write(self):
+        _, approval, stage = self.unit_fixture()
+        with self.assertRaisesRegex(c.Refusal, "unit approval drift"):
+            c.unit_apply(self.api, stage, 123, dict(approval, manifest_sha256="0"*64))
+        self.assertEqual(stage.published, 0)
         with patch.object(stage, "read_remote", return_value=b"changed"):
-            with self.assertRaisesRegex(c.Refusal, "staging mismatch"):
-                self.execute(event, stage)
+            with self.assertRaisesRegex(c.Refusal, "unit staging drift"):
+                c.unit_apply(self.api, stage, 123, approval)
         self.assertEqual(self.api.writes, [])
-        self.assertEqual(stage.commit, STAGE)
+        self.assertEqual(stage.published, 1)
 
-    def test_partial_failure_retains_stage(self):
-        event, stage = self.consolidation_fixture()
-        with patch.object(self.api, "replace_comment", side_effect=c.Refusal("failed")):
+    def test_unit_interrupted_before_or_after_each_write(self):
+        for method in ("replace_body", "replace_comment", "mark"):
+            for after in (False, True):
+                with self.subTest(method=method, after=after):
+                    self.api = API()
+                    _, approval, stage = self.unit_fixture()
+                    original = getattr(self.api, method)
+                    def interrupted(*args):
+                        if after:
+                            original(*args)
+                        raise c.Refusal("interrupted")
+                    with patch.object(self.api, method, side_effect=interrupted):
+                        with self.assertRaisesRegex(c.Refusal, "interrupted"):
+                            c.unit_apply(self.api, stage, 123, approval)
+                    self.assertEqual(stage.published, 1)
+                    self.assertEqual(c.unit_apply(self.api, stage, 123, approval)["status"], "UNIT_DONE")
+                    self.assertEqual(self.api.writes, [("body", 123), ("comment", 8), ("mark", 123)])
+
+    def test_unit_partial_batch_and_generation_conflict(self):
+        self.staging_issue()
+        self.api.comments = [dict(self.api.comments[0], id=i+1000) for i in range(7)]
+        self.api.issue["comments"] = len(self.api.comments)
+        approval = {"number": 123, "manifest_sha256": c.sha256(c.encode(c.unit_plan(c.snapshot(self.api, 123)))),
+                    "public_and_inactive": True}
+        stage = Stage()
+        result = c.unit_apply(self.api, stage, 123, approval)
+        self.assertEqual((result["status"], result["applied"], result["pending"]), ("UNIT_PARTIAL", 5, 3))
+        self.assertEqual(len(self.api.writes), 5)
+        self.api.issue["closed_at"] = "2026-11-28T12:00:00Z"
+        with self.assertRaisesRegex(c.Refusal, "other generation"):
+            c.unit_apply(self.api, stage, 123, approval)
+        self.api.issue["closed_at"] = "2026-11-27T12:00:00Z"
+        self.assertEqual(c.unit_apply(self.api, stage, 123, approval)["status"], "UNIT_DONE")
+        self.assertEqual(len(self.api.writes), 9)
+
+    def test_unit_purge_review_without_document_and_replay(self):
+        _, approval, stage = self.unit_fixture()
+        c.unit_apply(self.api, stage, 123, approval)
+        review = self.review(approval)
+        key = c.unit_key(self.api.issue)
+        with self.assertRaisesRegex(c.Refusal, "invalid Backlog review"):
+            c.unit_purge(self.api, stage, dict(review, reviewed=False), HEAD)
+        with self.assertRaisesRegex(c.Refusal, "canonical evidence changed"):
+            c.unit_purge(self.api, stage, dict(review, evidence=[{"path":"AGENTS.md", "sha256":"0"*64}]),
+                         HEAD, evidence_at=lambda *_: b"bad")
+        self.assertEqual(stage.remote_head(key), STAGE)
+        self.assertEqual(c.unit_purge(self.api, stage, review, HEAD)["status"], "UNIT_PURGED")
+        self.assertIsNone(stage.remote_head(key))
+        before = list(self.api.writes)
+        self.assertEqual(c.unit_purge(self.api, stage, review, HEAD)["status"], "UNIT_PURGED")
+        self.assertEqual(self.api.writes, before)
+
+    def test_unit_purge_refuses_partial_and_recovers_after_delete(self):
+        _, approval, stage = self.unit_fixture()
+        review = self.review(approval)
+        with patch.object(self.api, "replace_comment", side_effect=c.Refusal("interrupted")):
             with self.assertRaises(c.Refusal):
-                self.execute(event, stage)
-        self.assertEqual(stage.commit, STAGE)
-        self.assertTrue(any(x["body"].startswith(c.START) for x in self.api.comments))
-        self.assertFalse(any(x["body"].startswith(c.DONE) for x in self.api.comments))
+                c.unit_apply(self.api, stage, 123, approval)
+        with self.assertRaisesRegex(c.Refusal, "unit not received"):
+            c.unit_purge(self.api, stage, review, HEAD)
+        c.unit_apply(self.api, stage, 123, approval)
+        purge = stage.purge
+        def interrupted(*args):
+            purge(*args)
+            raise c.Refusal("interrupted after delete")
+        with patch.object(stage, "purge", side_effect=interrupted):
+            with self.assertRaisesRegex(c.Refusal, "interrupted after delete"):
+                c.unit_purge(self.api, stage, review, HEAD)
+        self.assertEqual(c.unit_purge(self.api, stage, review, HEAD)["status"], "UNIT_PURGED")
 
-    def test_short_evidence_kept(self):
-        proof = "Preuve unique à conserver. " * 4
-        self.assertEqual(c.compact_text(proof, 123), proof)
+    def test_unit_purge_refuses_forged_journal(self):
+        _, approval, stage = self.unit_fixture()
+        c.unit_apply(self.api, stage, 123, approval)
+        self.api.comments[-1]["user"] = {"login":"pzia", "id":11092036}
+        with self.assertRaisesRegex(c.Refusal, "unauthenticated journal"):
+            c.unit_purge(self.api, stage, self.review(approval), HEAD)
+        self.assertEqual(stage.remote_head(c.unit_key(self.api.issue)), STAGE)
 
-    def test_timestamp_only_after_verified_write(self):
-        event, stage = self.consolidation_fixture()
-        original = self.api.replace_comment
-        def changed(cid, body):
-            original(cid, body)
-        with patch.object(self.api, "replace_comment", side_effect=changed):
-            before = c.snapshot(self.api, 123)
-            after = c.strict_json(c.encode(before))
-            after["issue"]["updated_at"] = "2026-11-27T12:00:01Z"
-            self.assertTrue(c.same_after_write(before, after))
-            after["issue"]["title"] = "Changed"
-            self.assertFalse(c.same_after_write(before, after))
+    def test_unit_no_gain_and_short_evidence(self):
+        self.staging_issue()
+        self.api.issue["body"] = "Evidence #42"
+        self.api.comments[0]["body"] = "Unique proof"
+        with self.assertRaisesRegex(c.Refusal, "no unit gain"):
+            c.unit_plan(c.snapshot(self.api, 123))
+        self.assertEqual(c.unit_replacement("Unique proof", 123), "Unique proof")
+        self.assertEqual(self.api.writes, [])
 
-    def test_receive_completed_without_replay(self):
-        event, stage = self.consolidation_fixture()
-        original_mark = self.api.mark
-        def mark(n, body):
-            if body.startswith(c.DONE):
-                raise c.Refusal("simulated final failure")
-            return original_mark(n, body)
-        with patch.object(self.api, "mark", side_effect=mark):
+    def test_unit_activation_closed(self):
+        with self.assertRaisesRegex(c.Refusal, "not activated"):
+            c.unit_workflow_context({}, HEAD)
+
+    def test_git_transport_and_lease(self):
+        with tempfile.TemporaryDirectory() as remote_dir, tempfile.TemporaryDirectory() as writer_dir:
+            remote = c.GitStage(remote_dir)
+            writer = c.GitStage(writer_dir)
+            writer.remote = remote_dir
+            self.staging_issue()
+            key = c.unit_key(self.api.issue)
+            raw = b'{"version":2}'
+            commit = writer.publish(key, raw)
+            self.assertEqual(writer.read_remote(key, commit), raw)
+            self.assertEqual(writer.remote_head(key), commit)
             with self.assertRaises(c.Refusal):
-                self.execute(event, stage)
-        data = {"version":1,"p0":123,"stage_sha":STAGE,"manifest_sha256":c.sha256(stage.raw),
-                "main_sha":HEAD,"reviewed":True}
-        control = {"id":999,"number":999,"state":"closed","state_reason":"completed",
-                   "title":c.RECEIVE_TITLE+"123","body":c.encode(data).decode(),
-                   "comments":0,"labels":[],"assignees":[],"closed_at":"2026-11-27T12:00:00Z",
-                   "user":{"id":c.OWNER_ID}}
-        self.api.pilot = control
-        original_get = self.api.get
-        with patch.object(self.api, "get", side_effect=lambda path: [] if "/sub_issues?" in path else original_get(path)):
-            before = len(self.api.writes)
-            self.api.comments[0]["body"] = "unexpected edit"
-            with self.assertRaisesRegex(c.Refusal, "incomplete or divergent"):
-                c.receive_completed(self.api, stage, control, HEAD)
-            self.assertEqual(len(self.api.writes), before)
-            self.api.comments[0]["body"] = c.compact_text(c.strict_json(stage.raw)["snapshots"][0]["comments"][0]["body"],123)
-            report = c.receive_completed(self.api, stage, control, HEAD)
-            self.assertEqual(report["status"], "RECEIVED_ALREADY_COMPACTED")
-            self.assertEqual(self.api.writes[before:], [("mark",123)])
+                writer.publish(key, raw)
             with self.assertRaises(c.Refusal):
-                c.receive_completed(self.api, stage, control, HEAD)
-
-    def test_capitalization_purge(self):
-        event, stage = self.consolidation_fixture()
-        result = self.execute(event, stage)
-        evidence = b"Durable invariant #42"
-        data = {"version":1,"p0":123,"stage_sha":STAGE,"manifest_sha256":result["manifest_sha256"],
-                "main_sha":HEAD,"evidence":[{"path":"AGENTS.md","sha256":c.sha256(evidence)}],"semantic_review":True}
-        control = {"id":999,"number":999,"state":"closed","state_reason":"completed","title":c.PURGE_TITLE+"123",
-                   "body":c.encode(data).decode(),"comments":0,"labels":[],"assignees":[],
-                   "closed_at":"2026-11-27T12:00:00Z","user":{"id":c.OWNER_ID}}
-        self.api.pilot = control
-        with self.assertRaisesRegex(c.Refusal, "evidence changed"):
-            c.purge_capitalized(self.api, stage, control, HEAD, evidence_at=lambda *_: b"bad")
-        self.assertEqual(stage.commit, STAGE)
-        original_get = self.api.get
-        with patch.object(self.api, "get", side_effect=lambda path: [] if "/sub_issues?" in path else original_get(path)):
-            before = len(self.api.writes)
-            original_body = self.api.comments[0]["body"]
-            self.api.comments[0]["body"] = "unexpected edit"
-            with self.assertRaisesRegex(c.Refusal, "incomplete or divergent"):
-                c.purge_capitalized(self.api, stage, control, HEAD, evidence_at=lambda *_: evidence)
-            self.assertEqual(stage.commit, STAGE)
-            self.assertEqual(len(self.api.writes), before)
-            self.api.comments[0]["body"] = original_body
-            report = c.purge_capitalized(self.api, stage, control, HEAD, evidence_at=lambda *_: evidence)
-        self.assertEqual(report["status"], "STAGING_REFERENCE_PURGED")
-        self.assertIsNone(stage.commit)
+                writer.purge(key, "a" * 40)
+            with self.assertRaisesRegex(c.Refusal, "legacy staging is read-only"):
+                writer.purge(3205, commit)
+            writer.purge(key, commit)
+            self.assertIsNone(writer.remote_head(key))
+            writer.advance_cursor(None, 2)
+            cursor = writer.remote_head("cursor-v2")
+            self.assertEqual(c.strict_json(writer.read_remote("cursor-v2", cursor))["next_page"], 2)
+            with self.assertRaises(c.Refusal):
+                writer.advance_cursor(None, 3)
 
     def test_pagination_and_duplicate(self):
         self.api.comments = [{"id":i+1,"body":"x"} for i in range(101)]
@@ -629,31 +394,6 @@ class Tests(unittest.TestCase):
     def test_duplicate_json(self):
         with self.assertRaises(c.Refusal):
             c.strict_json(b'{"x":1,"x":2}')
-
-    def test_git_transport_and_lease(self):
-        with tempfile.TemporaryDirectory() as remote_dir, tempfile.TemporaryDirectory() as writer_dir:
-            remote = c.GitStage(remote_dir)
-            writer = c.GitStage(writer_dir)
-            writer.remote = remote_dir
-            raw = b'{"version":1,"p0":123}'
-            commit = writer.publish(123, raw)
-            self.assertEqual(writer.read_remote(123, commit), raw)
-            self.assertEqual(writer.remote_head(123), commit)
-            with self.assertRaises(c.Refusal):
-                writer.publish(123, raw)
-            with self.assertRaises(c.Refusal):
-                writer.purge(123, "a" * 40)
-            writer.purge(123, commit)
-            self.assertIsNone(writer.remote_head(123))
-
-    def test_no_gain_refuses_before_staging(self):
-        event, stage = self.consolidation_fixture()
-        self.api.issue["body"] = event["body"] = "Evidence\n<!-- backlog-staging-v1: none ; public -->"
-        self.api.comments[0]["body"] = "Unique"
-        with self.assertRaisesRegex(c.Refusal, "no positive contextual gain"):
-            self.execute(event, stage)
-        self.assertIsNone(stage.commit)
-        self.assertEqual(self.api.writes, [])
 
     def test_ref_injection(self):
         with self.assertRaises(c.Refusal):
