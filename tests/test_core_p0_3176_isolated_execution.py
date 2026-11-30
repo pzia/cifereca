@@ -31,7 +31,12 @@ def test_exact_confirmed_rename_uses_existing_writer(store, tmp_path, monkeypatc
         new.write_bytes(b"other")
     elif case == "stale":
         store.metadata_set("unrelated", "changed")
-    with InterProcessLock(lock_path) as lock:
+    # Preserve the ordinary-lock production refusal; positive component recipes
+    # now exercise the same strict lease as the external-reader veto.
+    if case == "success":
+        with InterProcessLock(lock_path):
+            pass
+    with InterProcessLock(lock_path, existing_nofollow=(case == "success")) as lock:
         result = execute.execute_reviewed_rename(scope, page, accepted, shared_lock=lock, confirmed=True)
     if case == "success":
         assert result == {"status": "renamed", "changed": 1}
@@ -65,6 +70,8 @@ def test_reviewed_rename_keeps_authoritative_copy_at_failure_boundary(
     lock_path = tmp_path / "acquisition.lock"
     monkeypatch.setattr(canonical_recovery, "acquisition_lock_file", lambda **_kw: lock_path)
     monkeypatch.setattr("cifereca.paths.acquisition_lock_file", lambda **_kw: lock_path)
+    with InterProcessLock(lock_path):
+        pass
     fence_checks = []
 
     def isolated_fence(s, lock):
@@ -105,7 +112,7 @@ def test_reviewed_rename_keeps_authoritative_copy_at_failure_boundary(
 
         monkeypatch.setattr(Path, "unlink", fail_old_only)
 
-    with InterProcessLock(lock_path) as lock:
+    with InterProcessLock(lock_path, existing_nofollow=True) as lock:
         result = execute.execute_reviewed_rename(
             scope, page, accepted, shared_lock=lock, confirmed=True)
 
@@ -121,7 +128,7 @@ def test_reviewed_rename_keeps_authoritative_copy_at_failure_boundary(
             assert current[key] == baseline[key]
         assert store.placement_for_path(old) is None
         # A replay of the old review cannot erase either surviving name.
-        with InterProcessLock(lock_path) as lock:
+        with InterProcessLock(lock_path, existing_nofollow=True) as lock:
             assert execute.execute_reviewed_rename(
                 scope, page, accepted, shared_lock=lock, confirmed=True
             ) == {"status": "blocked", "changed": 0}
@@ -369,7 +376,9 @@ def test_postcommit_physical_drift_requires_recovery_not_success(
         return result
 
     monkeypatch.setattr(LibraryMaintenanceBrokerImpl, "run", writer_with_external_drift)
-    with InterProcessLock(lock_path) as lock:
+    with InterProcessLock(lock_path):
+        pass
+    with InterProcessLock(lock_path, existing_nofollow=True) as lock:
         outcome = execute.execute_reviewed_rename(
             scope, page, accepted, shared_lock=lock, confirmed=True)
     assert outcome == {"status": "recovery_required", "changed": None}
@@ -421,7 +430,9 @@ def test_postcommit_drift_during_hash_cannot_report_rename_success(
             yield check
 
     monkeypatch.setattr(publication, "_verified_variant_file", with_drift)
-    with InterProcessLock(lock_path) as lock:
+    with InterProcessLock(lock_path):
+        pass
+    with InterProcessLock(lock_path, existing_nofollow=True) as lock:
         result = execute.execute_reviewed_rename(
             scope, page, accepted, shared_lock=lock, confirmed=True)
     assert result == {"status": "recovery_required", "changed": None}
@@ -470,7 +481,9 @@ def test_rename_writer_refuses_revocation_after_destination_fsync(
                 store.metadata_set("synthetic-precommit-drift", "changed")
 
     monkeypatch.setattr(os, "fsync", sync)
-    with InterProcessLock(lock_path) as lock:
+    with InterProcessLock(lock_path):
+        pass
+    with InterProcessLock(lock_path, existing_nofollow=True) as lock:
         result = execute.execute_reviewed_rename(
             scope, page, accepted, shared_lock=lock, confirmed=True,
             still_current=lambda: active[0],
@@ -512,7 +525,9 @@ def test_postcommit_revocation_cannot_deliver_success_receipt(
         return result
 
     monkeypatch.setattr(LibraryMaintenanceBrokerImpl, "run", writer)
-    with InterProcessLock(lock_path) as lock:
+    with InterProcessLock(lock_path):
+        pass
+    with InterProcessLock(lock_path, existing_nofollow=True) as lock:
         result = execute.execute_reviewed_rename(
             scope, page, accepted, shared_lock=lock, confirmed=True,
             still_current=lambda: active[0])
