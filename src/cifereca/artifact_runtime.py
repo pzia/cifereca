@@ -2385,16 +2385,17 @@ class LibraryMaintenanceBrokerImpl:
             from .locking import InterProcessLock, LockBusyError
             from .paths import acquisition_lock_file
 
-            # Only the actual native reviewed control may use the strict
-            # lease it already owns. The public maintenance entry must not
-            # obtain a reentrant alias of that lease, even in the same thread.
+            # Only an exact reviewed control with independently current
+            # admission may use its existing strict lease. Ordinary public
+            # maintenance cannot borrow or reenter that lease.
             from .core.library_organizer_execution import (
-                _ReviewedRelocationControl, _NativeRelocationAdmission,
+                _ReviewedRelocationControl, _admitted_execution_current,
             )
             if (type(control) is _ReviewedRelocationControl
-                    and type(control._native_admission) is _NativeRelocationAdmission
                     and control._scope.service is self.service
-                    and control._lock.strict_current()):
+                    and control._lock.strict_current()
+                    and _admitted_execution_current(
+                        control._scope, control._lock, control._still_current)):
                 control.check_cancelled()
                 return self._run_filename_relocation(plan, control)
             try:
