@@ -17,7 +17,7 @@ from cifereca.core import library_organizer_execution as execution
 from cifereca.core.library_organizer_disposable import disposable_organizer_runtime
 from cifereca.core.library_organizer_review import admit_organizer_review
 from cifereca.core.library_organizer_recovery_journal import (
-    _inspect, _records, inspect_disposable_recovery,
+    _inspect, _records, acknowledge_clean_recovery, inspect_disposable_recovery,
 )
 from cifereca.core.library_inventory import _open_root
 from cifereca.core.runtime import CiferecaCore
@@ -168,3 +168,25 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
             assert _snapshot(core, root) == before
             assert intent.read_bytes() == raw and not list(journal.glob("*.complete"))
             assert lease.strict_current()
+            # The reopened Core may seal a verified clean receipt, but
+            # never gains the independent native writer grant.
+            from cifereca.core.library_organizer_disposable import _disposable_authority
+            assert _disposable_authority(scope, lease) is None
+            assert not acknowledge_clean_recovery(
+                scope, lease, intent.stem, confirmed_token="0" * 64)
+            resolved = acknowledge_clean_recovery(
+                scope, lease, intent.stem, confirmed_token=intent.stem)
+            assert resolved is (boundary == "after_cleanup")
+            if resolved:
+                receipt, = journal.glob("*.complete")
+                assert receipt.stem == intent.stem and receipt.read_text() == intent.stem
+                assert not acknowledge_clean_recovery(
+                    scope, lease, intent.stem, confirmed_token=intent.stem)
+            else:
+                assert not list(journal.glob("*.complete"))
+            assert _disposable_authority(scope, lease) is None
+            assert execution._execution_fence_current(scope, lease) is False
+            assert _snapshot(core, root) == before
+            assert intent.read_bytes() == raw
+            assert lease.strict_current()
+
