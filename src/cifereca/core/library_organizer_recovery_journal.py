@@ -1,0 +1,262 @@
+"""Private write-ahead receipts for the disposable native relocation route.
+
+Never authorize relocation from a journal. An incomplete/ambiguous record
+blocks further writes; inspection is read-only and never unlinks a name.
+"""
+from hashlib import sha256
+import json
+import os
+import stat
+
+from .library_inventory import _open_root
+from .derived_variant_publication import _verified_variant_file
+from .library_organizer_review import _MAX_HASH_BYTES
+from .library_sqlite_freshness import sqlite_source_stamp
+from .library_organizer_disposable import _disposable_authority
+
+_MAX_RECORDS = 128
+_MAX_RECORD_BYTES = 32768
+
+
+def _encode(record):
+    return json.dumps(record, sort_keys=True, ensure_ascii=True,
+                      separators=(",", ":")).encode("ascii")
+
+
+def _name_token(name):
+    token, sep, suffix = name.partition(".")
+    if (sep != "." or suffix not in ("intent", "complete")
+            or len(token) != 64 or any(c not in "0123456789abcdef" for c in token)):
+        raise ValueError("organizer_journal_unknown_member")
+    return token, suffix
+
+
+def _read(fd, name):
+    member = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                     os.O_CLOEXEC, dir_fd=fd)
+    with os.fdopen(member, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077
+                or not 0 < info.st_size <= _MAX_RECORD_BYTES):
+            raise ValueError("organizer_journal_member_invalid")
+        body = stream.read(_MAX_RECORD_BYTES + 1)
+        if len(body) != info.st_size:
+            raise ValueError("organizer_journal_member_changed")
+        return body
+
+
+def _write(fd, name, body):
+    if not 0 < len(body) <= _MAX_RECORD_BYTES:
+        raise ValueError("organizer_journal_budget")
+    member = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+    with os.fdopen(member, "wb") as stream:
+        stream.write(body)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.fsync(fd)
+
+
+def _records(fd):
+    names = os.listdir(fd)
+    if len(names) > 2 * _MAX_RECORDS:
+        raise ValueError("organizer_journal_budget")
+    intents, complete = {}, set()
+    for name in names:
+        token, suffix = _name_token(name)
+        body = _read(fd, name)
+        if suffix == "intent":
+            if sha256(body).hexdigest() != token:
+                raise ValueError("organizer_journal_digest")
+            record = json.loads(body)
+            if type(record) is not dict or _encode(record) != body:
+                raise ValueError("organizer_journal_record")
+            intents[token] = record
+        else:
+            if body != token.encode("ascii"):
+                raise ValueError("organizer_journal_receipt")
+            complete.add(token)
+    if not complete.issubset(intents) or len(intents) > _MAX_RECORDS:
+        raise ValueError("organizer_journal_orphan")
+    return intents, complete
+
+
+def _directory(authority, *, create):
+    path = authority.base / "organizer-recovery"
+    if create:
+        try:
+            path.mkdir(mode=0o700)
+            base_fd = _open_root(authority.base)
+            try:
+                os.fsync(base_fd)
+            finally:
+                os.close(base_fd)
+        except FileExistsError:
+            pass
+    fd = _open_root(path)
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        os.close(fd)
+        raise ValueError("organizer_journal_directory")
+    return fd
+
+
+def _record(scope, entry, row, size):
+    return {
+        "schema": 1, "identity": scope.identity, "directory": scope.directory,
+        "placement": entry.placement_id, "operation": entry.operation,
+        "source": entry.current, "destination": entry.proposed,
+        "artifact": row["artifact_id"], "provider": row["provider_id"],
+        "source_item": row["source_item_id"], "size": size,
+    }
+
+
+def begin_relocation(scope, lock, entry, row, size):
+    authority = _disposable_authority(scope, lock)
+    if authority is None or not scope.bound():
+        raise ValueError("organizer_journal_authority")
+    fd = _directory(authority, create=True)
+    try:
+        intents, complete = _records(fd)
+        if set(intents) != complete or len(intents) >= _MAX_RECORDS:
+            raise ValueError("organizer_recovery_required")
+        body = _encode(_record(scope, entry, row, size))
+        token = sha256(body).hexdigest()
+        if not authority.current(scope, lock):
+            raise ValueError("organizer_journal_revoked")
+        _write(fd, token + ".intent", body)
+        if not authority.current(scope, lock):
+            raise ValueError("organizer_journal_revoked")
+        return token
+    finally:
+        os.close(fd)
+
+
+def complete_relocation(scope, lock, token):
+    authority = _disposable_authority(scope, lock)
+    if authority is None:
+        raise ValueError("organizer_journal_authority")
+    fd = _directory(authority, create=False)
+    try:
+        intents, complete = _records(fd)
+        if set(intents) - complete != {token} or not authority.current(scope, lock):
+            raise ValueError("organizer_journal_receipt_unbound")
+        record = intents[token]
+        if _inspect(scope, record) != "committed_clean":
+            raise ValueError("organizer_journal_postcheck")
+        # A durable receipt must not overtake the filesystem rename's
+        # directory entries, including the old-name unlink on rename.
+        owner = scope.root / scope.directory
+        parents = {(owner / record[key]).parent for key in ("source", "destination")}
+        for parent in sorted(parents):
+            parent_fd = _open_root(parent)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        if (_inspect(scope, record) != "committed_clean"
+                or not authority.current(scope, lock)):
+            raise ValueError("organizer_journal_postcheck")
+        _write(fd, token + ".complete", token.encode("ascii"))
+        if not authority.current(scope, lock):
+            raise ValueError("organizer_journal_revoked")
+    finally:
+        os.close(fd)
+
+
+def _physical(path, digest, size):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        # A dangling symlink or an unresolved/foreign ancestor is not absence.
+        if path.resolve(strict=False) != path:
+            raise ValueError("organizer_recovery_path_changed")
+        return None
+    with _verified_variant_file(path, digest, expected_size=size) as recheck:
+        return recheck()
+
+
+def _inspect(scope, record):
+    from pathlib import Path
+    if (set(record) != {"schema", "identity", "directory", "placement", "operation",
+                       "source", "destination", "artifact", "provider", "source_item", "size"}
+            or record["schema"] != 1 or record["identity"] != scope.identity
+            or record["directory"] != scope.directory
+            or record["operation"] not in ("rename", "classify")
+            or any(type(record[k]) is not str or not record[k]
+                   for k in ("placement", "source", "destination", "artifact",
+                             "provider", "source_item"))
+            or not record["artifact"].startswith("sha256:")
+            or len(record["artifact"]) != 71
+            or any(c not in "0123456789abcdef" for c in record["artifact"][7:])
+            or type(record["size"]) is not int
+            or not 0 < record["size"] <= _MAX_HASH_BYTES):
+        return "ambiguous"
+    owner = scope.root / scope.directory
+    old, new = (owner / Path(record[key]) for key in ("source", "destination"))
+    if (old == new or any(p == owner or not p.is_relative_to(owner)
+                          or ".." in p.parts for p in (old, new))
+            or any(Path(record[key]).is_absolute() for key in ("source", "destination"))):
+        return "ambiguous"
+    stamp = sqlite_source_stamp(scope.database)
+    row = scope.storage.placement_get(record["placement"])
+    if (stamp is None or not row
+            or (row.get("identity_id"), row.get("artifact_id"), row.get("provider_id"),
+                row.get("source_item_id"), row.get("state")) != (
+                    scope.identity, record["artifact"], record["provider"],
+                    record["source_item"], "present")
+            or row.get("path") not in (str(old), str(new))):
+        return "ambiguous"
+    named = old if row["path"] == str(old) else new
+    other = new if named == old else old
+    if (scope.storage.placement_for_path(named) != row
+            or scope.storage.placement_for_path(other) is not None):
+        return "ambiguous"
+    catalogue = scope.storage.catalog_entries(placement_id=record["placement"])
+    if (not 1 <= len(catalogue) <= 8
+            or any(entry.get("identity_id") != scope.identity
+                   or entry.get("artifact_id") != record["artifact"]
+                   or entry.get("metadata", {}).get("path") != str(named)
+                   for entry in catalogue)):
+        return "ambiguous"
+    digest, size = record["artifact"][7:], record["size"]
+    old_sig, new_sig = _physical(old, digest, size), _physical(new, digest, size)
+    if sqlite_source_stamp(scope.database) != stamp or not scope.bound():
+        return "ambiguous"
+    if old_sig is not None and new_sig is not None:
+        if old_sig[:2] != new_sig[:2]:
+            return "ambiguous"
+        return "staged_before_commit" if named == old else "committed_cleanup_pending"
+    if named == old and old_sig is not None:
+        return "unstarted"
+    if named == new and new_sig is not None:
+        return "committed_clean"
+    return "ambiguous"
+
+
+def inspect_disposable_recovery(scope, lock):
+    """Report durable pending states only; no recovery write is authorized."""
+    authority = _disposable_authority(scope, lock)
+    if authority is None or not scope.bound():
+        return None
+    try:
+        fd = _directory(authority, create=False)
+    except FileNotFoundError:
+        return () if authority.current(scope, lock) else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    try:
+        intents, complete = _records(fd)
+        states = []
+        for token in sorted(set(intents) - complete):
+            try:
+                state = _inspect(scope, intents[token])
+            except Exception:
+                state = "ambiguous"
+            states.append((token, state))
+        return tuple(states) if authority.current(scope, lock) else None
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        return None
+    finally:
+        os.close(fd)
