@@ -87,6 +87,7 @@ class ReadOnlyAPI:
 
     def get(self, path):
         require(path == "/git/ref/heads/main" or re.fullmatch(
+            r"/issues\?state=closed&sort=created&direction=asc&per_page=5&page=[1-9]\d{0,3}", path) or re.fullmatch(
             r"/issues/[1-9]\d*(?:/(?:comments|sub_issues)\?per_page=100&page=[1-9]\d*)?", path),
             "forbidden API path")
         return self._request("GET", path, 200)
@@ -284,6 +285,8 @@ def closure_event(env):
     return issue
 
 LOT_TITLE = "Lot consolidation #8195 — "
+
+
 def closure_identity(issue):
     require(not issue["title"].startswith(LOT_TITLE), "historical lot excluded")
     require("pull_request" not in issue and issue["state"] == "closed"
@@ -324,7 +327,7 @@ def collect_closure(api, event_issue, current):
     require(len(matches) == 1, "missing or ambiguous public closure scope")
     children = [] if matches[0] == "none" else [int(n) for n in matches[0].split(",")]
     numbers = issue_numbers([root, *children], STANDARD_CORPUS_LIMIT)
-    require(8195 not in numbers, "infrastructure issue excluded")
+    require(not set(numbers) & {8195, 8200, 8207, 8249, 8418}, "infrastructure issue excluded")
     snapshots = {n: snapshot(api, n) for n in numbers}
     require(closure_identity(snapshots[root]["issue"]) == identity, "closure event drift")
     edges = {}
@@ -342,7 +345,7 @@ def collect_closure(api, event_issue, current):
         require(type(summary) is dict and summary.get("total") == len(ids)
                 and set(ids) <= set(children) - {n}, "unresolved native sub-issue")
         edges[n] = ids
-    # The exact owner-attested master inventory is the explicit attachment.
+    # The exact owner-attested standard inventory is the explicit attachment.
     # Native edges, if present, must still be fully covered; no reverse mention required.
     for n, snap in snapshots.items():
         require(snapshot(api, n) == snap, "corpus drift")
@@ -1038,6 +1041,14 @@ def unit_reconcile(manifest, snap):
             "unit manifest identity drift")
     require([c["id"] for c in original["comments"]] ==
             [c["id"] for c in snap["comments"]], "unit comment identity drift")
+    require(timestamp(original["issue"]["updated_at"]) <= timestamp(issue["updated_at"]),
+            "unit issue timestamp regressed")
+    for old, seen in zip(original["comments"], snap["comments"]):
+        if old["body"] == seen["body"]:
+            require(old["updated_at"] == seen["updated_at"], "unit untouched comment changed")
+        else:
+            require(timestamp(old["updated_at"]) <= timestamp(seen["updated_at"]),
+                    "unit comment timestamp regressed")
     texts = issue_texts(original)
     live = issue_texts(snap)
     pending = []
@@ -1054,9 +1065,9 @@ def unit_reconcile(manifest, snap):
             pending.append((cid, target))
     return pending, applied
 
-def unit_preview(api, n):
+def unit_preview(api, n, excluded=()):
     first = snapshot(api, n)
-    manifest = unit_plan(first)
+    manifest = unit_plan(first, excluded)
     require(snapshot(api, n) == first, "unit snapshot drift")
     pending, applied = unit_reconcile(manifest, first)
     before = metrics(issue_texts(first))
@@ -1067,9 +1078,66 @@ def unit_preview(api, n):
             "stage_bytes": len(encode(manifest)), "destruction_enabled": False,
             "authorization_verified": False}
 
+
+def unit_legacy_exclusions(api, stage):
+    """Read existing v1 manifests without modifying a ref or legacy journal."""
+    excluded = set(UNIT_EXCLUDED)
+    refs = stage.run("ls-remote", "--refs", stage.remote, STAGE_PREFIX + "*").splitlines()
+    require(len(refs) <= 100, "legacy staging inventory limit")
+    for line in refs:
+        fields = line.decode("ascii").split("\t")
+        require(len(fields) == 2 and fields[1].startswith(STAGE_PREFIX),
+                "invalid legacy staging ref")
+        n = number(int(fields[1][len(STAGE_PREFIX):]))
+        commit = checked_sha(fields[0])
+        manifest = strict_json(stage.read_remote(n, commit))
+        require(manifest["version"] == 1 and manifest["repository"] == REPO
+                and manifest["p0"] == n, "invalid legacy manifest")
+        excluded.add(n)
+        excluded.update(number(item["issue"]["number"]) for item in manifest["snapshots"])
+    # The abandoned master retains the full inventory, including untransferred members.
+    master = issue_data(api, 8249)
+    declarations = re.findall(r"(?m)^<!-- backlog-master-lot-v1: ([1-9]\d*) ; ([1-9]\d*(?:,[1-9]\d*)*) ; public -->$",
+                              master["body"] or "")
+    require(0 < len(declarations) <= 100, "legacy master inventory unavailable")
+    for control, members in declarations:
+        excluded.add(number(int(control)))
+        excluded.update(number(int(member)) for member in members.split(","))
+    return excluded
+
+UNIT_SCAN_REFUSALS = frozenset({
+    "protected issue", "not a closed repository issue", "suspended issue",
+    "legacy control excluded", "existing staging, claim or declaration",
+    "unresolved native sub-issues", "possible secret; staging refused",
+    "staging issue too large", "no unit gain", "unexpected issue state",
+})
+
+def unit_scan(api, page, excluded=()):
+    """Bounded single-page read-only reconciliation input, no cursor persistence."""
+    require(type(page) is int and 1 <= page <= 9999, "invalid scan page")
+    candidates = api.get("/issues?state=closed&sort=created&direction=asc&per_page=5&page=" + str(page))
+    require(type(candidates) is list and len(candidates) <= 5, "invalid closed issue page")
+    ids = [number(item["number"]) for item in candidates]
+    require(len(ids) == len(set(ids)), "duplicate issue candidate")
+    results = []
+    for item in candidates:
+        n = item["number"]
+        if "pull_request" in item or n in UNIT_EXCLUDED or n in excluded:
+            results.append({"number": n, "status": "EXCLUDED"})
+            continue
+        try:
+            results.append(unit_preview(api, n, excluded))
+        except Refusal as exc:
+            if str(exc) not in UNIT_SCAN_REFUSALS:
+                raise
+            results.append({"number": n, "status": "REFUSED", "reason": str(exc)})
+    return {"status": "UNIT_READ_ONLY_SCAN", "page": page,
+            "next_page": page + 1 if len(candidates) == 5 and page < 9999 else 1,
+            "results": results, "destruction_enabled": False}
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "stage-preview", "closure", "unit-preview"))
+    parser.add_argument("mode", choices=("audit", "stage-preview", "closure", "unit-preview", "unit-scan"))
     parser.add_argument("--issues", default="")
     args = parser.parse_args(argv)
     try:
@@ -1090,9 +1158,13 @@ def main(argv=None):
                                  else continue_lot if event_issue["title"].startswith(CONTINUE_TITLE)
                                  else consolidate)
                     result = operation(api, stage, event_issue, current)
-        elif args.mode == "unit-preview":
-            require(bool(re.fullmatch(r"[1-9]\d*", args.issues)), "invalid unit number")
-            result = unit_preview(api, int(args.issues))
+        elif args.mode in ("unit-preview", "unit-scan"):
+            require(bool(re.fullmatch(r"[1-9]\d*", args.issues)), "invalid unit number or page")
+            with tempfile.TemporaryDirectory(prefix="backlog-unit-preview-") as directory:
+                excluded = unit_legacy_exclusions(api, GitStage(directory, token))
+                value = int(args.issues)
+                result = (unit_preview(api, value, excluded) if args.mode == "unit-preview"
+                          else unit_scan(api, value, excluded))
         elif re.fullmatch(r"recovery:[1-9]\d*", args.issues):
             with tempfile.TemporaryDirectory(prefix="backlog-preview-") as directory:
                 stage = GitStage(directory, token)
