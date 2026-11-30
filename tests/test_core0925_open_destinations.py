@@ -159,6 +159,8 @@ def _headless_main_window_placement_open(launch):
         ast.Module(body=[method], type_ignores=[])
     )
     namespace = {
+        "__name__": "cifereca.gui._headless_main_window_open",
+        "__package__": "cifereca.gui",
         "Gio": SimpleNamespace(
             AppInfo=SimpleNamespace(launch_default_for_uri=launch),
         ),
@@ -167,7 +169,8 @@ def _headless_main_window_placement_open(launch):
     return namespace["_open_placement"]
 
 
-def test_mainwindow_missing_or_foreign_placement_never_launches_or_leaks():
+def test_mainwindow_missing_or_foreign_placement_never_launches_or_leaks(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     private = "/home/private/identity-book.epub?token=PRIVATE_BOOK_TOKEN"
     launches, messages, reads = [], [], []
     open_placement = _headless_main_window_placement_open(
@@ -203,7 +206,8 @@ def test_mainwindow_missing_or_foreign_placement_never_launches_or_leaks():
     ]
 
 
-def test_mainwindow_live_placement_uses_exact_identity_guard_at_open():
+def test_mainwindow_live_placement_uses_exact_identity_guard_at_open(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     launches, reads, messages = [], [], []
     open_placement = _headless_main_window_placement_open(
         lambda uri, _context: launches.append(uri),

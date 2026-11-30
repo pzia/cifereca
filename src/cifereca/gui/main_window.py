@@ -1742,8 +1742,13 @@ class MainWindow(Adw.ApplicationWindow):
             current = self.service.current_identity
             if not current or current.identity_id != placement['identity_id']:
                 raise ValueError('L’identité active a changé')
-            uri = self.service.local_book_path(placement['placement_id'], identity_id=current.identity_id).as_uri()
-            Gio.AppInfo.launch_default_for_uri(uri, None)
+            from ..core.local_placement_open_guard import local_reader_lease
+            with local_reader_lease() as lease:
+                uri = self.service.local_book_path(placement['placement_id'], identity_id=current.identity_id).as_uri()
+                if (self.service.current_identity is not current
+                        or not lease.consumer_current()):
+                    raise ValueError('Contexte local modifié')
+                Gio.AppInfo.launch_default_for_uri(uri, None)
         except Exception:
             # Missing/foreign Placements and OS launch failures may contain
             # private file names, credentials or untrusted upstream text.
