@@ -184,3 +184,36 @@ def test_bundle_members_are_copied_not_hardlinked(tmp_path):
         assert service.materialize_to_identity(placement, "bob")["status"] == "unchanged"
     finally:
         service.close()
+
+
+def test_transfer_contends_with_strict_organizer_lease(tmp_path, monkeypatch):
+    """The actual A→B transfer refuses before any copy or SQL write."""
+    from concurrent.futures import ThreadPoolExecutor
+    from cifereca.locking import InterProcessLock, LockBusyError
+    from cifereca.paths import acquisition_lock_file
+
+    for name in ("CONFIG", "DATA", "CACHE", "STATE"):
+        monkeypatch.setenv(f"XDG_{name}_HOME", str(tmp_path / name.lower()))
+    service = _service(tmp_path)
+    try:
+        src, placement = _source(service, tmp_path)
+        before = (service.storage.placements(), service.storage.catalog_entries(),
+                  service.storage.acquisitions(), service.storage.entitlements())
+        lock_path = acquisition_lock_file()
+        with InterProcessLock(lock_path):
+            pass
+        with InterProcessLock(lock_path, existing_nofollow=True) as lease:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(LockBusyError):
+                    pool.submit(service.materialize_to_identity, placement, "bob").result(timeout=5)
+            assert lease.strict_current()
+            assert (service.storage.placements(), service.storage.catalog_entries(),
+                    service.storage.acquisitions(), service.storage.entitlements()) == before
+            assert src.read_bytes() == b"book-content"
+        result = service.materialize_to_identity(placement, "bob")
+        assert result["status"] == "complete"
+        assert Path(result["path"]).read_bytes() == src.read_bytes()
+        assert service.storage.acquisitions() == before[2]
+        assert service.storage.entitlements() == before[3]
+    finally:
+        service.close()

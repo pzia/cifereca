@@ -125,6 +125,20 @@ def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=Fal
             "completed": completed, "remaining": 0}
 
 
+class _ReviewedRelocationControl:
+    """Private writer control, including its initial SQLite source witness."""
+    def __init__(self, scope, lock, stamp, still_current):
+        self._scope, self._lock = scope, lock
+        self._stamp, self._still_current = stamp, still_current
+
+    def check_cancelled(self):
+        if (self._still_current() is not True or not self._scope.bound()
+                or not _lock_ok(self._lock)
+                or not _execution_fence_current(self._scope, self._lock)
+                or sqlite_source_stamp(self._scope.database) != self._stamp):
+            raise RuntimeError("organizer_review_revoked")
+
+
 def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
                             receipt_current):
     from ..artifact_runtime import LibraryMaintenanceBrokerImpl
@@ -176,19 +190,8 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
         digest = artifact_id.removeprefix("sha256:")
         if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
             return {"status": "blocked", "changed": 0}
-        class ReviewedRenameControl:
-            # The existing writer already accepts cooperative cancellation.
-            # Preserve the exact pre-commit scope and lease across its own
-            # hashing, target validation and durability work.
-            def check_cancelled(self):
-                if (still_current() is not True or not scope.bound()
-                        or not _lock_ok(shared_lock)
-                        or not _execution_fence_current(scope, shared_lock)
-                        or sqlite_source_stamp(scope.database) != stamp):
-                    raise RuntimeError("organizer_review_revoked")
-
         invoked = True
-        control = ReviewedRenameControl()
+        control = _ReviewedRelocationControl(scope, shared_lock, stamp, still_current)
         result = (broker._run_filename_relocation(plan, control, classified_target=new)
                   if classification else broker.run(plan, control))
         post_stamp = sqlite_source_stamp(scope.database)
@@ -225,6 +228,61 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
     except Exception:
         return {"status": "recovery_required" if invoked else "blocked",
                 "changed": None if invoked else 0}
+
+
+class _NativeRelocationAdmission:
+    """Positive technical admission, NOT production permission.
+
+    The native worker owns this private witness; it is never a plugin DTO,
+    public mutation request, preference, or a grant to open the policy hold.
+    """
+    def __init__(self, scope, plan, lock, *, view_current, handoff_current):
+        self._scope = scope
+        self._plan = plan
+        self._lock = lock
+        self._view_current = view_current
+        self._handoff_current = handoff_current
+        self._stamp = plan.anchor.stamp
+        self._revoked = False
+
+    def _check(self, stamp):
+        from ..locking import InterProcessLock
+        from .canonical_recovery import acquisition_lock_file
+
+        if self._revoked:
+            return False
+        try:
+            valid = (type(self._lock) is InterProcessLock
+                     and self._lock.path == acquisition_lock_file(create=False)
+                     and self._lock.strict_current()
+                     and type(self._plan) is OrganizerDryRunPlan
+                     and self._plan.scope is self._scope
+                     and self._plan.anchor.scope is self._scope
+                     and self._plan.confirmed is True
+                     and self._plan.executable is False
+                     and native_relocation_entries(self._plan.entries)
+                     and self._view_current() is True
+                     and self._handoff_current(receipt_stamp=stamp) is True
+                     and self._scope.bound()
+                     and sqlite_source_stamp(self._scope.database) == stamp
+                     and self._lock.strict_current())
+        except Exception:
+            valid = False
+        if not valid:
+            self._revoked = True
+        return valid
+
+    def current(self):
+        return self._check(self._stamp)
+
+    def accept_receipt(self, stamp):
+        # The writer supplies the postcheck stamp, not the plugin or UI.
+        # It must name the actual current SQLite source before rebinding.
+        if stamp is None or not self._check(stamp):
+            self._revoked = True
+            return False
+        self._stamp = stamp
+        return True
 
 
 def admit_native_reviewed_rename(manager, resolved, page, *, service, identity_id,
@@ -272,25 +330,13 @@ def admit_native_reviewed_rename(manager, resolved, page, *, service, identity_i
         try:
             # Do not create/truncate an acquisition lock during maintenance.
             with InterProcessLock(acquisition_lock_file(create=False), existing_nofollow=True) as lock:
-                expected_stamp = plan.anchor.stamp
-
-                def current_lock():
-                    return (view_current() is True
-                            and current(receipt_stamp=expected_stamp) is True
-                            and lock.strict_current())
-
-                def receipt_lock(stamp):
-                    nonlocal expected_stamp
-                    if (view_current() is True and current(receipt_stamp=stamp) is True
-                            and lock.strict_current()):
-                        expected_stamp = stamp
-                        return True
-                    return False
-                if not current_lock():
+                admission = _NativeRelocationAdmission(
+                    scope, plan, lock, view_current=view_current, handoff_current=current)
+                if not admission.current():
                     return {"status": "blocked", "changed": 0}
                 return execute_reviewed_rename(
                     scope, report, plan, shared_lock=lock, confirmed=True,
-                    still_current=current_lock, receipt_current=receipt_lock)
+                    still_current=admission.current, receipt_current=admission.accept_receipt)
         except Exception:
             return {"status": "blocked", "changed": 0}
     return work if live() else None

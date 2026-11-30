@@ -2248,6 +2248,12 @@ class LibraryMaintenanceBrokerImpl:
                             or any(getattr(named, key) != getattr(expected, key)
                                    for key in attrs)):
                         raise _LibraryFilenameConflict("Fichier modifié avant enregistrement")
+                # Close the final check→BEGIN IMMEDIATE window for the
+                # native reviewed operation, without granting permission
+                # through a public TaskControl attribute or callback.
+                from .core.library_organizer_execution import _ReviewedRelocationControl
+                reviewed_stamp = ({"_reviewed_source_stamp": control._stamp}
+                                  if type(control) is _ReviewedRelocationControl else {})
                 self.service.storage.relocate_local_path(
                     old, new,
                     identity_id=str(row.get("identity_id") or ""),
@@ -2257,6 +2263,7 @@ class LibraryMaintenanceBrokerImpl:
                        if classified_target is not None else {}),
                     **({"classification_filename": plan.facts.get("new_filename")}
                        if classified_target is not None and old.name != new.name else {}),
+                    **reviewed_stamp,
                 )
             except Exception:
                 # Remove our temporary name only when the DB still

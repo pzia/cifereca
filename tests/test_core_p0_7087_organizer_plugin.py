@@ -406,7 +406,8 @@ def test_revise_confirmed_plan_rotates_token_and_preserves_page(store, tmp_path,
     assert rows(store) == before and path.read_bytes() == data
 
 
-@pytest.mark.parametrize("change", ["none", "cancel", "revise", "registry", "activation", "sqlite"])
+@pytest.mark.parametrize("change", ["none", "cancel", "revise", "registry", "activation", "sqlite",
+                                    "record", "resolver", "lease", "entry", "token", "selection"])
 def test_native_rename_handoff_is_one_exact_private_review(store, tmp_path, change):
     from dataclasses import replace
     from cifereca.core.activation_scoped_broker import ActivationBrokerResolver
@@ -453,6 +454,37 @@ def test_native_rename_handoff_is_one_exact_private_review(store, tmp_path, chan
     elif change == "sqlite":
         store.metadata_set("native-plan-drift", "changed")
         before = rows(store)
+    elif change == "record":
+        original = manager._records["organizer"]
+        manager._records["organizer"] = NS(service=plugin, activation_brokers=resolver)
+        assert current() is False
+        manager._records["organizer"] = original
+    elif change == "resolver":
+        record = manager._records["organizer"]
+        record.activation_brokers = ActivationBrokerResolver(lambda _: None, ports.get,
+                                                            "organizer", (key,))
+        assert current() is False
+        record.activation_brokers = resolver
+    elif change == "lease":
+        original = resolver._scoped[key]
+        resolver._scoped[key] = ports[key].for_activation("organizer", current=resolver.current)
+        assert current() is False
+        resolver._scoped[key] = original
+    elif change == "entry":
+        entry = accepted.dry_run_entries[0]
+        original = entry.proposed
+        object.__setattr__(entry, "proposed", "Acquisitions/forged.epub")
+        assert current() is False
+        object.__setattr__(entry, "proposed", original)
+    elif change == "token":
+        original = accepted.token
+        object.__setattr__(accepted, "token", "a" * 64)
+        assert current() is False
+        object.__setattr__(accepted, "token", original)
+    elif change == "selection":
+        object.__setattr__(accepted, "dry_run_rename_only", False)
+        assert current() is False
+        object.__setattr__(accepted, "dry_run_rename_only", True)
     assert current() is (change == "none")
     assert rows(store) == before and path.read_bytes() == content
     assert not path.with_name("Autrice - Roman commun.epub").exists()

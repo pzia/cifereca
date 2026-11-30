@@ -20,6 +20,31 @@ from .library_organizer_plan import prepare_organizer_dry_run, confirm_organizer
 from .canonical_keeper_review import review_canonical_keeper
 
 
+def _native_review_witness(page):
+    """Core's immutable consent facts; object identity alone is insufficient."""
+    if (type(page) is not OrganizerPageAdvice
+            or type(page.token) is not str or len(page.token) != 64
+            or any(ch not in "0123456789abcdef" for ch in page.token)
+            or page.mutation_authorized is not False
+            or type(page.dry_run_state) is not str or page.dry_run_state != "confirmed"
+            or type(page.dry_run_group) not in (int, type(None))
+            or type(page.dry_run_rename_only) is not bool
+            or type(page.dry_run_excluded) is not int or page.dry_run_excluded < 0
+            or type(page.dry_run_entries) is not tuple
+            or not 1 <= len(page.dry_run_entries) <= 4):
+        return None
+    facts = []
+    for entry in page.dry_run_entries:
+        if type(entry) is not OrganizerDryRunAdvice:
+            return None
+        values = (entry.operation, entry.current, entry.proposed, entry.state)
+        if any(type(value) is not str for value in values):
+            return None
+        facts.append(values)
+    return (page.token, page.dry_run_group, page.dry_run_rename_only,
+            page.dry_run_excluded, tuple(facts))
+
+
 class LibraryOrganizerReadBrokerImpl:
     def __init__(self, service):
         self._service = service
@@ -189,7 +214,8 @@ class LibraryOrganizerReadBrokerImpl:
                 return None
             scope, report, stamp, active_page = self._active
             plan = self._dry_run
-            if (active_page is not page or self._service is not service
+            witness = _native_review_witness(page)
+            if (witness is None or active_page is not page or self._service is not service
                     or scope.identity != identity_id
                     or page.dry_run_state != "confirmed"
                     or page.mutation_authorized is not False
@@ -208,16 +234,30 @@ class LibraryOrganizerReadBrokerImpl:
             # read-only and may still be cancelled or revised.
             self._dry_run = None
 
+        revoked = False
+
         def current(*, receipt_stamp=None):
+            nonlocal revoked
             # The default private handoff retains exact precommit freshness.
             # Only the native postcommit receipt supplies its independently
             # captured new stamp; the lifetime and binding remain mandatory.
             expected = stamp if receipt_stamp is None else receipt_stamp
             with self._lock:
-                return (self._active is not None
-                        and self._active[3] is page
-                        and scope.bound()
-                        and sqlite_source_stamp(scope.database) == expected)
+                if revoked:
+                    return False
+                active = self._active
+                try:
+                    valid = (active is not None and active[0] is scope
+                             and active[1] is report and active[2] == stamp
+                             and active[3] is page
+                             and _native_review_witness(page) == witness
+                             and scope.bound()
+                             and sqlite_source_stamp(scope.database) == expected)
+                except Exception:
+                    valid = False
+                if not valid:
+                    revoked = True
+                return valid
 
         return scope, report, plan, current
 
@@ -268,16 +308,26 @@ def take_native_organizer_rename(manager, resolved, page, *, service, identity_i
     from .activation_scoped_broker import ActivationBrokerResolver, _ActivationReadLease
 
     try:
+        plugin_id, plugin_service = resolved.plugin_id, resolved.service
+        generation = resolved.registry_generation
+        record = manager._records.get(plugin_id)
+        if (type(plugin_id) is not str or record is None
+                or record.service is not plugin_service):
+            return None
+        resolver = record.activation_brokers
+
         def live():
-            return (manager._registry_generation == resolved.registry_generation
-                    and manager.service(resolved.plugin_id) is resolved.service)
+            return (manager._registry_generation == generation
+                    and resolved.registry_generation == generation
+                    and resolved.plugin_id == plugin_id
+                    and resolved.service is plugin_service
+                    and manager.service(plugin_id) is plugin_service
+                    and manager._records.get(plugin_id) is record
+                    and record.service is plugin_service
+                    and record.activation_brokers is resolver)
 
         if not live():
             return None
-        record = manager._records.get(resolved.plugin_id)
-        if record is None or record.service is not resolved.service:
-            return None
-        resolver = record.activation_brokers
         if type(resolver) is not ActivationBrokerResolver or resolver.current() is not True:
             return None
         with resolver._lock:
@@ -286,18 +336,29 @@ def take_native_organizer_rename(manager, resolved, page, *, service, identity_i
                 or type(lease._reader) is not LibraryOrganizerReadBrokerImpl
                 or not live() or resolver.current() is not True):
             return None
-        result = lease._reader._take_native_rename(
+        reader = lease._reader
+        result = reader._take_native_rename(
             page, service=service, identity_id=identity_id)
         if result is None:
             return None
         scope, report, plan, current = result
 
+        revoked = threading.Event()
+
         def still_current(*, receipt_stamp=None):
-            try:
-                return (live() and resolver.current() is True
-                        and current(receipt_stamp=receipt_stamp) is True)
-            except Exception:
+            if revoked.is_set():
                 return False
+            try:
+                with resolver._lock:
+                    registered = resolver._scoped.get("library.organizer.read") is lease
+                valid = (registered and live() and resolver.current() is True
+                         and lease._reader is reader and lease._current() is True
+                         and current(receipt_stamp=receipt_stamp) is True)
+            except Exception:
+                valid = False
+            if not valid:
+                revoked.set()
+            return valid and not revoked.is_set()
 
         return (scope, report, plan, still_current) if still_current() else None
     except Exception:
