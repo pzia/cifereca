@@ -121,8 +121,20 @@ jobs:
           python scripts/verify-packaging.py
           python -m unittest scripts.test_plugin_packaging scripts.test_partial_plugin_release
 
-      - name: Build Core wheel
-        run: python -m pip wheel --no-deps --no-build-isolation . -w dist
+      - name: Build Core wheel and admit full-install dependencies
+        run: |
+          set -euo pipefail
+          python scripts/prepare-admitted-wheelhouse.py
+          mkdir -p dist
+          cp -- "offline-wheels/cifereca-$(cat VERSION)-py3-none-any.whl" dist/
+
+      - name: Build full official release ZIP
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          sha="$(git rev-parse --short=12 HEAD)"
+          PYTHONPATH=src python scripts/package_full_release.py \
+            --output "dist/cifereca-full-$version-linux-x86_64-py311-$sha.zip"
 
       - name: Smoke installed Core wheel
         env:
@@ -147,9 +159,10 @@ jobs:
           wheel="cifereca-$version-py3-none-any.whl"
           dev="cifereca-dev-plugins-$sha.zip"
           bundle="cifereca-plugins-all-in-one-$sha.zip"
+          full="cifereca-full-$version-linux-x86_64-py311-$sha.zip"
           # Refuse publishing any unreviewed archive, diagnostic dump, log
           # or profile accidentally deposited into dist by a future step.
-          mapfile -t expected < <(printf '%s\n' "$wheel" "$dev" "$bundle" | LC_ALL=C sort)
+          mapfile -t expected < <(printf '%s\n' "$wheel" "$dev" "$bundle" "$full" | LC_ALL=C sort)
           mapfile -t actual < <(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
           if [[ "${actual[*]}" != "${expected[*]}" ]]; then
             echo 'Unexpected Core release artifact set; refusing publication.' >&2
@@ -160,12 +173,13 @@ jobs:
           done
           (
             cd dist
-            sha256sum "$wheel" "$dev" "$bundle" > SHA256SUMS
+            sha256sum "$wheel" "$dev" "$bundle" "$full" > SHA256SUMS
           )
           {
             echo "RELEASE_WHEEL=$wheel"
             echo "RELEASE_DEV=$dev"
             echo "RELEASE_BUNDLE=$bundle"
+            echo "RELEASE_FULL=$full"
           } >> "$GITHUB_ENV"
 
       - name: Install Cosign for Core release provenance
@@ -178,7 +192,7 @@ jobs:
         run: |
           set -euo pipefail
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
-          for artifact in "dist/$RELEASE_WHEEL" "dist/$RELEASE_DEV" "dist/$RELEASE_BUNDLE"; do
+          for artifact in "dist/$RELEASE_WHEEL" "dist/$RELEASE_DEV" "dist/$RELEASE_BUNDLE" "dist/$RELEASE_FULL"; do
             cosign sign-blob --yes --bundle "$artifact.sigstore.json" "$artifact"
             test -s "$artifact.sigstore.json"
             cosign verify-blob "$artifact" \
@@ -198,6 +212,24 @@ jobs:
             --tag "$RELEASE_TAG" --version "$(cat VERSION)" \
             --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"
 
+      - name: Qualify official signed ZIP through the installed updater before publication
+        env:
+          CIFERECA_INSTALL_ROOT: ${{ runner.temp }}/cifereca-zip-dry-run
+        shell: bash
+        run: |
+          set -euo pipefail
+          updater="/tmp/cifereca-release-installed/bin/cifereca-update"
+          "$updater" "dist/$RELEASE_FULL" --dry-run --json > "$RUNNER_TEMP/full-zip-dry-run.json"
+          python - "$RUNNER_TEMP/full-zip-dry-run.json" "$GITHUB_SHA" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              result = json.load(stream)
+          assert result["ok"] and result["dry_run"], result
+          assert result["provenance"]["verification"] == "official_sigstore"
+          assert result["provenance"]["commit"] == sys.argv[2]
+          PY
+          test ! -e "$CIFERECA_INSTALL_ROOT"
+
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -213,7 +245,7 @@ jobs:
           {
             printf '# Cifereca %s\n\n' "$RELEASE_TAG"
             printf 'Distribution Core et plugins de release, construite sur le commit vérifié [%s](https://github.com/%s/commit/%s).\n\n' "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
-            printf '%s\n' '- Artefacts : wheel Core, ZIP de développement, ZIP all-in-one, SHA256SUMS et trois bundles de signature Sigstore.'
+            printf '%s\n' '- Artefacts : wheel Core, ZIP de développement, ZIP all-in-one, ZIP complet Linux x86_64 Python 3.11, SHA256SUMS et quatre bundles de signature Sigstore.'
             printf '%s\n\n' '- Tous les octets et signatures sont vérifiés avant publication ; consulter SHA256SUMS pour les téléchargements.'
             printf 'Inventaire de versions : [plugin-release.json](https://github.com/%s/blob/%s/src/cifereca/plugin-release.json).\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
           } > "$notes_file"
@@ -231,10 +263,10 @@ jobs:
           fi
           gh release upload "$RELEASE_TAG" \
             "dist/$RELEASE_WHEEL" "dist/$RELEASE_DEV" \
-            "dist/$RELEASE_BUNDLE" "dist/SHA256SUMS" \
+            "dist/$RELEASE_BUNDLE" "dist/$RELEASE_FULL" "dist/SHA256SUMS" \
             "dist/$RELEASE_WHEEL.sigstore.json" \
             "dist/$RELEASE_DEV.sigstore.json" \
-            "dist/$RELEASE_BUNDLE.sigstore.json" \
+            "dist/$RELEASE_BUNDLE.sigstore.json" "dist/$RELEASE_FULL.sigstore.json" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Verify downloaded Core release draft assets
@@ -258,7 +290,7 @@ jobs:
           done
           (cd "$downloaded" && sha256sum -c SHA256SUMS)
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
-          for archive in "$RELEASE_WHEEL" "$RELEASE_DEV" "$RELEASE_BUNDLE"; do
+          for archive in "$RELEASE_WHEEL" "$RELEASE_DEV" "$RELEASE_BUNDLE" "$RELEASE_FULL"; do
             test -s "$downloaded/$archive.sigstore.json"
             cosign verify-blob "$downloaded/$archive" \
               --bundle "$downloaded/$archive.sigstore.json" \

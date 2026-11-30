@@ -65,12 +65,14 @@ def test_valid_full_hash_is_normalized_and_used_for_fetch_only(
         calls.append(list(command))
         if "api" in command:
             return NS(returncode=0, stdout=raw + "\n", stderr=PRIVATE)
+        if "rev-parse" in command:
+            return NS(returncode=0, stdout=raw.lower() + "\n", stderr=PRIVATE)
         return NS(returncode=0, stdout="", stderr=PRIVATE)
     monkeypatch.setattr(updater.subprocess, "run", fake_run)
     sha = updater._github_checkout("pzia/cifereca", "main", tmp_path / "source")
     assert sha == raw.lower()
     assert re.fullmatch(r"[a-f0-9]{40}", sha)
-    assert len(calls) == 4
+    assert len(calls) == 5
     assert calls[2][-1] == sha
     assert calls[3][-1] == "FETCH_HEAD"
 
@@ -83,3 +85,21 @@ def test_nonzero_gh_response_still_has_safe_generic_diagnostic(tmp_path, monkeyp
     with pytest.raises(updater.UpdateError, match="introuvable ou accès refusé") as error:
         updater._github_checkout("pzia/cifereca", "main", tmp_path)
     assert PRIVATE not in str(error.value)
+
+
+@pytest.mark.parametrize("ref,actual", [("main", "b" * 40), ("b" * 40, "a" * 40)])
+def test_resolved_or_checked_out_sha_mismatch_cannot_reach_install(
+    tmp_path, monkeypatch, ref, actual,
+):
+    commands = []
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/offline/" + name)
+    monkeypatch.setattr(updater, "install_source", lambda *a, **k: pytest.fail("installation"))
+    monkeypatch.setattr(updater, "_prepare_github_wheelhouse", lambda *a: pytest.fail("admission"))
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        stdout = "a" * 40 if "api" in command else actual if "rev-parse" in command else ""
+        return NS(returncode=0, stdout=stdout, stderr="")
+    monkeypatch.setattr(updater.subprocess, "run", fake_run)
+    with pytest.raises(updater.UpdateError, match="différent"):
+        updater.install_github(ref, dry_run=True)
+    assert len(commands) == (5 if ref == "main" else 1)

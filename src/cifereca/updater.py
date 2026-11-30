@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from functools import wraps
 import threading
 import hashlib
+import hmac
 import io
 import json
 import re
@@ -220,8 +221,12 @@ def _extract_release(archive: Path, staging: Path) -> Path:
             raise UpdateError("Archive vide")
         total = 0
         roots: set[str] = set()
+        seen: set[PurePosixPath] = set()
         for info in infos:
             p = _safe_member(info)
+            if p in seen:
+                raise UpdateError("Entrée ZIP dupliquée dans l'archive")
+            seen.add(p)
             total += int(info.file_size)
             if total > MAX_RELEASE_UNCOMPRESSED_BYTES:
                 raise UpdateError("Archive trop volumineuse après extraction")
@@ -1837,9 +1842,11 @@ def _github_checkout(repository: str, ref: str, destination: Path) -> str:
         if re.fullmatch(r"[0-9a-fA-F]{40}", sha) is None:
             raise UpdateError("Référence GitHub résolue sans SHA de commit valide")
         sha = sha.lower()
+        if re.fullmatch(r"[a-fA-F0-9]{40}", commitish) and sha != commitish.lower():
+            raise UpdateError("SHA GitHub résolu différent du commit demandé")
     with update_phase("clone"):
         clone = _run_bounded_process(
-            [gh, "repo", "clone", repository, str(destination), "--", "--filter=blob:none", "--no-checkout"],
+            [gh, "repo", "clone", repository, str(destination), "--", "--filter=blob:none", "--no-checkout", "--depth=1"],
             text=True, capture_output=True, timeout=180, check=False,
         )
         if clone.returncode != 0:
@@ -1858,6 +1865,12 @@ def _github_checkout(repository: str, ref: str, destination: Path) -> str:
         )
         if checkout.returncode != 0:
             raise UpdateError("Checkout GitHub impossible")
+        actual = _run_bounded_process(
+            [git, "-C", str(destination), "rev-parse", "--verify", "HEAD"],
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+        if actual.returncode != 0 or actual.stdout.strip() != sha:
+            raise UpdateError("HEAD GitHub différent du SHA résolu")
     return sha
 
 
@@ -1929,6 +1942,89 @@ def install_github(
         return result
 
 
+_OFFICIAL_RELEASE_IDENTITY = (
+    r"^https://github\.com/pzia/cifereca/\.github/workflows/release\.yml@"
+    r"(refs/heads/main|refs/tags/v[0-9][A-Za-z0-9.+_-]{0,79})$"
+)
+
+
+def _copy_release_bytes(source: Path, snapshot: Path, *, limit: int,
+                        expected_sha256: str | None = None) -> str:
+    """Bind digest and signature verification to the private bytes consumed."""
+    if expected_sha256 is not None and (
+        not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256)
+    ):
+        raise UpdateError("SHA256 attendu invalide")
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        # Non-blocking open prevents an attacker-controlled FIFO from hanging
+        # the updater before the regular-file check.
+        fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as src:
+            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                raise UpdateError("Fichier de release non régulier")
+            with snapshot.open("xb") as dst:
+                while chunk := src.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise UpdateError("Fichier de release trop volumineux")
+                    digest.update(chunk)
+                    dst.write(chunk)
+    except OSError:
+        raise UpdateError("Copie privée du fichier de release impossible") from None
+    actual = digest.hexdigest()
+    if expected_sha256 is not None and not hmac.compare_digest(actual, expected_sha256.lower()):
+        raise UpdateError("SHA256 de l'archive différent de l'empreinte attendue")
+    return actual
+
+
+def _verify_official_release_signature(snapshot: Path, bundle: Path) -> None:
+    cosign = shutil.which("cosign")
+    if not cosign:
+        raise UpdateError("Cosign requis pour vérifier la signature officielle du ZIP")
+    result = _run_bounded_process([
+        cosign, "verify-blob", str(snapshot),
+        "--bundle", str(bundle),
+        "--certificate-identity-regexp", _OFFICIAL_RELEASE_IDENTITY,
+        "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+        "--certificate-github-workflow-repository", DEFAULT_GITHUB_REPOSITORY,
+    ], text=True, capture_output=True, timeout=120, check=False)
+    if result.returncode != 0:
+        raise UpdateError("Signature officielle du ZIP invalide ou non vérifiable")
+
+
+def _official_archive_commit(source: Path) -> str:
+    """After authentication, bind the complete source inventory and Core wheel."""
+    _, version = _metadata(source)
+    expected = _release_plugin_manifest(source)
+    try:
+        release = json.loads((source / "src/cifereca/plugin-release.json").read_text(encoding="utf-8"))
+        actual: dict[str, str] = {}
+        for path in sorted((source / "src/plugins").glob("*/cifereca-plugin.json")):
+            package = json.loads(path.read_text(encoding="utf-8"))["package"]
+            package_id = _safe_package_id(package["id"])
+            if package_id in actual:
+                raise ValueError("duplicate package")
+            actual[package_id] = str(package["version"])
+        if release.get("release") != version or not expected or actual != expected:
+            raise ValueError("incomplete inventory")
+        wheel = source / "offline-wheels" / f"cifereca-{version}-py3-none-any.whl"
+        with zipfile.ZipFile(wheel) as archive:
+            receipt = archive.getinfo("cifereca/_build_identity.json")
+            if receipt.file_size > 4096:
+                raise ValueError("oversized build receipt")
+            identity = json.loads(archive.read(receipt))
+        commit = identity.get("commit_sha")
+        if (type(commit) is not str or re.fullmatch(r"[a-f0-9]{40}", commit) is None
+                or identity.get("build_version") != version
+                or identity.get("origin") != "git_clean_checkout"):
+            raise ValueError("invalid build identity")
+        return commit
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, zipfile.BadZipFile):
+        raise UpdateError("Inventaire ou identité du ZIP officiel incomplet ou incohérent") from None
+
+
 @_serial_updater_operation
 def install_archive(
     archive: Path,
@@ -1936,6 +2032,9 @@ def install_archive(
     python: str | None = None,
     keep: int = MIN_RETAINED_RELEASES,
     dry_run: bool = False,
+    expected_sha256: str | None = None,
+    signature: Path | None = None,
+    require_official: bool = False,
 ) -> dict[str, Any]:
     if not dry_run:
         _preflight_incomplete_recovery(install_root())
@@ -1944,26 +2043,126 @@ def install_archive(
     except ArchiveNotFoundError as exc:
         raise UpdateError(str(exc)) from exc
     with tempfile.TemporaryDirectory(prefix="cifereca-update-") as tmp:
-        source = step("snapshot_extract", _extract_release, archive, Path(tmp))
+        provenance = None
+        official = require_official or signature is not None
+        if official or expected_sha256 is not None:
+            snapshot = Path(tmp) / "verified.zip"
+            digest = step("snapshot_copy", _copy_release_bytes, archive, snapshot,
+                          limit=MAX_RELEASE_UNCOMPRESSED_BYTES + 16 * 1024 * 1024,
+                          expected_sha256=expected_sha256)
+            provenance = {"type": "archive", "sha256": digest,
+                          "verification": "caller_supplied_digest"}
+            if official:
+                bundle = Path(tmp) / "verified.sigstore.json"
+                signature = signature if signature is not None else archive.with_name(archive.name + ".sigstore.json")
+                step("snapshot_copy", _copy_release_bytes, Path(signature), bundle, limit=1024 * 1024)
+                step("snapshot_sha", _verify_official_release_signature, snapshot, bundle)
+                provenance["verification"] = "official_sigstore"
+            archive = snapshot
+        source = step("snapshot_extract", _extract_release, archive, Path(tmp) / "source")
+        if provenance is not None:
+            if not _release_plugin_manifest(source):
+                raise UpdateError("Archive officielle complète requise: manifest plugins absent")
+            if not (source / "src" / "plugins").is_dir():
+                raise UpdateError("Archive officielle complète requise: sources plugins absentes")
+            if not (source / "offline-wheels").is_dir():
+                raise UpdateError("dependency_provenance_unavailable")
+            if official:
+                provenance["commit"] = step("manifest_validation", _official_archive_commit, source)
+            return install_source(source, python=python, keep=keep, dry_run=dry_run,
+                                  provenance=provenance, backup_persistent=True)
+        # Historical internal snapshot consumer. Never infer trust from a
+        # self-declared manifest or adjacent checksum.
         return install_source(source, python=python, keep=keep, dry_run=dry_run)
 
 
-def status() -> dict[str, Any]:
+def _package_observation(package_id: str, *, details: bool) -> dict[str, Any]:
+    """Observe activation metadata, never read or hash installed payloads."""
+    from .updater_retention_plugins import _read_json_nofollow
+
+    package_id = _safe_package_id(package_id)
+    packages = _plugin_packages_root()
+    if packages.is_symlink() or (packages.exists() and not packages.is_dir()):
+        raise UpdateError("Stockage plugins invalide")
+    package = packages / package_id
+    if package.is_symlink() or (package.exists() and not package.is_dir()):
+        raise UpdateError(f"Stockage plugin invalide pour {package_id}")
+    row: dict[str, Any] = {"exists": package.is_dir(), "active": None}
+    if not row["exists"]:
+        if details:
+            row.update(versions=[], version_count=0)
+        return row
+    pointer = package / "current.json"
+    if pointer.exists() or pointer.is_symlink():
+        active = _read_json_nofollow(pointer).get("active")
+        if active is not None and (type(active) is not str or not active):
+            raise UpdateError(f"Pointeur d'activation plugin invalide: {package_id}")
+        row["active"] = active
+    if details:
+        versions = set()
+        for directory in (package, package / "versions"):
+            if directory.is_symlink():
+                raise UpdateError(f"Symlink interdit dans le package plugin {package_id}")
+            if not directory.is_dir():
+                continue
+            for entry in directory.iterdir():
+                if entry.name == "versions" and directory == package:
+                    continue
+                if entry.is_symlink():
+                    raise UpdateError(f"Symlink interdit dans le package plugin {package_id}")
+                if entry.is_dir():
+                    versions.add(entry.name)
+        row.update(versions=sorted(versions), version_count=len(versions))
+    return row
+
+
+def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
+    if details and verify:
+        raise ValueError("Choisir --details ou --verify, pas les deux")
+    started = time.monotonic()
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     root = install_root()
     current = _symlink_target(root / "current")
+    previous = _symlink_target(root / "previous")
     current_transaction: dict[str, Any] | None = None
+    package_errors = 0
+    compared = 0
+    differences = 0
+    files_hashed = 0
     if current and current.is_dir():
         linked = _transaction_for_release(root, current)
         if linked:
             path, transaction = linked
+            packages: dict[str, Any] = {}
+            records = transaction.get("packages")
+            if type(records) is not dict:
+                raise UpdateError("Inventaire transactionnel des packages invalide")
+            for package_id, record in sorted(records.items()):
+                try:
+                    row = _package_observation(package_id, details=details and not verify)
+                    if verify:
+                        identity = _package_identity(package_id)
+                        files_hashed += len(identity["files"])
+                        row = identity
+                        expected = record.get("after") if type(record) is dict else None
+                        if transaction.get("state") != "applied" or type(expected) is not dict:
+                            row["comparison"] = "reference_unavailable"
+                            package_errors += 1
+                        else:
+                            compared += 1
+                            matching = identity == expected
+                            row["comparison"] = "match" if matching else "difference"
+                            differences += int(not matching)
+                except (OSError, ValueError, UpdateError) as exc:
+                    row = {"error": str(exc)}
+                    package_errors += 1
+                packages[package_id] = row
             current_transaction = {
                 "id": transaction.get("id"),
                 "state": transaction.get("state"),
                 "path": str(path),
-                "packages": {
-                    package_id: _package_identity(package_id)
-                    for package_id in sorted(transaction.get("packages", {}))
-                },
+                "package_count": len(packages),
+                "packages": packages,
             }
     incomplete: list[dict[str, str]] = []
     transaction_root = root / "transactions"
@@ -1996,11 +2195,39 @@ def status() -> dict[str, Any]:
                     )
         except (OSError, ValueError, UnicodeError):
             pass  # --status must never trigger a repair or full SHA traversal.
+    integrity: dict[str, Any] = {"state": "not_requested", "core": "metadata_only"}
+    if verify:
+        count = current_transaction["package_count"] if current_transaction else 0
+        if package_errors or incomplete or not count or compared != count:
+            state = "unavailable"
+        elif differences:
+            state = "difference"
+        else:
+            state = "match"
+        integrity = {
+            "state": state,
+            "core": "metadata_only",
+            "coverage": "current_transaction_packages",
+            "reference": "recorded_after",
+            "consistency": "unlocked_observation",
+            "packages_compared": compared,
+            "packages_different": differences,
+            "packages_errors": package_errors,
+            "files_hashed": files_hashed,
+            "started_at": started_at,
+            "elapsed_seconds": round(time.monotonic() - started, 6),
+        }
     return {
-        "ok": True,
+        "ok": not package_errors and (not verify or integrity["state"] == "match"),
+        "status_schema": 2,
+        "mode": "verify" if verify else "details" if details else "observed",
+        "integrity": integrity,
         "install_root": str(root),
         "current": str(current or "") or None,
-        "previous": str(_symlink_target(root / "previous") or "") or None,
+        "previous": str(previous or "") or None,
+        "core_current": _core_identity(current),
+        "core_previous": _core_identity(previous),
+        "rollback_candidate_present": bool(previous and previous.is_dir()),
         "releases": [str(x) for x in retained],
         "release_retention": retention,
         "launchers": {x: str(bin_dir() / x) for x in (*PUBLIC_COMMANDS, PYTHON_COMMAND)},
@@ -2101,12 +2328,21 @@ def _print(value: dict[str, Any], as_json: bool) -> None:
         print(json.dumps(value, ensure_ascii=False, indent=2))
     else:
         for key, val in value.items():
-            print(f"{key}: {val}")
+            if value.get("status_schema") == 2 and key == "transaction" and val:
+                print(f"{key}: " + str({k: v for k, v in val.items() if k != "packages"}))
+                for package_id, row in val["packages"].items():
+                    print(f"  {package_id}: {row}")
+            else:
+                print(f"{key}: {val}")
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Updater atomique cifereca")
     p.add_argument("archive", nargs="?")
+    p.add_argument("--expected-sha256", metavar="SHA256",
+                   help="Empreinte SHA256 optionnelle, en plus de la signature officielle du ZIP")
+    p.add_argument("--signature", type=Path, metavar="BUNDLE",
+                   help="Bundle Sigstore (défaut : <archive>.sigstore.json)")
     p.add_argument(
         "--github",
         nargs="?",
@@ -2115,7 +2351,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Installe directement depuis pzia/cifereca à partir d'une branche, d'un tag ou d'un commit (défaut: main)",
     )
     p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--status", action="store_true")
+    p.add_argument("--status", action="store_true",
+                   help="État compact observé, sans hachage du contenu installé")
+    status_mode = p.add_mutually_exclusive_group()
+    status_mode.add_argument("--details", action="store_true",
+                             help="Avec --status : inventaire des versions, sans hachage")
+    status_mode.add_argument("--verify", action="store_true",
+                             help="Avec --status : audit SHA-256 explicite des packages transactionnels")
     p.add_argument("--recovery-inspect", action="store_true",
                    help="Diagnostic en lecture seule des transactions de reprise bloquées")
     p.add_argument("--retention-inspect", action="store_true",
@@ -2149,6 +2391,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--python")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
+    if (a.expected_sha256 is not None or a.signature is not None) and (not a.archive or a.github is not None
+            or a.rollback or a.status or a.recovery_inspect or a.recovery_reconcile is not None
+            or a.retention_inspect or a.retention_plan or a.maintenance_transactions
+            or a.maintenance_plugins or a.maintenance_dev_backups or a.maintenance_core_backups
+            or a.maintenance_staging or a.maintenance_core_releases or a.maintenance_all or a.apply):
+        p.error("--expected-sha256 et --signature exigent une installation ZIP")
+    if (a.details or a.verify) and not a.status:
+        p.error("--details et --verify exigent --status")
+    if a.status and (a.archive or a.github is not None or a.rollback or a.dry_run
+                     or a.recovery_inspect or a.recovery_reconcile is not None
+                     or a.retention_inspect or a.retention_plan
+                     or a.maintenance_transactions or a.maintenance_plugins
+                     or a.maintenance_dev_backups or a.maintenance_core_backups
+                     or a.maintenance_staging or a.maintenance_core_releases
+                     or a.maintenance_all or a.apply or a.acknowledge or a.to or a.python):
+        p.error("--status incompatible avec installation, restauration ou maintenance")
     try:
         if a.maintenance_all:
             if (a.maintenance_core_releases or a.maintenance_staging
@@ -2272,7 +2530,7 @@ def main(argv: list[str] | None = None) -> int:
                 p.error("--recovery-reconcile incompatible avec installation, status ou rollback")
             result = reconcile_lost_previous(a.recovery_reconcile, acknowledge=a.acknowledge)
         elif a.status:
-            result = status()
+            result = status(details=a.details, verify=a.verify)
         elif a.rollback:
             with update_operation("rollback", stream=sys.stderr):
                 result = rollback(a.to)
@@ -2285,9 +2543,11 @@ def main(argv: list[str] | None = None) -> int:
             if not a.archive:
                 p.error("archive ZIP requise (ou utiliser --github [branche|tag|commit])")
             with update_operation("archive", stream=sys.stderr):
-                result = install_archive(a.archive, python=a.python, keep=a.keep, dry_run=a.dry_run)
+                result = install_archive(a.archive, python=a.python, keep=a.keep, dry_run=a.dry_run,
+                                         expected_sha256=a.expected_sha256, signature=a.signature,
+                                         require_official=True)
         _print(result, a.json)
-        return 0
+        return 1 if a.status and not result["ok"] else 0
     except KeyboardInterrupt:
         _print({"ok": False, "error": {"code": "interrupted",
                "message": "Mise à jour interrompue"}}, a.json)
