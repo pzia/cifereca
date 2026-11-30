@@ -116,7 +116,8 @@ class ReadOnlyAPI:
 class WriteAPI(ReadOnlyAPI):
     """Fixed issue mutation endpoints; staging must be verified first."""
     def mark(self, pilot, marker):
-        require(marker.startswith((UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED)), "invalid staging marker")
+        require(marker.startswith((UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED, UNIT_RESTORE_START, UNIT_RESTORED)),
+                "invalid staging marker")
         return self._request("POST", f"/issues/{number(pilot)}/comments", 201, {"body": marker})
 
     def replace_body(self, n, body):
@@ -275,7 +276,8 @@ def public_projection(snap):
             ("id", "body", "html_url", "created_at", "updated_at")}, "author": author(c)})
     # A heuristic is not a DLP guarantee. Exact Backlog public-scope approval is mandatory.
     secret = re.compile(r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16}|Bearer\s+[A-Za-z0-9._~+/-]{20,})")
-    require(not any(secret.search(x) for x in issue_texts(snap)), "possible secret; staging refused")
+    require(not any(secret.search(x) for x in [issue["title"], *issue_texts(snap)]),
+            "possible secret; staging refused")
     return result
 
 STAGE_PREFIX = "refs/heads/staging/backlog/p0-"
@@ -451,7 +453,7 @@ def unit_plan(snap, excluded=()):
                 for k in ("bytes", "characters")), "no unit gain")
     return manifest
 
-def unit_reconcile(manifest, snap):
+def unit_reconcile(manifest, snap, *, restoring=False):
     """Compare every original/target, not just a journal cursor.
     Never returns a write authorization; callers must verify staging and policy.
     """
@@ -474,7 +476,7 @@ def unit_reconcile(manifest, snap):
     require(timestamp(original["issue"]["updated_at"]) <= timestamp(issue["updated_at"]),
             "unit issue timestamp regressed")
     for old, seen in zip(original["comments"], snap["comments"]):
-        if old["body"] == seen["body"]:
+        if old["body"] == seen["body"] and not restoring:
             require(old["updated_at"] == seen["updated_at"], "unit untouched comment changed")
         else:
             require(timestamp(old["updated_at"]) <= timestamp(seen["updated_at"]),
@@ -489,6 +491,8 @@ def unit_reconcile(manifest, snap):
         require(actual == before or actual == target, "unit text divergence")
         if before == target:
             continue
+        if restoring:
+            before, target = target, before
         if actual == target:
             applied += 1
         else:
@@ -513,6 +517,11 @@ def unit_legacy_exclusions(api, stage):
     """Read existing v1 manifests without modifying a ref or legacy journal."""
     excluded = set(UNIT_EXCLUDED)
     refs = stage.run("ls-remote", "--refs", stage.remote, STAGE_PREFIX + "*").splitlines()
+    protected = {
+        3205: ("da766c3972202064e7ca9cf9c3ba6c6f76184245", "5a04d6d5a322c1369f87793447b808f4039e2da4959ab80e40d5b7736b67f482"),
+        8418: ("1523236e24d474ab50d8d37808a0d6a7458d9843", "fd175c4944366101f0b0ea0c37686e659a79b838939eae1fd37c1c8badf1e568"),
+    }
+    seen = set()
     require(len(refs) <= 100, "legacy staging inventory limit")
     for line in refs:
         fields = line.decode("ascii").split("\t")
@@ -520,16 +529,23 @@ def unit_legacy_exclusions(api, stage):
                 "invalid legacy staging ref")
         n = number(int(fields[1][len(STAGE_PREFIX):]))
         commit = checked_sha(fields[0])
-        manifest = strict_json(stage.read_remote(n, commit))
+        raw = stage.read_remote(n, commit)
+        require(n not in seen and (n not in protected or protected[n] == (commit, sha256(raw))),
+                "protected legacy staging drift")
+        seen.add(n)
+        manifest = strict_json(raw)
         require(manifest["version"] == 1 and manifest["repository"] == REPO
                 and manifest["p0"] == n, "invalid legacy manifest")
         excluded.add(n)
         excluded.update(number(item["issue"]["number"]) for item in manifest["snapshots"])
+    require(set(protected) <= seen, "protected legacy staging missing")
     # The abandoned master retains the full inventory, including untransferred members.
     master = issue_data(api, 8249)
+    require(master["id"] == 6653848355 and master["updated_at"] == "2026-11-27T20:46:26Z",
+            "protected master drift")
     declarations = re.findall(r"(?m)^<!-- backlog-master-lot-v1: ([1-9]\d*) ; ([1-9]\d*(?:,[1-9]\d*)*) ; public -->$",
                               master["body"] or "")
-    require(0 < len(declarations) <= 100, "legacy master inventory unavailable")
+    require(len(declarations) == 100, "legacy master inventory unavailable")
     for control, members in declarations:
         excluded.add(number(int(control)))
         excluded.update(number(int(member)) for member in members.split(","))
@@ -569,6 +585,8 @@ def unit_scan(api, page, excluded=()):
 UNIT_DONE = "BACKLOG-STAGING-UNIT-DONE v2 "
 UNIT_PURGE_START = "BACKLOG-STAGING-UNIT-PURGE-START v2 "
 UNIT_PURGED = "BACKLOG-STAGING-UNIT-PURGED v2 "
+UNIT_RESTORE_START = "BACKLOG-STAGING-UNIT-RESTORE-START v2 "
+UNIT_RESTORED = "BACKLOG-STAGING-UNIT-RESTORED v2 "
 UNIT_BOT = {"login": "github-actions[bot]", "id": 41898282}
 UNIT_BATCH = 5
 
@@ -580,7 +598,7 @@ def unit_key(issue):
 def unit_split(snap):
     """Separate authenticated technical journal from the original comments."""
     journals = [c for c in snap["comments"] if c["body"].startswith("BACKLOG-STAGING-")]
-    require(all(c["body"].startswith((UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED))
+    require(all(c["body"].startswith((UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED, UNIT_RESTORE_START, UNIT_RESTORED))
                 and {k: c["user"].get(k) for k in UNIT_BOT} == UNIT_BOT
                 for c in journals), "foreign or unauthenticated journal")
     original = {"issue": dict(snap["issue"]),
@@ -676,13 +694,12 @@ def unit_compacted_digest(clean):
     issue.pop("updated_at", None)
     return fingerprint({"issue": issue, "comments": clean["comments"]})
 
-def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_evidence):
-    """Purge only after exact Backlog review, even without new documents."""
-    exact_keys(review, ("number", "generation", "stage_sha", "manifest_sha256",
+def unit_review(review, current, excluded, action, evidence_at):
+    exact_keys(review, ("action", "number", "generation", "stage_sha", "manifest_sha256",
                         "main_sha", "reviewed", "reason", "evidence"))
     n = number(review["number"])
     require(n not in UNIT_EXCLUDED and n not in excluded, "protected issue")
-    require(review["reviewed"] is True and review["main_sha"] == current
+    require(review["action"] == action and review["reviewed"] is True and review["main_sha"] == current
             and type(review["reason"]) is str and 0 < len(review["reason"].strip()) <= 500
             and type(review["evidence"]) is list and len(review["evidence"]) <= 30
             and type(review["manifest_sha256"]) is str
@@ -696,6 +713,11 @@ def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_e
         require(path not in paths and sha256(evidence_at(current, path)) == entry["sha256"],
                 "canonical evidence changed")
         paths.add(path)
+    return n, commit
+
+def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_evidence):
+    """Purge only after exact Backlog review, even without new documents."""
+    n, commit = unit_review(review, current, excluded, "purge", evidence_at)
     main_guard(api, current)
     live = snapshot(api, n)
     require(live["issue"]["closed_at"] == review["generation"], "review generation drift")
@@ -736,6 +758,54 @@ def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_e
                       text_gain={k: before[k] - final[k] for k in before})
     return result
 
+
+
+def unit_restore(api, stage, review, current, excluded=(), evidence_at=canonical_evidence):
+    """Bounded restoration of exact target texts, retaining the stage on every exit."""
+    n, commit = unit_review(review, current, excluded, "restore", evidence_at)
+    main_guard(api, current)
+    live = snapshot(api, n)
+    require(live["issue"]["closed_at"] == review["generation"], "review generation drift")
+    key = unit_key(live["issue"])
+    raw, manifest = unit_bound_stage(stage, key, commit)
+    require(sha256(raw) == review["manifest_sha256"], "restore manifest drift")
+    receipt = sha256(raw) + " " + commit
+    start = UNIT_RESTORE_START + receipt + " " + sha256(encode(review))
+    restored = UNIT_RESTORED + receipt
+    clean, journals = unit_split(live)
+    base = [UNIT_DONE + receipt] if journals[:1] == [UNIT_DONE + receipt] else []
+    require(journals in (base, base + [start], base + [start, restored]), "restore journal conflict")
+    if journals == base:
+        unit_reconcile(manifest, clean)
+        live = unit_mark(api, n, live, start)
+    def guard(before):
+        main_guard(api, current)
+        require(stage.remote_head(key) == commit, "restore ref drift")
+        seen = snapshot(api, n)
+        require(same_after_write(before, seen), "restore concurrent edit")
+        clean, markers = unit_split(seen)
+        require(markers in (base + [start], base + [start, restored]), "restore journal drift")
+        pending, _ = unit_reconcile(manifest, clean, restoring=True)
+        require(markers[-1] != restored or not pending, "restored receipt divergence")
+        return seen, pending, markers
+    live, pending, markers = guard(live)
+    for cid, target in pending[:UNIT_BATCH]:
+        live, remaining, markers = guard(live)
+        require(remaining and remaining[0] == (cid, target), "restore plan drift")
+        if cid is None:
+            api.replace_body(n, target)
+            change = {"body": target}
+        else:
+            api.replace_comment(cid, target)
+            change = {"comment": (cid, target)}
+        after = snapshot(api, n)
+        expected_change(live, after, **change)
+        live = after
+    live, pending, markers = guard(live)
+    if not pending and markers[-1] != restored:
+        unit_mark(api, n, live, restored)
+    return {"status": "UNIT_RESTORE_PARTIAL" if pending else "UNIT_RESTORED",
+            "number": n, "pending": len(pending), "staging_retained": True}
 
 # Qualification only. Changing this constant is a distinct, reviewed activation.
 UNIT_WRITES_ENABLED = False
@@ -820,20 +890,21 @@ def unit_event_number(env):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "unit-cycle", "unit-purge"))
+    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "unit-cycle", "unit-purge", "unit-restore"))
     parser.add_argument("--issues", default="")
     args = parser.parse_args(argv)
     try:
         current = head()
         token = os.environ.get("GITHUB_TOKEN", "")
-        api = (WriteAPI if args.mode in ("unit-cycle", "unit-purge") else ReadOnlyAPI)(token)
-        if args.mode in ("unit-cycle", "unit-purge"):
-            unit_workflow_context(os.environ, current, manual=args.mode == "unit-purge")
+        api = (WriteAPI if args.mode in ("unit-cycle", "unit-purge", "unit-restore") else ReadOnlyAPI)(token)
+        if args.mode in ("unit-cycle", "unit-purge", "unit-restore"):
+            unit_workflow_context(os.environ, current, manual=args.mode != "unit-cycle")
             with tempfile.TemporaryDirectory(prefix="backlog-unit-") as directory:
                 stage = GitStage(directory, token)
                 excluded = unit_legacy_exclusions(api, stage)
-                if args.mode == "unit-purge":
-                    result = unit_purge(api, stage, strict_json(os.environ.get("BACKLOG_UNIT_REVIEW", "")), current, excluded)
+                if args.mode in ("unit-purge", "unit-restore"):
+                    operation = unit_purge if args.mode == "unit-purge" else unit_restore
+                    result = operation(api, stage, strict_json(os.environ.get("BACKLOG_UNIT_REVIEW", "")), current, excluded)
                 else:
                     approvals = unit_policy(os.environ.get("BACKLOG_UNIT_APPROVALS", "[]"))
                     closure = unit_event_number(os.environ) if os.environ.get("GITHUB_EVENT_NAME") == "issues" else None
