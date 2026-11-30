@@ -45,7 +45,7 @@ def test_exact_confirmed_rename_uses_existing_writer(store, tmp_path, monkeypatc
             assert new.read_bytes() == b"other"
 
 
-@pytest.mark.parametrize("fault", ["sql_rollback", "old_unlink", "revoked_fence"])
+@pytest.mark.parametrize("fault", ["sql_rollback", "sql_drift_at_entry", "old_unlink", "revoked_fence"])
 def test_reviewed_rename_keeps_authoritative_copy_at_failure_boundary(
         store, tmp_path, monkeypatch, fault):
     """Exercise the existing writer through the reviewed wrapper, not a mock writer."""
@@ -85,6 +85,16 @@ def test_reviewed_rename_keeps_authoritative_copy_at_failure_boundary(
         def fail(*args, **kwargs):
             raise RuntimeError("synthetic relocation failure")
         monkeypatch.setattr(store, "relocate_local_path", fail)
+    elif fault == "sql_drift_at_entry":
+        relocate = store.relocate_local_path
+
+        def drift(*args, **kwargs):
+            # A committed metadata change after the writer's last ordinary
+            # cancellation check must not enter the relocation transaction.
+            store.metadata_set("late-relocation-drift", "changed")
+            return relocate(*args, **kwargs)
+
+        monkeypatch.setattr(store, "relocate_local_path", drift)
     elif fault == "old_unlink":
         unlink = Path.unlink
 
@@ -584,3 +594,75 @@ def test_native_reviewed_batch_uses_same_writer_and_stops_on_remaining_drift(
         else:
             assert not new.exists()
     resolver.close()
+
+
+@pytest.mark.parametrize("case", ["current", "ordinary_lock", "view", "identity",
+                                  "stamp", "lock_replaced", "wrong_lock", "release"])
+def test_native_technical_admission_is_strict_without_opening_production_fence(
+        store, tmp_path, monkeypatch, case):
+    from types import SimpleNamespace as NS
+    from cifereca.core.activation_scoped_broker import ActivationBrokerResolver
+    from cifereca.core.maintenance_read_ports import maintenance_read_ports
+    from cifereca.core.library_organizer_broker import take_native_organizer_rename
+
+    root = tmp_path / "library"
+    register(store, "A", "seller", "card-A")
+    old, pid = _put_epub(store, root, "Acquisitions/old.epub", provider_id="local")
+    baseline, data = store.placement_get(pid), old.read_bytes()
+    service = _service(store, root)
+    key = "library.organizer.read"
+    resolver = ActivationBrokerResolver(lambda _: None, maintenance_read_ports(service).get,
+                                        "organizer", (key,))
+    broker = resolver(key)
+    plugin = object()
+    resolved = NS(plugin_id="organizer", service=plugin, registry_generation=1)
+    manager = NS(_registry_generation=1, service=lambda _: plugin,
+                 _records={"organizer": NS(service=plugin, activation_brokers=resolver)})
+    page = broker.preview(identity_id="A", confirmed=True)
+    page = broker.prepare_dry_run(token=page.token, confirmed=True, rename_only=True)
+    page = broker.confirm_dry_run(token=page.token, confirmed=True)
+    scope, report, plan, handoff = take_native_organizer_rename(
+        manager, resolved, page, service=service, identity_id="A")
+    lock_path = tmp_path / "acquisition.lock"
+    monkeypatch.setattr(canonical_recovery, "acquisition_lock_file", lambda **_kw: lock_path)
+    monkeypatch.setattr("cifereca.paths.acquisition_lock_file", lambda **_kw: lock_path)
+    with InterProcessLock(lock_path):
+        pass
+    other = tmp_path / "other.lock"
+    with InterProcessLock(other):
+        pass
+    active = [True]
+    with InterProcessLock(other if case == "wrong_lock" else lock_path,
+                          existing_nofollow=case != "ordinary_lock") as lock:
+        admission = execute._NativeRelocationAdmission(
+            scope, plan, lock, view_current=lambda: active[0], handoff_current=handoff)
+        if case in ("ordinary_lock", "wrong_lock"):
+            assert admission.current() is False
+        else:
+            assert admission.current() is True
+            if case == "view":
+                active[0] = False
+            elif case == "identity":
+                service._account_context_epoch += 2
+            elif case == "stamp":
+                store.metadata_set("admission-drift", "changed")
+            elif case == "lock_replaced":
+                lock_path.rename(lock_path.with_suffix(".retired"))
+                lock_path.write_bytes(b"replacement")
+                lock_path.chmod(0o600)
+            elif case == "release":
+                lock.release()
+            if case == "current":
+                assert admission.current() is True
+                result = execute.execute_reviewed_rename(
+                    scope, report, plan, shared_lock=lock, confirmed=True,
+                    still_current=admission.current, receipt_current=admission.accept_receipt)
+                assert result == {"status": "blocked", "changed": 0,
+                                  "reason": "production_fence_held"}
+            else:
+                assert admission.current() is False
+                active[0] = True
+                assert admission.current() is False
+        assert execute._execution_fence_current(scope, lock) is False
+    assert old.read_bytes() == data and store.placement_get(pid) == baseline
+    assert not old.with_name("Autrice - Roman commun.epub").exists()

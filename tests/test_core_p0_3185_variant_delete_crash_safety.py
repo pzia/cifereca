@@ -239,3 +239,32 @@ def test_multi_placement_deletion_is_refused_before_any_partial_transaction(
     assert service.storage.placement_get(second_id) is not None
     assert service.storage.artifact_variants(artifact_id=derived.artifact_id)
     assert original.read_bytes() == b"book-data"
+
+
+def test_existing_variant_retirement_cannot_enter_organizer_lease(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from cifereca.locking import InterProcessLock
+
+    lock_path = tmp_path / "acquisition.lock"
+    monkeypatch.setattr("cifereca.paths.acquisition_lock_file", lambda: lock_path)
+    service, source, derived, original_id, broker, plan, placement, path, original = (
+        _variant(tmp_path)
+    )
+    try:
+        db = service.storage
+        baseline = (db.placements(), db.catalog_entries(), db.artifact_variants(),
+                    db.acquisitions(), db.entitlements())
+        data = path.read_bytes()
+        with InterProcessLock(lock_path, existing_nofollow=True) as lease:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(Conflict, match="Bibliothèque occupée"):
+                    pool.submit(broker.run, plan, Control()).result(timeout=5)
+            assert lease.strict_current()
+            assert (db.placements(), db.catalog_entries(), db.artifact_variants(),
+                    db.acquisitions(), db.entitlements()) == baseline
+            assert path.read_bytes() == data and original.read_bytes() == b"book-data"
+        # The pre-existing retirement policy and its successful path are
+        # tested separately. Do not exercise deletion in this contention test.
+        assert path.read_bytes() == data
+    finally:
+        service.storage.close()
