@@ -142,6 +142,22 @@ def complete_relocation(scope, lock, token):
         intents, complete = _records(fd)
         if set(intents) - complete != {token} or not authority.current(scope, lock):
             raise ValueError("organizer_journal_receipt_unbound")
+        record = intents[token]
+        if _inspect(scope, record) != "committed_clean":
+            raise ValueError("organizer_journal_postcheck")
+        # A durable receipt must not overtake the filesystem rename's
+        # directory entries, including the old-name unlink on rename.
+        owner = scope.root / scope.directory
+        parents = {(owner / record[key]).parent for key in ("source", "destination")}
+        for parent in sorted(parents):
+            parent_fd = _open_root(parent)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        if (_inspect(scope, record) != "committed_clean"
+                or not authority.current(scope, lock)):
+            raise ValueError("organizer_journal_postcheck")
         _write(fd, token + ".complete", token.encode("ascii"))
         if not authority.current(scope, lock):
             raise ValueError("organizer_journal_revoked")
@@ -196,6 +212,13 @@ def _inspect(scope, record):
     other = new if named == old else old
     if (scope.storage.placement_for_path(named) != row
             or scope.storage.placement_for_path(other) is not None):
+        return "ambiguous"
+    catalogue = scope.storage.catalog_entries(placement_id=record["placement"])
+    if (not 1 <= len(catalogue) <= 8
+            or any(entry.get("identity_id") != scope.identity
+                   or entry.get("artifact_id") != record["artifact"]
+                   or entry.get("metadata", {}).get("path") != str(named)
+                   for entry in catalogue)):
         return "ambiguous"
     digest, size = record["artifact"][7:], record["size"]
     old_sig, new_sig = _physical(old, digest, size), _physical(new, digest, size)
