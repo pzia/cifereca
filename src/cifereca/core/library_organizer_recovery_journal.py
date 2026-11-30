@@ -14,7 +14,9 @@ from .library_inventory import _open_root
 from .derived_variant_publication import _verified_variant_file
 from .library_organizer_review import _MAX_HASH_BYTES
 from .library_sqlite_freshness import sqlite_source_stamp
-from .library_organizer_disposable import _disposable_authority, _inode, _isolated_paths
+from .library_organizer_disposable import (
+    _disposable_authority, _disposable_cleanup_authority, _inode, _isolated_paths,
+)
 
 _MAX_RECORDS = 128
 _MAX_RECORD_BYTES = 32768
@@ -405,6 +407,142 @@ def acknowledge_clean_recovery(scope, lock, token, *, confirmed_token):
                 return False
             _seal_clean_receipt(scope, lock, fd, token, current=authority.current)
             return True
+        finally:
+            os.close(fd)
+    except Exception:
+        return False
+
+
+def _unlink_recovery_alias(scope, lock, record, state, authority):
+    """Retire only the unclaimed second name of the exact journaled inode.
+
+    The dependency veto runs under SQLite's writer reservation; no SQL rows
+    are changed. This is cleanup of the existing writer's interrupted
+    hardlink protocol, not a second relocation or duplicate-deletion route.
+    """
+    from .duplicate_maintenance_guard import candidate_has_active_dependencies_in_db
+
+    owner = scope.root / scope.directory
+    old, new = (owner / record[key] for key in ("source", "destination"))
+    keep, extra = (old, new) if state == "staged_before_commit" else (new, old)
+    stamp = sqlite_source_stamp(scope.database)
+    if (stamp is None or _inspect(scope, record) != state
+            or not authority.current(scope, lock)):
+        raise ValueError("organizer_recovery_changed")
+    digest = record["artifact"][7:]
+    with ExitStack() as stack:
+        keeper_check = stack.enter_context(_verified_variant_file(
+            keep, digest, expected_size=record["size"]))
+        extra_check = stack.enter_context(_verified_variant_file(
+            extra, digest, expected_size=record["size"]))
+        keep_dir = _open_root(keep.parent)
+        stack.callback(os.close, keep_dir)
+        extra_dir = _open_root(extra.parent)
+        stack.callback(os.close, extra_dir)
+
+        def current_names():
+            from .derived_variant_publication import _file_signature
+            expected = tuple(record["source_signature"])
+            for path, fd, check in ((keep, keep_dir, keeper_check),
+                                    (extra, extra_dir, extra_check)):
+                info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                if (info.st_nlink != 2 or info.st_uid != os.geteuid()
+                        or _file_signature(info) != check()
+                        or _file_signature(info)[:-1] != expected):
+                    return False
+                fresh = _open_root(path.parent)
+                try:
+                    a, b = os.fstat(fd), os.fstat(fresh)
+                    if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+                        return False
+                finally:
+                    os.close(fresh)
+            return True
+
+        # Exact owner binding was established before entering the SQLite
+        # reservation; recheck it inside SQL without a nested Storage lock.
+        with scope.storage._lock, scope.storage._connect() as db:
+            if db.in_transaction:
+                raise ValueError("organizer_recovery_nested_transaction")
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT placement_id,identity_id,artifact_id,provider_id,source_item_id,state,path "
+                "FROM placements WHERE path IN (?,?)", (str(keep), str(extra)),
+            ).fetchall()
+            expected_row = (record["placement"], scope.identity, record["artifact"],
+                            record["provider"], record["source_item"], "present", str(keep))
+            if tuple(tuple(row) for row in rows) != (expected_row,):
+                raise ValueError("organizer_recovery_placement_changed")
+            # No placement is being removed. Use an unclaimed sentinel
+            # so the existing dependency checker exempts no catalogue rows.
+            sentinel = "organizer-recovery-no-placement:" + record["artifact"]
+            if db.execute("SELECT 1 FROM placements WHERE placement_id=?", (sentinel,)).fetchone():
+                raise ValueError("organizer_recovery_dependency")
+            for coordinate in (str(extra), str(extra.relative_to(scope.root)),
+                               str(extra.relative_to(owner))):
+                if candidate_has_active_dependencies_in_db(
+                        db, placement_id=sentinel, path=coordinate):
+                    raise ValueError("organizer_recovery_dependency")
+            if (not authority.current(scope, lock) or not scope.current()
+                    or sqlite_source_stamp(scope.database) != stamp or not current_names()):
+                raise ValueError("organizer_recovery_changed")
+            # Final pathname proof and unlink are under the strict
+            # cooperative lease. Non-cooperating external editors remain
+            # outside this guarantee; only a disposable allocation qualifies.
+            os.unlink(extra.name, dir_fd=extra_dir)
+            os.fsync(extra_dir)
+            os.fsync(keep_dir)
+    clean = "unstarted" if state == "staged_before_commit" else "committed_clean"
+    if _inspect(scope, record) != clean or not authority.current(scope, lock):
+        raise ValueError("organizer_recovery_postcheck")
+    return clean
+
+
+def resolve_disposable_recovery(scope, lock, token, *, confirmed_token, confirmed_state):
+    """Explicitly finish/abort one interrupted journal under disposable authority.
+
+    The exact digest AND observed state are consent coordinates. Old schema-1
+    journals and ordinary reopened Core instances cannot remove any name.
+    An interrupted cleanup can be reviewed again in its resulting clean
+    state; no implicit retry or restoration of write authority is performed.
+    """
+    if (type(token) is not str or type(confirmed_token) is not str
+            or token != confirmed_token or len(token) != 64
+            or any(c not in "0123456789abcdef" for c in token)
+            or type(confirmed_state) is not str
+            or confirmed_state not in ("unstarted", "staged_before_commit",
+                                       "committed_cleanup_pending", "committed_clean")):
+        return False
+    authority = _disposable_cleanup_authority(scope, lock)
+    if authority is None or not scope.bound():
+        return False
+    try:
+        fd = _directory(authority, create=False)
+        try:
+            intents, complete = _records(fd)
+            if set(intents) - complete != {token}:
+                return False
+            record = intents[token]
+            if record.get("schema") != 2 or _inspect(scope, record) != confirmed_state:
+                return False
+            state = confirmed_state
+            if state in ("staged_before_commit", "committed_cleanup_pending"):
+                state = _unlink_recovery_alias(scope, lock, record, state, authority)
+            if state == "committed_clean":
+                _seal_clean_receipt(scope, lock, fd, token,
+                                    current=lambda: authority.current(scope, lock))
+            else:
+                owner = scope.root / scope.directory
+                parent = _open_root((owner / record["source"]).parent)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+                if (_inspect(scope, record) != "unstarted"
+                        or not authority.current(scope, lock)):
+                    return False
+                _write(fd, token + ".aborted", token.encode("ascii"))
+            return authority.current(scope, lock)
         finally:
             os.close(fd)
     except Exception:
