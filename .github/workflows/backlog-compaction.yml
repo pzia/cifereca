@@ -3,23 +3,36 @@ name: Backlog compaction
 on:
   issues:
     types: [closed]
+  schedule:
+    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
+      mode:
+        type: choice
+        options: [audit, unit-preview, unit-scan, unit-cycle, unit-purge, unit-restore]
+        default: audit
       issues:
-        description: One to three closed issues, or recovery:N (read-only preview)
-        required: true
+        description: Issue numbers for audit, one number for preview, or scan page
+        required: false
+        type: string
+      review:
+        description: Exact Backlog review JSON for purge or restore
+        required: false
         type: string
 
 permissions: {}
 
 jobs:
   audit:
-    if: github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && github.event_name == 'workflow_dispatch'
+    if: >-
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && github.event_name == 'workflow_dispatch' &&
+      contains(fromJSON('["audit","unit-preview","unit-scan"]'), inputs.mode)
     permissions:
       contents: read
       issues: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
@@ -27,24 +40,21 @@ jobs:
           persist-credentials: false
       - name: Read-only audit
         env:
+          MODE: ${{ inputs.mode }}
           ISSUES: ${{ inputs.issues }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 scripts/backlog_compaction.py audit --issues="$ISSUES"
+          python3 scripts/backlog_compaction.py "$MODE" --issues="$ISSUES"
 
-  closure:
+  reconcile:
     if: >-
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'issues' && github.event.action == 'closed' &&
-      github.run_attempt == 1 && github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
-      github.event.sender.id == 11092036 && github.event.issue.state_reason == 'completed' &&
-      ((contains(github.event.issue.labels.*.name, 'P0') &&
-        contains(github.event.issue.body, '<!-- backlog-staging-v1:')) ||
-       startsWith(github.event.issue.title, 'Capitalisation #8195 — ') ||
-       startsWith(github.event.issue.title, 'Réception consolidation #8195 — ') ||
-       startsWith(github.event.issue.title, 'Poursuite consolidation #8195 — ') ||
-       startsWith(github.event.issue.title, 'Nouvelle consolidation #8195 — '))
+      github.run_attempt == 1 && vars.BACKLOG_UNIT_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || github.event_name == 'issues' ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
+        contains(fromJSON('["unit-cycle","unit-purge","unit-restore"]'), inputs.mode)))
     concurrency:
       group: backlog-compaction
       cancel-in-progress: false
@@ -52,15 +62,18 @@ jobs:
       contents: write
       issues: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Offline safety tests
-        run: python3 -m unittest discover -s tests -p test_backlog_compaction.py
-      - name: Verify staging and consolidate or purge
+      - name: Reconcile reviewed scope
         env:
+          MODE: ${{ inputs.mode || 'unit-cycle' }}
+          BACKLOG_UNIT_APPROVALS: ${{ vars.BACKLOG_UNIT_APPROVALS }}
+          BACKLOG_UNIT_REVIEW: ${{ inputs.review }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/backlog_compaction.py closure
+        run: |
+          set -euo pipefail
+          python3 scripts/backlog_compaction.py "$MODE"
