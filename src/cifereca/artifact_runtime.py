@@ -2003,19 +2003,38 @@ class LibraryMaintenanceBrokerImpl:
         if classified_target is not None:
             classification_root = _canonical_maintenance_root(self.service)
             # Private organizer path only. No new public mutation operation.
-            # Classification is independent of naming; only the reviewed
-            # Type/Author destination may require directory provisioning.
+            # The reviewed ordinary Type/Author destination may include the
+            # freshly planned filename. Technical checkpoint relocation must
+            # keep its existing basename.
             if (control is None or type(classified_target) is not type(old)
                     or not classified_target.is_absolute()
                     or not old.is_relative_to(classification_root)
                     or not classified_target.is_relative_to(classification_root)
                     or ".." in classified_target.parts
-                    or classified_target.name != old.name
                     or classified_target.parent == old.parent
                     or classified_target.parent.resolve() != classified_target.parent
                     or classified_target.exists() or classified_target.is_symlink()
                     or self.service.storage.placement_for_path(classified_target) is not None):
                 raise _LibraryFilenameConflict("Classement non admissible")
+            if classified_target.name != old.name:
+                directory, unique = self.service.storage.exact_profile_directory_binding(
+                    row.get("identity_id"))
+                if (unique is not True or type(directory) is not str
+                        or directory in ("", ".", "..")
+                        or Path(directory).name != directory or chr(92) in directory
+                        or row.get("provider_id") is None
+                        or classified_target.name != new.name):
+                    raise _LibraryFilenameConflict("Nom de classement non admissible")
+                owner = classification_root / directory
+                if not old.is_relative_to(owner) or not classified_target.is_relative_to(owner):
+                    raise _LibraryFilenameConflict("Classement hors profil")
+                source_parts = old.relative_to(owner).parts
+                target_parts = classified_target.relative_to(owner).parts
+                if (len(source_parts) != 2 or source_parts[0] != "Acquisitions"
+                        or len(target_parts) != 3 or target_parts[0] not in
+                        ("Livres", "BD-Manga", "Documents")
+                        or any(part.startswith(".") or chr(92) in part for part in target_parts)):
+                    raise _LibraryFilenameConflict("Disposition de classement non admissible")
             new = classified_target
         # Old/restored plans must not change the reader filename convention.
         _require_epub_filename_convention(old, new)
@@ -2236,6 +2255,8 @@ class LibraryMaintenanceBrokerImpl:
                                  else str(row.get("provider_id") or "local")),
                     **({"classification_root": classification_root}
                        if classified_target is not None else {}),
+                    **({"classification_filename": plan.facts.get("new_filename")}
+                       if classified_target is not None and old.name != new.name else {}),
                 )
             except Exception:
                 # Remove our temporary name only when the DB still

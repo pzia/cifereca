@@ -1100,10 +1100,12 @@ def main():
             fmt, title, author = "pdf", f"Témoin de pagination {index}", "Auteur témoin"
             scope = {}
             if args.guided_only == "organizer" and index >= 2:
-                # Three independent EPUBs across five groups guarantee at
-                # least two safe rename candidates on the first four-group page.
-                # Actual registered EPUBs, no synthetic broker return.
-                book = corpus / f"rename-opaque-{index}.epub"
+                # Three independent typed acquisitions across five groups
+                # guarantee at least two candidates on the first page.
+                # Exercise both rename-only and combined classification.
+                acquisition_dir = profile / "Acquisitions"
+                acquisition_dir.mkdir(parents=True, exist_ok=True)
+                book = acquisition_dir / f"rename-opaque-{index}.epub"
                 fmt, title, author = "epub", f"Roman témoin {index}", "Autrice témoin"
                 from zipfile import ZIP_STORED, ZipFile
                 with ZipFile(book, "w") as archive:
@@ -1115,6 +1117,7 @@ def main():
                         '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
                         '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
                         f'<dc:title>{title}</dc:title><dc:creator>Autrice témoin</dc:creator>'
+                        '<dc:type>https://schema.org/Book</dc:type>'
                         '</metadata><manifest><item id="p" href="page.xhtml" media-type="application/xhtml+xml"/>'
                         '</manifest><spine><itemref idref="p"/></spine></package>')
                     archive.writestr("OPS/page.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body>Fixture</body></html>')
@@ -1397,6 +1400,7 @@ def main():
                                        if isinstance(node, Gtk.Button)
                                        and node.get_label() == "Confirmer l’opération…")
                             assert not native.get_visible()
+                            combined_mode = False
 
                             def find_candidate():
                                 assert page_visible(1) and prepare.get_sensitive()
@@ -1404,8 +1408,9 @@ def main():
 
                             def prepare_candidate():
                                 assert prepare.get_sensitive()
-                                selector.set_active_id("rename-only")
-                                assert selector.get_active_id() == "rename-only"
+                                selection = "all" if combined_mode else "rename-only"
+                                selector.set_active_id(selection)
+                                assert selector.get_active_id() == selection
                                 prepare.emit("clicked")
                                 until(lambda: prepare.get_sensitive()
                                       and prepare.get_label() == "Confirmer la simulation",
@@ -1429,8 +1434,13 @@ def main():
                                             if f"rename-opaque-{i}.epub" in body]
                                 assert 2 <= len(selected) <= 3
                                 for i in selected:
-                                    assert service.preview_library_filename(title=f"Roman témoin {i}",
-                                        author="Autrice témoin", extension="epub") in body
+                                    name = service.preview_library_filename(title=f"Roman témoin {i}",
+                                        author="Autrice témoin", extension="epub")
+                                    assert name in body
+                                    if combined_mode:
+                                        assert f"Livres/Autrice témoin/{name}" in body
+                                    else:
+                                        assert f"Acquisitions/{name}" in body
                                 assert fixture_evidence() == evidence
                                 # Drive the real GTK response button. Emitting
                                 # MessageDialog.response directly would signal
@@ -1456,6 +1466,7 @@ def main():
                                     return original_toast(message, *args, **kwargs)
                                 host_window.toast = toast
                                 def refused():
+                                    nonlocal combined_mode
                                     host_window.toast = original_toast
                                     # Distinguish a fresh, exact plan and live strict
                                     # lease reaching the closed production policy
@@ -1468,7 +1479,18 @@ def main():
                                     assert fixture_evidence() == evidence and durable_counts() == before
                                     report["checks"]["P0_3176_real_native_rename_production_hold"] = True
                                     report["checks"]["P0_7407_real_native_batch_production_hold"] = True
-                                    step(index + 1)
+                                    if combined_mode:
+                                        report["checks"]["P0_8463_combined_classification_production_hold"] = True
+                                        step(index + 1)
+                                    else:
+                                        combined_mode = True
+                                        revise, = (node for node in walk(outer)
+                                                   if isinstance(node, Gtk.Button)
+                                                   and node.get_label() == "Modifier la sélection")
+                                        assert revise.get_sensitive()
+                                        revise.emit("clicked")
+                                        until(lambda: prepare.get_sensitive()
+                                              and not native.get_visible(), prepare_candidate)
                                 # Verify the installed native confirmation through
                                 # the actual button and GTK response lifecycle.
                                 respond(dialog, "Confirmer", lambda: until(

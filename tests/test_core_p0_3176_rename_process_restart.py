@@ -355,3 +355,89 @@ def test_reused_old_path_never_overwrites_relocated_occurrence(tmp_path, ingest)
             assert any(e["placement_id"] == old_row["placement_id"]
                        and e["metadata"]["path"] == str(old) for e in storage.catalog_entries())
             assert rows(storage) == (2, 2, 0, 0)
+
+
+def crash_combined_relocation(root, boundary):
+    """The same real writer, with an ordinary typed acquisition, no provider."""
+    import json
+    from cifereca.artifact_runtime import LibraryMaintenanceBrokerImpl
+    from cifereca.locking import InterProcessLock
+    from cifereca.plugin_api import LibraryMutationRequest
+    from tests.test_core_p0_3171_atomic_publication_v14 import register
+    from tests.test_core_p0_3176_classified_path import TYPED
+    from tests.test_core_p0_3176_organizer_review import _put_epub, _service
+
+    library = root / "library"
+    with closing(Storage(root / "db.sqlite3")) as storage:
+        register(storage, "A", "seller", "card-A")
+        old, pid = _put_epub(storage, library, "Acquisitions/old.epub",
+                             metadata=TYPED, provider_id="local")
+        new = library / "A/Livres/Autrice/Autrice - Roman commun.epub"
+        with storage._lock, storage._connect() as db:
+            db.execute("UPDATE placements SET metadata_json=? WHERE placement_id=?",
+                       (json.dumps({"relative_path": str(old.relative_to(library))}), pid))
+            db.execute("UPDATE catalog_entries SET metadata_json=? WHERE placement_id=?",
+                       (json.dumps({"path": str(old)}), pid))
+        broker = LibraryMaintenanceBrokerImpl(_service(storage, library))
+        plan = broker.plan(LibraryMutationRequest("normalize_filename", placement_id=pid))
+        relocate = storage.relocate_local_path
+        if boundary == "before_commit":
+            def interrupt(*args, **kwargs):
+                def trace(statement):
+                    if statement == "COMMIT":
+                        os._exit(41)
+                storage._connect().set_trace_callback(trace)
+                relocate(*args, **kwargs)
+            storage.relocate_local_path = interrupt
+        elif boundary == "after_commit":
+            def interrupt(*args, **kwargs):
+                relocate(*args, **kwargs)
+                os._exit(42)
+            storage.relocate_local_path = interrupt
+        else:
+            unlink = Path.unlink
+            def interrupt(path, *args, **kwargs):
+                unlink(path, *args, **kwargs)
+                if path == old:
+                    os._exit(43)
+            Path.unlink = interrupt
+        with InterProcessLock(root / "acquisition.lock"):
+            broker._run_filename_relocation(plan, Control(), classified_target=new)
+    raise AssertionError("combined relocation did not reach expected interruption")
+
+
+@pytest.mark.parametrize("boundary,expected_exit", [
+    ("before_commit", 41), ("after_commit", 42), ("after_cleanup", 43),
+])
+def test_combined_relocation_restart_preserves_authoritative_bytes(tmp_path, boundary):
+    repo = Path(__file__).resolve().parents[1]
+    environment = {**os.environ,
+                   "PYTHONPATH": os.pathsep.join((str(repo / "src"), *sys.path))}
+    program = (
+        "import sys; from pathlib import Path; "
+        "from tests.test_core_p0_3176_rename_process_restart import crash_combined_relocation; "
+        "crash_combined_relocation(Path(sys.argv[1]), sys.argv[2])"
+    )
+    result = subprocess.run([sys.executable, "-c", program, str(tmp_path), boundary],
+                            cwd=repo, env=environment, capture_output=True, text=True, timeout=20)
+    assert result.returncode == expected_exit, result.stderr
+    library = tmp_path / "library"
+    old = library / "A/Acquisitions/old.epub"
+    new = library / "A/Livres/Autrice/Autrice - Roman commun.epub"
+    named = old if boundary == "before_commit" else new
+    other = new if named == old else old
+    if boundary == "after_cleanup":
+        assert not old.exists()
+    else:
+        assert old.samefile(new)
+    with closing(Storage(tmp_path / "db.sqlite3")) as storage:
+        placement, = storage.placements()
+        entry, = storage.catalog_entries()
+        assert placement["path"] == entry["metadata"]["path"] == str(named)
+        assert placement["metadata"]["relative_path"] == str(named.relative_to(library))
+        assert placement["identity_id"] == "A" and placement["provider_id"] == "local"
+        assert placement["source_item_id"] == "Acquisitions/old.epub"
+        assert placement["artifact_id"] == "sha256:" + sha256(named.read_bytes()).hexdigest()
+        assert entry["placement_id"] == placement["placement_id"]
+        assert storage.placement_for_path(other) is None
+        assert storage.acquisitions() == [] and storage.entitlements() == []
