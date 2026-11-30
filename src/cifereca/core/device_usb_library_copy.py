@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from functools import wraps
 from pathlib import Path, PurePosixPath
 import time
 from typing import Any, Callable
@@ -12,6 +13,26 @@ from .device_usb_dry_run import inspect_usb_dry_run
 from .device_usb_live_source import prepare_usb_live_source
 
 
+def _library_read_consumer(copy):
+    """Retain the common library lease across source preparation and copy."""
+    @wraps(copy)
+    def guarded(*args, **kwargs):
+        from ..locking import InterProcessLock, LockBusyError
+        from ..paths import acquisition_lock_file
+
+        lease = InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True)
+        try:
+            lease.acquire()
+        except LockBusyError:
+            return UsbCopyExecution("blocked", "usb_copy_library_busy")
+        try:
+            return copy(*args, **kwargs)
+        finally:
+            lease.release()
+    return guarded
+
+
+@_library_read_consumer
 def execute_usb_library_copy(
     *, storage: Any, journal: UsbCopyJournal | None = None, lock_root: Path, placement_id: str,
     mountpoint: Path, consent: UsbCopyConsent, rights: UsbCopyRightsEvidence | None = None,
