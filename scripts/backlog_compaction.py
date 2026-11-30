@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P0 #8195: verified staging, contextual compaction and deferred capitalization."""
+"""#8564: unitary verified staging, reconciliation and deferred review."""
 import argparse
 import base64
 import datetime as dt
@@ -16,7 +16,6 @@ from collections import Counter
 
 REPO = "pzia/cifereca"
 API = "https://api.github.com/repos/" + REPO
-BASELINE = "8921002d1a5b9e0a4a0f0f592dbb6d669a283f4c"
 DOCS = ("AGENTS.md", *(".agents/roles/" + n + ".md" for n in
         ("README", "backlog", "cicd", "core", "focus", "plugins", "ux")),
         "docs/AGENT-DELIVERY-POLICY.md", "docs/CORE-P1-3913-DIAGNOSTIC-TOOLS.md",
@@ -24,9 +23,7 @@ DOCS = ("AGENTS.md", *(".agents/roles/" + n + ".md" for n in
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REFERENCE = re.compile(r"https?://[^\s<>()\]\`]+|(?<![\w/])#\d+\b")
 MAX_PAGES = 20
-STANDARD_CORPUS_LIMIT = 20
-LOT_BATCH = 10
-LOT_STAGE_LIMIT = 8 * 1024 * 1024
+STAGE_LIMIT = 8 * 1024 * 1024
 
 class Refusal(Exception):
     """Fixed diagnostic only; never include issue or plan contents."""
@@ -115,7 +112,7 @@ class ReadOnlyAPI:
 class WriteAPI(ReadOnlyAPI):
     """Fixed issue mutation endpoints; staging must be verified first."""
     def mark(self, pilot, marker):
-        require(marker.startswith(("BACKLOG-STAGING-START v1 ", "BACKLOG-STAGING-DONE v1 ", "BACKLOG-STAGING-PURGE-START v1 ", "BACKLOG-STAGING-PURGED v1 ", "BACKLOG-STAGING-PROGRESS v1 ", "BACKLOG-STAGING-UNIT-DONE v2 ", "BACKLOG-STAGING-UNIT-PURGE-START v2 ", "BACKLOG-STAGING-UNIT-PURGED v2 ")), "invalid staging marker")
+        require(marker.startswith((UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED)), "invalid staging marker")
         return self._request("POST", f"/issues/{number(pilot)}/comments", 201, {"body": marker})
 
     def replace_body(self, n, body):
@@ -257,46 +254,6 @@ def expected_change(before, after, *, body=None, comment=None, marker=None):
 
 
 OWNER_ID = 11092036
-PRIORITIES = {"P0", "P-1", "P1", "P2", "P3"}
-SCOPE = re.compile(r"(?m)^<!-- backlog-staging-v1: (none|[1-9]\d*(?:,[1-9]\d*)*) ; public -->$")
-
-def closure_event(env):
-    require(all(env.get(k) == v for k, v in {
-        "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "issues",
-        "GITHUB_REPOSITORY": REPO, "GITHUB_REF": "refs/heads/main",
-        "GITHUB_RUN_ATTEMPT": "1", "GITHUB_ACTOR": "pzia",
-        "GITHUB_ACTOR_ID": str(OWNER_ID), "GITHUB_TRIGGERING_ACTOR": "pzia",
-        "GITHUB_WORKFLOW_REF": REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
-    }.items()), "invalid P0 closure context")
-    try:
-        with open(env.get("GITHUB_EVENT_PATH", ""), "rb") as stream:
-            raw = stream.read(1024 * 1024 + 1)
-    except OSError:
-        raise Refusal("cannot read closure event") from None
-    require(len(raw) <= 1024 * 1024, "closure event too large")
-    event = strict_json(raw)
-    require(event["action"] == "closed" and event["repository"]["full_name"] == REPO
-            and event["sender"]["id"] == OWNER_ID and event["sender"]["login"] == "pzia",
-            "unauthorized P0 closure")
-    issue = event["issue"]
-    closed = timestamp(issue["closed_at"])
-    now = dt.datetime.now(dt.timezone.utc)
-    require(closed <= now < closed + dt.timedelta(hours=24), "closure expired")
-    return issue
-
-LOT_TITLE = "Lot consolidation #8195 — "
-
-
-def closure_identity(issue):
-    require(not issue["title"].startswith(LOT_TITLE), "historical lot excluded")
-    require("pull_request" not in issue and issue["state"] == "closed"
-            and issue["state_reason"] == "completed"
-            and {l["name"] for l in issue["labels"]} & PRIORITIES == {"P0"},
-            "not a completed closed P0")
-    timestamp(issue["closed_at"])
-    return {k: issue[k] for k in ("id", "number", "title", "body", "state",
-                                  "state_reason", "closed_at", "labels")}
-
 def public_projection(snap):
     """Public text and provenance, not a raw REST dump."""
     issue = snap["issue"]
@@ -312,68 +269,12 @@ def public_projection(snap):
     for c in snap["comments"]:
         result["comments"].append({**{k: c[k] for k in
             ("id", "body", "html_url", "created_at", "updated_at")}, "author": author(c)})
-    # A heuristic is not a DLP guarantee. Owner's public declaration is mandatory.
+    # A heuristic is not a DLP guarantee. Exact Backlog public-scope approval is mandatory.
     secret = re.compile(r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16}|Bearer\s+[A-Za-z0-9._~+/-]{20,})")
     require(not any(secret.search(x) for x in issue_texts(snap)), "possible secret; staging refused")
     return result
 
-def collect_closure(api, event_issue, current):
-    require(bool(SHA.fullmatch(current)), "invalid main SHA")
-    identity = closure_identity(event_issue)
-    root = number(identity["number"])
-    require(root != 8195, "infrastructure issue excluded")
-    require("PU" not in {l["name"] for l in identity["labels"]}, "suspended P0")
-    matches = SCOPE.findall(identity["body"] or "")
-    require(len(matches) == 1, "missing or ambiguous public closure scope")
-    children = [] if matches[0] == "none" else [int(n) for n in matches[0].split(",")]
-    numbers = issue_numbers([root, *children], STANDARD_CORPUS_LIMIT)
-    require(not set(numbers) & {8195, 8200, 8207, 8249, 8418}, "infrastructure issue excluded")
-    snapshots = {n: snapshot(api, n) for n in numbers}
-    require(closure_identity(snapshots[root]["issue"]) == identity, "closure event drift")
-    edges = {}
-    for n, snap in snapshots.items():
-        require(not any(c["body"].startswith("BACKLOG-XL-CLAIM") for c in snap["comments"]),
-                "corpus claimed by XL group")
-        # snapshot() already requires closed state, independently of priority/reason.
-        require(not any((text or "").startswith("Corpus transféré — P0 #")
-                        for text in issue_texts(snap)), "corpus already transferred")
-        require(not any(c["body"].startswith("BACKLOG-STAGING-") for c in snap["comments"]), "corpus already consumed")
-        subs = api.get(f"/issues/{n}/sub_issues?per_page=100&page=1")
-        require(type(subs) is list and len(subs) < 100, "ambiguous native sub-issues")
-        ids = sorted(number(child["number"]) for child in subs)
-        summary = snap["issue"].get("sub_issues_summary")
-        require(type(summary) is dict and summary.get("total") == len(ids)
-                and set(ids) <= set(children) - {n}, "unresolved native sub-issue")
-        edges[n] = ids
-    # The exact owner-attested standard inventory is the explicit attachment.
-    # Native edges, if present, must still be fully covered; no reverse mention required.
-    for n, snap in snapshots.items():
-        require(snapshot(api, n) == snap, "corpus drift")
-        subs = api.get(f"/issues/{n}/sub_issues?per_page=100&page=1")
-        require(sorted(number(child["number"]) for child in subs) == edges[n], "scope drift")
-    ref = api.get("/git/ref/heads/main")
-    require(ref.get("ref") == "refs/heads/main" and ref.get("object", {}).get("sha") == current,
-            "main changed during collection")
-    manifest = {"version": 1, "repository": REPO, "p0": root, "main_sha": current,
-                "edges": {str(n): edges[n] for n in sorted(edges)},
-                "snapshots": [public_projection(snapshots[n]) for n in sorted(snapshots)]}
-    manifest["standard_batches"] = True
-    manifest["batch_size"] = standard_batch_size(manifest)
-    verify_standard_journal_capacity(manifest)
-    require(len(encode(manifest)) <= LOT_STAGE_LIMIT, "staging corpus too large")
-    return manifest
-
 STAGE_PREFIX = "refs/heads/staging/backlog/p0-"
-START = "BACKLOG-STAGING-START v1 "
-DONE = "BACKLOG-STAGING-DONE v1 "
-PURGE_START = "BACKLOG-STAGING-PURGE-START v1 "
-PURGED = "BACKLOG-STAGING-PURGED v1 "
-PROGRESS = "BACKLOG-STAGING-PROGRESS v1 "
-CONTINUE_TITLE = "Poursuite consolidation #8195 — "
-PURGE_TITLE = "Capitalisation #8195 — "
-RECEIVE_TITLE = "Réception consolidation #8195 — "
-RECOVER_TITLE = "Nouvelle consolidation #8195 — "
-
 def stage_ref(n):
     if type(n) is str:
         require(n == "cursor-v2" or bool(re.fullmatch(r"issue-[1-9]\d*-[0-9a-f]{64}", n)), "invalid unit staging key")
@@ -418,7 +319,7 @@ class GitStage:
         return checked_sha(digest)
 
     def make_commit(self, raw):
-        require(0 < len(raw) <= LOT_STAGE_LIMIT, "staging corpus too large")
+        require(0 < len(raw) <= STAGE_LIMIT, "staging corpus too large")
         blob = self.run("hash-object", "-w", "--stdin", data=raw).strip()
         tree = self.run("mktree", data=b"100644 blob " + blob + b"\tmanifest.json\n").strip()
         return checked_sha(self.run("commit-tree", tree.decode("ascii"),
@@ -430,9 +331,9 @@ class GitStage:
         tree = self.run("ls-tree", commit).strip()
         require(bool(re.fullmatch(rb"100644 blob [0-9a-f]{40}\tmanifest\.json", tree)), "unexpected staging tree")
         size = int(self.run("cat-file", "-s", commit + ":manifest.json").strip())
-        require(0 < size <= LOT_STAGE_LIMIT, "invalid staged size")
+        require(0 < size <= STAGE_LIMIT, "invalid staged size")
         raw = self.run("show", commit + ":manifest.json")
-        require(0 < len(raw) <= LOT_STAGE_LIMIT, "invalid staged size")
+        require(0 < len(raw) <= STAGE_LIMIT, "invalid staged size")
         return raw
 
     def read_remote(self, n, commit):
@@ -443,6 +344,7 @@ class GitStage:
         return self.read_commit(commit)
 
     def publish(self, n, raw):
+        require(type(n) is str and n.startswith("issue-"), "legacy staging is read-only")
         require(self.remote_head(n) is None, "staging already exists")
         commit = self.make_commit(raw)
         ref = stage_ref(n)
@@ -464,38 +366,16 @@ class GitStage:
         require(self.read_remote(key, commit) == raw, "cursor verification failed")
 
     def purge(self, n, commit):
+        require(type(n) is str and n.startswith("issue-"), "legacy staging is read-only")
         require(self.remote_head(n) == checked_sha(commit), "staging ref drift")
         ref = stage_ref(n)
         self.run("push", "--force-with-lease=" + ref + ":" + commit, self.remote, ":" + ref)
         require(self.remote_head(n) is None, "staging ref still present")
 
-def local_stage_roundtrip(manifest):
-    raw = encode(manifest)
-    with tempfile.TemporaryDirectory(prefix="backlog-stage-") as directory:
-        stage = GitStage(directory)
-        commit = stage.make_commit(raw)
-        ref = stage_ref(manifest["p0"])
-        stage.run("update-ref", ref, commit, "0" * 40)
-        require(stage.read_commit(commit) == raw, "staging content mismatch")
-        stage.run("update-ref", "-d", ref, commit)
-        require(not stage.run("for-each-ref"), "staging ref not purged")
-    return {"status": "STAGING_LOCAL_ROUNDTRIP_ONLY", "p0": manifest["p0"],
-            "manifest_sha256": sha256(raw), "bytes": len(raw), "destruction_enabled": False}
-
 def main_guard(api, current):
     ref = api.get("/git/ref/heads/main")
     require(ref.get("ref") == "refs/heads/main" and ref.get("object", {}).get("sha") == current,
             "main changed")
-
-def compact_text(text, parent):
-    if not text or len(text.encode("utf-8")) < 256:
-        return text
-    refs = sorted(set(REFERENCE.findall(text)))
-    stub = "Corpus transféré — P0 #" + str(parent) + " (consolidation #8195)."
-    if refs:
-        stub += "\nRéférences : " + " ".join(refs)
-    # Both metrics must decrease. Keep short comments and their unique links intact.
-    return stub if len(stub) < len(text) and len(stub.encode()) < len(text.encode()) else text
 
 def same_after_write(before, after):
     """Allow only monotonic issue timestamp drift after our verified mutation."""
@@ -504,334 +384,6 @@ def same_after_write(before, after):
     return (issue_timestamp_only(before["issue"], after["issue"])
             and before["comments"] == after["comments"])
 
-def standard_batch_size(manifest):
-    # Stable scan: two issue reads, paginated comments, and native edges.
-    # Include the parent journal growth margin. Keep the nominal first run
-    # (collection, two staging guards, batch and two final guards) bounded.
-    scans = sum(3 + (len(s["comments"]) + (LOT_BATCH + 2 if s["issue"]["number"] == manifest["p0"] else 0)) // 100 + 1
-                for s in manifest["snapshots"])
-    return min(LOT_BATCH, max(1, 300 // scans))
-
-
-def batch_size(manifest):
-    if manifest.get("standard_batches") is True:
-        size = manifest.get("batch_size", LOT_BATCH)
-        require(type(size) is int and 1 <= size <= LOT_BATCH, "invalid standard batch size")
-        if "batch_size" in manifest:
-            require(size == standard_batch_size(manifest), "standard batch size mismatch")
-        return size
-    return LOT_BATCH
-
-
-def verify_standard_journal_capacity(manifest):
-    """Refuse before staging if START/PROGRESS/DONE and purge exceed pagination."""
-    parent = next(s for s in manifest["snapshots"] if s["issue"]["number"] == manifest["p0"])
-    mutations = len(lot_plan(manifest))
-    progress = max(0, (mutations - 1) // batch_size(manifest))
-    # scan_snapshot requires a final short page, even at an exact multiple of 100.
-    require(len(parent["comments"]) + progress + 4 < MAX_PAGES * 100,
-            "insufficient pagination capacity for standard journals")
-
-
-def lot_plan(manifest):
-    """Stable write order based solely on the verified original manifest."""
-    parent = manifest["p0"]
-    mutations = []
-    for snap in manifest["snapshots"]:
-        n = snap["issue"]["number"]
-        old = snap["issue"]["body"]
-        new = compact_text(old, parent)
-        if old != new:
-            mutations.append((n, None, new))
-        for c in snap["comments"]:
-            new = compact_text(c["body"], parent)
-            if new != c["body"]:
-                mutations.append((n, c["id"], new))
-    return mutations
-
-def progress_marker(digest, commit, count):
-    return PROGRESS + digest + " " + commit + " " + str(count)
-
-def expected_prefix(manifest, count):
-    """Return original public projections with precisely the first count writes applied."""
-    result = strict_json(encode(manifest["snapshots"]))
-    by_number = {s["issue"]["number"]: s for s in result}
-    mutations = lot_plan(manifest)
-    require(0 <= count <= len(mutations), "invalid progress cursor")
-    for n, cid, body in mutations[:count]:
-        snap = by_number[n]
-        snap["issue"].pop("updated_at", None)
-        if cid is None:
-            snap["issue"]["body"] = body
-        else:
-            c = next(c for c in snap["comments"] if c["id"] == cid)
-            c["body"] = body
-            c.pop("updated_at", None)
-    return result
-
-def standard_manifest(manifest):
-    require("master" not in manifest and "xl_controls" not in manifest
-            and manifest["p0"] not in (8195, 8200, 8207, 8249, 8418),
-            "protected historical staging")
-
-
-def verify_lot_prefix(api, manifest, digest, commit, count, journal_count=None):
-    """Verify the entire real prefix separately from the durable journal cursor."""
-    standard_manifest(manifest)
-    if journal_count is None:
-        journal_count = count
-    require(0 <= journal_count <= count <= journal_count + batch_size(manifest),
-            "invalid partial prefix")
-    parent = manifest["p0"]
-    states = {}
-    originals = {s["issue"]["number"]: s for s in manifest["snapshots"]}
-    for expected in expected_prefix(manifest, count):
-        n = expected["issue"]["number"]
-        snap = snapshot(api, n)
-        states[n] = snap
-        observed = public_projection(snap)
-        journals = [c for c in observed["comments"] if c["body"].startswith("BACKLOG-STAGING-")]
-        if n == parent:
-            markers = [START + digest + " " + commit] + [
-                progress_marker(digest, commit, i) for i in range(batch_size(manifest), journal_count + 1, batch_size(manifest))]
-            require([c["body"] for c in journals] == markers
-                    and all(c["author"] == {"login": "github-actions[bot]", "id": 41898282}
-                            for c in journals), "lot journal or cursor mismatch")
-            observed["comments"] = [c for c in observed["comments"] if c not in journals]
-            expected["issue"].pop("updated_at", None)
-        else:
-            require(not journals, "unexpected child journal")
-        original = originals[n]
-        if "updated_at" not in expected["issue"]:
-            require(timestamp(original["issue"]["updated_at"]) <= timestamp(observed["issue"].pop("updated_at")),
-                    "issue timestamp regressed")
-        for old, want, seen in zip(original["comments"], expected["comments"], observed["comments"]):
-            if "updated_at" not in want:
-                require(timestamp(old["updated_at"]) <= timestamp(seen.pop("updated_at")),
-                        "comment timestamp regressed")
-        require(observed == expected, "incomplete or divergent lot prefix")
-        subs = api.get(f"/issues/{n}/sub_issues?per_page=100&page=1")
-        require(type(subs) is list and len(subs) < 100
-                and snap["issue"].get("sub_issues_summary", {}).get("total") == len(subs)
-                and sorted(number(child["number"]) for child in subs) == manifest["edges"][str(n)], "scope drift")
-    return states
-
-def consolidate(api, stage, event_issue, current, clock=None, recovery=None):
-    clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
-    manifest = collect_closure(api, event_issue, current)
-    parent = manifest["p0"]
-    if recovery is not None:
-        control, control_before, expected_digest = recovery
-        require(control not in [s["issue"]["number"] for s in manifest["snapshots"]]
-                and sha256(encode(manifest)) == expected_digest, "recovery corpus mismatch")
-    raw = encode(manifest)
-    digest = sha256(raw)
-    require(stage.remote_head(parent) is None, "staging already exists")
-    states = {s["issue"]["number"]: snapshot(api, s["issue"]["number"]) for s in manifest["snapshots"]}
-    require([public_projection(states[n]) for n in sorted(states)] == manifest["snapshots"],
-            "corpus changed before staging")
-    require(not any(c["body"].startswith("BACKLOG-STAGING-") for snap in states.values()
-                    for c in snap["comments"]), "corpus already consumed")
-    mutations, projected = [], []
-    for n, snap in states.items():
-        old = snap["issue"]["body"]
-        new = compact_text(old, parent)
-        if old != new:
-            mutations.append((n, None, new))
-        projected.append(new or "")
-        for c in snap["comments"]:
-            new = compact_text(c["body"], parent)
-            if new != c["body"]:
-                mutations.append((n, c["id"], new))
-            projected.append(new)
-    require(mutations == lot_plan(manifest), "unstable mutation plan")
-    before = metrics([t for snap in states.values() for t in issue_texts(snap)])
-    # Count both persistent journals, even before the commit SHA is known.
-    progress = [progress_marker(digest, "0" * 40, i) for i in range(batch_size(manifest), len(mutations), batch_size(manifest))]
-    estimate = metrics(projected + [START + digest + " " + "0" * 40, DONE + digest + " " + "0" * 40] + progress)
-    require(all(before[k] > estimate[k] for k in ("characters", "bytes")), "no positive contextual gain")
-    commit = None
-    written = set()
-    def guard():
-        authorization = event_issue if recovery is None else control_before["issue"]
-        require(clock() < timestamp(authorization["closed_at"]) + dt.timedelta(hours=24), "closure expired")
-        if recovery is not None:
-            require(snapshot(api, control) == control_before, "recovery control changed")
-        main_guard(api, current)
-        for n, snap in states.items():
-            observed = snapshot(api, n)
-            require(observed == snap or (n in written and same_after_write(snap, observed)), "corpus drift")
-            states[n] = observed
-        for n in states:
-            subs = api.get(f"/issues/{n}/sub_issues?per_page=100&page=1")
-            require(sorted(number(child["number"]) for child in subs) == manifest["edges"][str(n)], "scope drift")
-        require(stage.remote_head(parent) == commit, "staging ref drift")
-        main_guard(api, current)
-    guard()
-    commit = stage.publish(parent, raw)
-    require(stage.read_remote(parent, commit) == raw, "staging mismatch")
-    guard()
-    def mark(text):
-        marker = api.mark(parent, text)
-        require(marker.get("body") == text, "unexpected journal")
-        after = snapshot(api, parent)
-        expected_change(states[parent], after, marker=marker)
-        states[parent] = after
-        written.add(parent)
-    mark(START + digest + " " + commit)
-    batch = mutations[:batch_size(manifest)]
-    for n, cid, body in batch:
-        guard()
-        if cid is None:
-            api.replace_body(n, body)
-            change = {"body": body}
-        else:
-            api.replace_comment(cid, body)
-            change = {"comment": (cid, body)}
-        after = snapshot(api, n)
-        expected_change(states[n], after, **change)
-        states[n] = after
-        written.add(n)
-    guard()
-    if len(batch) < len(mutations):
-        mark(progress_marker(digest, commit, len(batch)))
-        guard()
-        return {"status": "LOT_PENDING", "p0": parent, "stage_sha": commit,
-                "manifest_sha256": digest, "cursor": len(batch), "total": len(mutations)}
-    mark(DONE + digest + " " + commit)
-    guard()
-    after = metrics([t for snap in states.values() for t in issue_texts(snap)])
-    return {"status": "STAGED_AND_COMPACTED", "p0": parent, "stage_sha": commit,
-            "manifest_sha256": digest, "staging_bytes": len(raw), "before": before, "after": after,
-            "context_gain": {k: before[k] - after[k] for k in before}, "capitalized": False,
-            "global_gain_proven": False}
-
-def continue_lot(api, stage, event_issue, current):
-    require(event_issue["state"] == "closed" and event_issue["state_reason"] == "completed"
-            and not event_issue["labels"] and not event_issue["assignees"]
-            and event_issue["user"]["id"] == OWNER_ID, "invalid continuation control")
-    control = number(event_issue["number"])
-    control_before = snapshot(api, control)
-    require(all(control_before["issue"].get(k) == event_issue.get(k) for k in
-                ("id", "number", "body", "title", "state", "state_reason", "closed_at", "labels", "assignees")),
-            "continuation control changed")
-    data = strict_json(event_issue["body"].encode())
-    keys = ("version", "p0", "stage_sha", "manifest_sha256", "main_sha", "cursor")
-    require(type(data.get("version")) is int and data["version"] in (1, 2), "invalid continuation version")
-    recovery = data["version"] == 2
-    exact_keys(data, keys + ("applied",) if recovery else keys)
-    require(data["main_sha"] == current, "stale continuation")
-    parent = number(data["p0"])
-    require(parent not in (8195, control) and event_issue["title"] == CONTINUE_TITLE + str(parent),
-            "invalid continuation parent")
-    commit = checked_sha(data["stage_sha"])
-    raw = stage.read_remote(parent, commit)
-    digest = sha256(raw)
-    require(digest == data["manifest_sha256"], "staging digest mismatch")
-    manifest = strict_json(raw)
-    require(manifest["version"] == 1 and manifest["repository"] == REPO and manifest["p0"] == parent
-            and manifest.get("standard_batches") is True, "invalid lot manifest")
-    standard_manifest(manifest)
-    numbers = issue_numbers([x["issue"]["number"] for x in manifest["snapshots"]],
-                            STANDARD_CORPUS_LIMIT)
-    require(parent in numbers and control not in numbers and 8195 not in numbers, "invalid staged corpus")
-    mutations = lot_plan(manifest)
-    cursor = data["cursor"]
-    require(type(cursor) is int and 0 <= cursor < len(mutations) and cursor % batch_size(manifest) == 0
-            and (recovery or cursor > 0), "invalid progress cursor")
-    end = min(cursor + batch_size(manifest), len(mutations))
-    applied = data["applied"] if recovery else cursor
-    require(type(applied) is int and cursor <= applied <= end
-            and (not recovery or cursor == 0 or applied > cursor), "invalid applied prefix")
-    states = verify_lot_prefix(api, manifest, digest, commit, applied, journal_count=cursor)
-    written = set()
-    def guard():
-        main_guard(api, current)
-        require(snapshot(api, control) == control_before, "continuation control changed")
-        for n, snap in states.items():
-            observed = snapshot(api, n)
-            require(observed == snap or (n in written and same_after_write(snap, observed)), "corpus drift")
-            states[n] = observed
-            subs = api.get(f"/issues/{n}/sub_issues?per_page=100&page=1")
-            require(sorted(number(child["number"]) for child in subs) == manifest["edges"][str(n)], "scope drift")
-        require(stage.remote_head(parent) == commit, "staging ref drift")
-        main_guard(api, current)
-    guard()
-    for n, cid, body in mutations[applied:end]:
-        guard()
-        if cid is None:
-            api.replace_body(n, body)
-            change = {"body": body}
-        else:
-            api.replace_comment(cid, body)
-            change = {"comment": (cid, body)}
-        after = snapshot(api, n)
-        expected_change(states[n], after, **change)
-        states[n] = after
-        written.add(n)
-    guard()
-    marker = DONE + digest + " " + commit if end == len(mutations) else progress_marker(digest, commit, end)
-    response = api.mark(parent, marker)
-    require(response.get("body") == marker, "continuation journal mismatch")
-    after = snapshot(api, parent)
-    expected_change(states[parent], after, marker=response)
-    states[parent] = after
-    written.add(parent)
-    guard()
-    result = {"status": "STAGED_AND_COMPACTED" if end == len(mutations) else "LOT_PENDING",
-              "p0": parent, "stage_sha": commit, "manifest_sha256": digest, "cursor": end, "total": len(mutations)}
-    if end == len(mutations):
-        before = metrics([t for snap in manifest["snapshots"] for t in
-                          [snap["issue"]["body"] or "", *(c["body"] for c in snap["comments"])]])
-        after = metrics([t for snap in states.values() for t in issue_texts(snap)])
-        result.update(before=before, after=after, staging_bytes=len(raw),
-                      context_gain={k: before[k] - after[k] for k in before},
-                      capitalized=False, global_gain_proven=False)
-    return result
-
-def recovery_preview(api, stage, parent, current):
-    """Read-only authorization input; no staging creation or corpus mutation."""
-    require(number(parent) not in (8195, 8207), "historical recovery excluded")
-    target = snapshot(api, parent)["issue"]
-    require(not target["title"].startswith(LOT_TITLE), "historical recovery excluded")
-    require(stage.remote_head(parent) is None, "staging already exists")
-    manifest = collect_closure(api, target, current)
-    require("master" not in manifest, "historical recovery excluded")
-    raw = encode(manifest)
-    require(stage.remote_head(parent) is None, "staging already exists")
-    main_guard(api, current)
-    return {"status": "READ_ONLY_RECOVERY_PREVIEW", "p0": parent,
-            "main_sha": current, "manifest_sha256": sha256(raw),
-            "issues": [s["issue"]["number"] for s in manifest["snapshots"]],
-            "staging_bytes": len(raw), "mutations": len(lot_plan(manifest)),
-            "batch_size": batch_size(manifest),
-            "destruction_enabled": False}
-
-
-def recover_unstarted(api, stage, event_issue, current, clock=None):
-    """Fresh owner control, never a rerun; bind the reviewed untouched corpus."""
-    require(event_issue["state"] == "closed" and event_issue["state_reason"] == "completed"
-            and not event_issue["labels"] and not event_issue["assignees"]
-            and event_issue["user"]["id"] == OWNER_ID, "invalid recovery control")
-    control = number(event_issue["number"])
-    before = snapshot(api, control)
-    require(all(before["issue"].get(k) == event_issue.get(k) for k in
-                ("id", "number", "body", "title", "state", "state_reason", "closed_at", "labels", "assignees")),
-            "recovery control changed")
-    data = strict_json(event_issue["body"].encode())
-    exact_keys(data, ("version", "p0", "main_sha", "manifest_sha256", "unstarted_review"))
-    parent = number(data["p0"])
-    require(type(data["version"]) is int and data["version"] == 1
-            and data["main_sha"] == current and data["unstarted_review"] is True
-            and parent not in (8195, 8207, control)
-            and event_issue["title"] == RECOVER_TITLE + str(parent), "invalid recovery authorization")
-    target = snapshot(api, parent)["issue"]
-    require(not target["title"].startswith(LOT_TITLE), "historical recovery excluded")
-    require(stage.remote_head(parent) is None, "staging already exists")
-    return consolidate(api, stage, target, current, clock=clock,
-                       recovery=(control, before, data["manifest_sha256"]))
-
-
 def canonical_evidence(ref, path):
     checked_sha(ref)
     require(type(path) is str and (path == "AGENTS.md" or
@@ -839,150 +391,6 @@ def canonical_evidence(ref, path):
             and all(part not in ("", ".", "..") for part in path.split("/")), "invalid evidence path")
     return git("show", ref + ":" + path)
 
-def verify_compacted_corpus(api, manifest, digest, commit, control, completed=False):
-    """Verify the complete compacted projection and exact bot journals."""
-    standard_manifest(manifest)
-    parent = manifest["p0"]
-    originals = manifest["snapshots"]
-    numbers = issue_numbers([x["issue"]["number"] for x in originals],
-                            STANDARD_CORPUS_LIMIT)
-    require(parent in numbers and control not in numbers and 8195 not in numbers,
-            "invalid staged corpus")
-    states = {}
-    start = START + digest + " " + commit
-    for original in originals:
-        n = original["issue"]["number"]
-        snap = snapshot(api, n)
-        states[n] = snap
-        projected = public_projection(snap)
-        journals = [c for c in projected["comments"] if c["body"].startswith("BACKLOG-STAGING-")]
-        if n == parent:
-            expected_journals = [start]
-            if manifest.get("standard_batches") is True:
-                expected_journals += [progress_marker(digest, commit, i) for i in range(batch_size(manifest), len(lot_plan(manifest)), batch_size(manifest))]
-            if completed:
-                expected_journals.append(DONE + digest + " " + commit)
-            require([c["body"] for c in journals] == expected_journals
-                    and all(c["author"] == {"login": "github-actions[bot]", "id": 41898282}
-                            for c in journals), "missing exact START or progress")
-        else:
-            require(not journals, "unexpected child journal")
-        projected["comments"] = [c for c in projected["comments"] if c not in journals]
-        expected = strict_json(encode(original))
-        expected["issue"]["body"] = compact_text(expected["issue"]["body"], parent)
-        # Compare preserved public provenance; server timestamps are allowed to change
-        # only for items which were compacted (parent also received the journal).
-        if (n == parent or expected["issue"]["body"] != original["issue"]["body"]
-                or any(compact_text(c["body"], parent) != c["body"] for c in original["comments"])):
-            require(timestamp(expected["issue"].pop("updated_at")) <= timestamp(projected["issue"].pop("updated_at")),
-                    "issue timestamp regressed")
-        for old, want, seen in zip(original["comments"], expected["comments"], projected["comments"]):
-            want["body"] = compact_text(old["body"], parent)
-            if want["body"] != old["body"]:
-                require(timestamp(want.pop("updated_at")) <= timestamp(seen.pop("updated_at")),
-                        "comment timestamp regressed")
-        require(expected == projected, "incomplete or divergent compacted corpus")
-        subs = api.get(f"/issues/{n}/sub_issues?per_page=100&page=1")
-        require(sorted(number(child["number"]) for child in subs) == manifest["edges"][str(n)], "scope drift")
-    return states
-
-
-def receive_completed(api, stage, event_issue, current):
-    """Finalize only an already completed deterministic transfer; never edit targets."""
-    require(event_issue["state"] == "closed" and event_issue["state_reason"] == "completed"
-            and not event_issue["labels"] and not event_issue["assignees"]
-            and event_issue["user"]["id"] == OWNER_ID, "invalid reception control")
-    control = number(event_issue["number"])
-    control_before = snapshot(api, control)
-    require(all(control_before["issue"].get(k) == event_issue.get(k) for k in
-                ("id", "number", "body", "title", "state", "state_reason", "closed_at", "labels", "assignees")),
-            "reception control changed")
-    data = strict_json(event_issue["body"].encode())
-    exact_keys(data, ("version", "p0", "stage_sha", "manifest_sha256", "main_sha", "reviewed"))
-    require(type(data["version"]) is int and data["version"] == 1 and data["main_sha"] == current
-            and data["reviewed"] is True, "reception review missing or stale")
-    parent = number(data["p0"])
-    require(parent not in (8195, control) and event_issue["title"] == RECEIVE_TITLE + str(parent),
-            "invalid reception parent")
-    commit = checked_sha(data["stage_sha"])
-    raw = stage.read_remote(parent, commit)
-    digest = sha256(raw)
-    require(digest == data["manifest_sha256"], "staging digest mismatch")
-    manifest = strict_json(raw)
-    require(manifest["version"] == 1 and manifest["repository"] == REPO and manifest["p0"] == parent,
-            "invalid staged manifest")
-    states = verify_compacted_corpus(api, manifest, digest, commit, control)
-    main_guard(api, current)
-    require(snapshot(api, control) == control_before and all(snapshot(api, n) == snap for n, snap in states.items()),
-            "reception corpus drift")
-    require(stage.read_remote(parent, commit) == raw, "staging changed")
-    main_guard(api, current)
-    marker = DONE + digest + " " + commit
-    response = api.mark(parent, marker)
-    require(response.get("body") == marker, "reception journal mismatch")
-    expected_change(states[parent], snapshot(api, parent), marker=response)
-    return {"status": "RECEIVED_ALREADY_COMPACTED", "p0": parent, "stage_sha": commit,
-            "manifest_sha256": digest, "destructive_mutations": 0, "capitalized": False}
-
-def purge_capitalized(api, stage, event_issue, current, evidence_at=canonical_evidence):
-    require(event_issue["state"] == "closed" and event_issue["state_reason"] == "completed"
-            and event_issue["title"].startswith(PURGE_TITLE) and not event_issue["labels"]
-            and not event_issue["assignees"] and event_issue["user"]["id"] == OWNER_ID,
-            "invalid capitalization control")
-    control = number(event_issue["number"])
-    control_before = snapshot(api, control)
-    require(all(control_before["issue"].get(k) == event_issue.get(k) for k in
-                ("id", "number", "body", "title", "state", "state_reason", "closed_at", "labels", "assignees")),
-            "capitalization control changed")
-    data = strict_json(event_issue["body"].encode())
-    exact_keys(data, ("version", "p0", "stage_sha", "manifest_sha256", "main_sha", "evidence", "semantic_review"))
-    require(type(data["version"]) is int and data["version"] == 1 and data["main_sha"] == current
-            and data["semantic_review"] is True, "capitalization review missing or stale")
-    parent = number(data["p0"])
-    require(parent not in (8195, control), "invalid capitalization parent")
-    require(event_issue["title"] == PURGE_TITLE + str(parent), "capitalization control title mismatch")
-    commit = checked_sha(data["stage_sha"])
-    raw = stage.read_remote(parent, commit)
-    digest = sha256(raw)
-    require(digest == data["manifest_sha256"], "staging digest mismatch")
-    manifest = strict_json(raw)
-    require(manifest["version"] == 1 and manifest["repository"] == REPO and manifest["p0"] == parent,
-            "invalid staged manifest")
-    standard_manifest(manifest)
-    evidence = data["evidence"]
-    require(type(evidence) is list and 1 <= len(evidence) <= 30, "missing canonical evidence")
-    paths = set()
-    for entry in evidence:
-        exact_keys(entry, ("path", "sha256"))
-        path = entry["path"]
-        require(path not in paths and sha256(evidence_at(current, path)) == entry["sha256"],
-                "canonical evidence changed")
-        paths.add(path)
-    states = verify_compacted_corpus(api, manifest, digest, commit, control, completed=True)
-    snap = states[parent]
-    main_guard(api, current)
-    require(snapshot(api, control) == control_before and all(snapshot(api, n) == original for n, original in states.items()),
-            "capitalization corpus drift")
-    require(stage.read_remote(parent, commit) == raw, "staging changed")
-    marker = PURGE_START + digest + " " + commit + " review #" + str(control)
-    response = api.mark(parent, marker)
-    require(response.get("body") == marker, "purge journal mismatch")
-    after_start = snapshot(api, parent)
-    expected_change(snap, after_start, marker=response)
-    main_guard(api, current)
-    require(snapshot(api, control) == control_before, "capitalization control changed")
-    require(snapshot(api, parent) == after_start and all(snapshot(api, n) == original for n, original in states.items() if n != parent), "capitalization corpus drift")
-    stage.purge(parent, commit)
-    marker = PURGED + digest + " " + commit + " review #" + str(control)
-    response = api.mark(parent, marker)
-    require(response.get("body") == marker, "purge completion journal mismatch")
-    expected_change(after_start, snapshot(api, parent), marker=response)
-    return {"status": "STAGING_REFERENCE_PURGED", "p0": parent, "stage_sha": commit,
-            "physical_erasure_proven": False, "semantic_equivalence_proven_by_cli": False}
-
-
-# #8564: unitary plan/reconciliation primitives. Read-only until the legacy
-# writer has completed its active corpus and the new policy is authorized.
 UNIT_EXCLUDED = frozenset({8195, 8200, 8207, 8249, 8418, 3205, 8460, 8524, 8564})
 UNIT_PREFIX = "Corpus transféré — issue #"
 
@@ -993,8 +401,10 @@ def unit_eligible(snap, excluded=()):
     require(issue["state"] == "closed" and "pull_request" not in issue,
             "not a closed repository issue")
     require("PU" not in {label["name"] for label in issue["labels"]}, "suspended issue")
-    require(not issue["title"].startswith((LOT_TITLE, CONTINUE_TITLE, PURGE_TITLE,
-            RECEIVE_TITLE, RECOVER_TITLE)), "legacy control excluded")
+    require(not issue["title"].startswith(("Lot consolidation #8195 — ",
+            "Poursuite consolidation #8195 — ", "Capitalisation #8195 — ",
+            "Réception consolidation #8195 — ", "Nouvelle consolidation #8195 — ")),
+            "legacy control excluded")
     timestamp(issue["closed_at"])
     require(not any(text.startswith(("Corpus transféré — P0 #", UNIT_PREFIX,
                     "BACKLOG-STAGING-", "BACKLOG-XL-CLAIM")) or
@@ -1029,7 +439,7 @@ def unit_plan(snap, excluded=()):
     manifest = {"version": 2, "repository": REPO, "number": n,
                 "generation": snap["issue"]["closed_at"],
                 "metadata_sha256": unit_metadata(snap), "snapshot": projection}
-    require(len(encode(manifest)) <= LOT_STAGE_LIMIT, "staging issue too large")
+    require(len(encode(manifest)) <= STAGE_LIMIT, "staging issue too large")
     # Count durable DONE and purge receipts; temporary staging is reported separately.
     journal_overhead = 560
     require(all(metrics(originals)[k] - metrics(targets)[k] > journal_overhead
@@ -1347,6 +757,8 @@ def unit_policy(raw):
 
 def unit_cycle(api, stage, approvals, excluded, closure=None):
     """One bounded page, durable CAS cursor; the same writer handles close and sweep."""
+    if not approvals:
+        return {"status": "UNIT_NO_APPROVALS"}
     if closure is not None:
         n = number(closure)
         return (unit_apply(api, stage, n, approvals[n], excluded)
@@ -1394,28 +806,14 @@ def unit_event_number(env):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "stage-preview", "closure", "unit-preview", "unit-scan", "unit-cycle", "unit-purge"))
+    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "unit-cycle", "unit-purge"))
     parser.add_argument("--issues", default="")
     args = parser.parse_args(argv)
     try:
-        event_issue = closure_event(os.environ) if args.mode in ("stage-preview", "closure") else None
         current = head()
         token = os.environ.get("GITHUB_TOKEN", "")
-        api = (WriteAPI if args.mode in ("closure", "unit-cycle", "unit-purge") else ReadOnlyAPI)(token)
-        if args.mode in ("stage-preview", "closure"):
-            require(current == os.environ.get("GITHUB_SHA"), "checkout mismatch")
-            if args.mode == "stage-preview":
-                result = local_stage_roundtrip(collect_closure(api, event_issue, current))
-            else:
-                with tempfile.TemporaryDirectory(prefix="backlog-stage-") as directory:
-                    stage = GitStage(directory, token)
-                    operation = (purge_capitalized if event_issue["title"].startswith(PURGE_TITLE)
-                                 else receive_completed if event_issue["title"].startswith(RECEIVE_TITLE)
-                                 else recover_unstarted if event_issue["title"].startswith(RECOVER_TITLE)
-                                 else continue_lot if event_issue["title"].startswith(CONTINUE_TITLE)
-                                 else consolidate)
-                    result = operation(api, stage, event_issue, current)
-        elif args.mode in ("unit-cycle", "unit-purge"):
+        api = (WriteAPI if args.mode in ("unit-cycle", "unit-purge") else ReadOnlyAPI)(token)
+        if args.mode in ("unit-cycle", "unit-purge"):
             unit_workflow_context(os.environ, current, manual=args.mode == "unit-purge")
             with tempfile.TemporaryDirectory(prefix="backlog-unit-") as directory:
                 stage = GitStage(directory, token)
@@ -1433,10 +831,6 @@ def main(argv=None):
                 value = int(args.issues)
                 result = (unit_preview(api, value, excluded) if args.mode == "unit-preview"
                           else unit_scan(api, value, excluded))
-        elif re.fullmatch(r"recovery:[1-9]\d*", args.issues):
-            with tempfile.TemporaryDirectory(prefix="backlog-preview-") as directory:
-                stage = GitStage(directory, token)
-                result = recovery_preview(api, stage, int(args.issues.split(":")[1]), current)
         else:
             require(bool(re.fullmatch(r"[1-9]\d*(?:,[1-9]\d*){0,2}", args.issues)), "invalid audit list")
             numbers = issue_numbers([int(n) for n in args.issues.split(",")])
