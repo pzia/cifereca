@@ -1,3 +1,9 @@
+# #1005 — contrat Release Update retiré (#8536)
+
+Le broker optionnel de consultation et prévalidation `release.update.read` et ses types publics ont été retirés. Aucun chemin d'application n'avait été livré. Les deux parcours utilisateur sont documentés dans [CORE-UPDATER-STATUS.md](CORE-UPDATER-STATUS.md). L'Updater transactionnel reste interne au Core ; aucun nouveau broker d'exécution ou accès plugin aux chemins locaux n'est introduit.
+
+## Contrat historique (non actif)
+
 # #1005 — contrat public Release Update, phase 1 : lecture et prévalidation (v1)
 
 Le plugin Dev Updater #794 ne doit **pas** importer `cifereca.updater`,
