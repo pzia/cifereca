@@ -10,6 +10,7 @@ from tests.test_core_p0_3171_atomic_publication_v14 import (
 )
 from tests.test_p1_4985_usb_copy_observe_remove_real_fs import cycle
 from tests.test_p1_2854_usb_live_source import live_args
+from tests.test_p1_2854_usb_copy_preparation import copy_review
 
 
 @pytest.mark.parametrize("other_thread", [False, True])
