@@ -69,3 +69,9 @@ python3 -m scripts.ci_provider_ast_function_worklist --json
 Ne pas citer ces chiffres historiques comme solde courant, et ne pas publier un nombre sans sa date, son périmètre, la commande et le commit. Les tickets [#5048](https://github.com/pzia/cifereca/issues/5048), [#5518](https://github.com/pzia/cifereca/issues/5518), [#5376](https://github.com/pzia/cifereca/issues/5376) pilotent les migrations effectives.
 
 **Gate borné** : `python3 scripts/ci_provider_document_authority.py` valide les renvois normatifs prioritaires et la copie identique du guide du kit ; il ne catégorise pas automatiquement toutes les 343 notes historiques et ne cherche pas naïvement le mot « rights ».
+
+## Contrats spécialisés complémentaires
+
+- [Santé fournisseurs, observation, recette et rejeu HTTP](HTTP-CAPTURE-INFRASTRUCTURE.md#santé-fournisseurs--contrat-transverse-8443-8182-8197-8198) : référence transverse #8443, distincte de la recette terrain.
+- [Admission et déclenchements de rafraîchissement](CORE-P0-1346-SOURCE-REFRESH-POLICY.md#réception-8479--déclenchements-admission-et-verdicts-29112026) : frontière action/invalidation/admission/appel effectif, sans changement de droits A/B/C.
+- [Recommandations : groupes C attestés](../src/plugins/recommendations/README.md#réception-4681--8479--classement-et-groupes-c-attestés) : usage descriptif du groupe, sans autorisation fournisseur. Les contrats effectivement installés priment.
