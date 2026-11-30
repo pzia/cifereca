@@ -151,6 +151,26 @@ class Tests(unittest.TestCase):
             c.unit_preview(self.api, 123)
         self.assertEqual(self.api.writes, [])
 
+    def test_unit_scan_bounded_and_exclusions(self):
+        page = [{"number": 123}, {"number": 124}, {"number": 3205},
+                {"number": 125, "pull_request": {}}, {"number": 126}]
+        with patch.object(self.api, "get", return_value=page) as get, \
+                patch.object(c, "unit_preview", return_value={"status": "PREVIEW"}) as preview:
+            report = c.unit_scan(self.api, 7, excluded={124})
+        get.assert_called_once_with("/issues?state=closed&sort=created&direction=asc&per_page=5&page=7")
+        self.assertEqual(preview.call_count, 2)
+        self.assertEqual(report["next_page"], 8)
+        self.assertEqual(sum(r["status"] == "EXCLUDED" for r in report["results"]), 3)
+        self.assertFalse(report["destruction_enabled"])
+        self.assertEqual(self.api.writes, [])
+
+    def test_unit_scan_stops_on_transport_failure(self):
+        with patch.object(self.api, "get", return_value=[{"number": 123}]), \
+                patch.object(c, "unit_preview", side_effect=c.Refusal("GitHub request failed; do not retry mutations")):
+            with self.assertRaisesRegex(c.Refusal, "GitHub request failed"):
+                c.unit_scan(self.api, 1)
+        self.assertEqual(self.api.writes, [])
+
     def test_staging_orphan_roundtrip(self):
         event = self.staging_issue()
         original = self.api.get
