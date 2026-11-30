@@ -51,9 +51,18 @@ class EpubWitnessReview:
 def local_epub_witness(service, *, placement_id, scope, approved=None,
                        current=lambda: True, revalidate=False):
     pending = []
-    result = _review_local_epub(service, placement_id=placement_id, scope=scope,
-                                approved=approved, current=current,
-                                revalidate=revalidate, pending=pending)
+    from .local_placement_open_guard import local_reader_lease
+    from ..locking import LockBusyError
+    try:
+        with local_reader_lease() as lease:
+            if not lease.consumer_current():
+                return None
+            result = _review_local_epub(service, placement_id=placement_id, scope=scope,
+                                        approved=approved,
+                                        current=lambda: lease.consumer_current() and current(),
+                                        revalidate=revalidate, pending=pending)
+    except (LockBusyError, OSError):
+        return None
     # Export after commit, outside source and SQLite locks; omit raw book.
     if pending:
         key, diagnostic, review, can_revalidate = pending[0]
