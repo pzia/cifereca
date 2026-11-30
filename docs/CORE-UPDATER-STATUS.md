@@ -73,3 +73,36 @@ d'identité (lecture/hachage de chaque fichier et JSON des identités) à
 la sortie CLI observée. La durée du premier est celle du travail
 d'identité seul, non celle d'une invocation historique complète ;
 la mesure ne prétend pas reproduire la machine utilisateur.
+
+### Installation neuve sans updater préexistant
+
+Préconditions : Python 3.11, venv/pip, Cosign de confiance et prérequis OS
+GTK documentés. Après avoir vérifié **avec Cosign de confiance** le ZIP
+officiel et son bundle sur une copie privée, extraire cette copie dans
+un dossier temporaire privé. Dans ce dossier uniquement, créer un venv
+de bootstrap et installer le wheel Core depuis sa wheelhouse signée,
+sans réseau PyPI (`pip --isolated install --no-index --find-links
+<dossier>/cifereca/offline-wheels cifereca==<VERSION>`). Utiliser alors
+le `cifereca-update` de ce venv de bootstrap avec le ZIP et le bundle :
+il revérifie la signature, l'inventaire et l'admission avant de créer le
+runtime géré. Le venv de bootstrap n'est pas le runtime actif et peut
+être supprimé après succès. Pas de second moteur d'installation.
+
+La vérification initiale doit pinner l'identité officielle, sans
+accepter un autre dépôt ou un workflow de PR :
+```sh
+cosign verify-blob release.zip --bundle release.zip.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/pzia/cifereca/\.github/workflows/release\.yml@(refs/heads/main|refs/tags/v[0-9][A-Za-z0-9.+_-]{0,79})$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-repository pzia/cifereca
+```
+
+Le gate existant utilise un ZIP synthétique produit sur le SHA courant,
+un venv bootstrap neuf, la restauration après échec injecté du vrai
+enfant plugins, puis le vrai CLI installé avec `--github <SHA>` et
+contrôle du reçu Core installé. Il nécessite l'accès GitHub au dépôt et
+l'admission PyPI habituelle ; il n'utilise aucune donnée utilisateur.
+La vérification de la signature officielle par le vrai CLI est aussi
+exigée du workflow release **avant** mutation d'un draft, sans déclencher
+ce workflow pour #3205. La validation synthétique ne se substitue pas à
+cette vérification de publication.

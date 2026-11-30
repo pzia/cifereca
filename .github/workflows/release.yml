@@ -212,6 +212,24 @@ jobs:
             --tag "$RELEASE_TAG" --version "$(cat VERSION)" \
             --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"
 
+      - name: Qualify official signed ZIP through the installed updater before publication
+        env:
+          CIFERECA_INSTALL_ROOT: ${{ runner.temp }}/cifereca-zip-dry-run
+        shell: bash
+        run: |
+          set -euo pipefail
+          updater="/tmp/cifereca-release-installed/bin/cifereca-update"
+          "$updater" "dist/$RELEASE_FULL" --dry-run --json > "$RUNNER_TEMP/full-zip-dry-run.json"
+          python - "$RUNNER_TEMP/full-zip-dry-run.json" "$GITHUB_SHA" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              result = json.load(stream)
+          assert result["ok"] and result["dry_run"], result
+          assert result["provenance"]["verification"] == "official_sigstore"
+          assert result["provenance"]["commit"] == sys.argv[2]
+          PY
+          test ! -e "$CIFERECA_INSTALL_ROOT"
+
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}

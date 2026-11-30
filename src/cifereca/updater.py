@@ -1846,7 +1846,7 @@ def _github_checkout(repository: str, ref: str, destination: Path) -> str:
             raise UpdateError("SHA GitHub résolu différent du commit demandé")
     with update_phase("clone"):
         clone = _run_bounded_process(
-            [gh, "repo", "clone", repository, str(destination), "--", "--filter=blob:none", "--no-checkout"],
+            [gh, "repo", "clone", repository, str(destination), "--", "--filter=blob:none", "--no-checkout", "--depth=1"],
             text=True, capture_output=True, timeout=180, check=False,
         )
         if clone.returncode != 0:

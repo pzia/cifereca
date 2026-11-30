@@ -451,6 +451,7 @@ def test_github_dry_run_resolves_sha_without_mutating_runtime(tmp_path, monkeypa
     [
         ("v0.9.44-dev.1", "v0.9.44-dev.1"),
         ("refs/tags/v0.9.44-dev.1", "v0.9.44-dev.1"),
+        ("b" * 40, "b" * 40),
     ],
 )
 def test_github_dry_run_accepts_tags(tmp_path, monkeypatch, ref, api_ref):

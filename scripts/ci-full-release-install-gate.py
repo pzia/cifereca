@@ -81,7 +81,35 @@ def run_gate(source: Path) -> None:
             path.write_bytes(value)
 
         print(f"Full release install: {len(expected)} expected packages", flush=True)
-        result = install()
+        # A fresh bootstrap has no installed updater. Use only the admitted
+        # wheelhouse from the exact locally produced ZIP and an empty venv.
+        # The test producer is trusted here; the public bootstrap requires the
+        # official Sigstore bundle, verified before any archive code executes.
+        from cifereca.wheelhouse_quarantine import verify_wheelhouse
+        bootstrap_source = updater._extract_release(archive, root / "bootstrap-source")
+        _, version = updater._metadata(bootstrap_source)
+        verify_wheelhouse(bootstrap_source / "offline-wheels", core_version=version)
+        bootstrap = root / "bootstrap"
+        subprocess.run([sys.executable, "-m", "venv", str(bootstrap)],
+                       check=True, timeout=120)
+        bootstrap_python = bootstrap / "bin/python"
+        isolated_env = dict(os.environ)
+        isolated_env.pop("PYTHONPATH", None)
+        subprocess.run([
+            str(bootstrap_python), "-m", "pip", "--isolated", "install",
+            "--disable-pip-version-check", "--no-index",
+            "--find-links", str(bootstrap_source / "offline-wheels"),
+            f"cifereca=={version}",
+        ], cwd=root, env=isolated_env, check=True, timeout=300)
+        first = subprocess.run([
+            str(bootstrap_python), "-c",
+            "import json,sys; from pathlib import Path; from cifereca import updater; "
+            "print(json.dumps(updater.install_archive(Path(sys.argv[1]), "
+            "expected_sha256=sys.argv[2], keep=3)))",
+            str(archive), expected_sha256,
+        ], cwd=root, env=isolated_env, capture_output=True, text=True, timeout=1200)
+        check(first.returncode == 0, "fresh ZIP bootstrap failed")
+        result = json.loads(first.stdout)
         check(result.get("ok") is True, f"full install not confirmed: {result}")
         check(result.get("provenance", {}).get("sha256") == expected_sha256,
               "archive digest missing from install provenance")
@@ -233,15 +261,38 @@ def run_gate(source: Path) -> None:
 
         # After proving rollback on the same source SHA and isolated XDG
         # state, a normal second update with preserved activation MUST work.
-        repaired = install()
+        # Exercise the actual installed CLI and the actual GitHub acquisition
+        # and wheelhouse admission for the SAME immutable source SHA. No fake
+        # checkout, cached wheelhouse substitution or mocked install engine.
+        commit = subprocess.run(
+            ["git", "-C", str(source), "rev-parse", "--verify", "HEAD"],
+            check=True, capture_output=True, text=True, timeout=30,
+        ).stdout.strip()
+        github = subprocess.run([
+            str(installed_core / ".venv/bin/cifereca-update"), "--github", commit,
+            "--python", sys.executable, "--keep", "3", "--json",
+        ], cwd=root, env=isolated_env, capture_output=True, text=True, timeout=1200)
+        check(github.returncode == 0, f"GitHub re-update failed: {github.stderr[-1500:]}")
+        repaired = json.loads(github.stdout)
+        check(repaired.get("github_commit") == commit, "GitHub checkout not bound to exact source SHA")
+        check(repaired.get("provenance", {}).get("commit") == commit,
+              "GitHub provenance missing exact commit")
         check(repaired.get("ok") is True and repaired["plugins"].get("ok") is True,
               "full update over previous active/inactive state did not recover")
         check(store.active_version(disabled_package) is None,
               "successful update activated an intentionally disabled package")
         check(all(p.read_bytes() == b for p, b in old_markers.items()),
               "user XDG markers changed after recovery")
-        inventory(Path(repaired["current"]) / ".venv" / "bin" / "cifereca-cli", root)
-        print("Full release re-update OK with pre-existing disabled plugin", flush=True)
+        new_core = Path(repaired["current"])
+        receipt = subprocess.run([
+            str(new_core / ".venv/bin/python"), "-c",
+            "import json; from cifereca.startup_revision import build_identity; print(json.dumps(build_identity()))",
+        ], cwd=root, env=isolated_env, capture_output=True, text=True, check=True, timeout=30)
+        identity = json.loads(receipt.stdout)
+        check(identity.get("commit_sha") == commit, "installed Core wheel differs from GitHub SHA")
+        rows = inventory(new_core / ".venv/bin/cifereca-cli", root)
+        check(rows == prior_rows, "installed inventory differs after GitHub re-update")
+        print("GitHub exact SHA re-update OK: Core receipt, inventory, inactive state and data", flush=True)
 
 
 if __name__ == "__main__":
