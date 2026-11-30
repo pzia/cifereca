@@ -150,10 +150,79 @@ def test_archive_digest_failure_precedes_extraction_and_install(tmp_path, monkey
             updater.install_archive(archive, expected_sha256=digest, dry_run=True)
 
 
-def test_archive_cli_requires_verified_digest(monkeypatch, capsys):
-    monkeypatch.setattr(updater, "install_archive", lambda *a, **k: pytest.fail("install"))
-    assert updater.main(["archive.zip", "--dry-run", "--json"]) == 1
-    assert "--expected-sha256" in capsys.readouterr().out
+def test_archive_cli_requires_signature_even_with_digest(tmp_path, monkeypatch, capsys):
+    archive = tmp_path / "archive.zip"
+    archive.write_bytes(b"fixture")
+    digest = updater.hashlib.sha256(archive.read_bytes()).hexdigest()
+    monkeypatch.setattr(updater, "_extract_release", lambda *a: pytest.fail("extraction"))
+    monkeypatch.setattr(updater, "install_source", lambda *a, **k: pytest.fail("install"))
+    assert updater.main([str(archive), "--expected-sha256", digest, "--dry-run", "--json"]) == 1
+    assert updater.json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def _official_zip_fixture(tmp_path):
+    source = _mini_project(tmp_path / "official")
+    manifest = source / "src/cifereca/plugin-release.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"release":"9.9.9","packages":{"org.test":{"version":"1"}}}')
+    package = source / "src/plugins/test/cifereca-plugin.json"
+    package.parent.mkdir(parents=True)
+    package.write_text('{"package":{"id":"org.test","version":"1"}}')
+    wheel = source / "offline-wheels/cifereca-9.9.9-py3-none-any.whl"
+    wheel.parent.mkdir()
+    with zipfile.ZipFile(wheel, "w") as z:
+        z.writestr("cifereca/_build_identity.json", updater.json.dumps({
+            "commit_sha": "b" * 40, "build_version": "9.9.9", "origin": "git_clean_checkout",
+        }))
+    archive = tmp_path / "official.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for path in source.rglob("*"):
+            if path.is_file():
+                z.write(path, "project/" + path.relative_to(source).as_posix())
+    bundle = archive.with_name(archive.name + ".sigstore.json")
+    bundle.write_text("synthetic bundle")
+    return archive, bundle
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_official_zip_cli_verifies_private_copy_and_fixed_signer(
+    tmp_path, monkeypatch, capsys, valid,
+):
+    archive, bundle = _official_zip_fixture(tmp_path)
+    original = archive.read_bytes()
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/fixture/" + name)
+    monkeypatch.setattr(updater, "select_python", lambda explicit=None: os.sys.executable)
+    calls = []
+
+    def cosign(command, **kwargs):
+        calls.append(command)
+        assert command[:2] == ["/fixture/cosign", "verify-blob"]
+        assert Path(command[2]).read_bytes() == original
+        assert Path(command[2]) != archive
+        assert Path(command[4]).read_text() == "synthetic bundle"
+        assert Path(command[4]) != bundle
+        assert command[command.index("--certificate-github-workflow-repository") + 1] == "pzia/cifereca"
+        pattern = command[command.index("--certificate-identity-regexp") + 1]
+        assert updater.re.fullmatch(pattern, "https://github.com/pzia/cifereca/.github/workflows/release.yml@refs/heads/main")
+        assert not updater.re.fullmatch(pattern, "https://github.com/other/cifereca/.github/workflows/release.yml@refs/heads/main")
+        assert not updater.re.fullmatch(pattern, "https://github.com/pzia/cifereca/.github/workflows/pr-ci.yml@refs/heads/main")
+        assert kwargs["timeout"] == 120
+        archive.write_bytes(b"replaced after copy")
+        return SimpleNamespace(returncode=0 if valid else 1, stdout="", stderr="fixture")
+    monkeypatch.setattr(updater, "_run_bounded_process", cosign)
+    if not valid:
+        monkeypatch.setattr(updater, "_extract_release", lambda *a: pytest.fail("unverified extraction"))
+    assert updater.main([str(archive), "--dry-run", "--json"]) == int(not valid)
+    value = updater.json.loads(capsys.readouterr().out)
+    assert len(calls) == 1
+    if valid:
+        assert value["provenance"] == {
+            "type": "archive", "sha256": updater.hashlib.sha256(original).hexdigest(),
+            "verification": "official_sigstore", "commit": "b" * 40,
+        }
+    else:
+        assert value["ok"] is False
+        assert "Signature officielle" in value["error"]["message"]
 
 
 def test_archive_rejects_windows_drive_paths():
@@ -363,6 +432,8 @@ def test_github_dry_run_resolves_sha_without_mutating_runtime(tmp_path, monkeypa
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "fetch" in command or "checkout" in command:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "rev-parse" in command:
+            return SimpleNamespace(returncode=0, stdout="a" * 40 + "\n", stderr="")
         raise AssertionError(command)
 
     monkeypatch.setattr(updater.subprocess, "run", fake_run)
@@ -398,6 +469,8 @@ def test_github_dry_run_accepts_tags(tmp_path, monkeypatch, ref, api_ref):
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "fetch" in command or "checkout" in command:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "rev-parse" in command:
+            return SimpleNamespace(returncode=0, stdout="b" * 40 + "\n", stderr="")
         raise AssertionError(command)
 
     monkeypatch.setattr(updater.subprocess, "run", fake_run)
@@ -725,12 +798,28 @@ def test_status_deep_history_observation_never_reads_payload(tmp_path, monkeypat
     baseline = updater.json.dumps({
         pid: row["after"] for pid, row in transaction["packages"].items()
     })
+    # Reproduce the old status's expensive identity work on exactly the
+    # same fixture, not a timing threshold dependent on the CI runner.
+    before_reads = []
+    original_read = Path.read_bytes
+    def counted(path):
+        before_reads.append(path)
+        return original_read(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", counted)
+        start = updater.time.perf_counter()
+        legacy = {pid: updater._package_identity(pid) for pid in transaction["packages"]}
+        before_seconds = updater.time.perf_counter() - start
+    assert legacy == {pid: row["after"] for pid, row in transaction["packages"].items()}
+    assert len(before_reads) == sum(len(row["files"]) for row in legacy.values())
     def unexpected(*args, **kwargs):
         pytest.fail("nominal status must not read or hash payload")
     with monkeypatch.context() as patch:
         patch.setattr(updater, "_package_identity", unexpected)
         patch.setattr(Path, "read_bytes", unexpected)
+        start = updater.time.perf_counter()
         assert updater.main(["--status", "--json"]) == 0
+        observed_seconds = updater.time.perf_counter() - start
         output = capsys.readouterr().out
         value = updater.json.loads(output)
         assert value["transaction"]["package_count"] == 23
@@ -751,6 +840,34 @@ def test_status_deep_history_observation_never_reads_payload(tmp_path, monkeypat
     assert verified["integrity"]["state"] == "match"
     assert verified["integrity"]["files_hashed"] >= 21 * 21
     assert verified["integrity"]["packages_compared"] == 23
+    with capsys.disabled():
+        print("UPDATER_STATUS_FIXTURE " + updater.json.dumps({
+            "packages": 23, "legacy_identity_files_read_and_hashed": len(before_reads),
+            "legacy_identity_json_bytes": len(baseline.encode()),
+            "legacy_identity_seconds": round(before_seconds, 6),
+            "observed_payload_files_read_and_hashed": 0,
+            "observed_stdout_bytes": len(output.encode()),
+            "observed_cli_seconds": round(observed_seconds, 6),
+            "audit_files_hashed": verified["integrity"]["files_hashed"],
+        }, sort_keys=True), flush=True)
+
+
+def test_status_incomplete_transaction_is_visible_and_audit_unavailable(tmp_path, monkeypatch, capsys):
+    root, _, _, _ = _transactional_update_fixture(tmp_path, monkeypatch)
+    current = updater._symlink_target(root / "current")
+    path, transaction = updater._transaction_for_release(root, current)
+    updater._save_transaction(path, transaction, "restoration_incomplete")
+    assert updater.main(["--status", "--json"]) == 0
+    observed = updater.json.loads(capsys.readouterr().out)
+    assert observed["integrity"]["state"] == "not_requested"
+    assert observed["incomplete_transactions"] == [{
+        "id": transaction["id"], "state": "restoration_incomplete",
+    }]
+    before = (path / "transaction.json").read_bytes()
+    assert updater.main(["--status", "--verify", "--json"]) == 1
+    audited = updater.json.loads(capsys.readouterr().out)
+    assert audited["integrity"]["state"] == "unavailable"
+    assert (path / "transaction.json").read_bytes() == before
 
 
 def test_status_audit_reports_byte_difference_and_unreadable_payload(tmp_path, monkeypatch, capsys):

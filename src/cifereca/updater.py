@@ -1842,6 +1842,8 @@ def _github_checkout(repository: str, ref: str, destination: Path) -> str:
         if re.fullmatch(r"[0-9a-fA-F]{40}", sha) is None:
             raise UpdateError("Référence GitHub résolue sans SHA de commit valide")
         sha = sha.lower()
+        if re.fullmatch(r"[a-fA-F0-9]{40}", commitish) and sha != commitish.lower():
+            raise UpdateError("SHA GitHub résolu différent du commit demandé")
     with update_phase("clone"):
         clone = _run_bounded_process(
             [gh, "repo", "clone", repository, str(destination), "--", "--filter=blob:none", "--no-checkout"],
@@ -1863,6 +1865,12 @@ def _github_checkout(repository: str, ref: str, destination: Path) -> str:
         )
         if checkout.returncode != 0:
             raise UpdateError("Checkout GitHub impossible")
+        actual = _run_bounded_process(
+            [git, "-C", str(destination), "rev-parse", "--verify", "HEAD"],
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+        if actual.returncode != 0 or actual.stdout.strip() != sha:
+            raise UpdateError("HEAD GitHub différent du SHA résolu")
     return sha
 
 
@@ -1934,31 +1942,87 @@ def install_github(
         return result
 
 
-def _copy_verified_release_archive(archive: Path, snapshot: Path, expected_sha256: str) -> None:
-    """Bind the caller's trusted digest to the private bytes actually extracted."""
-    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256):
+_OFFICIAL_RELEASE_IDENTITY = (
+    r"^https://github\.com/pzia/cifereca/\.github/workflows/release\.yml@"
+    r"(refs/heads/main|refs/tags/v[0-9][A-Za-z0-9.+_-]{0,79})$"
+)
+
+
+def _copy_release_bytes(source: Path, snapshot: Path, *, limit: int,
+                        expected_sha256: str | None = None) -> str:
+    """Bind digest and signature verification to the private bytes consumed."""
+    if expected_sha256 is not None and (
+        not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256)
+    ):
         raise UpdateError("SHA256 attendu invalide")
-    limit = MAX_RELEASE_UNCOMPRESSED_BYTES + 16 * 1024 * 1024
     digest = hashlib.sha256()
     size = 0
     try:
         # Non-blocking open prevents an attacker-controlled FIFO from hanging
         # the updater before the regular-file check.
-        fd = os.open(archive, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as src:
             if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
-                raise UpdateError("Archive ZIP non régulière")
+                raise UpdateError("Fichier de release non régulier")
             with snapshot.open("xb") as dst:
                 while chunk := src.read(1024 * 1024):
                     size += len(chunk)
                     if size > limit:
-                        raise UpdateError("Archive ZIP trop volumineuse")
+                        raise UpdateError("Fichier de release trop volumineux")
                     digest.update(chunk)
                     dst.write(chunk)
     except OSError:
-        raise UpdateError("Copie privée de l'archive impossible") from None
-    if not hmac.compare_digest(digest.hexdigest(), expected_sha256.lower()):
+        raise UpdateError("Copie privée du fichier de release impossible") from None
+    actual = digest.hexdigest()
+    if expected_sha256 is not None and not hmac.compare_digest(actual, expected_sha256.lower()):
         raise UpdateError("SHA256 de l'archive différent de l'empreinte attendue")
+    return actual
+
+
+def _verify_official_release_signature(snapshot: Path, bundle: Path) -> None:
+    cosign = shutil.which("cosign")
+    if not cosign:
+        raise UpdateError("Cosign requis pour vérifier la signature officielle du ZIP")
+    result = _run_bounded_process([
+        cosign, "verify-blob", str(snapshot),
+        "--bundle", str(bundle),
+        "--certificate-identity-regexp", _OFFICIAL_RELEASE_IDENTITY,
+        "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+        "--certificate-github-workflow-repository", DEFAULT_GITHUB_REPOSITORY,
+    ], text=True, capture_output=True, timeout=120, check=False)
+    if result.returncode != 0:
+        raise UpdateError("Signature officielle du ZIP invalide ou non vérifiable")
+
+
+def _official_archive_commit(source: Path) -> str:
+    """After authentication, bind the complete source inventory and Core wheel."""
+    _, version = _metadata(source)
+    expected = _release_plugin_manifest(source)
+    try:
+        release = json.loads((source / "src/cifereca/plugin-release.json").read_text(encoding="utf-8"))
+        actual: dict[str, str] = {}
+        for path in sorted((source / "src/plugins").glob("*/cifereca-plugin.json")):
+            package = json.loads(path.read_text(encoding="utf-8"))["package"]
+            package_id = _safe_package_id(package["id"])
+            if package_id in actual:
+                raise ValueError("duplicate package")
+            actual[package_id] = str(package["version"])
+        if release.get("release") != version or not expected or actual != expected:
+            raise ValueError("incomplete inventory")
+        wheel = source / "offline-wheels" / f"cifereca-{version}-py3-none-any.whl"
+        with zipfile.ZipFile(wheel) as archive:
+            receipt = archive.getinfo("cifereca/_build_identity.json")
+            if receipt.file_size > 4096:
+                raise ValueError("oversized build receipt")
+            identity = json.loads(archive.read(receipt))
+        commit = identity.get("commit_sha")
+        if (type(commit) is not str or re.fullmatch(r"[a-f0-9]{40}", commit) is None
+                or identity.get("build_version") != version
+                or identity.get("origin") != "git_clean_checkout"):
+            raise ValueError("invalid build identity")
+        return commit
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, zipfile.BadZipFile):
+        raise UpdateError("Inventaire ou identité du ZIP officiel incomplet ou incohérent") from None
 
 
 @_serial_updater_operation
@@ -1969,6 +2033,8 @@ def install_archive(
     keep: int = MIN_RETAINED_RELEASES,
     dry_run: bool = False,
     expected_sha256: str | None = None,
+    signature: Path | None = None,
+    require_official: bool = False,
 ) -> dict[str, Any]:
     if not dry_run:
         _preflight_incomplete_recovery(install_root())
@@ -1978,12 +2044,21 @@ def install_archive(
         raise UpdateError(str(exc)) from exc
     with tempfile.TemporaryDirectory(prefix="cifereca-update-") as tmp:
         provenance = None
-        if expected_sha256 is not None:
+        official = require_official or signature is not None
+        if official or expected_sha256 is not None:
             snapshot = Path(tmp) / "verified.zip"
-            step("snapshot_copy", _copy_verified_release_archive, archive, snapshot, expected_sha256)
-            archive = snapshot
-            provenance = {"type": "archive", "sha256": expected_sha256.lower(),
+            digest = step("snapshot_copy", _copy_release_bytes, archive, snapshot,
+                          limit=MAX_RELEASE_UNCOMPRESSED_BYTES + 16 * 1024 * 1024,
+                          expected_sha256=expected_sha256)
+            provenance = {"type": "archive", "sha256": digest,
                           "verification": "caller_supplied_digest"}
+            if official:
+                bundle = Path(tmp) / "verified.sigstore.json"
+                signature = signature if signature is not None else archive.with_name(archive.name + ".sigstore.json")
+                step("snapshot_copy", _copy_release_bytes, Path(signature), bundle, limit=1024 * 1024)
+                step("snapshot_sha", _verify_official_release_signature, snapshot, bundle)
+                provenance["verification"] = "official_sigstore"
+            archive = snapshot
         source = step("snapshot_extract", _extract_release, archive, Path(tmp) / "source")
         if provenance is not None:
             if not _release_plugin_manifest(source):
@@ -1992,6 +2067,8 @@ def install_archive(
                 raise UpdateError("Archive officielle complète requise: sources plugins absentes")
             if not (source / "offline-wheels").is_dir():
                 raise UpdateError("dependency_provenance_unavailable")
+            if official:
+                provenance["commit"] = step("manifest_validation", _official_archive_commit, source)
             return install_source(source, python=python, keep=keep, dry_run=dry_run,
                                   provenance=provenance, backup_persistent=True)
         # Historical internal snapshot consumer. Never infer trust from a
@@ -2043,6 +2120,7 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
     if details and verify:
         raise ValueError("Choisir --details ou --verify, pas les deux")
     started = time.monotonic()
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     root = install_root()
     current = _symlink_target(root / "current")
     previous = _symlink_target(root / "previous")
@@ -2056,7 +2134,10 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
         if linked:
             path, transaction = linked
             packages: dict[str, Any] = {}
-            for package_id, record in sorted(transaction.get("packages", {}).items()):
+            records = transaction.get("packages")
+            if type(records) is not dict:
+                raise UpdateError("Inventaire transactionnel des packages invalide")
+            for package_id, record in sorted(records.items()):
                 try:
                     row = _package_observation(package_id, details=details and not verify)
                     if verify:
@@ -2133,6 +2214,7 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
             "packages_different": differences,
             "packages_errors": package_errors,
             "files_hashed": files_hashed,
+            "started_at": started_at,
             "elapsed_seconds": round(time.monotonic() - started, 6),
         }
     return {
@@ -2258,7 +2340,9 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Updater atomique cifereca")
     p.add_argument("archive", nargs="?")
     p.add_argument("--expected-sha256", metavar="SHA256",
-                   help="Empreinte obtenue après vérification indépendante de la signature officielle du ZIP")
+                   help="Empreinte SHA256 optionnelle, en plus de la signature officielle du ZIP")
+    p.add_argument("--signature", type=Path, metavar="BUNDLE",
+                   help="Bundle Sigstore (défaut : <archive>.sigstore.json)")
     p.add_argument(
         "--github",
         nargs="?",
@@ -2307,12 +2391,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--python")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
-    if a.expected_sha256 is not None and (not a.archive or a.github is not None
+    if (a.expected_sha256 is not None or a.signature is not None) and (not a.archive or a.github is not None
             or a.rollback or a.status or a.recovery_inspect or a.recovery_reconcile is not None
             or a.retention_inspect or a.retention_plan or a.maintenance_transactions
             or a.maintenance_plugins or a.maintenance_dev_backups or a.maintenance_core_backups
             or a.maintenance_staging or a.maintenance_core_releases or a.maintenance_all or a.apply):
-        p.error("--expected-sha256 exige une installation ZIP")
+        p.error("--expected-sha256 et --signature exigent une installation ZIP")
     if (a.details or a.verify) and not a.status:
         p.error("--details et --verify exigent --status")
     if a.status and (a.archive or a.github is not None or a.rollback or a.dry_run
@@ -2459,10 +2543,9 @@ def main(argv: list[str] | None = None) -> int:
             if not a.archive:
                 p.error("archive ZIP requise (ou utiliser --github [branche|tag|commit])")
             with update_operation("archive", stream=sys.stderr):
-                if a.expected_sha256 is None:
-                    raise UpdateError("ZIP officiel: --expected-sha256 vérifié requis")
                 result = install_archive(a.archive, python=a.python, keep=a.keep, dry_run=a.dry_run,
-                                         expected_sha256=a.expected_sha256)
+                                         expected_sha256=a.expected_sha256, signature=a.signature,
+                                         require_official=True)
         _print(result, a.json)
         return 1 if a.status and not result["ok"] else 0
     except KeyboardInterrupt:

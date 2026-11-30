@@ -41,20 +41,35 @@ les autres profils ne sont pas déclarés qualifiés par ce changement.
 L'artefact est ajouté à la liste stricte de publication et aux vérifications
 Sigstore existantes, sans nouvelle release déclenchée par ce changement.
 
-Après vérification indépendante de la signature officielle et du SHA256
-associé aux octets signés :
+Deux parcours publics :
 
 ```sh
-cifereca-update /chemin/release.zip --expected-sha256 EMPREINTE_VERIFIEE
+cifereca-update /chemin/release.zip
+cifereca-update --github main
 ```
 
-L'updater ne prétend pas effectuer lui-même la vérification Sigstore :
-il vérifie l'empreinte fournie sur les octets de sa copie privée avant
-extraction, exige le manifest plugins, les sources et la wheelhouse, puis
-utilise `install_source` avec sauvegarde pré-activation. Le reçu distingue
-`caller_supplied_digest` de la provenance GitHub. Les appels internes
-historiques à `install_archive` restent possibles sans ce paramètre ;
-l'interface CLI publique l'exige. La commande `--dry-run` n'exécute ni
-pip ni activation. Le gate existant de full-install est routé vers le ZIP
-complet et conserve la preuve de rollback Core + plugins. Ce gate ne
-constitue pas encore une preuve de signature de publication réelle.
+Le ZIP et son bundle `<archive>.sigstore.json` doivent être présents côte
+à côte (ou `--signature /chemin/bundle`). Cosign est requis. L'Updater
+copie les deux fichiers dans un staging privé et vérifie la signature
+Sigstore de ces octets avant extraction : issuer GitHub Actions, dépôt
+pzia/cifereca et identité du workflow release.yml sur main ou tag v*.
+Un digest fourni par `--expected-sha256` est une épingle supplémentaire,
+jamais un substitut à la signature. L'inventaire exact des packages et
+le reçu de construction du wheel sont vérifiés après authentification.
+La provenance signée conserve le SHA du ZIP et le commit du Core.
+
+Les appels internes historiques à `install_archive` sans signature restent
+nécessaires aux snapshots et fixtures ; ils ne sont pas accessibles via
+la CLI publique. Le gate synthétique utilise un digest produit localement
+et ne constitue pas une preuve d'une signature officielle réelle. Le
+workflow de release conserve la vérification cryptographique effective,
+avant publication. La commande `--dry-run` n'exécute ni pip ni activation.
+GitHub vérifie le HEAD réellement détaché contre le SHA résolu avant
+admission des dépendances ; un SHA explicite ne peut pas être remplacé par
+un autre SHA retourné par l'API.
+
+La mesure de statut sur fixture compare le coût exact de l'ancien travail
+d'identité (lecture/hachage de chaque fichier et JSON des identités) à
+la sortie CLI observée. La durée du premier est celle du travail
+d'identité seul, non celle d'une invocation historique complète ;
+la mesure ne prétend pas reproduire la machine utilisateur.

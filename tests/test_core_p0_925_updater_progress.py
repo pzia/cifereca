@@ -140,7 +140,7 @@ def test_github_commitish_steps_no_private_subprocess_output(monkeypatch, tmp_pa
     monkeypatch.setattr(updater.shutil, "which", lambda name: "/bin/" + name)
     def fake_run(command, **kw):
         calls.append(command)
-        if "api" in command:
+        if "api" in command or "rev-parse" in command:
             return NS(returncode=0, stdout="a" * 40 + "\n", stderr=private)
         return NS(returncode=0, stdout="", stderr=private)
     monkeypatch.setattr(updater.subprocess, "run", fake_run)
@@ -149,7 +149,7 @@ def test_github_commitish_steps_no_private_subprocess_output(monkeypatch, tmp_pa
     with update_operation("github", stream=output, callback=events.append):
         sha = updater._github_checkout("pzia/cifereca", "main", tmp_path)
     assert sha == "a" * 40
-    assert len(calls) == 4
+    assert len(calls) == 5
     assert [e["stage"] for e in events if e["status"] == "RUNNING"] == [
         "resolve_github", "clone", "fetch", "checkout",
     ]
