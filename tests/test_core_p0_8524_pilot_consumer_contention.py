@@ -125,3 +125,28 @@ def test_consumer_refuses_while_strict_worker_owns_common_lease(pilot_core, cons
         assert result["status"] == "indexed"
         assert core.storage.placement_for_path(pending) is not None
         assert source.read_bytes() == before[0][source.relative_to(root)]
+
+
+def test_public_normalize_does_not_borrow_native_lease(pilot_core):
+    from cifereca.artifact_runtime import LibraryMaintenanceBrokerImpl, _LibraryFilenameConflict
+    from cifereca.plugin_api import LibraryMutationRequest
+
+    core, root, source, _, lock_path = pilot_core
+    row = core.storage.placement_for_path(source)
+    entry, = core.storage.catalog_entries(placement_id=row["placement_id"])
+    core.storage.catalog_entry_put({**entry, "title": "Roman commun", "author": "Autrice"})
+    writer = LibraryMaintenanceBrokerImpl(core.library)
+    plan = writer.plan(LibraryMutationRequest(
+        "normalize_filename", placement_id=row["placement_id"]))
+    before = _snapshot(core, root)
+    lock_bytes = lock_path.read_bytes()
+    with InterProcessLock(lock_path, existing_nofollow=True) as strict:
+        with pytest.raises(_LibraryFilenameConflict, match="Bibliothèque occupée"):
+            writer.run(plan)
+        assert _snapshot(core, root) == before
+        assert strict.strict_current() and lock_path.read_bytes() == lock_bytes
+    with InterProcessLock(lock_path) as ordinary:
+        assert ordinary.consumer_current()
+        result = writer.run(plan)
+        assert result.ok is True
+        assert ordinary.consumer_current()
