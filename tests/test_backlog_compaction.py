@@ -682,7 +682,7 @@ class Legacy3205Tests(unittest.TestCase):
                         self.stage.purge(3205, commit)
                     raise c.Refusal("interrupted")
                 with patch.object(c, "LEGACY_3205_PURGE_ENABLED", True):
-                    with patch.object(self.stage.purge_3205, "side_effect", interrupted):
+                    with patch.object(self.stage, "purge_3205", side_effect=interrupted):
                         with self.assertRaisesRegex(c.Refusal, "interrupted"):
                             self.run_purge()
                     self.assertEqual(self.stage.remote_head(3205) is None, after)
