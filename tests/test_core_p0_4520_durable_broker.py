@@ -272,6 +272,13 @@ def test_variant_transform_excludes_cooperative_relocation_during_transform(tmp_
         assert len(db.placements()) == 2 and len(db.artifact_variants()) == 1
         assert journal.summarize_derived_journal(db)["committed_count"] == int(durable)
         stage = relocated.parent / ".cifereca-staging/variants"
-        assert not stage.exists() or not list(stage.iterdir())
+        if durable:
+            # Durable publication intentionally retains the journal-owned
+            # staging hardlink until the separate supervised cleanup.
+            retained, = stage.iterdir()
+            assert retained.samefile(relocated.with_name("Optimized.epub"))
+            assert retained.read_bytes() == b"book-data-optimized"
+        else:
+            assert not stage.exists() or not list(stage.iterdir())
     finally:
         db.close()
