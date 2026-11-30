@@ -33,7 +33,7 @@ preuve d'exécution d'un compte fournisseur authentifié.
 
 **Suivi d’intégration AST #5048 (classe T, lecture seule) :** `scripts/ci_agent_d_ast_progress.py` — `python3 -m scripts.ci_agent_d_ast_progress rapport-actuel.json --baseline rapport-base.json`. Compare les inventaires canoniques déjà produits par fichier, fonction et signature AST. Lit les rapports JSON locaux et écrit le résultat sur la sortie standard, sans ouvrir le Core ni une session fournisseur. Les écarts de signatures restent des indices à examiner.
 
-**Consolidation Backlog #8195 (classe T en prévalidation, cible M après recette)** : `scripts/backlog_compaction.py` — audit et collecte bornée de P0, vérification du staging Git orphelin local ; apply historique désactivé. CI/CD exécute, Focus/Backlog qualifie le corpus public. Voir [contrat](BACKLOG-COMPACTION.md).
+**Assainissement Backlog #8564 (T : audit/prévisualisation/balayage ; M : writer sous garde)** : `scripts/backlog_compaction.py` — collecte unitaire, réconciliation et revue, activation mutatrice distincte. CI/CD exécute, Backlog qualifie. Voir [contrat](BACKLOG-COMPACTION.md).
 
 ## Légende : effets réels, pas étiquettes marketing
 
