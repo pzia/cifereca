@@ -212,6 +212,17 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
         digest = artifact_id.removeprefix("sha256:")
         if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
             return {"status": "blocked", "changed": 0}
+        # Write-ahead intent is outside SQLite freshness and library paths.
+        # Only the independently admitted disposable route uses the journal;
+        # historical isolated component recipes retain their old contract.
+        admission = getattr(still_current, "__self__", None)
+        journal_token = None
+        if (type(admission) is _NativeRelocationAdmission
+                and admission._disposable_authority is not None):
+            from .library_organizer_recovery_journal import begin_relocation
+            journal_token = begin_relocation(scope, shared_lock, entry, row, size)
+            if still_current() is not True:
+                return {"status": "blocked", "changed": 0}
         invoked = True
         control = _ReviewedRelocationControl(scope, shared_lock, stamp, still_current)
         result = (broker._run_filename_relocation(plan, control, classified_target=new)
@@ -246,6 +257,9 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
                 or not _lock_ok(shared_lock)
                 or not _admitted_execution_current(scope, shared_lock, still_current)):
             return {"status": "recovery_required", "changed": None}
+        if journal_token is not None:
+            from .library_organizer_recovery_journal import complete_relocation
+            complete_relocation(scope, shared_lock, journal_token)
         return {"status": "classified" if classification else "renamed", "changed": 1}
     except Exception:
         return {"status": "recovery_required" if invoked else "blocked",
