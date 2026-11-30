@@ -409,7 +409,7 @@ def crash_combined_relocation(root, boundary):
 @pytest.mark.parametrize("boundary,expected_exit", [
     ("before_commit", 41), ("after_commit", 42), ("after_cleanup", 43),
 ])
-def test_combined_relocation_restart_preserves_authoritative_bytes(tmp_path, boundary):
+def test_combined_relocation_restart_preserves_authoritative_bytes(tmp_path, boundary, expected_exit):
     repo = Path(__file__).resolve().parents[1]
     environment = {**os.environ,
                    "PYTHONPATH": os.pathsep.join((str(repo / "src"), *sys.path))}
