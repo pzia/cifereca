@@ -258,3 +258,27 @@ def test_774_attested_maintenance_phase_is_closed_boolean_only(
         "scenario", "status", "returncode", "maintenance_last_safe_checkpoint",
     }
     assert "PRIVATE" not in repr(row)
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_preview_predicate_export_is_closed_boolean_only(tmp_path, invalid):
+    scenario = "maintenance-tools-1600"
+    source = tmp_path / "summary.json"
+    source.write_text(json.dumps([{"scenario": scenario, "returncode": 1}]))
+    report = tmp_path / scenario / scenario / "screen.json"
+    report.parent.mkdir(parents=True)
+    predicate = dict(confirmation=False, width=True, height=True,
+                     content_width=True, content_height=True, page_size=False)
+    report.write_text(json.dumps({
+        "checks": {"initial_maintenance_dialog_mapped": True},
+        "maintenance_preview_predicate": {
+            **predicate, "height": "PRIVATE" if invalid else True,
+            "PRIVATE": "SECRET",
+        },
+    }))
+    row = exporter.safe_summary(source)["results"][0]
+    if invalid:
+        assert "maintenance_preview_predicate" not in row
+    else:
+        assert row["maintenance_preview_predicate"] == predicate
+    assert "PRIVATE" not in repr(row) and "SECRET" not in repr(row)

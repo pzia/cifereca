@@ -1634,9 +1634,14 @@ def main():
         confirmation_visible = line_is("Confirmation attendue")
         if confirmation_visible:
             report["checks"]["initial_maintenance_confirmation_visible"] = True
-        return confirmation_visible and all(geometry[key] > 0 for key in (
-            "width", "height", "content_width", "content_height", "page_size",
-        ))
+        dimensions = ("width", "height", "content_width", "content_height", "page_size")
+        # Export only closed booleans from the last observed allocation,
+        # never actual widget text, geometry or arbitrary diagnostic data.
+        report["maintenance_preview_predicate"] = {
+            "confirmation": confirmation_visible,
+            **{key: geometry[key] > 0 for key in dimensions},
+        }
+        return confirmation_visible and all(geometry[key] > 0 for key in dimensions)
 
     def first_dialog():
         dialog = modal()

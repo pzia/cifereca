@@ -579,6 +579,15 @@ def _failed_maintenance_checkpoint(source: Path, scenario: str) -> dict:
             if checks.get(field) is True:
                 reached = label
         result = {"maintenance_last_safe_checkpoint": reached}
+        predicate = data.get("maintenance_preview_predicate")
+        fields = ("confirmation", "width", "height", "content_width",
+                  "content_height", "page_size")
+        if isinstance(predicate, dict) and all(
+            type(predicate.get(field)) is bool for field in fields
+        ):
+            result["maintenance_preview_predicate"] = {
+                field: predicate[field] for field in fields
+            }
         # The report contains no public stack text. Only a native integer
         # matching an assertion, raise or call site in this exact, checked-in
         # synthetic probe may cross the export boundary.
