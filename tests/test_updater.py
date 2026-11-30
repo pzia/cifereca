@@ -640,9 +640,15 @@ def test_status_and_cli_expose_transactional_plugin_restoration(tmp_path, monkey
 
     status = updater.status()
     assert status["transaction"]["state"] == "applied"
-    assert status["transaction"]["packages"]["org.test"]["versions"] == ["1.0.0"]
-    assert len(status["transaction"]["packages"]["org.test"]["sha256"]) == 64
+    assert status["transaction"]["packages"]["org.test"] == {"exists": True, "active": "1.0.0"}
+    assert status["integrity"]["state"] == "not_requested"
     assert status["incomplete_transactions"] == []
+    details = updater.status(details=True)
+    assert details["transaction"]["packages"]["org.test"]["versions"] == ["1.0.0"]
+    assert "sha256" not in details["transaction"]["packages"]["org.test"]
+    verified = updater.status(verify=True)
+    assert verified["integrity"]["state"] == "match"
+    assert len(verified["transaction"]["packages"]["org.test"]["sha256"]) == 64
 
     assert updater.main(["--rollback", "--json"]) == 0
     result = updater.json.loads(capsys.readouterr().out)
@@ -651,6 +657,85 @@ def test_status_and_cli_expose_transactional_plugin_restoration(tmp_path, monkey
     assert result["plugin_state"]["org.test"]["active"] is None
     assert (packages / "org.test" / "1.0.0" / "payload.bin").read_bytes() == b"A bytes"
 
+
+
+
+def test_status_deep_history_observation_never_reads_payload(tmp_path, monkeypatch, capsys):
+    root, old, packages, _ = _transactional_update_fixture(tmp_path, monkeypatch)
+    current = updater._symlink_target(root / "current")
+    path, transaction = updater._transaction_for_release(root, current)
+    for i in range(21):
+        package_id = f"org.fixture.{i:02d}"
+        for j in range(10):
+            version = f"{j}.0.0"
+            _write_plugin_package(packages, package_id, version, b"fixture", version)
+            (packages / package_id / version / "second.bin").write_bytes(b"second")
+        identity = updater._package_identity(package_id)
+        transaction["packages"][package_id] = {"before": identity, "after": identity}
+    updater._save_transaction(path, transaction, "applied")
+    baseline = updater.json.dumps({
+        pid: row["after"] for pid, row in transaction["packages"].items()
+    })
+    def unexpected(*args, **kwargs):
+        pytest.fail("nominal status must not read or hash payload")
+    with monkeypatch.context() as patch:
+        patch.setattr(updater, "_package_identity", unexpected)
+        patch.setattr(Path, "read_bytes", unexpected)
+        assert updater.main(["--status", "--json"]) == 0
+        output = capsys.readouterr().out
+        value = updater.json.loads(output)
+        assert value["transaction"]["package_count"] == 23
+        assert value["core_current"]["commit"] == "new-sha"
+        assert value["core_previous"]["commit"] == "old-sha"
+        assert value["rollback_candidate_present"] is True
+        assert value["transaction"]["packages"]["org.fixture.00"]["active"] == "9.0.0"
+        assert '"sha256"' not in output and '"files"' not in output
+        assert len(output) < len(baseline)
+        assert updater.main(["--status"]) == 0
+        terminal = capsys.readouterr().out
+        assert "\n  org.fixture.00:" in terminal
+        assert updater.main(["--status", "--details", "--json"]) == 0
+        detail = updater.json.loads(capsys.readouterr().out)
+        assert detail["transaction"]["packages"]["org.fixture.00"]["version_count"] == 10
+    assert updater.main(["--status", "--verify", "--json"]) == 0
+    verified = updater.json.loads(capsys.readouterr().out)
+    assert verified["integrity"]["state"] == "match"
+    assert verified["integrity"]["files_hashed"] >= 21 * 21
+    assert verified["integrity"]["packages_compared"] == 23
+
+
+def test_status_audit_reports_byte_difference_and_unreadable_payload(tmp_path, monkeypatch, capsys):
+    _, _, packages, _ = _transactional_update_fixture(tmp_path, monkeypatch)
+    payload = packages / "org.test" / "1.0.0" / "payload.bin"
+    payload.write_bytes(b"unexpected bytes")
+    assert updater.main(["--status", "--json"]) == 0
+    assert updater.json.loads(capsys.readouterr().out)["integrity"]["state"] == "not_requested"
+    assert updater.main(["--status", "--verify", "--json"]) == 1
+    value = updater.json.loads(capsys.readouterr().out)
+    assert value["ok"] is False
+    assert value["integrity"]["state"] == "difference"
+    assert value["transaction"]["packages"]["org.test"]["comparison"] == "difference"
+    original = Path.read_bytes
+    def unreadable(path):
+        if path == payload:
+            raise OSError("fixture unreadable")
+        return original(path)
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    assert updater.main(["--status", "--verify", "--json"]) == 1
+    value = updater.json.loads(capsys.readouterr().out)
+    assert value["integrity"]["state"] == "unavailable"
+    assert value["transaction"]["packages"]["org.test"]["error"] == "fixture unreadable"
+
+
+def test_status_details_and_verify_reject_other_operations(capsys):
+    for argv in (["--verify"], ["--details", "--rollback"],
+                 ["--status", "--details", "--verify"],
+                 ["--status", "--verify", "--github"],
+                 ["--status", "--details", "--maintenance-all"]):
+        with pytest.raises(SystemExit) as exc:
+            updater.main(argv)
+        assert exc.value.code == 2
+    assert capsys.readouterr().err
 
 
 def test_github_wheelhouse_preparation_runs_before_managed_install(tmp_path, monkeypatch):
