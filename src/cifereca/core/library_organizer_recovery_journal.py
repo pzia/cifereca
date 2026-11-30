@@ -12,7 +12,7 @@ from .library_inventory import _open_root
 from .derived_variant_publication import _verified_variant_file
 from .library_organizer_review import _MAX_HASH_BYTES
 from .library_sqlite_freshness import sqlite_source_stamp
-from .library_organizer_disposable import _disposable_authority
+from .library_organizer_disposable import _disposable_authority, _inode, _isolated_paths
 
 _MAX_RECORDS = 128
 _MAX_RECORD_BYTES = 32768
@@ -270,25 +270,80 @@ def inspect_disposable_recovery(scope, lock):
         os.close(fd)
 
 
-def acknowledge_clean_recovery(scope, lock, token, *, confirmed_token):
-    """Acknowledge one already-clean relocation in the live disposable Core.
 
-    The exact journal digest is the consent coordinate. No record can grant
-    writer authority, and neither a stale runtime nor an ordinary Core can
-    use this entry point. Pending hardlinks and uncertain states are held.
+class _CleanReceiptScope:
+    """Recovery-only proof for an existing isolated layout, not writer enrollment.
+
+    No registry insertion and no configuration option: the bound Core supplies
+    the exact paths, and the strict lease plus pinned inodes are rechecked.
+    """
+    def __init__(self, scope, lock):
+        from pathlib import Path
+        from ..config import Config
+        from ..services import LibraryService
+        from ..storage import Storage
+        from ..locking import InterProcessLock
+        from ..paths import acquisition_lock_file
+        from .library_organizer_review import OrganizerScope
+
+        self.scope, self.lock = scope, lock
+        self.base = scope.root.parent
+        self.pid = os.getpid()
+        if (type(scope) is not OrganizerScope
+                or type(scope.service) is not LibraryService
+                or type(scope.storage) is not Storage
+                or type(scope.config) is not Config
+                or type(lock) is not InterProcessLock
+                or scope.root != self.base / "library"
+                or scope.database != self.base / "state.sqlite"
+                or Path(scope.config.path) != self.base / "config.json"
+                or scope.config.get("providers.accounts", [])
+                or not _isolated_paths(self.base)
+                or lock.path != acquisition_lock_file(create=False)
+                or not lock.path.is_relative_to(self.base / "state")
+                or not lock.strict_current() or not scope.bound()):
+            raise ValueError("organizer_recovery_scope")
+        account, = scope.service.accounts
+        if (account.provider_id, account.credential_id, account.unique_id) != (
+                "local", "local", "local"):
+            raise ValueError("organizer_recovery_account")
+        self.paths = ((self.base, True), (scope.root, True),
+                      (scope.database, False), (Path(scope.config.path), False),
+                      (self.base / "organizer-recovery", True))
+        self.stamps = tuple(_inode(p, directory=d) for p, d in self.paths)
+
+    def current(self):
+        from ..paths import acquisition_lock_file
+        try:
+            return (self.pid == os.getpid() and self.lock.strict_current()
+                    and self.lock.path == acquisition_lock_file(create=False)
+                    and self.scope.bound()
+                    and not self.scope.config.get("providers.accounts", [])
+                    and _isolated_paths(self.base)
+                    and tuple(_inode(p, directory=d) for p, d in self.paths) == self.stamps)
+        except Exception:
+            return False
+
+
+def acknowledge_clean_recovery(scope, lock, token, *, confirmed_token):
+    """Acknowledge one already-clean relocation in the isolated layout.
+
+    The exact journal digest is the consent coordinate. A reopened ordinary
+    Core obtains only a receipt proof, never the disposable writer authority.
+    Pending hardlinks and uncertain states are held.
     """
     if (type(token) is not str or type(confirmed_token) is not str
             or token != confirmed_token or len(token) != 64
             or any(c not in "0123456789abcdef" for c in token)):
         return False
-    authority = _disposable_authority(scope, lock)
-    if authority is None or not scope.bound():
-        return False
     try:
+        authority = _CleanReceiptScope(scope, lock)
         fd = _directory(authority, create=False)
         try:
-            _seal_clean_receipt(scope, lock, fd, token,
-                                current=lambda: authority.current(scope, lock))
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != authority.stamps[-1]:
+                return False
+            _seal_clean_receipt(scope, lock, fd, token, current=authority.current)
             return True
         finally:
             os.close(fd)
