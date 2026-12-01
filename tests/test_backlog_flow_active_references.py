@@ -47,6 +47,27 @@ def test_nonmatching_and_stable_observations_pass():
     assert api.remaining == 296
 
 
+def test_zero_comment_inventory_saves_two_requests():
+    api = API()
+    del api.rows[COMMENTS]
+    core.active_reference_guard(api, 9000, reserve=198)
+    assert api.remaining == 298
+
+
+def test_comment_created_between_inventories_is_refused():
+    api = API()
+    original = api.get
+    def changed(path):
+        rows = original(path)
+        if path == OPEN and api.remaining == 298:
+            rows[0]["comments"] = 1
+            api.rows[COMMENTS] = [{"id": 17, "body": "#9000"}]
+        return rows
+    api.get = changed
+    with pytest.raises(core.Refusal, match="active incoming reference"):
+        core.active_reference_guard(api, 9000)
+
+
 def test_budget_reserved_before_writer():
     api = API(remaining=199)
     with pytest.raises(core.Refusal, match="active reference budget insufficient"):
@@ -59,7 +80,7 @@ def test_drift_and_missing_relation_metadata_fail_closed():
     original = api.get
     def changed(path):
         rows = original(path)
-        if path == OPEN and api.remaining < 298:
+        if path == OPEN and api.remaining < 299:
             rows[0]["body"] = "changed"
         return rows
     api.get = changed

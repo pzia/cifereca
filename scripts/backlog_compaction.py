@@ -180,7 +180,10 @@ def active_reference_guard(api, target, *, reserve=0):
             check_text(row.get("body"))
             count = row.get("comments")
             require(type(count) is int and count >= 0, "invalid active comment count")
-            comments = pages(f"/issues/{n}/comments?per_page=100&page=")
+            # Both independent inventories attest the comment count. A zero
+            # count needs no empty comments request; a new comment changes the
+            # observed inventory, and nonzero counts still require full reads.
+            comments = pages(f"/issues/{n}/comments?per_page=100&page=") if count else []
             unique(comments, "id")
             require(len(comments) == count, "active reference pagination drift")
             for comment in comments:
