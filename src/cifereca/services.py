@@ -1608,6 +1608,13 @@ class LibraryService:
             source_scope=(identity, provider, credential),
         )
 
+    def connect_configured_for_startup(self, *, local_ready) -> dict[str, Any]:
+        """Internal startup notification after revocation, before provider I/O."""
+        return provider_sessions.connect_configured(
+            self, logger=_TRACE_LOG, caller_category="startup/connect_configured",
+            startup_local_ready=local_ready,
+        )
+
     def connect_configured_with_caller(self, *, caller_category: str) -> dict[str, Any]:
         """Core-owned GUI entrypoint carrying an attested, closed caller kind.
 
@@ -4011,6 +4018,23 @@ class LibraryService:
             self, identity_id=admitted_identity, scan=scan, logger=_TRACE_LOG,
         )
 
+    def local_library_entries(self, *, identity_id: str, include_unconfirmed: bool = False) -> list[dict[str, Any]]:
+        """Opening snapshot: exact physical placements, never a remote right.
+
+        Reuse the canonical projector without a scan or provider read. The
+        caller still needs its own scope/publication guard and all action
+        admission remains unchanged.
+        """
+        if type(include_unconfirmed) is not bool:
+            raise ValueError("library_local_projection_read_only")
+        if (type(identity_id) is not str or not identity_id
+                or self.identity_by_id(identity_id) is None):
+            return []
+        return library_projection.library_entries(
+            self, identity_id=identity_id, scan=False, logger=_TRACE_LOG,
+            local_only=not include_unconfirmed, unconfirmed_remote=include_unconfirmed,
+        )
+
     def library_documentary_entries(self, *, identity_id: str) -> list[dict[str, Any]]:
         """Additive read-only facade; never borrow the legacy GTK selection."""
         if (type(identity_id) is not str or not 0 < len(identity_id) <= 256
@@ -4021,7 +4045,8 @@ class LibraryService:
             include_public_documentary=True,
         )
 
-    def library_entries_all_profiles(self) -> list[dict[str, Any]]:
+    def library_entries_all_profiles(self, *, local_only: bool = False,
+                                     include_unconfirmed: bool = False) -> list[dict[str, Any]]:
         """Read the shared Library without conflating placements across owners.
 
         A profile is an optional view filter, not a confidentiality boundary.
@@ -4036,7 +4061,13 @@ class LibraryService:
             if type(identity_id) is not str or not identity_id or identity_id in seen:
                 continue
             seen.add(identity_id)
-            for entry in self.library_entries(identity_id=identity_id, scan=False):
+            entries = (
+                self.local_library_entries(identity_id=identity_id, include_unconfirmed=True)
+                if local_only and include_unconfirmed else
+                self.local_library_entries(identity_id=identity_id)
+                if local_only else self.library_entries(identity_id=identity_id, scan=False)
+            )
+            for entry in entries:
                 result.append({"identity_id": identity_id, "entry": entry})
         return result
 

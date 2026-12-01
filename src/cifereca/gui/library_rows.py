@@ -129,6 +129,14 @@ def project_library_rows(
         # only the GTK list/mapping key is namespaced by the read adapter.
         objects[key] = item
         meta_parts = [state] if state else []
+        if any(
+            type(right) is dict and right.get("kind") == "loan"
+            and right.get("state") == "unconfirmed"
+            and type(right.get("opening_observed_at")) is int
+            and 946684800 <= right["opening_observed_at"] <= 4133980800
+            for right in (item.get("possessions") or ())
+        ):
+            meta_parts.append("Prêt observé à la synchronisation")
         owner = item.get("_library_view_owner")
         if type(owner) is str and 0 < len(owner) <= 160:
             meta_parts.append("Profil : " + owner)

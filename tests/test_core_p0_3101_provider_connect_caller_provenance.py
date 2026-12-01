@@ -175,3 +175,15 @@ def test_plugin_reload_restores_prior_marker_even_when_reconnect_raises():
     with pytest.raises(RuntimeError, match="synthetic local dispatch failure"):
         plugins_changed(window)
     assert window._provider_connect_caller_hint == "profile_change"
+
+
+def test_startup_local_ready_is_after_revocation_and_before_provider_connect():
+    from cifereca.core.source_context import source_context_epoch
+    service, session, _plugin = _rig(succeeds=True)
+    before = source_context_epoch(service)
+    observed = []
+    def local_ready():
+        observed.append((source_context_epoch(service), session.connect.call_count))
+    LibraryService.connect_configured_for_startup(service, local_ready=local_ready)
+    assert observed == [(before + 1, 0)]
+    assert session.connect.call_count == 1

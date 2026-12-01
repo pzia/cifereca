@@ -21,6 +21,12 @@ def possession_usage_label(possession, provider_name: str) -> str:
     """
     kind = possession.get("kind") if type(possession) is dict else None
     state = possession.get("state") if type(possession) is dict else None
+    if state == "unconfirmed":
+        stamp = possession.get("opening_observed_at")
+        if kind == "loan" and type(stamp) is int and 946684800 <= stamp <= 4133980800:
+            when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%d/%m/%Y %H:%M UTC")
+            return f"Prêt observé le {when}, droit à vérifier : {provider_name}"
+        return f"Droit enregistré, non confirmé : {provider_name}"
     if kind == "owned" and state == "active":
         return f"Achat possédé en ligne : {provider_name}"
     if kind == "owned" and state == "archived":

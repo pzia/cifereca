@@ -204,3 +204,188 @@ def test_library_removed_identity_blocks_queued_scan_without_retargeting():
     assert old.work() == []
     host.service.catalog_scan.assert_not_called()
     host.service.library_entries.assert_not_called()
+
+
+@pytest.mark.parametrize("completion", ["ok", "err"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_recent_postcommit_invalidation_coalesces_one_fresh_read(completion, explicit):
+    host = _harness()
+    host.refresh_recent(control=object() if explicit else None)
+    before_commit = host.runner.requests[-1]
+    library_refresh.invalidate_recent(host)
+    library_refresh.invalidate_recent(host)
+    assert len(host.runner.requests) == 1
+    getattr(before_commit, completion)(
+        [{"title": "before commit"}] if completion == "ok" else RuntimeError("old read")
+    )
+    assert host.recent_shown == []
+    assert len(host.runner.requests) == 2
+    host.runner.requests[-1].ok([{"title": "after commit"}])
+    assert host.recent_shown == [[{"title": "after commit"}]]
+    assert host._recent_refresh_pending is False
+    assert len(host.runner.requests) == 2
+
+
+def test_recent_postcommit_invalidation_rebinds_replaced_core():
+    host = _harness()
+    host.refresh_recent()
+    old = host.runner.requests[-1]
+    host.service = NS(current_identity=NS(identity_id="alice"),
+                      recent_acquisitions=lambda **_: [{"title": "new core"}])
+    library_refresh.invalidate_recent(host)
+    assert len(host.runner.requests) == 2
+    old.ok([{"title": "old core"}])
+    assert host.recent_shown == []
+    fresh = host.runner.requests[-1]
+    fresh.ok(fresh.work())
+    assert host.recent_shown == [[{"title": "new core"}]]
+
+
+def test_recent_postcommit_invalidation_never_restarts_after_close():
+    host = _harness()
+    host.refresh_recent()
+    pending = host.runner.requests[-1]
+    library_refresh.invalidate_recent(host)
+    host._closed = True
+    pending.ok([])
+    library_refresh.invalidate_recent(host)
+    assert len(host.runner.requests) == 1
+    assert host.recent_shown == []
+
+
+def test_startup_projection_reads_while_connection_has_no_result():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from cifereca.gui import startup_coordinator
+    host = _harness()
+    host._startup_local_only = True
+    host._startup_sync_state = "pending"
+    host.service.local_library_entries = lambda *, identity_id: [{"identity_id": identity_id, "local": True}]
+    idle = []
+    blocked, release = Event(), Event()
+    def connect(*, local_ready):
+        host.service._source_context_epoch = 1
+        local_ready()
+        blocked.set()
+        assert release.wait(5), "synthetic provider release missing"
+        return {"connected": [], "errors": {}}
+    host.service.connect_configured = lambda: pytest.fail("legacy connection")
+    host.service.connect_configured_for_startup = connect
+    startup_coordinator.connect_configured_sources(host, idle_add=idle.append)
+    assert len(host.runner.requests) == 1
+    connection = host.runner.requests[0]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        future = pool.submit(connection.work)
+        try:
+            assert blocked.wait(5)
+            assert not future.done()
+            assert len(idle) == 1
+            idle[0]()  # actual connection worker still blocked
+            assert len(host.runner.requests) == 3
+            reads = [(request, pool.submit(request.work)) for request in host.runner.requests[1:]]
+            for request, read in reads:
+                request.ok(read.result(timeout=5))
+            assert not future.done()
+            assert host.library_shown == [[{"identity_id": "alice", "local": True}]]
+            assert host.recent_shown == [[{"identity_id": "alice"}]]
+            library_refresh.refresh_startup_local_views(host)
+            assert len(host.runner.requests) == 3
+        finally:
+            release.set()
+        future.result(timeout=5)
+
+
+def test_opening_commit_promotes_library_once_after_local_read():
+    host = _harness()
+    host._startup_local_only = True
+    host.service.local_library_entries = lambda **_: [{"title": "local"}]
+    host.service.library_entries = lambda **_: [{"title": "canonical"}]
+    host.refresh_library()
+    old = host.runner.requests[-1]
+    library_refresh.startup_sync_outcome(host, "success")
+    library_refresh.invalidate_library(host)
+    old.ok(old.work())
+    assert host.library_shown == []
+    assert len(host.runner.requests) == 2
+    new = host.runner.requests[-1]
+    new.ok(new.work())
+    assert host.library_shown == [[{"title": "canonical"}]]
+
+
+@pytest.mark.parametrize("status", ["partial", "failed"])
+def test_failed_or_partial_opening_does_not_promote_persisted_rights(status):
+    host = _harness()
+    host._startup_local_only = True
+    calls = []
+    def local_read(**kwargs):
+        calls.append(kwargs)
+        return [{"title": "local"}]
+    host.service.local_library_entries = local_read
+    host.service.library_entries = lambda **_: pytest.fail("unconfirmed rights")
+    library_refresh.startup_sync_outcome(host, status)
+    host.refresh_library()
+    request = host.runner.requests[-1]
+    request.ok(request.work())
+    assert host.library_shown == [[{"title": "local"}]]
+    assert calls == ([{"identity_id": "alice", "include_unconfirmed": True}]
+                     if status == "partial" else [{"identity_id": "alice"}])
+    if status == "partial":
+        host.service.library_entries = lambda **_: [{"title": "canonical"}]
+        library_refresh.startup_sync_outcome(host, "success")
+        library_refresh.invalidate_library(host)
+        request = host.runner.requests[-1]
+        request.ok(request.work())
+        assert host.library_shown[-1] == [{"title": "canonical"}]
+
+
+@pytest.mark.parametrize("completion", ["ok", "err"])
+def test_failed_retry_retires_confirmed_library_and_coalesces_unconfirmed_read(completion):
+    host = _harness()
+    host._startup_local_only = False
+    host._startup_sync_state = "success"
+    labels = []
+    host.library_page = NS(subtitle_label=NS(set_label=labels.append))
+    host.service.library_entries = lambda **_: [{"title": "Previously confirmed"}]
+    host.service.local_library_entries = lambda **kw: (
+        [{"title": "Historical", "state": "remote_unconfirmed"}]
+        if kw.get("include_unconfirmed") is True else pytest.fail("lost notices")
+    )
+    host.refresh_library()
+    first = host.runner.requests[-1]
+    first.ok(first.work())
+    host.refresh_recent()
+    recent = host.runner.requests[-1]
+    recent.ok(recent.work())
+    host.refresh_library()
+    old = host.runner.requests[-1]
+    library_refresh.startup_sync_outcome(host, "failed")
+    assert host._startup_sync_state == "stale"
+    assert host.library_shown[-1] == []
+    assert host._library_loaded_scope is None
+    assert "indisponible" in labels[-1]
+    assert host.recent_shown == [[{"identity_id": "alice"}]]
+    assert len(host.runner.requests) == 3
+    getattr(old, completion)(old.work() if completion == "ok" else RuntimeError("retired read"))
+    assert host.library_shown[-1] == []
+    assert len(host.runner.requests) == 4
+    fresh = host.runner.requests[-1]
+    fresh.ok(fresh.work())
+    assert host.library_shown[-1] == [{"title": "Historical", "state": "remote_unconfirmed"}]
+    assert "indisponible" in labels[-1]
+    assert len(host.runner.requests) == 4
+
+
+def test_failed_retry_from_partial_keeps_notices_unconfirmed_and_refreshes_dates():
+    host = _harness()
+    host._startup_local_only = False
+    host._startup_sync_state = "partial"
+    calls = []
+    def read(**kwargs):
+        calls.append(kwargs)
+        return [{"title": "Historical", "state": "remote_unconfirmed"}]
+    host.service.local_library_entries = read
+    library_refresh.startup_sync_outcome(host, "failed")
+    assert host._startup_sync_state == "stale"
+    request, = host.runner.requests
+    request.ok(request.work())
+    assert calls == [{"identity_id": "alice", "include_unconfirmed": True}]

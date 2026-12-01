@@ -159,6 +159,26 @@ def test_bnf_empty_partial_and_paris_positive_are_independent_on_startup(
         assert next(x for x in service.storage.entitlements(provider_id="bnf-pret")
                     if x["loan_id"] == "loan-historical")["state"] == "active"
         assert not service.storage.acquisitions()
+
+        # Opening partial cannot turn an old BnF entitlement into a fresh
+        # right. Exact positive Paris evidence, including the primary alias,
+        # is displayed independently and does not change rights or actions.
+        before = service.storage.entitlements()
+        rows = service.local_library_entries(identity_id="default", include_unconfirmed=True)
+        rights = {r["provider_id"]: p for r in rows for p in r["possessions"]}
+        assert rights["paris"]["state"] == rights["bnf-pret"]["state"] == "unconfirmed"
+        assert type(rights["paris"]["opening_observed_at"]) is int
+        assert "opening_observed_at" not in rights["bnf-pret"]
+        from cifereca.gui.local_book_detail_sections import possession_usage_label
+        assert "Prêt observé le " in possession_usage_label(rights["paris"], "Paris")
+        assert "non confirmé" in possession_usage_label(rights["bnf-pret"], "BnF")
+        assert service.storage.entitlements() == before
+        # Rebinding the same source coordinates cannot reuse the old session.
+        attached(service, paris)
+        rows = service.local_library_entries(identity_id="default", include_unconfirmed=True)
+        assert not any("opening_observed_at" in p for r in rows for p in r["possessions"])
+        assert service.storage.entitlements() == before
+        assert pcalls == [paris] and bcalls == [bnf]
     finally:
         service.close()
 

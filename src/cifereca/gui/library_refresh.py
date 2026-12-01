@@ -74,6 +74,98 @@ def retire_outdated_library_snapshot(window):
     return False
 
 
+def _recent_scope(window):
+    scope = _library_scope(window)
+    return scope[:4] if scope is not None else None
+
+
+def retire_outdated_recent_snapshot(window):
+    loaded = getattr(window, "_recent_loaded_scope", None)
+    if loaded is not None and not _same_library_scope(loaded, _recent_scope(window)):
+        window._recent_loaded_scope = None
+        window._recent_loaded_generation = -1
+        window._recent_entries_cache = []
+        return True
+    return False
+
+
+def _set_library_startup_status(window, *, local_only):
+    if not hasattr(window, "_startup_local_only"):
+        return
+    label = getattr(getattr(window, "library_page", None), "subtitle_label", None)
+    if label is None:
+        return
+    state = getattr(window, "_startup_sync_state", "pending")
+    if local_only:
+        text = {
+            "pending": "Fichiers locaux · synchronisation en attente.",
+            "partial": "Fichiers locaux · actualisation des notices en cours.",
+            "failed": "Fichiers locaux · synchronisation indisponible, droits distants non confirmés.",
+        }.get(state, "Fichiers locaux · droits distants non confirmés.")
+    elif state == "partial":
+        text = "Synchronisation partielle · notices enregistrées, droits distants à vérifier."
+    elif state == "unconfirmed":
+        text = "Synchronisation terminée · notices enregistrées, droits distants à vérifier."
+    elif state == "stale":
+        text = "Synchronisation indisponible · notices enregistrées, droits distants à vérifier."
+    else:
+        text = "Projection après synchronisation · droits vérifiés à l’action."
+    label.set_label(text)
+
+
+def startup_sync_outcome(window, status):
+    if getattr(window, "_closed", False):
+        return
+    local_only = getattr(window, "_startup_local_only", False) is True
+    previous = getattr(window, "_startup_sync_state", None)
+    if not local_only and previous not in {"partial", "unconfirmed", "success", "stale"}:
+        return
+    if not local_only and status == "failed":
+        # A failed retry cannot keep displaying the last confirmed snapshot.
+        window._startup_sync_state = "stale"
+    else:
+        window._startup_sync_state = status
+    if previous == "success" and status != "success":
+        # Retire the rendered rights and their action widgets immediately.
+        # Reuse the canonical projector below; don't create a second GUI
+        # rights projector. Récents' physical snapshot remains available.
+        window._library_loaded_scope = None
+        window._library_loaded_generation = -1
+        window._library_entries_cache = []
+        show = getattr(window, "_show_library_entries", None)
+        if callable(show):
+            show([])
+    if status in {"success", "partial", "unconfirmed"}:
+        window._startup_local_only = False
+        # Successful/partial completion owns the existing invalidation.
+        if previous == "success" and status != "success":
+            _set_library_startup_status(window, local_only=False)
+    elif not local_only:
+        _set_library_startup_status(window, local_only=False)
+        invalidate_library(window)
+    else:
+        _set_library_startup_status(window, local_only=True)
+
+
+def refresh_startup_local_views(window):
+    """Admit local reads independently of the connection/Sync future."""
+    if (getattr(window, "_closed", False)
+            or getattr(window, "_startup_local_only", False) is not True):
+        return
+    if retire_outdated_library_snapshot(window):
+        window._show_library_entries([])
+    if retire_outdated_recent_snapshot(window):
+        window._show_recent_entries([])
+    if not _same_library_scope(
+        getattr(window, "_library_loaded_scope", None), _library_scope(window)
+    ):
+        passive_library_refresh(window)
+    if not _same_library_scope(
+        getattr(window, "_recent_loaded_scope", None), _recent_scope(window)
+    ):
+        window.refresh_recent()
+
+
 def passive_library_refresh(window):
     """Only route navigation may join a pending same-scope snapshot.
 
@@ -144,6 +236,8 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     identity_id = selected.identity_id if selected is not None else None
     generation = self._identity_context_generation
     all_profiles = getattr(self, "_library_all_profiles", False) is True
+    local_only = getattr(self, "_startup_local_only", False) is True
+    unconfirmed = not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed", "stale"}
     lookup = getattr(service, "identity_by_id", None)
     admitted_identity = lookup(identity_id) if callable(lookup) and identity_id else None
 
@@ -162,11 +256,19 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             # rows; never scan or call a supplier in this browse mode.
             from .library_global_projection import global_library_display_rows
             return global_library_display_rows(
-                service.library_entries_all_profiles(),
+                (service.library_entries_all_profiles(local_only=True, include_unconfirmed=True)
+                 if unconfirmed else service.library_entries_all_profiles(local_only=True)
+                 if local_only else service.library_entries_all_profiles()),
                 viewing_identity_id=identity_id,
             )
         if refresh_covers:
             service.catalog_scan(force_covers=True)
+        if local_only or unconfirmed:
+            if scan and not refresh_covers:
+                service.catalog_scan()
+            if unconfirmed:
+                return service.local_library_entries(identity_id=identity_id, include_unconfirmed=True)
+            return service.local_library_entries(identity_id=identity_id)
         return service.library_entries(identity_id=identity_id, scan=scan and not refresh_covers)
     def ok(entries: list[dict[str, Any]]) -> None:
         if (getattr(self, "_closed", False) or self.service is not service
@@ -181,10 +283,13 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             self.refresh_library(False)
             return
         if (not self._identity_request_current(identity_id, generation)
-                or (scope is not None and not _same_library_scope(scope, _library_scope(self)))):
+                or (scope is not None and not _same_library_scope(scope, _library_scope(self)))
+                or local_only != (getattr(self, "_startup_local_only", False) is True)
+                or unconfirmed != (not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed", "stale"})):
             self.refresh_library(False)
             return
         self._show_library_entries(entries)
+        _set_library_startup_status(self, local_only=local_only)
         # The same scoped snapshot drives the Library provider selector:
         # no provider I/O, no filesystem scan and no cross-profile hint.
         from .query_widget_factory_controller import refresh_library_origin_choices
@@ -213,7 +318,9 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             self.refresh_library(False)
             return
         if (not self._identity_request_current(identity_id, generation)
-                or (scope is not None and not _same_library_scope(scope, _library_scope(self)))):
+                or (scope is not None and not _same_library_scope(scope, _library_scope(self)))
+                or local_only != (getattr(self, "_startup_local_only", False) is True)
+                or unconfirmed != (not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed", "stale"})):
             self.refresh_library(False)
             return
         self.diagnostics.add("UI", "library refresh", "error", detail={"code": "library_refresh_failed"})
@@ -232,18 +339,36 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     )
 
 
+def invalidate_recent(self) -> None:
+    """A completed publication must not be lost behind an in-flight read."""
+    if getattr(self, "_closed", False):
+        return
+    if (getattr(self, "_recent_refresh_pending", False)
+            and getattr(self, "_recent_pending_service", self.service) is self.service):
+        self._recent_refresh_dirty = True
+        return
+    refresh = getattr(self, "refresh_recent", None)
+    if callable(refresh):
+        refresh()
+
+
 def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
     if getattr(self, "_closed", False):
         return
-    if self._recent_refresh_pending and control is None:
+    pending_service = getattr(self, "_recent_pending_service", self.service)
+    if self._recent_refresh_pending and control is None and pending_service is self.service:
         return
+    # A new read admitted after an invalidation supersedes that invalidation.
+    self._recent_refresh_dirty = False
     self._recent_refresh_pending = True
+    self._recent_pending_service = self.service
     self._recent_refresh_generation = getattr(self, "_recent_refresh_generation", 0) + 1
     request_generation = self._recent_refresh_generation
     service = self.service
     identity = service.current_identity
     identity_id = identity.identity_id if identity is not None else None
     generation = self._identity_context_generation
+    scope = _recent_scope(self)
     def work() -> list[dict[str, Any]]:
         # This already-admitted recent/SQLite read is scoped to the captured
         # Core instance and identity. UI navigation or window teardown is
@@ -255,17 +380,30 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
                 request_generation != self._recent_refresh_generation):
             return
         self._recent_refresh_pending = False
-        if not self._identity_request_current(identity_id, generation):
+        self._recent_pending_service = None
+        if getattr(self, "_recent_refresh_dirty", False):
+            self._recent_refresh_dirty = False
+            self.refresh_recent()
+            return
+        if (not self._identity_request_current(identity_id, generation)
+                or (scope is not None and not _same_library_scope(scope, _recent_scope(self)))):
             self.refresh_recent()
             return
         self._show_recent_entries(items)
         self._recent_loaded_generation = generation
+        self._recent_loaded_scope = scope
     def err(exc: BaseException) -> None:
         if (getattr(self, "_closed", False) or self.service is not service or
                 request_generation != self._recent_refresh_generation):
             return
         self._recent_refresh_pending = False
-        if not self._identity_request_current(identity_id, generation):
+        self._recent_pending_service = None
+        if getattr(self, "_recent_refresh_dirty", False):
+            self._recent_refresh_dirty = False
+            self.refresh_recent()
+            return
+        if (not self._identity_request_current(identity_id, generation)
+                or (scope is not None and not _same_library_scope(scope, _recent_scope(self)))):
             self.refresh_recent()
             return
         self.diagnostics.add("UI", "recent refresh", "error", detail={"code": "recent_refresh_failed"})

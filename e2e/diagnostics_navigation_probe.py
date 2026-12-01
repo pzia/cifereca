@@ -3551,17 +3551,21 @@ def main() -> int:
             coordination["overrides"].append((owner, name, name in vars(owner), vars(owner).get(name)))
             setattr(owner, name, value)
         original_read = w.service.library_entries
+        original_local_read = w.service.local_library_entries
         original_render = w._render_library
-        def measured_read(**kwargs):
-            start = monotonic()
-            try:
-                assert kwargs.get("scan") is False
-                return original_read(**kwargs)
-            except BaseException as exc:
-                coordination["errors"].append((type(exc).__name__, kwargs.get("scan")))
-                raise
-            finally:
-                coordination["reads"].append((kwargs.get("identity_id"), (monotonic()-start)*1000))
+        def measure_read(read, *, physical=False):
+            def measured_read(**kwargs):
+                start = monotonic()
+                try:
+                    if not physical:
+                        assert kwargs.get("scan") is False
+                    return read(**kwargs)
+                except BaseException as exc:
+                    coordination["errors"].append((type(exc).__name__, kwargs.get("scan")))
+                    raise
+                finally:
+                    coordination["reads"].append((kwargs.get("identity_id"), (monotonic()-start)*1000))
+            return measured_read
         def measured_render(*args, **kwargs):
             start = monotonic()
             identity = w.service.current_identity.identity_id
@@ -3569,7 +3573,8 @@ def main() -> int:
                 return original_render(*args, **kwargs)
             finally:
                 coordination["renders"].append((identity, (monotonic()-start)*1000))
-        override(w.service, "library_entries", measured_read)
+        override(w.service, "library_entries", measure_read(original_read))
+        override(w.service, "local_library_entries", measure_read(original_local_read, physical=True))
         override(w, "_render_library", measured_render)
         # Only the provider refresh is synthetic in this no-plugins fixture;
         # local SQLite reads, identity transitions and GTK rendering stay real.

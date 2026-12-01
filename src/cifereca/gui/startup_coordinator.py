@@ -73,6 +73,14 @@ def connect_configured_sources(
         window.dashboard_loading_status.set_label("Connexion aux sources en arrière-plan…")
         window.dashboard_loading_status.set_visible(True)
 
+    def local_ready():
+        # Called on the connection worker. Only enqueue GTK work.
+        def deliver():
+            if window.service is service:
+                from .library_refresh import refresh_startup_local_views
+                refresh_startup_local_views(window)
+        idle_add(once_while_open(window, deliver))
+
     def complete(result: dict[str, Any]) -> None:
         # A TaskRunner result may have been queued before close().
         # Detached GTK widgets must never receive its completion.
@@ -101,6 +109,9 @@ def connect_configured_sources(
             return
         _record_post_connect_ui_phase(window, "model_update", accounts_started)
         _TRACE_LOG.info("TRACE gui populate-accounts end")
+        if getattr(window, "_startup_local_only", False) is True:
+            from .library_refresh import refresh_startup_local_views
+            refresh_startup_local_views(window)
         _TRACE_LOG.info("TRACE gui populate-loans begin count=%s", len(window.service.last_loans))
         loans_started = time.perf_counter()
         window._populate_loans(window.service.last_loans)
@@ -175,6 +186,10 @@ def connect_configured_sources(
         release_startup()
         if getattr(window, "_closed", False) or window.service is not service:
             return
+        if getattr(window, "_startup_local_only", False) is True:
+            from .library_refresh import refresh_startup_local_views, startup_sync_outcome
+            startup_sync_outcome(window, "failed")
+            refresh_startup_local_views(window)
         if hasattr(window, "startup_status"):
             # Provider errors can include credentials or signed URLs.
             window.startup_status.set_label("Connexion aux sources indisponible.")
@@ -201,6 +216,13 @@ def connect_configured_sources(
         if callable(connect_with_caller)
         else service.connect_configured
     )
+    connect_for_startup = getattr(service, "connect_configured_for_startup", None)
+    if (caller_category == "startup/connect_configured"
+            and getattr(window, "_startup_local_only", False) is True):
+        if callable(connect_for_startup):
+            connect = partial(connect_for_startup, local_ready=local_ready)
+        else:
+            local_ready()
     # Startup and plugin activation are not user actions. A failed GTK
     # completion callback remains recorded in TaskRunner activity/diagnostics,
     # but must not open an unsolicited modal over the first loaded page.

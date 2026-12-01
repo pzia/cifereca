@@ -195,6 +195,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._recent_entries_cache: list[dict[str, Any]] = []
         self._library_refresh_pending = False
         self._recent_refresh_pending = False
+        self._startup_local_only = callable(getattr(self.service, "local_library_entries", None))
+        self._startup_sync_state = "pending"
         self._active_tasks: dict[int, tuple[int, str, str]] = {}
         self._finished_task_ids: set[int] = set()
         self._activity_hide_source: int | None = None
@@ -1591,6 +1593,8 @@ class MainWindow(Adw.ApplicationWindow):
             return "Achetable"
         if state == "remote_catalog":
             return "Notice de catalogue · sans droit attesté"
+        if state == "remote_unconfirmed":
+            return "Notice enregistrée · droit distant non confirmé"
         if state == "missing":
             return "Fichier manquant"
         return state.replace("_", " ").strip().capitalize() or "Disponible"
