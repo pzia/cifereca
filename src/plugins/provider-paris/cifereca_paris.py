@@ -1486,7 +1486,12 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                 or loan.source_account_id != (account.unique_id or "primary")
                 or loan.identity_id != account.identity_id):
             raise ProviderCapabilityError("paris_renew_physical_only")
-        return self.client.renew_loan(loan, "" if account.is_primary else account.unique_id)
+        # The typed observation and a physical renewal must not overlap.
+        # Revoke the one-shot marker before the POST, even if its outcome
+        # is uncertain. This does not authorize reuse in explicit Sync.
+        with self._loan_inventory_lock:
+            self._last_typed_loan_marker = None
+            return self.client.renew_loan(loan, "" if account.is_primary else account.unique_id)
 
     def digital_preferences(self, account: Account) -> dict[str, Any]:
         return self.client.pnb_preferences()
