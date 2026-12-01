@@ -65,9 +65,16 @@ def test_empty_marker_cannot_hide_results_or_contradict_nonzero_total():
     ('href="/Pages/Recherche/','href="https://evil.invalid/Pages/Recherche/'),
 ])
 def test_implicit_first_page_still_rejects_changed_query_or_origin(old,new):
-    with pytest.raises(PublicSearchParseError) as exc:
-        parse_public_search(fixture('loup-1').replace(old,new),public_search_url('loup',1))
-    assert 'PRIVATE' not in str(exc.value)
+    source = public_search_url('loup', 1)
+    original = parse_public_search(fixture('loup-1'), source)
+    page = parse_public_search(fixture('loup-1').replace(old,new), source)
+    assert page.total_results == original.total_results == 973
+    assert len(page.items) == 1 and page.items[0].record_id == original.items[0].record_id
+    assert page.items[0].metadata['source_url'] == source
+    assert not page.complete and page.diagnostics
+    assert not page.pagination_links and page.next_url is None
+    assert not page.facets
+    assert 'PRIVATE' not in repr(page.diagnostics)
 
 
 @pytest.mark.parametrize("counter", ["indisponible", "9999999999", "", "973 résultats"])

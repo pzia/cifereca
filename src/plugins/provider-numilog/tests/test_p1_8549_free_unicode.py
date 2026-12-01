@@ -130,3 +130,35 @@ def test_partial_public_projection_both_entrypoints_without_private_io(monkeypat
     finally:
         public.close()
         private.close()
+
+
+
+def test_native_unicode_client_follows_only_admitted_canonical_link(monkeypatch):
+    from cifereca.plugin_api import ProviderCapabilityError
+    from test_numilog_public_http_p0 import FakeResponse, setup_public_client
+
+    native = '%u00c9t%C3%A9'
+    nav = ('<nav class="pagination"><span class="PagerCurrentPage">1</span>'
+           + link(native, '&GRID_PAGE=1', '2') + '</nav>')
+    fake, parameters = setup_public_client(
+        monkeypatch, FakeResponse(body=body(card(1), 2, nav).encode('utf-8')))
+    session = public_provider.NumilogPublicSession(
+        credential_id='__public__', label='', credentials={}, options={})
+    try:
+        session.connect()
+        first = session.browse_public_search(QUERY)
+        assert first.next_url == public_search_url(QUERY, 1)
+        assert fake.requests == [('GET', URL)]
+        raw_url = 'https://www.numilog.com' + SEARCH_PATH + '?mode=brSimple&query=' + native + '&GRID_PAGE=1'
+        with pytest.raises(ProviderCapabilityError, match='unverified_navigation'):
+            session.follow_public_link(raw_url)
+        assert fake.requests == [('GET', URL)]
+        fake.response = FakeResponse(body=body(card(2), 2).encode('utf-8'))
+        later = session.follow_public_link(first.next_url)
+        assert later.page_index == 1 and later.items[0].record_id != first.items[0].record_id
+        assert fake.requests == [('GET', URL), ('GET', first.next_url)]
+        assert all(not row.owned and not row.downloadable for row in later.items)
+        assert all(not p['follow_redirects'] and not p['trust_env'] for p in parameters)
+        assert all('cookies' not in p and 'Authorization' not in p['headers'] for p in parameters)
+    finally:
+        session.close()
