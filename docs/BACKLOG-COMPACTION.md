@@ -45,16 +45,26 @@ L'adaptation technique ne vaut ni autorisation de compactage, ni de purge.
   `--stock-cutoff` peut uniquement réduire la borne. Retourne notamment
   l'empreinte, la génération et les métriques du candidat.
 - `python3 -m scripts.backlog_stock_preview` : prévisualisation autonome
-  via le cron existant, exclusivement sur main exact et switches mutateurs
-  fermés. Cohorte initiale fixe #1010 puis #1012 ; un candidat par passage.
-  Reçus canoniques v1 sur `staging/backlog/stock-preview-v1-N`, création
-  sous bail d'absence, sans texte source ni admission implicite. Chaque reçu
-  lie génération, empreinte, métriques, SHA source et identifiant de run ;
+  déclenchée par push ciblé sur main (adaptateur STOCK ou workflow modifié),
+  avec le cron existant en rattrapage. Main exact et switches mutateurs
+  fermés. Cohorte initiale fixe #1010 puis #1012, traitée en lot adaptatif,
+  sans temporisation entre candidats. Budget REST inchangé (300) ; inventaire
+  des exclusions mutualisé par lot, puis réserve conservatrice de 134
+  requêtes avant chaque candidat (deux snapshots de trois scans maximum,
+  jusqu'à 20 pages de commentaires par scan, et deux contrôles de main).
+  Si la réserve manque, reprendre au prochain passage. Reçus canoniques v1
+  sur `staging/backlog/stock-preview-v1-N`, création sous bail d'absence
+  après chaque candidat, sans texte source ni admission implicite. Chaque
+  reçu lie génération, empreinte, métriques, SHA source et identifiant de run ;
   la comparaison avec la reconstruction INC-025 est explicite. Les reçus
-  constituent le curseur : trou ou dérive bloquants, aucune nouvelle
-  observation après réception complète. Le job horaire peut encore démarrer,
-  mais ne rescane plus la cohorte reçue. Aucune modification des issues ou
-  des refs de corpus protégées. Ces reçus ne sont pas un staging intégral.
+  constituent le curseur : interruption sans retraitement du préfixe reçu,
+  trou ou dérive bloquants, aucune nouvelle observation après réception
+  complète. Le cron peut encore démarrer mais ne rescane plus les tickets.
+  Aucune modification des issues ou des refs de corpus protégées. Ces reçus
+  ne sont pas un staging intégral. Le parcours FLUX conserve son déclenchement
+  à la clôture et son rattrapage horaire, sous gardes distinctes ; le push
+  ciblé STOCK ne déclenche pas son writer. La suppression de la limite
+  d'un ticket par heure ne constitue pas une admission du stock global.
 - `stock-cycle` : dispatch manuel propriétaire sur main exact, garde
   `STOCK_WRITES_ENABLED = False` et variable `BACKLOG_STOCK_ENABLED`.
   La politique JSON du dispatch contient `cutoff`, `category`,

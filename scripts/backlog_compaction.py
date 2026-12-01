@@ -1178,7 +1178,12 @@ def stock_admission(env, current):
             and env.get("BACKLOG_UNIT_ENABLED") != "true"
             and env.get("BACKLOG_LEGACY_3205_ENABLED") != "true"
             and env.get("BACKLOG_STOCK_PURGE_ENABLED") != "true", "stock switch closed or conflicting")
-    policy = strict_json(env.get("BACKLOG_STOCK_POLICY", "{}"))
+    return stock_policy(env.get("BACKLOG_STOCK_POLICY", "{}"))
+
+
+def stock_policy(raw):
+    """Shared bounded campaign parser; workflow authority is checked by the caller."""
+    policy = strict_json(raw)
     exact_keys(policy, ("cutoff", "category", "approvals", "predecessor")
                if isinstance(policy, dict) and "predecessor" in policy else ("cutoff", "category", "approvals"))
     predecessor = policy.get("predecessor")

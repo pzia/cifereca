@@ -130,3 +130,60 @@ def test_dynamic_exclusion_prevents_purge(activated):
         with pytest.raises(core.Refusal, match="protected issue"):
             delegation.run_flow_purge(context(), SHA, api=api, stage=stage)
         purge.assert_not_called()
+
+
+def stock_context():
+    env = context()
+    policy = json.loads(env["BACKLOG_DELEGATED_AUTHORITY"])
+    policy["modes"] = ["stock-cycle", "stock-purge"]
+    policy["stock_limits"] = {"max_issues": 1, "categories": ["diffuse"],
+                              "cutoff": core.STOCK_CUTOFF}
+    env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(policy)
+    env["BACKLOG_FLOW_PURGE_ENABLED"] = "false"
+    env["BACKLOG_STOCK_ENABLED"] = "true"
+    env["BACKLOG_STOCK_POLICY"] = json.dumps({
+        "cutoff": core.STOCK_CUTOFF, "category": "diffuse",
+        "approvals": [{"number": 1010, "manifest_sha256": "e" * 64, "public_and_inactive": True}],
+    })
+    return env
+
+
+def test_stock_delegation_retains_static_guard(activated):
+    with pytest.raises(core.Refusal, match="stock switch"):
+        delegation.stock_request(stock_context(), SHA, "stock-cycle")
+
+
+def test_stock_delegation_calls_common_campaign(activated, monkeypatch):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    env = stock_context()
+    with patch.object(core, "main_guard"), patch.object(core, "stock_exclusions", return_value=set()), \
+         patch.object(core, "unit_cycle", return_value={"status": "STOCK_DONE"}) as cycle:
+        result = delegation.run_stock(env, SHA, "stock-cycle", api=api, stage=stage)
+        policy = json.loads(env["BACKLOG_STOCK_POLICY"])
+        cycle.assert_called_once_with(api, stage, {1010: policy["approvals"][0]}, set(),
+                                      stock=(core.STOCK_CUTOFF, "diffuse", None))
+    assert result["status"] == "STOCK_DONE"
+
+
+@pytest.mark.parametrize("change", ["category", "cohort", "cutoff", "missing_limits"])
+def test_stock_limits_refused_before_remote(activated, monkeypatch, change):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    env = stock_context()
+    policy = json.loads(env["BACKLOG_STOCK_POLICY"])
+    authority = json.loads(env["BACKLOG_DELEGATED_AUTHORITY"])
+    if change == "category":
+        policy["category"] = "dense"
+    elif change == "cohort":
+        policy["approvals"].append({"number": 1012, "manifest_sha256": "f" * 64, "public_and_inactive": True})
+    elif change == "cutoff":
+        authority["stock_limits"]["cutoff"] = "2026-11-01T00:00:00Z"
+    else:
+        del authority["stock_limits"]
+    env["BACKLOG_STOCK_POLICY"] = json.dumps(policy)
+    env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(authority)
+    api, stage = Mock(), Mock()
+    with pytest.raises(core.Refusal):
+        delegation.run_stock(env, SHA, "stock-cycle", api=api, stage=stage)
+    assert not api.mock_calls and not stage.mock_calls

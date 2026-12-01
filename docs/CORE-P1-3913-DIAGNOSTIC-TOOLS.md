@@ -35,7 +35,7 @@ preuve d'exécution d'un compte fournisseur authentifié.
 
 **Assainissement Backlog #8564 (T : audit/prévisualisation/balayage ; M : writer sous garde)** : `scripts/backlog_compaction.py` — collecte unitaire, réconciliation et revue, activation mutatrice distincte. CI/CD exécute, Backlog qualifie. Voir [contrat](BACKLOG-COMPACTION.md).
 
-**Prévisualisation STOCK autonome #8564 (T : lecture des issues ; M : création de reçus Git seulement)** : `scripts/backlog_stock_preview.py` — job horaire du workflow existant, `python3 -m scripts.backlog_stock_preview`, contexte GitHub Actions planifié obligatoire sur main exact. Cohorte initiale bornée #1010/#1012 ; reçus de métriques sans texte, création seule sous bail d'absence, reprise dédupliquée. Permission `issues: read` ; `contents: write` pour les refs de reçus dédiées. Ni modification des issues ni purge ni autorisation de compactage. Réception Backlog selon le [contrat](BACKLOG-COMPACTION.md).
+**Prévisualisation STOCK autonome #8564 (T : lecture des issues ; M : création de reçus Git seulement)** : `scripts/backlog_stock_preview.py` — job du workflow existant, `python3 -m scripts.backlog_stock_preview`, contexte GitHub Actions push ciblé ou cron de rattrapage sur main exact. Cohorte initiale bornée #1010/#1012 en lot adaptatif dans le budget REST (300), réserve avant chaque candidat ; reçus de métriques sans texte, création seule sous bail d'absence, reprise dédupliquée. Permission `issues: read` ; `contents: write` pour les refs de reçus dédiées. Ni modification des issues ni purge ni autorisation de compactage. Réception Backlog selon le [contrat](BACKLOG-COMPACTION.md).
 
 ## Légende : effets réels, pas étiquettes marketing
 
