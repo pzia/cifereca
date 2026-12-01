@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - tests/test_core_p0_8524_os_identity.py
+      - tests/test_core_p0_8524_independent_session_witness.py
+      - src/cifereca/core/library_organizer_session_witness.py
       - .github/workflows/organizer-os-identity.yml
 permissions:
   contents: read
@@ -29,24 +31,47 @@ jobs:
           py="$scratch/venv/bin/python"
           "$py" -m pip install pytest==8.3.5
           probe=tests/test_core_p0_8524_os_identity.py
-          git hash-object "$probe"
+          session_probe=tests/test_core_p0_8524_independent_session_witness.py
+          witness=src/cifereca/core/library_organizer_session_witness.py
+          for file in "$probe" "$session_probe" "$witness"; do
+            printf "%s " "$file"
+            git hash-object "$file"
+          done
           # The isolated hosted runner is disposable. No library, secrets,
           # global sysctl changes or repository write token are supplied.
           mkdir "$scratch/probe"
-          cp "$probe" "$scratch/probe/"
+          cp "$probe" "$session_probe" "$witness" "$scratch/probe/"
           cd "$scratch/probe"
           sudo -n -u '#65534' "$py" -I -c 'import os; assert os.geteuid() == 65534'
-          sudo -n "$py" -m pytest -vv -rs --junitxml=result.xml "$(basename "$probe")"
+          sudo -n "$py" -m pytest -vv -rs --junitxml=result.xml "$(basename "$probe")" "$(basename "$session_probe")"
           "$py" - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse("result.xml").findall(".//testcase")
-          assert {c.attrib["name"] for c in cases} == {
+          os_expected = {
               "test_distinct_uid_namespace_and_preopened_descriptor",
               "test_dac_and_lease_composition",
               "test_writer_must_reuse_leased_descriptor",
           }
-          assert len(cases) == 3
-          assert all(not any(c.find(tag) is not None for tag in
-                             ("skipped", "failure", "error")) for c in cases)
+          session_expected = {
+              "test_session_witness_refuses_unprivileged_or_same_process_peer",
+              *(f"test_root_parent_session_witness[{event}]" for event in
+                ("close", "second_packet", "config_replaced", "bad_packet")),
+          }
+          expected = {
+              "test_core_p0_8524_os_identity": os_expected,
+              "test_core_p0_8524_independent_session_witness": session_expected,
+          }
+          assert len(cases) == 8
+          assert len(os_expected) == 3 and len(session_expected) == 5
+          for module, names in expected.items():
+              for name in sorted(names):
+                  matches = [c for c in cases
+                             if c.get("classname", "").split(".")[-1] == module
+                             and c.get("name") == name]
+                  assert len(matches) == 1, (module, name, "absent or duplicate")
+                  assert all(matches[0].find(tag) is None for tag in
+                             ("skipped", "failure", "error")), (module, name)
+                  print(f"{module}::{name} PASS")
           print("OS_IDENTITY_QUALIFICATION: 3 PASS, 0 SKIP")
+          print("INDEPENDENT_SESSION_QUALIFICATION: 5 PASS, 0 SKIP")
           PY
