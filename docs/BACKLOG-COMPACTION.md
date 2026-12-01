@@ -223,3 +223,22 @@ La purge logique n'est pas une preuve d'effacement physique.
 #8200. Les deux nettoyeurs protègent `staging/backlog/*`. Le
 [contrat v1 historique](https://github.com/pzia/cifereca/blob/0ab5a86347f43582376d044971b8a920e999e64d/docs/BACKLOG-COMPACTION.md)
 est une référence de lecture uniquement. Aucune réactivation ni dégel global.
+
+### Réception de la délégation unifiée (#8564)
+
+Le point d'entrée `scripts/backlog_delegation.py` est une frontière d'admission du workflow unique, pas un deuxième writer. Les modes `flow-purge`, `stock-cycle` et `stock-purge` sont réservés au principal distinct explicitement habilité. La variable de dépôt `BACKLOG_DELEGATED_AUTHORITY` est administrée séparément des inputs ; exemple de structure (identité fictive, **non autorisée**) :
+
+```json
+{"version":1,"repository":"pzia/cifereca","principal":{"login":"backlog-delegate","id":987654},"modes":["flow-purge","stock-cycle","stock-purge"],"stock_limits":{"max_issues":1,"categories":["diffuse"],"cutoff":"2026-12-01T00:00:00Z"}}
+```
+
+Le login `pzia` et son ID sont expressément refusés comme principal délégué, même si les agents actuels partagent cette connexion. Ni un commentaire signé textuellement « Backlog », ni une preuve de compilation, ni une PR fusionnée ne confèrent cette habilitation. **Prérequis de mise en RUN :** fournir une identité distincte, un accès agent effectivement capable de déclencher le workflow (sans exposer de secret), et faire recevoir par le propriétaire ses modes et limites. Le connecteur actuel n'atteste pas cette capacité.
+
+Recette bornée, dans l'ordre :
+1. Réception CI du HEAD exact ; gardes fermées. Vérifier les refus synthétiques de principal, contexte, mode, limites, exclusions et dérive, et les ports communs.
+2. Qualifier le principal et le dispatch exact sur main dans un périmètre non mutateur, sans admettre un simple nom de rôle. Faire recevoir la politique permanente FLUX (classe, labels, quiescence et exclusions) et les limites STOCK.
+3. Après autorisation opérationnelle explicite et bornée, recevoir un ticket FLUX éligible : clôture ou rattrapage H:17, staging vérifié avant écriture, DONE authentifié, capitalisation utile ou verdict motivé sans connaissance nouvelle. Tester reprise après interruption, sans réécrire un ticket terminal.
+4. Recevoir une revue exacte par Backlog habilité et purger logiquement via `unit_purge`. Rejouer l'autorisation exacte pour tester l'idempotence et la reprise après perte d'accusé. La reprise sur un main avancé n'est pas encore qualifiée : ne pas substituer une revue différente à un journal PURGE-START déjà émis ; préserver le staging si présent et refuser en cas de divergence.
+5. Qualifier ensuite une campagne STOCK finie déclenchée par l'agent habilité, reprendre jusqu'à STOCK_DONE, recevoir les purges autorisées et mesurer le gain net sur périmètre figé (issues, stagings, journaux, documents, curseurs), coûts et absence de perte indispensable. Ne déclarer RUN qu'après réception des preuves et de l'objectif applicable.
+
+Aucune activation, purge ou réouverture de #8564 par cette recette. #874, #3205, #8418 et Focus concurrents restent protégés.
