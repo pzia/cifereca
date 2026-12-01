@@ -57,6 +57,7 @@ def inspect(n, *, engine, api, stage, excluded, measure=None):
         status = "FLOW_RECONCILE"
     digest = engine.sha256(raw)
     pending, applied = engine.unit_reconcile(manifest, clean)
+    admitted, journals = engine.unit_admission_tail(journals, digest + " " + str(commit))
     receipt = engine.UNIT_DONE + digest + " " + str(commit)
     engine.require(journals in ([], [receipt]) and (not journals or not pending),
                    "unit journal state conflict")
@@ -67,6 +68,7 @@ def inspect(n, *, engine, api, stage, excluded, measure=None):
             "status": "FLOW_DONE" if journals else status, "manifest_sha256": digest,
             "stage_sha": commit, "stage_bytes": len(raw), "pending": len(pending),
             "applied": applied, "authorization_verified": False,
+            "admission_receipt_verified": admitted,
             "destruction_enabled": False,
             **({"measurement": measure(engine, manifest, live, raw, commit)} if measure else {})}
 
@@ -147,11 +149,12 @@ def measurement(engine, manifest, live, raw, commit):
     visible = engine.metrics(engine.issue_texts(live))["bytes"]
     targets = engine.metrics([engine.unit_replacement(t, manifest["number"]) for t in originals])["bytes"]
     stage = len(raw) if commit is not None else 0
+    overhead = 560 + engine.UNIT_ADMISSION_BYTES  # conservative standing-flow projection
     return {"original_bytes": before, "visible_bytes": visible, "staging_bytes": stage,
             "observed_delta_bytes": before - visible - stage,
-            "projected_retained_bytes": targets + 560 + len(raw),
-            "projected_after_authorized_purge_bytes": targets + 560,
-            "receipt_estimate_bytes": 560, "global_gain_proven": False}
+            "projected_retained_bytes": targets + overhead + len(raw),
+            "projected_after_authorized_purge_bytes": targets + overhead,
+            "receipt_estimate_bytes": overhead, "global_gain_proven": False}
 
 
 def cursor_step(raw, revision, now, *, engine, api, stage, excluded, read_page, visit=None, reserve=None):
@@ -434,7 +437,7 @@ def apply_candidate(n, *, engine, api, stage, excluded, approvals, now=None):
         if str(exc) not in engine.UNIT_SCAN_REFUSALS | FLOW_TERMINAL_REFUSALS | {
                 "unit approval drift", "flow generation drift", "unit identity or generation drift",
                 "unit metadata drift", "unit text divergence", "flow standing provenance or scope refused",
-                "flow standing quiescence pending"}:
+                "flow standing quiescence pending", "flow staging admission missing", "unit admission receipt drift"}:
             raise
         return {"number": n, "status": "REFUSED", "reason": str(exc)}
     engine.require(result["status"] in ("UNIT_PARTIAL", "UNIT_DONE")

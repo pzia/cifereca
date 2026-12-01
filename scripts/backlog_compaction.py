@@ -512,7 +512,7 @@ def unit_replacement(text, n):
         stub += "\nRéférences : " + " ".join(refs)
     return stub if len(stub) < len(text) and len(stub.encode()) < len(text.encode()) else text
 
-def unit_plan(snap, excluded=()):
+def unit_plan(snap, excluded=(), *, journal_overhead=560):
     n = unit_eligible(snap, excluded)
     projection = public_projection(snap)
     originals = issue_texts(snap)
@@ -522,7 +522,6 @@ def unit_plan(snap, excluded=()):
                 "metadata_sha256": unit_metadata(snap), "snapshot": projection}
     require(len(encode(manifest)) <= STAGE_LIMIT, "staging issue too large")
     # Count durable DONE and purge receipts; temporary staging is reported separately.
-    journal_overhead = 560
     require(all(metrics(originals)[k] - metrics(targets)[k] > journal_overhead
                 for k in ("bytes", "characters")), "no unit gain")
     return manifest
@@ -820,6 +819,19 @@ def unit_scan(api, page, excluded=()):
             "results": results, "destruction_enabled": False}
 
 
+UNIT_ADMITTED = "BACKLOG-STAGING-UNIT-ADMITTED v2 "
+UNIT_ADMISSION_BYTES = len(UNIT_ADMITTED) + 105  # digest, separator, commit
+
+
+def unit_admission_tail(journals, receipt):
+    """Only an authenticated, exact first admission may precede the usual journal."""
+    marker = UNIT_ADMITTED + receipt
+    if journals and journals[0].startswith(UNIT_ADMITTED):
+        require(journals[0] == marker, "unit admission receipt drift")
+        return True, journals[1:]
+    return False, journals
+
+
 UNIT_DONE = "BACKLOG-STAGING-UNIT-DONE v2 "
 UNIT_PURGE_START = "BACKLOG-STAGING-UNIT-PURGE-START v2 "
 UNIT_PURGED = "BACKLOG-STAGING-UNIT-PURGED v2 "
@@ -836,7 +848,7 @@ def unit_key(issue):
 def unit_split(snap):
     """Separate authenticated technical journal from the original comments."""
     journals = [c for c in snap["comments"] if c["body"].startswith("BACKLOG-STAGING-")]
-    require(all(c["body"].startswith((UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED, UNIT_RESTORE_START, UNIT_RESTORED))
+    require(all(c["body"].startswith((UNIT_ADMITTED, UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED, UNIT_RESTORE_START, UNIT_RESTORED))
                 and {k: c["user"].get(k) for k in UNIT_BOT} == UNIT_BOT
                 for c in journals), "foreign or unauthenticated journal")
     original = {"issue": dict(snap["issue"]),
@@ -898,10 +910,12 @@ def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generat
     require(len(refs) <= 1, "ambiguous unit staging")
     commit = stage.remote_head(key)
     require(len(refs) == int(commit is not None), "other generation or ref drift")
+    admitted = False
     if commit is None:
         if stock is not None:
             stock_scope(live, stock[0], stock[1], excluded)
-        manifest = unit_plan(live, excluded)
+        manifest = (unit_plan(live, excluded, journal_overhead=560 + UNIT_ADMISSION_BYTES)
+                    if flow_admit is not None else unit_plan(live, excluded))
         raw = encode(manifest)
         if flow_admit is not None:
             approval = flow_admit(live, manifest, raw, False)
@@ -911,8 +925,16 @@ def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generat
         commit = stage.publish(key, raw)
     else:
         raw, manifest = unit_bound_stage(stage, key, commit)
+        if flow_cost:
+            _, markers = unit_split(live)
+            admitted, _ = unit_admission_tail(markers, sha256(raw) + " " + commit)
         if flow_admit is not None:
-            approval = flow_admit(live, manifest, raw, True)
+            if not admitted:
+                # Crash after publish but before admission: only a pristine, exact re-plan is safe.
+                require(not markers and encode(unit_plan(live, excluded,
+                        journal_overhead=560 + UNIT_ADMISSION_BYTES)) == raw,
+                        "flow staging admission missing")
+            approval = flow_admit(live, manifest, raw, admitted)
             unit_authorized(n, approval, excluded)
     require(sha256(raw) == approval["manifest_sha256"], "unit approval drift")
     if stock is not None:
@@ -927,11 +949,20 @@ def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generat
         else:
             require(before is None or same_after_write(before, seen), "unit concurrent edit")
         clean, journals = unit_split(seen)
+        seen_admitted, journals = unit_admission_tail(journals, receipt)
+        require(seen_admitted == admitted, "unit admission receipt drift")
         pending, applied = unit_reconcile(manifest, clean)
         require(journals in ([], [UNIT_DONE + receipt]), "unit journal state conflict")
         require(not journals or not pending, "unit incomplete with DONE")
         return seen, pending, applied, journals
-    live, pending, applied, journals = guard()
+    live, pending, applied, journals = guard(live if flow_admit is not None and not admitted else None)
+    if flow_admit is not None and not admitted:
+        require(not journals and not applied, "flow staging admission missing")
+    if flow_admit is not None and not admitted and api.remaining >= 2 * flow_cost + 1:
+        require(stage.remote_head(key) == commit, "unit staging drift")
+        live = unit_mark(api, n, live, UNIT_ADMITTED + receipt)
+        admitted = True
+        live, pending, applied, journals = guard(live)
     # The full post-mutation snapshot is also the next pre-mutation snapshot.
     # No extra transport or unrelated work between them; retain the exact ref
     # check before every write and verify every field after it. GitHub has no
@@ -944,7 +975,7 @@ def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generat
         batch = min(25, max(0, (remaining - 2 * scan_cost - 1) // (scan_cost + 1)))
         require(not pending or batch > 0, "stock API budget insufficient for safe batch")
     for cid, target in pending[:batch]:
-        if flow_cost and api.remaining < flow_cost + 1:
+        if (flow_admit is not None and not admitted) or (flow_cost and api.remaining < flow_cost + 1):
             break  # Leave the verified staging and resume on a later cycle.
         require(pending and pending[0] == (cid, target) and not journals, "unit plan drift")
         require(stage.remote_head(key) == commit, "unit staging drift")
@@ -955,7 +986,8 @@ def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generat
             api.replace_comment(cid, target)
             change = {"comment": (cid, target)}
         live, pending, applied, journals = guard(live, change)
-    if not pending and not journals and (not flow_cost or api.remaining >= 2 * flow_cost + 1):
+    if (not pending and not journals and (flow_admit is None or admitted)
+            and (not flow_cost or api.remaining >= 2 * flow_cost + 1)):
         require(stage.remote_head(key) == commit, "unit staging drift")
         live = unit_mark(api, n, live, UNIT_DONE + receipt)
         live, pending, applied, journals = guard(live)
@@ -1001,6 +1033,7 @@ def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_e
     key = unit_key(live["issue"])
     clean, journals = unit_split(live)
     receipt = review["manifest_sha256"] + " " + commit
+    admitted, journals = unit_admission_tail(journals, receipt)
     start = UNIT_PURGE_START + receipt + " " + sha256(encode(review)) + " " + unit_compacted_digest(clean)
     done = UNIT_DONE + receipt
     purged = UNIT_PURGED + receipt
@@ -1024,7 +1057,8 @@ def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_e
     main_guard(api, current)
     after = snapshot(api, n)
     clean, journals = unit_split(after)
-    require(unit_compacted_digest(clean) == start.rsplit(" ", 1)[1]
+    after_admitted, journals = unit_admission_tail(journals, receipt)
+    require(after_admitted == admitted and unit_compacted_digest(clean) == start.rsplit(" ", 1)[1]
             and journals in ([done, start], [done, start, purged]), "purge receipt drift")
     if journals == [done, start]:
         after = unit_mark(api, n, after, purged)
@@ -1050,6 +1084,7 @@ def unit_restore(api, stage, review, current, excluded=(), evidence_at=canonical
     start = UNIT_RESTORE_START + receipt + " " + sha256(encode(review))
     restored = UNIT_RESTORED + receipt
     clean, journals = unit_split(live)
+    admitted, journals = unit_admission_tail(journals, receipt)
     base = [UNIT_DONE + receipt] if journals[:1] == [UNIT_DONE + receipt] else []
     require(journals in (base, base + [start], base + [start, restored]), "restore journal conflict")
     if journals == base:
@@ -1061,7 +1096,8 @@ def unit_restore(api, stage, review, current, excluded=(), evidence_at=canonical
         seen = snapshot(api, n)
         require(same_after_write(before, seen), "restore concurrent edit")
         clean, markers = unit_split(seen)
-        require(markers in (base + [start], base + [start, restored]), "restore journal drift")
+        seen_admitted, markers = unit_admission_tail(markers, receipt)
+        require(seen_admitted == admitted and markers in (base + [start], base + [start, restored]), "restore journal drift")
         pending, _ = unit_reconcile(manifest, clean, restoring=True)
         require(markers[-1] != restored or not pending, "restored receipt divergence")
         return seen, pending, markers

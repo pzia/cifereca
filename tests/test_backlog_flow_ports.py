@@ -205,6 +205,7 @@ class TestFlow(unittest.TestCase):
         self.e.encode.return_value = b"manifest"
         self.e.sha256.return_value = "digest"
         self.e.unit_reconcile.return_value = ([(None, "target")], 0)
+        self.e.unit_admission_tail.side_effect = c.unit_admission_tail
         self.stage = Mock(remote="origin")
         self.stage.run.return_value = b""
         self.stage.remote_head.return_value = None
@@ -296,6 +297,7 @@ class TestCycle(unittest.TestCase):
         self.e.encode.side_effect = lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")).encode()
         self.e.exact_keys.side_effect = lambda obj, keys: require(type(obj) is dict and set(obj) == set(keys), "keys")
         self.e.metrics.side_effect = lambda texts: {"bytes": sum(len(t.encode()) for t in texts)}
+        self.e.UNIT_ADMISSION_BYTES = c.UNIT_ADMISSION_BYTES
         self.e.issue_texts.side_effect = lambda snap: [snap["issue"]["body"]] + [c["body"] for c in snap["comments"]]
         self.e.unit_replacement.side_effect = lambda t, n: "stub"
         self.e.sha256.side_effect = lambda b: hashlib.sha256(b).hexdigest()
@@ -382,11 +384,11 @@ class TestCycle(unittest.TestCase):
         live = {"issue": {"body": "stub"}, "comments": [{"body": "done"}]}
         m = measurement(self.e, {"snapshot": original, "number": 9000}, live, b"x" * 1100, "commit")
         self.assertEqual(m["observed_delta_bytes"], -108)
-        self.assertEqual(m["projected_retained_bytes"], 1664)
+        self.assertEqual(m["projected_retained_bytes"], 1664 + c.UNIT_ADMISSION_BYTES)
         row = {"number": 9000, "generation": self.now, "measurement": m}
         g = gain_summary([row], cursor_bytes=100, document_delta_bytes=20)
         self.assertEqual(g["observed_net_gain_bytes"], -228)
-        self.assertEqual(g["conditional_purge_gain_bytes"], 316)
+        self.assertEqual(g["conditional_purge_gain_bytes"], 316 - c.UNIT_ADMISSION_BYTES)
         self.assertFalse(g["global_gain_proven"])
         with self.assertRaises(ValueError):
             gain_summary([row, row], cursor_bytes=0, document_delta_bytes=0)
@@ -635,7 +637,7 @@ class TestStandingFlow(unittest.TestCase):
         stage.remote_head.return_value = None
         def reject(*args):
             raise c.Refusal("flow standing provenance or scope refused")
-        with patch.multiple(c, snapshot=lambda *_: live, unit_key=lambda _: "key", unit_plan=lambda *_: manifest):
+        with patch.multiple(c, snapshot=lambda *_: live, unit_key=lambda _: "key", unit_plan=lambda *_, **kw: manifest):
             with self.assertRaises(c.Refusal):
                 c.unit_apply(api, stage, 9000, None, f.PROTECTED, flow_admit=reject)
         stage.publish.assert_not_called()
@@ -675,3 +677,85 @@ class TestStandingFlow(unittest.TestCase):
                 c.unit_apply(api, stage, n, None, flow_admit=Mock())
         self.assertEqual(api.mock_calls, [])
         self.assertEqual(stage.mock_calls, [])
+
+
+class TestDurableAdmission(unittest.TestCase):
+    def setUp(self):
+        from copy import deepcopy
+        self.copy = deepcopy
+        self.live = {"issue": {"number": 9000, "closed_at": "2026-12-01T01:00:00Z",
+                               "labels": [], "body": "original", "comments": 0}, "comments": []}
+        self.manifest = {"snapshot": self.copy(self.live)}
+        self.raw = c.encode(self.manifest)
+        self.commit = "b" * 40
+        self.receipt = c.sha256(self.raw) + " " + self.commit
+        self.api = Mock(remaining=300)
+        self.stage = Mock(remote="local")
+        self.stage.run.return_value = b"ref\n"
+        self.stage.remote_head.return_value = self.commit
+        self.stage.read_remote.return_value = self.raw
+        self.api.replace_body.side_effect = self.replace_body
+        self.admit = Mock(side_effect=lambda live, manifest, raw, staged: {
+            "number": 9000, "manifest_sha256": c.sha256(raw), "public_and_inactive": True})
+
+    def snapshot(self, *args):
+        self.api.remaining -= 10
+        return self.copy(self.live)
+
+    def plan(self, live, *args, **kw):
+        return {"snapshot": self.copy(live)}
+
+    def replace_body(self, n, target):
+        self.assertIn(c.UNIT_ADMITTED + self.receipt, c.unit_split(self.live)[1])
+        self.live["issue"]["body"] = target
+
+    def mark(self, api, n, before, marker, user=None):
+        self.live["comments"].append({"body": marker, "user": user or dict(c.UNIT_BOT)})
+        self.live["issue"]["comments"] += 1
+        return self.snapshot(api, n)
+
+    def run_writer(self):
+        with patch.multiple(c, snapshot=self.snapshot, unit_key=lambda _: "key", unit_plan=self.plan,
+                            unit_bound_stage=lambda *_: (self.raw, self.manifest),
+                            unit_reconcile=lambda m, clean: ([(None, "target")], 0) if clean["issue"]["body"] == "original" else ([], 1),
+                            expected_change=lambda *a, **k: None, same_after_write=lambda *_: True,
+                            unit_mark=self.mark):
+            return c.unit_apply(self.api, self.stage, 9000, None, f.PROTECTED, flow_admit=self.admit)
+
+    def test_unmarked_pristine_stage_is_replanned_before_authenticated_admission(self):
+        result = self.run_writer()
+        self.assertEqual(result["status"], "UNIT_DONE")
+        self.assertFalse(self.admit.call_args.args[-1])
+        self.assertEqual(c.unit_split(self.live)[1], [c.UNIT_ADMITTED + self.receipt, c.UNIT_DONE + self.receipt])
+        self.api.remaining = 300
+        self.assertEqual(self.run_writer()["status"], "UNIT_DONE")
+        self.assertTrue(self.admit.call_args.args[-1])
+        self.api.replace_body.assert_called_once()
+        self.stage.publish.assert_not_called()
+
+    def test_unmarked_changed_stage_refuses_before_admission(self):
+        self.live["issue"]["body"] = "target"
+        with self.assertRaisesRegex(c.Refusal, "flow staging admission missing"):
+            self.run_writer()
+        self.admit.assert_not_called()
+        self.api.replace_body.assert_not_called()
+        self.assertEqual(self.live["comments"], [])
+
+    def test_foreign_or_mismatched_admission_refuses(self):
+        for marker, author in ((c.UNIT_ADMITTED + self.receipt, {"login": "other", "id": 1}),
+                               (c.UNIT_ADMITTED + "f" * 64 + " " + self.commit, c.UNIT_BOT)):
+            self.live["comments"] = [{"body": marker, "user": author}]
+            self.live["issue"]["comments"] = 1
+            self.api.remaining = 300
+            with self.assertRaises(c.Refusal):
+                self.run_writer()
+        self.admit.assert_not_called()
+        self.api.replace_body.assert_not_called()
+
+    def test_admission_preserves_existing_purge_and_restore_journal_tail(self):
+        done = c.UNIT_DONE + self.receipt
+        for tail in ([], [done], [done, c.UNIT_PURGE_START + self.receipt + " review digest"],
+                     [done, c.UNIT_PURGE_START + self.receipt + " review digest", c.UNIT_PURGED + self.receipt],
+                     [c.UNIT_RESTORE_START + self.receipt + " review", c.UNIT_RESTORED + self.receipt]):
+            self.assertEqual(c.unit_admission_tail(tail, self.receipt), (False, tail))
+            self.assertEqual(c.unit_admission_tail([c.UNIT_ADMITTED + self.receipt] + tail, self.receipt), (True, tail))
