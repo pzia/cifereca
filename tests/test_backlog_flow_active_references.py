@@ -112,6 +112,7 @@ def test_open_endpoint_allowlist_exact():
 def test_real_flow_entry_refuses_before_writer():
     api = Mock(spec=core.WriteAPI)
     api.remaining = 300
+    api.get.return_value = {"ref": "refs/heads/main", "object": {"sha": "a" * 40}}
     stage = Mock()
     with patch.object(flow, "workflow_context", return_value="issues"), \
          patch.object(flow, "flow_policy", return_value={"standing": {}}), \
@@ -125,3 +126,4 @@ def test_real_flow_entry_refuses_before_writer():
         assert result["status"] == "REFUSED"
         assert result["reason"] == "active incoming reference"
         writer.assert_not_called()
+        api.get.assert_called_once_with("/git/ref/heads/main")

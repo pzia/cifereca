@@ -42,9 +42,21 @@ ouvert par le callback local autorisé ; aucun droit réseau ne s'en déduit.
   89,68/82,29 s avant correction. Mesurer première peinture, disponibilité
   d'actions, fraîcheur finale, nombre de sync/rebinds, CPU/RSS sur protocole
   comparable. Captures froid/chaud reçues, opening-sync partial aux deux
-  démarrages ; aucune amélioration chiffrée terrain ni PASS global présumé.
+  démarrages ; ce corpus initial ne qualifiait aucun gain après correction.
   [Froid](https://github.com/pzia/cifereca/issues/8481#issuecomment-7275743311),
   [chaud](https://github.com/pzia/cifereca/issues/8481#issuecomment-7275785386).
+- [Réception terrain complémentaire du 01/12/2026](https://github.com/pzia/cifereca/issues/8481#issuecomment-7322129382) :
+  trois sessions avant (`1f8c0f34a7d8`), une après (`3ac0790c9246`),
+  build 0.9.44+dev.13. Premier rendu Bibliothèque terminé T+138,99/142,38/136,23 s
+  avant, T+15,23 s après ; refresh terminé T+16,36 s avant fin connexion
+  T+30,30 s et admission Sync T+33,20 s. Projection initiale 636 entrées puis
+  652 après actualisation ; les trois références avant avaient 652 entrées.
+  Gain observé du délai de rendu journalisé, environ 89 % par rapport à la
+  médiane avant, non attribuable à une accélération Sync. Opening-sync reste
+  failed/partial (95,370 s après, médiane avant 92,613 s). Pas de contrôle
+  froid/chaud OS ou OFF/ON apparié, une seule session après : ni p95 robuste,
+  ni preuve de peinture visuelle/actions, ni CPU/RSS, ni PASS terrain global.
+  #8481 et #2433 conservent leurs critères et PU ; #8543/#2431 distincts.
 - [#2433](https://github.com/pzia/cifereca/issues/2433) :
   contention résiduelle du verrou d'acquisition, lectures indépendantes
   seulement sur preuve de sûreté, mutations exclusives S2/S3 et réadmission

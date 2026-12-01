@@ -592,7 +592,8 @@ class TestStandingFlow(unittest.TestCase):
 
     def fixture(self):
         from copy import deepcopy
-        author = {"user": {"id": c.OWNER_ID}, "author_association": "OWNER", "performed_via_github_app": None}
+        author = {"user": {"id": c.OWNER_ID, "login": "pzia"},
+                  "author_association": "OWNER", "performed_via_github_app": None}
         issue = dict(author, number=9000, closed_by={"id": c.OWNER_ID}, locked=False,
                      milestone=None, labels=[], sub_issues_summary={"total": 0},
                      comments=1, closed_at=self.generation, updated_at=self.generation)

@@ -328,7 +328,7 @@ def workflow_context(env, current, engine):
         "GITHUB_WORKFLOW_REF": engine.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
     }.items()), "invalid flow workflow context")
     engine.require(all(env.get(k) != "true" for k in ("BACKLOG_UNIT_ENABLED",
-        "BACKLOG_LEGACY_3205_ENABLED")),
+        "BACKLOG_LEGACY_3205_ENABLED", "BACKLOG_FLOW_V1_8542_ENABLED")),
         "conflicting flow admission")
     kind = env.get("GITHUB_EVENT_NAME")
     engine.require(kind in ("issues", "schedule", "workflow_dispatch"), "invalid flow trigger")
@@ -342,8 +342,11 @@ def workflow_context(env, current, engine):
 # from a closure, a public URL, a label, or a successful preview.
 FLOW_COMPACTION_ENABLED = False
 # Separate, bounded headroom for one exact V1 reference review. No change to
-# snapshot/writer reserves, ordinary FLUX, STOCK, purge or read-only budgets.
+# snapshot/writer reserves, STOCK, purge or read-only budgets.
 FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS = 360
+# V2 only: the complete active inventory plus exclusions and the unchanged
+# writer reserve exceeded 300 requests on the observed 78-object inventory.
+FLOW_STANDING_MAX_API_REQUESTS = 360
 
 
 def flow_policy(env, engine):
@@ -380,10 +383,21 @@ def parse_flow_policy(raw, engine):
     return result
 
 
+# Explicit opt-in only: owner-attributed actions through the observed connector.
+# GitHub App identity is provenance, not independent authority to act as owner.
+OWNER_CONNECTOR = {"id": 1144995, "slug": "chatgpt-codex-connector"}
+
+
 def standing_policy(policy, engine):
     """Owner-approved class, not an inference that public content is safe."""
-    engine.exact_keys(policy, ("version", "repository", "cutoff", "scope",
-                              "public_and_inactive", "quiet_hours", "allowed_labels"))
+    keys = ("version", "repository", "cutoff", "scope",
+            "public_and_inactive", "quiet_hours", "allowed_labels")
+    engine.exact_keys(policy, keys + ("owner_connector",) if "owner_connector" in policy else keys)
+    if "owner_connector" in policy:
+        engine.exact_keys(policy["owner_connector"], ("id", "slug"))
+        engine.require(type(policy["owner_connector"]["id"]) is int
+                       and policy["owner_connector"] == OWNER_CONNECTOR,
+                       "invalid standing owner connector")
     labels = policy["allowed_labels"]
     engine.require(policy["scope"] == "owner-public-quiescent"
                    and policy["public_and_inactive"] is True
@@ -408,9 +422,17 @@ def standing_approval(policy, now, engine, live, manifest, raw, staged):
     issue = clean["issue"]
     original = manifest["snapshot"]
     def owner(row):
-        return ((row.get("user") or {}).get("id") == engine.OWNER_ID
+        user = row.get("user") or {}
+        app = row.get("performed_via_github_app")
+        direct = "performed_via_github_app" in row and app is None
+        delegated = (policy.get("owner_connector") == OWNER_CONNECTOR
+                     and type(app) is dict
+                     and type(app.get("id")) is int
+                     and app.get("id") == OWNER_CONNECTOR["id"]
+                     and app.get("slug") == OWNER_CONNECTOR["slug"])
+        return (user.get("id") == engine.OWNER_ID and user.get("login") == "pzia"
                 and row.get("author_association") == "OWNER"
-                and row.get("performed_via_github_app") is None)
+                and (direct or delegated))
     engine.require(owner(issue) and all(owner(c) for c in clean["comments"])
                    and (issue.get("closed_by") or {}).get("id") == engine.OWNER_ID
                    and issue.get("locked") is False and issue.get("milestone") is None
@@ -472,6 +494,8 @@ def grant_reference_review_budget(approvals, engine, api):
     if "standing" in approvals or not any(len(entry) == 3 for entry in approvals.values()):
         return
     engine.require(len(approvals) == 1, "reference review requires one named generation")
+    engine.require(getattr(api, "_flow_standing_budget_granted", False) is not True,
+                   "conflicting flow budget grant")
     if getattr(api, "_flow_reference_budget_granted", False) is True:
         return
     engine.require(api.remaining == engine.MAX_API_REQUESTS,
@@ -480,6 +504,21 @@ def grant_reference_review_budget(approvals, engine, api):
                    "invalid reference review budget")
     api.remaining = FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS
     api._flow_reference_budget_granted = True
+
+
+def grant_standing_flow_budget(approvals, engine, api):
+    """One fixed V2 allowance per authenticated writer invocation, never a refill."""
+    engine.require(set(approvals) == {"standing"} and isinstance(api, engine.WriteAPI),
+                   "standing flow writer policy required")
+    engine.require(getattr(api, "_flow_reference_budget_granted", False) is not True
+                   and getattr(api, "_flow_standing_budget_granted", False) is not True,
+                   "conflicting flow budget grant")
+    engine.require(type(api.remaining) is int and api.remaining == engine.MAX_API_REQUESTS,
+                   "standing flow requires fresh API budget")
+    engine.require(FLOW_STANDING_MAX_API_REQUESTS >= engine.MAX_API_REQUESTS,
+                   "invalid standing flow budget")
+    api.remaining = FLOW_STANDING_MAX_API_REQUESTS
+    api._flow_standing_budget_granted = True
 
 
 def run_flow(env, current, now, *, engine, api, stage, accept):
@@ -491,12 +530,16 @@ def run_flow(env, current, now, *, engine, api, stage, accept):
     approvals = flow_policy(env, engine) if writing else None
     if writing:
         engine.require(isinstance(api, engine.WriteAPI), "flow writer port required")
-        grant_reference_review_budget(approvals, engine, api)
+        if "standing" in approvals:
+            grant_standing_flow_budget(approvals, engine, api)
+        else:
+            grant_reference_review_budget(approvals, engine, api)
     if kind == "issues":
         n = engine.unit_event_number(env)
         if n in PROTECTED or n in engine.UNIT_EXCLUDED:
             return {"number": n, "status": "EXCLUDED", "destruction_enabled": False}
     if writing and "standing" in approvals:
+        engine.main_guard(api, current)
         require_public_repository(api, engine)
     excluded = engine.stock_exclusions(api, stage)
     reserve = 9 * (2 + engine.MAX_PAGES) if writing else snapshot_budget(engine, api)
@@ -510,7 +553,9 @@ def run_flow(env, current, now, *, engine, api, stage, accept):
                         engine.active_reference_guard(api, n, reserve=reserve,
                                                       review=entry[2], current=current)
                     else:
-                        engine.active_reference_guard(api, n, reserve=reserve)
+                        engine.active_reference_guard(api, n, reserve=reserve + int("standing" in approvals))
+                        if "standing" in approvals:
+                            engine.main_guard(api, current)
                 except engine.Refusal as exc:
                     if str(exc) not in {"active incoming reference", "active reference budget insufficient",
                             "active reference review main or authorization drift",
