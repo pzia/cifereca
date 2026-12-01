@@ -164,7 +164,9 @@ class LaRochelleCatalogueSession(ProviderSession):
                 and observation.status == "summary_zero_attested"
                 and observation.completeness == "complete"
                 and not rows)
-        partial = (unsupported or len(declarations) != len(rows)
+        summary_partial = (observation is not None
+                           and observation.status == "summary_positive_partial")
+        partial = (unsupported or summary_partial or len(declarations) != len(rows)
                    or (bool(query.strip()) and not rows and not zero))
         # Keep the warning for list-only callers; the typed response expresses
         # a bounded page independently of a missing bibliographic observation.
@@ -173,6 +175,8 @@ class LaRochelleCatalogueSession(ProviderSession):
             if unsupported else
             ["Résultats publics partiels : aucune notice reconnue."]
             if partial and not rows else
+            ["Résultats publics partiels : couverture du résumé non attestée."]
+            if summary_partial else
             ["Résultats publics partiels : notices sans preuve bibliographique."]
             if partial else []
         )

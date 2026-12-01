@@ -16,7 +16,8 @@ from cifereca.plugin_api import HTTPX_TRANSPORT
 from biblioaccess_metadata import BibliographicNotice, parse_book_metadata
 from biblioaccess_observations import (
     MAX_HTML_BYTES, MAX_PAGE_INDEX, _SUMMARY_PATH, _parts, _search_coordinates,
-    classify_search_response, extract_catalogue_links, search_summary_url,
+    classify_search_response, extract_catalogue_links, extract_summary_catalogue_links,
+    search_summary_url,
     summary_attests_zero,
 )
 
@@ -148,6 +149,16 @@ class BiblioAccessCatalogueHTTP:
                     if summary_attests_zero(str(response.request.url), html) and str(response.request.url) == summary:
                         return CatalogueSearchObservation(
                             (), 0, "summary_zero_attested", completeness="complete")
+                    if str(response.request.url) == summary:
+                        links = extract_summary_catalogue_links(summary, html)
+                        if links.book_ids:
+                            if target_page is not None and target_page > 0:
+                                return CatalogueSearchObservation(
+                                    (), 1, "page_out_of_range_unverified")
+                            return CatalogueSearchObservation(
+                                tuple(sorted(links.book_ids)), 1, "summary_positive_partial",
+                                book_urls=tuple(sorted(links.book_urls)),
+                                book_titles=tuple(sorted(links.book_titles)))
                     return CatalogueSearchObservation(
                         (), 0, "summary_html_unverified")
                 if status != "search_redirect":

@@ -139,15 +139,39 @@ class CatalogueLinks:
     book_titles: tuple[tuple[str, str], ...] = ()
 
 
+def _summary_hidden(tag, values):
+    style = "".join(str(values.get("style", "")).casefold().split())
+    return (tag in {"xmp", "noembed", "noframes", "title", "plaintext"}
+            or str(values.get("aria-hidden", "")).strip().casefold() == "true"
+            or "invisible" in str(values.get("class", "")).casefold().split()
+            or "visibility:collapse" in style
+            or bool(re.search(r"(?:^|;)opacity:0(?:\.0+)?(?:!important)?(?:;|$)", style)))
+
+
+def _summary_role(tag, values):
+    if tag == "main" and values.get("id") == "body":
+        return "main"
+    if tag == "div":
+        classes = set(str(values.get("class", "")).split())
+        if "title" in classes:
+            return "title"
+        if "col-lg-9" in classes:
+            return "zero_column"
+    return None
+
+
 class _Links(HTMLParser):
-    def __init__(self, page_url: str, *, summary_query: str | None = None):
+    def __init__(self, page_url: str, *, summary_query: str | None = None,
+                 summary_positive: bool = False):
         super().__init__(convert_charrefs=True)
         self.summary_query = summary_query
+        self.summary_positive = summary_positive
         self.summary_zero = False
         self.summary_refused = False
         self._summary_stack = []
         self._summary_text = None
         self._summary_depth = 0
+        self._summary_main_count = 0
         self.page_url = page_url
         current, self.current_page = _search_coordinates(page_url) or ({}, None)
         self.current_scope = {key: value for key, value in current.items() if key != "pageindex"}
@@ -192,8 +216,12 @@ class _Links(HTMLParser):
                 or tag == "input" and str(values.get("type", "")).casefold() == "password"
                 or tag == "form" and re.search(
                     r"login|logon|signin|connexion|authent", str(values.get("action", "")), re.I)
-                or tag == "a" and re.search(
+                or not self.summary_positive and tag == "a" and re.search(
                     r"(?:^|/)(?:book|search)(?:[/?#]|$)", str(values.get("href", "")), re.I)):
+            self.summary_refused = True
+        if (tag in {"base", "plaintext"}
+                or self.summary_positive and tag == "a" and any(
+                    entry[0] == "a" for entry in self._summary_stack)):
             self.summary_refused = True
         hidden = (tag in {"head", "script", "style", "template", "noscript", "textarea",
                           "select", "button", "svg", "iframe"}
@@ -203,20 +231,31 @@ class _Links(HTMLParser):
                                     str(values.get("style", "")), re.I))
                   or bool(set(str(values.get("class", "")).casefold().split())
                           & {"hidden", "d-none", "sr-only", "visually-hidden"})
+                  or _summary_hidden(tag, values)
                   or bool(self._summary_stack and self._summary_stack[-1][1]))
         if tag in {"area", "base", "br", "col", "embed", "hr", "img", "input",
                    "link", "meta", "param", "source", "track", "wbr"}:
             if self._summary_text is not None:
                 self._summary_text.append(" ")
             return
-        self._summary_stack.append((tag, bool(hidden)))
+        role = _summary_role(tag, values)
+        if role == "main":
+            self._summary_main_count += 1
+            if self._summary_main_count > 1:
+                self.summary_refused = True
+        if (tag == "span" and self._summary_stack
+                and self._summary_stack[-1][2] == "zero_column"
+                and any(entry[2] == "main" for entry in self._summary_stack)):
+            role = "native_zero_span"
+        self._summary_stack.append((tag, bool(hidden), role))
         if len(self._summary_stack) > 128:
             self.summary_refused = True
             return
         if hidden and self._summary_text is not None:
             self._summary_text = None
         if not hidden and (tag in {"p", "div", "h1", "h2", "h3", "h4", "li", "td"}
-                           or tag == "span" and self._summary_text is None):
+                           or tag == "span" and (self._summary_text is None
+                                                 or role == "native_zero_span")):
             # Keep the innermost explicit message block, not arbitrary page text.
             self._summary_text = []
             self._summary_depth = len(self._summary_stack)
@@ -233,7 +272,11 @@ class _Links(HTMLParser):
             message = " ".join("".join(self._summary_text).split())
             prefix = "Aucun r\u00e9sultat pour la recherche "
             if message.startswith(prefix):
-                if message == prefix + self.summary_query:
+                # #8553: native 30/11 zero is quoted, with a final dot,
+                # in the visible main#body / result-column / span structure.
+                native = (self._summary_stack[-1][2] == "native_zero_span"
+                          and message == prefix + '"' + self.summary_query + '".')
+                if message == prefix + self.summary_query or native:
                     self.summary_zero = True
                 else:
                     self.summary_refused = True
@@ -259,6 +302,7 @@ class _Links(HTMLParser):
                               str(values.get("style", "")), re.I))
             or bool(set(str(values.get("class", "")).casefold().split())
                     & {"hidden", "d-none", "sr-only", "visually-hidden"})
+            or (self.summary_positive and _summary_hidden(tag, values))
             or bool(self._catalogue_stack and self._catalogue_stack[-1][1])
         )
         if tag not in {
@@ -268,14 +312,23 @@ class _Links(HTMLParser):
             if len(self._catalogue_stack) >= 128:
                 self._catalogue_depth_exceeded = True
                 return True
-            self._catalogue_stack.append((tag, bool(hidden)))
+            self._catalogue_stack.append((tag, bool(hidden), _summary_role(tag, values)))
         return bool(hidden)
 
     def handle_starttag(self, tag, attrs):
         if self.summary_query is not None:
             self._summary_start(tag, attrs)
             return
+        if self.summary_positive and self._book_anchor is not None:
+            # Native title anchors have text only, not a nested CTA/template.
+            self._book_anchor = None
+            self._book_anchor_text = []
         if self._catalogue_start(tag, attrs) or tag != "a":
+            return
+        if self.summary_positive and (len(self._catalogue_stack) < 2
+                or self._catalogue_stack[-2][2] != "title"
+                or not any(entry[2] == "main" for entry in self._catalogue_stack)
+                or not any(entry[2] == "zero_column" for entry in self._catalogue_stack)):
             return
         self._book_anchor = None
         self._book_anchor_text = []
@@ -358,7 +411,7 @@ class _Links(HTMLParser):
                 "détails", "detail", "details", "en savoir plus",
             }:
                 previous = self._observed_book_titles.setdefault(ident, title)
-                if previous != title:
+                if previous != title or (self.summary_positive and link != self.book_urls[ident]):
                     self.book_titles.pop(ident, None)
                     self._observed_book_titles[ident] = None
                 # Another slug can contradict this title, but it cannot
@@ -392,10 +445,51 @@ def extract_catalogue_links(page_url: str, html: str) -> CatalogueLinks:
                           book_titles=tuple(parser.book_titles.items()))
 
 
+def extract_summary_catalogue_links(request_url: str, html: str) -> CatalogueLinks:
+    """Direct public summary: exact visible titled Book links, not a full catalogue.
+
+    Without a qualified summary-to-Search transition, do not expose a pager.
+    Use the same link parser and zero-message guards, not a second engine.
+    """
+    empty = CatalogueLinks((), None)
+    parts = _parts(request_url)
+    if not parts or parts.path != _SUMMARY_PATH:
+        return empty
+    try:
+        params = parse_qs(parts.query, keep_blank_values=True, max_num_fields=2)
+        if set(params) != {"query"} or len(params["query"]) != 1:
+            return empty
+        query = params["query"][0]
+        if search_summary_url(query) != request_url:
+            return empty
+    except ValueError:
+        return empty
+    if type(html) is not str or len(html.encode("utf-8")) > MAX_HTML_BYTES:
+        return empty
+    guard = _Links(request_url, summary_query=query, summary_positive=True)
+    guard.feed(html)
+    guard.close()
+    if (guard.summary_zero or guard.summary_refused or guard._summary_stack
+            or guard._summary_main_count != 1):
+        return empty
+    parser = _Links(request_url, summary_positive=True)
+    parser.feed(html)
+    parser.close()
+    if parser._catalogue_depth_exceeded:
+        return empty
+    # The four observed summaries have a native main/body result column,
+    # one image link and one text-only title anchor per notice. Only the
+    # latter, within div.title, can establish a descriptive observation.
+    ids = tuple(ident for ident in parser.book_ids if ident in parser.book_titles)
+    return CatalogueLinks(ids, None,
+                          book_urls=tuple((ident, parser.book_urls[ident]) for ident in ids),
+                          book_titles=tuple((ident, parser.book_titles[ident]) for ident in ids))
+
+
 def summary_attests_zero(request_url: str, html: str) -> bool:
     """Exact tenant/query and explicit standalone visible summary message.
 
-    The phrase is attested by #7162; the original markup is not distributed.
+    #7162 legacy phrase and #8553 native quoted span are both explicit.
     Any other layout, conflicting navigation or login is still unqualified.
     """
     parts = _parts(request_url)
