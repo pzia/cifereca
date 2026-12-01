@@ -16,6 +16,7 @@ from .derived_variant_publication import _verified_variant_file
 from .library_inventory import _open_root
 from .library_external_reader_hold import external_reader_handoff_clear
 from .library_organizer_disposable import _inode, _isolated_paths
+from .library_organizer_file_lease import _RelocationFileLease
 from ..paths import acquisition_lock_file
 from .library_organizer_recovery_journal import (
     _CleanReceiptScope, _directory, _inspect, _records, _seal_clean_receipt, _write,
@@ -79,7 +80,8 @@ def _resolve(scope, lock, token, *, confirmed_token, confirmed_state, owned):
             if set(intents) - complete != {token}:
                 return False
             record = intents[token]
-            if _inspect(scope, record) != confirmed_state or not current():
+            if (record.get("schema") != 2 or _inspect(scope, record) != confirmed_state
+                    or not current() or not external_reader_handoff_clear(lock)):
                 return False
             if confirmed_state in ("staged_before_commit", "committed_cleanup_pending"):
                 _remove_redundant(scope, lock, authority, record, token,
@@ -136,12 +138,17 @@ def _remove_redundant(scope, lock, authority, record, token, state, owned):
                     == authority.stamps)
 
     with ExitStack() as stack:
+        physical = _RelocationFileLease(authority.base, keep, remove,
+                                        recovery_signature=record["source_signature"])
+        stack.callback(physical.close)
         keep_fd = _open_root(keep.parent)
         stack.callback(os.close, keep_fd)
         remove_fd = _open_root(remove.parent)
         stack.callback(os.close, remove_fd)
-        keep_check = stack.enter_context(_verified_variant_file(keep, digest, expected_size=size))
-        remove_check = stack.enter_context(_verified_variant_file(remove, digest, expected_size=size))
+        keep_check = stack.enter_context(_verified_variant_file(
+            keep, digest, expected_size=size, _leased_file=physical))
+        remove_check = stack.enter_context(_verified_variant_file(
+            remove, digest, expected_size=size, _leased_file=physical))
         with scope.storage._lock:
             db = scope.storage._connect()
             if db.in_transaction:
@@ -172,7 +179,8 @@ def _remove_redundant(scope, lock, authority, record, token, state, owned):
                 k, r = keep_check(), remove_check()
                 ka = os.stat(keep.name, dir_fd=keep_fd, follow_symlinks=False)
                 ra = os.stat(remove.name, dir_fd=remove_fd, follow_symlinks=False)
-                if (k != r or not stat.S_ISREG(ka.st_mode) or not stat.S_ISREG(ra.st_mode)
+                if (k != r or list(k[:-1]) != record["source_signature"]
+                        or not stat.S_ISREG(ka.st_mode) or not stat.S_ISREG(ra.st_mode)
                         or (ka.st_dev, ka.st_ino) != k[:2]
                         or (ra.st_dev, ra.st_ino) != k[:2]
                         or ka.st_nlink != 2 or ra.st_nlink != 2
@@ -185,11 +193,17 @@ def _remove_redundant(scope, lock, authority, record, token, state, owned):
                 # The exact verified alias only, under pinned directories.
                 # External non-cooperating mutation is outside this disposable
                 # authority; the original production fence is not lifted.
+                physical.require_named(keep)
+                physical.require_named(remove)
+                if not pinned() or not physical.current():
+                    raise ValueError("organizer_recovery_revoked")
                 os.unlink(remove.name, dir_fd=remove_fd)
                 os.fsync(remove_fd)
                 os.fsync(keep_fd)
-                with _verified_variant_file(keep, digest, expected_size=size) as check:
-                    if check()[:2] != k[:2] or not pinned():
+                with _verified_variant_file(keep, digest, expected_size=size,
+                                            _leased_file=physical) as check:
+                    if (list(check()[:-1]) != record["source_signature"]
+                            or not physical.current() or not pinned()):
                         raise ValueError("organizer_recovery_keeper_changed")
                 try:
                     os.stat(remove.name, dir_fd=remove_fd, follow_symlinks=False)

@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 import stat
+from secrets import token_hex
 
 from .library_inventory import _open_root
 from .derived_variant_publication import _verified_variant_file
@@ -112,7 +113,7 @@ def _record(scope, entry, row, size):
     }
 
 
-def begin_relocation(scope, lock, entry, row, size):
+def begin_relocation(scope, lock, entry, row, size, *, _leased_file=None):
     authority = _disposable_authority(scope, lock)
     if authority is None or not scope.bound():
         raise ValueError("organizer_journal_authority")
@@ -121,12 +122,27 @@ def begin_relocation(scope, lock, entry, row, size):
         intents, complete = _records(fd)
         if set(intents) != complete or len(intents) >= _MAX_RECORDS:
             raise ValueError("organizer_recovery_required")
-        body = _encode(_record(scope, entry, row, size))
+        record = _record(scope, entry, row, size)
+        physical = {"_leased_file": _leased_file} if _leased_file is not None else {}
+        if _inspect(scope, record, **physical) != "unstarted":
+            raise ValueError("organizer_journal_initial_state")
+        old = scope.root / scope.directory / record["source"]
+        with _verified_variant_file(old, record["artifact"][7:], expected_size=size,
+                                    **physical) as check:
+            signature = check()
+            info = old.lstat()
+            if info.st_nlink != 1 or info.st_uid != os.geteuid() or check() != signature:
+                raise ValueError("organizer_journal_initial_inode")
+            record.update(schema=2, attempt=token_hex(16),
+                          source_signature=list(signature[:-1]))
+            body = _encode(record)
         token = sha256(body).hexdigest()
-        if not authority.current(scope, lock):
+        if (not authority.current(scope, lock)
+                or (_leased_file is not None and not _leased_file.current())):
             raise ValueError("organizer_journal_revoked")
         _write(fd, token + ".intent", body)
-        if not authority.current(scope, lock):
+        if (not authority.current(scope, lock)
+                or (_leased_file is not None and not _leased_file.current())):
             raise ValueError("organizer_journal_revoked")
         return token
     finally:
@@ -193,9 +209,19 @@ def _physical(path, digest, size, *, _leased_file=None):
 
 def _inspect(scope, record, *, _leased_file=None):
     from pathlib import Path
-    if (set(record) != {"schema", "identity", "directory", "placement", "operation",
-                       "source", "destination", "artifact", "provider", "source_item", "size"}
-            or record["schema"] != 1 or record["identity"] != scope.identity
+    keys = {"schema", "identity", "directory", "placement", "operation",
+            "source", "destination", "artifact", "provider", "source_item", "size"}
+    schema = record.get("schema")
+    if schema == 2:
+        keys.update(("source_signature", "attempt"))
+    if (set(record) != keys or type(schema) is not int or schema not in (1, 2)
+            or (schema == 2 and (type(record["attempt"]) is not str
+                or len(record["attempt"]) != 32
+                or any(c not in "0123456789abcdef" for c in record["attempt"])
+                or type(record["source_signature"]) is not list
+                or len(record["source_signature"]) != 5
+                or any(type(v) is not int for v in record["source_signature"])))
+            or record["identity"] != scope.identity
             or record["directory"] != scope.directory
             or record["operation"] not in ("rename", "classify")
             or any(type(record[k]) is not str or not record[k]
@@ -238,6 +264,9 @@ def _inspect(scope, record, *, _leased_file=None):
     physical = {"_leased_file": _leased_file} if _leased_file is not None else {}
     old_sig = _physical(old, digest, size, **physical)
     new_sig = _physical(new, digest, size, **physical)
+    if (schema == 2 and any(list(sig[:-1]) != record["source_signature"]
+                            for sig in (old_sig, new_sig) if sig is not None)):
+        return "ambiguous"
     if sqlite_source_stamp(scope.database) != stamp or not scope.bound():
         return "ambiguous"
     if old_sig is not None and new_sig is not None:

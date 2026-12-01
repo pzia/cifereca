@@ -9,7 +9,7 @@ import sys
 
 
 class _RelocationFileLease:
-    def __init__(self, base, source, destination):
+    def __init__(self, base, source, destination, *, recovery_signature=None):
         if sys.platform != "linux":
             raise RuntimeError("organizer_file_lease_unsupported")
         import fcntl
@@ -26,13 +26,14 @@ class _RelocationFileLease:
             if (source == destination or not all(
                     p.is_absolute() and p.is_relative_to(base) and p != base
                     and p.resolve(strict=False) == p for p in self._paths)
-                    or destination.exists() or destination.is_symlink()):
+                    or (recovery_signature is None and (destination.exists() or destination.is_symlink()))):
                 raise ValueError("organizer_file_lease_coordinates")
             self._fd = os.open(source, os.O_RDWR | os.O_NOFOLLOW |
                                os.O_NONBLOCK | os.O_CLOEXEC)
             before = os.fstat(self._fd)
             if (not stat.S_ISREG(before.st_mode) or before.st_uid != self._uid
-                    or before.st_nlink != 1 or before.st_size <= 0):
+                    or before.st_nlink != (1 if recovery_signature is None else 2)
+                    or before.st_size <= 0):
                 raise ValueError("organizer_file_lease_source")
             self._signature = self._identity(before)
             # A lease break must not kill the worker or require installing a
@@ -44,6 +45,11 @@ class _RelocationFileLease:
             fcntl.fcntl(self._fd, fcntl.F_SETSIG, signal.SIGURG)
             fcntl.fcntl(self._fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
             self.require_named(source)
+            if recovery_signature is not None:
+                from .derived_variant_publication import _file_signature
+                if tuple(recovery_signature) != _file_signature(before)[:-1]:
+                    raise ValueError("organizer_recovery_inode_changed")
+                self.require_named(destination)
         except BaseException:
             self.close()
             raise
