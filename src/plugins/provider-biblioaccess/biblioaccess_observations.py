@@ -140,9 +140,11 @@ class CatalogueLinks:
 
 
 class _Links(HTMLParser):
-    def __init__(self, page_url: str, *, summary_query: str | None = None):
+    def __init__(self, page_url: str, *, summary_query: str | None = None,
+                 summary_positive: bool = False):
         super().__init__(convert_charrefs=True)
         self.summary_query = summary_query
+        self.summary_positive = summary_positive
         self.summary_zero = False
         self.summary_refused = False
         self._summary_stack = []
@@ -192,8 +194,11 @@ class _Links(HTMLParser):
                 or tag == "input" and str(values.get("type", "")).casefold() == "password"
                 or tag == "form" and re.search(
                     r"login|logon|signin|connexion|authent", str(values.get("action", "")), re.I)
-                or tag == "a" and re.search(
+                or not self.summary_positive and tag == "a" and re.search(
                     r"(?:^|/)(?:book|search)(?:[/?#]|$)", str(values.get("href", "")), re.I)):
+            self.summary_refused = True
+        if self.summary_positive and (tag == "base" or tag == "a" and any(
+                ancestor == "a" for ancestor, _ in self._summary_stack)):
             self.summary_refused = True
         hidden = (tag in {"head", "script", "style", "template", "noscript", "textarea",
                           "select", "button", "svg", "iframe"}
@@ -390,6 +395,45 @@ def extract_catalogue_links(page_url: str, html: str) -> CatalogueLinks:
     return CatalogueLinks(tuple(parser.book_ids), parser.next_page_url,
                           book_urls=tuple(parser.book_urls.items()),
                           book_titles=tuple(parser.book_titles.items()))
+
+
+def extract_summary_catalogue_links(request_url: str, html: str) -> CatalogueLinks:
+    """Direct public summary: exact visible titled Book links, not a full catalogue.
+
+    Without a qualified summary-to-Search transition, do not expose a pager.
+    Use the same link parser and zero-message guards, not a second engine.
+    """
+    empty = CatalogueLinks((), None)
+    parts = _parts(request_url)
+    if not parts or parts.path != _SUMMARY_PATH:
+        return empty
+    try:
+        params = parse_qs(parts.query, keep_blank_values=True, max_num_fields=2)
+        if set(params) != {"query"} or len(params["query"]) != 1:
+            return empty
+        query = params["query"][0]
+        if search_summary_url(query) != request_url:
+            return empty
+    except ValueError:
+        return empty
+    if type(html) is not str or len(html.encode("utf-8")) > MAX_HTML_BYTES:
+        return empty
+    guard = _Links(request_url, summary_query=query, summary_positive=True)
+    guard.feed(html)
+    guard.close()
+    if guard.summary_zero or guard.summary_refused or guard._summary_stack:
+        return empty
+    parser = _Links(request_url)
+    parser.feed(html)
+    parser.close()
+    if parser._catalogue_depth_exceeded:
+        return empty
+    # A link alone can be a menu, image or CTA. The direct summary has no
+    # qualified card container yet: require its exact visible title as well.
+    ids = tuple(ident for ident in parser.book_ids if ident in parser.book_titles)
+    return CatalogueLinks(ids, None,
+                          book_urls=tuple((ident, parser.book_urls[ident]) for ident in ids),
+                          book_titles=tuple((ident, parser.book_titles[ident]) for ident in ids))
 
 
 def summary_attests_zero(request_url: str, html: str) -> bool:
