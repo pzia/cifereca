@@ -89,3 +89,32 @@ def test_native_manifest_refuses_preopened_file(monkeypatch):
     monkeypatch.setattr(execution._NativePilotConsent, "execute", with_reader)
     exercise(monkeypatch, "reader")
     assert observed == [{"status": "blocked", "changed": 0}]
+
+
+def test_independent_supervisor_death_revokes_writer(tmp_path):
+    import fcntl
+
+    root = tmp_path / "private"
+    root.mkdir(mode=0o700)
+    old, new = root / "old.epub", root / "new.epub"
+    old.write_bytes(b"synthetic")
+    lease = _RelocationFileLease(root, old, new)
+    try:
+        assert lease._supervisor.pid != os.getpid()
+        assert lease.current()
+        fd = lease.duplicate(old)
+        try:
+            assert fcntl.fcntl(fd, fcntl.F_GETOWN) == lease._supervisor.pid
+            assert os.pread(fd, 9, 0) == b"synthetic"
+        finally:
+            os.close(fd)
+        lease._supervisor.kill()
+        lease._supervisor.wait(timeout=5)
+        assert not lease.current()
+        with pytest.raises(ValueError):
+            lease.duplicate(old)
+        assert not lease.current()
+        assert not new.exists()
+    finally:
+        lease.close()
+    assert old.read_bytes() == b"synthetic"
