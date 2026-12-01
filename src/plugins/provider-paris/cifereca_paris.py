@@ -443,6 +443,8 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
             "paris_selected_acsm_route", default=None,
         )
         self._last_typed_loan_marker = None
+        # Session-wide revocation also fences leases in other ContextVars.
+        self._loan_mutation_generation = object()
         self.account_status: dict[str, Any] = {"usable": None, "reason": None}
         self.pairing_status: dict[str, Any] = {"complete": None, "error": None}
         self._loan_catalog_metadata_cache: dict[str, dict[str, Any]] = {}
@@ -460,7 +462,8 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                 if (self.connected is not True
                         or lease["scope"] != scope
                         or lease["epoch"] != getattr(self, "_epoch", None)
-                        or lease["accounts_id"] != id(self._accounts)):
+                        or lease["accounts_id"] != id(self._accounts)
+                        or lease["mutation_generation"] is not self._loan_mutation_generation):
                     return None
                 owners = [
                     a for a in self._accounts if type(a) is Account
@@ -498,6 +501,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                 "scope": scope, "epoch": getattr(self, "_epoch", None),
                 "accounts_id": id(self._accounts),
                 "account_object_id": id(owners[0]),
+                "mutation_generation": self._loan_mutation_generation,
                 "inventory": None, "rights": None, "acsm_routes": {},
             }
             token = self._source_sync_offer_lease.set(lease)
@@ -549,6 +553,8 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
         # authority even if login, summary or credential validation fails.
         # Never leave stale accounts usable after a refused reconnect.
         # Successful connection publishes its fresh accounts at the end.
+        self._last_typed_loan_marker = None
+        self._loan_mutation_generation = object()
         self.connected = False
         self._accounts = []
         username = str(self.credentials.get("username") or "").strip()
@@ -669,6 +675,8 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
 
     def close(self) -> None:
         with self._loan_inventory_lock:
+            self._last_typed_loan_marker = None
+            self._loan_mutation_generation = object()
             self.client.close()
             self.connected = False
 
@@ -1455,11 +1463,16 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
         never calls it; an unavailable ACSM does not disprove an observed loan.
         """
         from cifereca_paris_borrow import borrow_with_claim
-        return borrow_with_claim(
-            self, item, account, admission=admission,
-            claimed_receipt=claimed_receipt, confirmed=confirmed,
-            core_scope_current=core_scope_current,
-        )
+        # Conservative revocation before entering the mutating protocol;
+        # its existing RLock and durable claim checks remain authoritative.
+        with self._loan_inventory_lock:
+            self._last_typed_loan_marker = None
+            self._loan_mutation_generation = object()
+            return borrow_with_claim(
+                self, item, account, admission=admission,
+                claimed_receipt=claimed_receipt, confirmed=confirmed,
+                core_scope_current=core_scope_current,
+            )
 
     def renew(self, loan: Loan, account: Account) -> dict[str, Any]:
         # Provider-side defense: even a direct plugin call must never POST
@@ -1491,6 +1504,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
         # is uncertain. This does not authorize reuse in explicit Sync.
         with self._loan_inventory_lock:
             self._last_typed_loan_marker = None
+            self._loan_mutation_generation = object()
             return self.client.renew_loan(loan, "" if account.is_primary else account.unique_id)
 
     def digital_preferences(self, account: Account) -> dict[str, Any]:
@@ -1561,6 +1575,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
             self._downloadable_scope(account), id(account), id(self._accounts),
             id(self.client), id(self.identity_broker), getattr(self, "_epoch", None),
             id(self._source_sync_offer_lease.get()),
+            self._loan_mutation_generation,
         )
 
     def downloadable_selected_candidate_is_acsm(
@@ -1835,6 +1850,11 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
             # request builder: it reads provider/edition after preferences.
             # Its private POST must always use the edition admitted above.
             borrower_uid = "" if scope[4] else scope[0]
+            # Legacy delivery can traverse mutating PNB endpoints. The
+            # selected-existing-right route independently prohibits them.
+            if expected_right_id is None and not initial_offer_only:
+                self._last_typed_loan_marker = None
+                self._loan_mutation_generation = object()
             completed, historical_url = self._download_digital_scoped_impl(
                 delivery_loan, account, target_dir,
                 scope_guard=scope_current, borrower_uid=borrower_uid,
