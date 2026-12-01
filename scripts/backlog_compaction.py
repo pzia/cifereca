@@ -364,11 +364,12 @@ class GitStage:
             require(verifier.read_remote(n, commit) == raw, "remote staging verification failed")
         return commit
 
-    def advance_cursor(self, previous, page):
+    def advance_cursor(self, previous, page, *, campaign=None):
         key = "cursor-v2"
         require(type(page) is int and 1 <= page <= 9999, "invalid scan page")
         require(self.remote_head(key) == previous, "cursor ref drift")
-        raw = encode({"version": 2, "repository": REPO, "next_page": page})
+        raw = encode({"version": 2, "repository": REPO, "next_page": page,
+                      **({"campaign": campaign} if campaign is not None else {})})
         commit = self.make_commit(raw)
         ref = stage_ref(key)
         self.run("push", "--force-with-lease=" + ref + ":" + (previous or ""), self.remote, commit + ":" + ref)
@@ -851,7 +852,7 @@ def unit_authorized(n, approval, excluded):
             and bool(re.fullmatch(r"[0-9a-f]{64}", approval["manifest_sha256"])),
             "unit authorization missing")
 
-def unit_apply(api, stage, n, approval, excluded=()):
+def unit_apply(api, stage, n, approval, excluded=(), *, stock=None):
     """Bounded writer for the exact Backlog-approved public, quiescent snapshot.
     The immutable ref is the durable START. No new control issue or cursor journal.
     Production admission belongs to the workflow; this function is tested offline.
@@ -866,6 +867,8 @@ def unit_apply(api, stage, n, approval, excluded=()):
     commit = stage.remote_head(key)
     require(len(refs) == int(commit is not None), "other generation or ref drift")
     if commit is None:
+        if stock is not None:
+            stock_scope(live, stock[0], stock[1], excluded)
         manifest = unit_plan(live, excluded)
         raw = encode(manifest)
         require(sha256(raw) == approval["manifest_sha256"], "unit approval drift")
@@ -874,6 +877,8 @@ def unit_apply(api, stage, n, approval, excluded=()):
     else:
         raw, manifest = unit_bound_stage(stage, key, commit)
     require(sha256(raw) == approval["manifest_sha256"], "unit approval drift")
+    if stock is not None:
+        stock_scope(manifest["snapshot"], stock[0], stock[1], excluded)
     require(stage.read_remote(key, commit) == raw, "unit staging drift")
     receipt = sha256(raw) + " " + commit
     def guard(before=None, change=None):
@@ -893,7 +898,14 @@ def unit_apply(api, stage, n, approval, excluded=()):
     # No extra transport or unrelated work between them; retain the exact ref
     # check before every write and verify every field after it. GitHub has no
     # atomic issue/comment compare-and-swap; this does not claim one.
-    for cid, target in pending[:UNIT_BATCH]:
+    batch = UNIT_BATCH
+    if stock is not None:
+        # Budget for up to three complete scans per snapshot, plus DONE checks.
+        scan_cost = 3 * (3 + len(live["comments"]) // 100)
+        remaining = getattr(api, "remaining", MAX_API_REQUESTS)
+        batch = min(25, max(0, (remaining - 2 * scan_cost - 1) // (scan_cost + 1)))
+        require(not pending or batch > 0, "stock API budget insufficient for safe batch")
+    for cid, target in pending[:batch]:
         require(pending and pending[0] == (cid, target) and not journals, "unit plan drift")
         require(stage.remote_head(key) == commit, "unit staging drift")
         if cid is None:
@@ -1034,13 +1046,15 @@ def unit_restore(api, stage, review, current, excluded=(), evidence_at=canonical
 
 # General activation remains closed. Owner-authorized pilot #874 only.
 UNIT_WRITES_ENABLED = False
+STOCK_WRITES_ENABLED = False
 UNIT_PILOT_ENABLED = True
 UNIT_PILOT_APPROVAL = {"number": 874,
                        "manifest_sha256": "105b9cf62cd829b7ace200a883494313391bd8c651e666601b533ffdb9f67496",
                        "public_and_inactive": True}
 
-def unit_workflow_context(env, current, *, manual=False, pilot=False, legacy=False):
-    require(UNIT_WRITES_ENABLED or (UNIT_PILOT_ENABLED and pilot and manual)
+def unit_workflow_context(env, current, *, manual=False, pilot=False, legacy=False, stock=False):
+    require((STOCK_WRITES_ENABLED and stock and manual) or
+            (not stock and UNIT_WRITES_ENABLED) or (UNIT_PILOT_ENABLED and pilot and manual)
             or (LEGACY_3205_PURGE_ENABLED and legacy and manual),
             "unit mutations not activated")
     require(all(env.get(k) == v for k, v in {
@@ -1079,8 +1093,50 @@ def unit_pilot_admission(env, current, mode):
     return approvals[874]
 
 
-def unit_cycle(api, stage, approvals, excluded, closure=None):
+def stock_admission(env, current):
+    require(STOCK_WRITES_ENABLED, "stock writes not activated")
+    unit_workflow_context(env, current, manual=True, stock=True)
+    require(env.get("BACKLOG_STOCK_ENABLED") == "true"
+            and env.get("BACKLOG_UNIT_ENABLED") != "true"
+            and env.get("BACKLOG_LEGACY_3205_ENABLED") != "true", "stock switch closed or conflicting")
+    policy = strict_json(env.get("BACKLOG_STOCK_POLICY", "{}"))
+    exact_keys(policy, ("cutoff", "category", "approvals"))
+    require(policy["category"] in STOCK_CATEGORIES, "invalid stock category")
+    require(timestamp(policy["cutoff"]) <= timestamp(STOCK_CUTOFF), "stock cutoff exceeds campaign boundary")
+    approvals = unit_policy(encode(policy["approvals"]))
+    require(bool(approvals) and not (set(approvals) & STOCK_PROTECTED), "invalid stock admissions")
+    return policy, approvals
+
+
+def unit_cycle(api, stage, approvals, excluded, closure=None, *, stock=None):
     """One bounded page, durable CAS cursor; the same writer handles close and sweep."""
+    if stock is not None:
+        require(closure is None and bool(approvals), "stock campaign requires manual bounded admissions")
+        require(not (set(approvals) & (STOCK_PROTECTED | set(excluded))), "protected stock admission")
+        campaign = sha256(encode({"cutoff": stock[0], "category": stock[1],
+                                  "approvals": [approvals[n] for n in sorted(approvals)]}))
+        ids = sorted(approvals)
+        previous = stage.remote_head("cursor-v2")
+        page = 1
+        if previous:
+            raw = stage.read_remote("cursor-v2", previous)
+            cursor = strict_json(raw)
+            exact_keys(cursor, ("version", "repository", "next_page", "campaign"))
+            require(encode(cursor) == raw and cursor["version"] == 2
+                    and cursor["repository"] == REPO and cursor["campaign"] == campaign,
+                    "stock cursor campaign drift")
+            page = cursor["next_page"]
+        require(type(page) is int and 1 <= page <= len(ids) + 1, "invalid stock cursor")
+        if page == len(ids) + 1:
+            return {"status": "STOCK_DONE", "campaign": campaign, "next_page": page}
+        n = ids[page - 1]
+        result = unit_apply(api, stage, n, approvals[n], excluded, stock=stock)
+        require(result["status"] in ("UNIT_DONE", "UNIT_PARTIAL"), "unexpected stock result")
+        next_page = page + int(result["status"] == "UNIT_DONE")
+        if next_page != page:
+            stage.advance_cursor(previous, next_page, campaign=campaign)
+        return {"status": "STOCK_DONE" if next_page == len(ids) + 1 else "STOCK_PROGRESS",
+                "campaign": campaign, "page": page, "next_page": next_page, "results": [result]}
     if not approvals:
         return {"status": "UNIT_NO_APPROVALS"}
     if closure is not None:
@@ -1130,7 +1186,7 @@ def unit_event_number(env):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "stock-preview", "unit-cycle", "unit-purge", "unit-restore", "legacy-3205-purge"))
+    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "stock-preview", "stock-cycle", "unit-cycle", "unit-purge", "unit-restore", "legacy-3205-purge"))
     parser.add_argument("--issues", default="")
     parser.add_argument("--stock-cutoff", default=STOCK_CUTOFF)
     parser.add_argument("--stock-category", choices=sorted(STOCK_CATEGORIES))
@@ -1138,8 +1194,15 @@ def main(argv=None):
     try:
         current = head()
         token = os.environ.get("GITHUB_TOKEN", "")
-        api = (WriteAPI if args.mode in ("unit-cycle", "unit-purge", "unit-restore", "legacy-3205-purge") else ReadOnlyAPI)(token)
-        if args.mode == "legacy-3205-purge":
+        api = (WriteAPI if args.mode in ("unit-cycle", "stock-cycle", "unit-purge", "unit-restore", "legacy-3205-purge") else ReadOnlyAPI)(token)
+        if args.mode == "stock-cycle":
+            policy, approvals = stock_admission(os.environ, current)
+            with tempfile.TemporaryDirectory(prefix="backlog-stock-cycle-") as directory:
+                stage = GitStage(directory, token)
+                excluded = stock_exclusions(api, stage)
+                result = unit_cycle(api, stage, approvals, excluded,
+                                    stock=(policy["cutoff"], policy["category"]))
+        elif args.mode == "legacy-3205-purge":
             review = strict_json(os.environ.get("BACKLOG_LEGACY_3205_REVIEW", "{}"))
             legacy_3205_authorize(os.environ, current, review)
             with tempfile.TemporaryDirectory(prefix="backlog-legacy-3205-") as directory:
