@@ -232,12 +232,29 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     )
 
 
+def invalidate_recent(self) -> None:
+    """A completed publication must not be lost behind an in-flight read."""
+    if getattr(self, "_closed", False):
+        return
+    if (getattr(self, "_recent_refresh_pending", False)
+            and getattr(self, "_recent_pending_service", self.service) is self.service):
+        self._recent_refresh_dirty = True
+        return
+    refresh = getattr(self, "refresh_recent", None)
+    if callable(refresh):
+        refresh()
+
+
 def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
     if getattr(self, "_closed", False):
         return
-    if self._recent_refresh_pending and control is None:
+    pending_service = getattr(self, "_recent_pending_service", self.service)
+    if self._recent_refresh_pending and control is None and pending_service is self.service:
         return
+    # A new read admitted after an invalidation supersedes that invalidation.
+    self._recent_refresh_dirty = False
     self._recent_refresh_pending = True
+    self._recent_pending_service = self.service
     self._recent_refresh_generation = getattr(self, "_recent_refresh_generation", 0) + 1
     request_generation = self._recent_refresh_generation
     service = self.service
@@ -255,6 +272,11 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
                 request_generation != self._recent_refresh_generation):
             return
         self._recent_refresh_pending = False
+        self._recent_pending_service = None
+        if getattr(self, "_recent_refresh_dirty", False):
+            self._recent_refresh_dirty = False
+            self.refresh_recent()
+            return
         if not self._identity_request_current(identity_id, generation):
             self.refresh_recent()
             return
@@ -265,6 +287,11 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
                 request_generation != self._recent_refresh_generation):
             return
         self._recent_refresh_pending = False
+        self._recent_pending_service = None
+        if getattr(self, "_recent_refresh_dirty", False):
+            self._recent_refresh_dirty = False
+            self.refresh_recent()
+            return
         if not self._identity_request_current(identity_id, generation):
             self.refresh_recent()
             return

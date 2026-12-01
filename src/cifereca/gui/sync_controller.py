@@ -1414,7 +1414,10 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
         self._populate_loans(self.service.last_loans)
         record_gtk_phase("render", started)
         self.refresh_library(False)
-        self.refresh_recent()
+        # Publication may have completed after the pending Recent read.
+        # Ordinary navigation can join that read; a commit cannot.
+        from .library_refresh import invalidate_recent
+        invalidate_recent(self)
         acquisitions = sum(int(x.get("new_acquisitions") or 0) for x in summary.get("identities", []))
         attention = sum(int(x.get("attention_required") or 0) for x in summary.get("identities", []))
         errors = sum(int(x.get("errors") or 0) for x in summary.get("identities", []))

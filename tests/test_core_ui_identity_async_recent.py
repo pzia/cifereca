@@ -204,3 +204,50 @@ def test_library_removed_identity_blocks_queued_scan_without_retargeting():
     assert old.work() == []
     host.service.catalog_scan.assert_not_called()
     host.service.library_entries.assert_not_called()
+
+
+@pytest.mark.parametrize("completion", ["ok", "err"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_recent_postcommit_invalidation_coalesces_one_fresh_read(completion, explicit):
+    host = _harness()
+    host.refresh_recent(control=object() if explicit else None)
+    before_commit = host.runner.requests[-1]
+    library_refresh.invalidate_recent(host)
+    library_refresh.invalidate_recent(host)
+    assert len(host.runner.requests) == 1
+    getattr(before_commit, completion)(
+        [{"title": "before commit"}] if completion == "ok" else RuntimeError("old read")
+    )
+    assert host.recent_shown == []
+    assert len(host.runner.requests) == 2
+    host.runner.requests[-1].ok([{"title": "after commit"}])
+    assert host.recent_shown == [[{"title": "after commit"}]]
+    assert host._recent_refresh_pending is False
+    assert len(host.runner.requests) == 2
+
+
+def test_recent_postcommit_invalidation_rebinds_replaced_core():
+    host = _harness()
+    host.refresh_recent()
+    old = host.runner.requests[-1]
+    host.service = NS(current_identity=NS(identity_id="alice"),
+                      recent_acquisitions=lambda **_: [{"title": "new core"}])
+    library_refresh.invalidate_recent(host)
+    assert len(host.runner.requests) == 2
+    old.ok([{"title": "old core"}])
+    assert host.recent_shown == []
+    fresh = host.runner.requests[-1]
+    fresh.ok(fresh.work())
+    assert host.recent_shown == [[{"title": "new core"}]]
+
+
+def test_recent_postcommit_invalidation_never_restarts_after_close():
+    host = _harness()
+    host.refresh_recent()
+    pending = host.runner.requests[-1]
+    library_refresh.invalidate_recent(host)
+    host._closed = True
+    pending.ok([])
+    library_refresh.invalidate_recent(host)
+    assert len(host.runner.requests) == 1
+    assert host.recent_shown == []
