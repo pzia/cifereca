@@ -205,18 +205,26 @@ def test_preview_refuses_main_drift_after_observation_without_receipt():
     assert len(api.calls) == 2
 
 
-def test_preview_context_rejects_mutation_switch_and_non_schedule():
+@pytest.mark.parametrize("event", ["push", "schedule"])
+def test_preview_context_accepts_only_main_push_or_schedule(event):
     env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": core.REPO,
            "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA,
-           "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "schedule",
+           "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": event,
            "GITHUB_WORKFLOW_REF": core.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
            "GITHUB_RUN_ID": "123"}
     assert auto.context(env, SHA) == "123"
     for switch in auto.SWITCHES:
         with pytest.raises(core.Refusal, match="conflicting mutation"):
             auto.context({**env, switch: "true"}, SHA)
-    with pytest.raises(core.Refusal, match="context"):
-        auto.context({**env, "GITHUB_EVENT_NAME": "workflow_dispatch"}, SHA)
+    for rejected in ("workflow_dispatch", "issues", "pull_request"):
+        with pytest.raises(core.Refusal, match="event"):
+            auto.context({**env, "GITHUB_EVENT_NAME": rejected}, SHA)
+    for key, value in (("GITHUB_REF", "refs/heads/topic"),
+                       ("GITHUB_RUN_ATTEMPT", "2"),
+                       ("GITHUB_REPOSITORY", "other/repo"),
+                       ("GITHUB_SHA", "b" * 40)):
+        with pytest.raises(core.Refusal, match="context"):
+            auto.context({**env, key: value}, SHA)
 
 
 def test_preview_receipt_is_creation_only_on_real_bare_git(tmp_path):

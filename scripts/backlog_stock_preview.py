@@ -1,4 +1,4 @@
-"""Scheduled, finite historical-stock preview. Only immutable metric receipts are written."""
+"""Finite historical-stock preview on targeted main push or catch-up cron."""
 import os
 import re
 import tempfile
@@ -123,9 +123,11 @@ def context(env, current):
     core.require(all(env.get(k) == v for k, v in {
         "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": core.REPO,
         "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": current,
-        "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "schedule",
+        "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_WORKFLOW_REF": core.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
-    }.items()), "invalid scheduled preview context")
+    }.items()), "invalid stock preview context")
+    core.require(env.get("GITHUB_EVENT_NAME") in ("push", "schedule"),
+                 "invalid stock preview event")
     core.require(all(env.get(k) != "true" for k in SWITCHES), "conflicting mutation switch")
     run_id = env.get("GITHUB_RUN_ID", "")
     core.require(bool(re.fullmatch(r"[1-9]\d*", run_id)), "invalid preview run")

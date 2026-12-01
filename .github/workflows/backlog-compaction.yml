@@ -5,6 +5,11 @@ on:
     types: [closed]
   schedule:
     - cron: '17 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/backlog_stock_preview.py'
+      - '.github/workflows/backlog-compaction.yml'
   workflow_dispatch:
     inputs:
       mode:
@@ -56,7 +61,7 @@ jobs:
   stock-preview-scheduled:
     if: >-
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
-      github.run_attempt == 1 && github.event_name == 'schedule' &&
+      github.run_attempt == 1 && (github.event_name == 'schedule' || github.event_name == 'push') &&
       vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
       vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true'
     concurrency:
@@ -95,11 +100,11 @@ jobs:
         vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_UNIT_ENABLED != 'true' &&
         vars.BACKLOG_LEGACY_3205_ENABLED != 'true') ||
        (inputs.mode == 'unit-cycle' && vars.BACKLOG_UNIT_ENABLED == 'true' &&
-        vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
-        vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true') ||
+        vars.BACKLOG_LEGACY_3205_ENABLED != 'true' && vars.BACKLOG_STOCK_ENABLED != 'true' &&
+        vars.BACKLOG_STOCK_PURGE_ENABLED != 'true') ||
        (inputs.mode == 'legacy-3205-purge' && vars.BACKLOG_LEGACY_3205_ENABLED == 'true' &&
-        vars.BACKLOG_UNIT_ENABLED != 'true' &&
-        vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true'))
+        vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_STOCK_ENABLED != 'true' &&
+        vars.BACKLOG_STOCK_PURGE_ENABLED != 'true'))
     concurrency:
       group: backlog-compaction
       cancel-in-progress: false
