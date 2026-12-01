@@ -92,7 +92,7 @@ def test_unknown_or_inconsistent_layout_is_never_silently_zero_or_deduplicated(m
 
 
 @pytest.mark.parametrize('mutation', ['missing_fraction', 'bad_fraction', 'currency', 'duplicate_price', 'arabic_digits'])
-def test_partial_ambiguous_or_non_eur_prices_are_rejected_with_no_secret(mutation):
+def test_partial_ambiguous_or_non_eur_prices_are_rejected_without_erasing_card(mutation):
     bad = FIRST
     if mutation == 'missing_fraction':
         bad = bad.replace('class="LblDecimal"', 'class="other"', 1)
@@ -105,9 +105,11 @@ def test_partial_ambiguous_or_non_eur_prices_are_rejected_with_no_secret(mutatio
     else:
         bad = bad.replace('<td>', '<td><div class="ColPrice"><span class="LblPrice">999</span></div>', 1)
     assert bad != FIRST
-    with pytest.raises(PublicSearchParseError) as error:
-        parse_public_search(page_of(bad), URL)
-    assert 'PRIVATE_MARKER' not in str(error.value)
+    page = parse_public_search(page_of(bad), URL)
+    item, = page.items
+    assert item.price is None and item.currency is None and item.metadata['price'] is None
+    assert not page.complete and page.diagnostics == ('price_unqualified',)
+    assert 'PRIVATE_MARKER' not in repr(item.metadata['warnings'])
 
 
 def test_missing_optional_metadata_is_unknown_not_inferred_from_title_cover_or_facets():
@@ -163,8 +165,14 @@ def test_pagination_cannot_change_search_scope_or_fake_which_page_was_read(mutat
         bad = bad.replace('&amp;GRID_PAGE=1', '&amp;GRID_PAGE=1&amp;auth=PRIVATE_MARKER')
     else:
         bad = bad.replace('/Pages/Recherche/ResultatRecherche.aspx?mode=brSimple&amp;query=jefferson&amp;GRID_PAGE=1', 'https://evil.example/private')
-    with pytest.raises(PublicSearchParseError):
-        parse_public_search(bad, source)
+    if mutation == 'source_page':
+        with pytest.raises(PublicSearchParseError):
+            parse_public_search(bad, source)
+    else:
+        page = parse_public_search(bad, source)
+        assert len(page.items) == 20 and not page.complete and page.diagnostics
+        assert all('PRIVATE_MARKER' not in link['url'] and 'evil.example' not in link['url']
+                   and 'query=other' not in link['url'] for link in page.pagination_links)
 
 
 def test_later_page_uses_observed_index_without_claiming_a_real_second_capture():
@@ -304,8 +312,10 @@ def test_advanced_price_without_currency_is_not_monetary_proof():
     cards = advanced_card("1792964").replace(
         '</td>', '<div class="ColPrice"><span class="LblPrice">9</span>'
         '<span class="LblDecimal">99</span></div></td>')
-    with pytest.raises(PublicSearchParseError):
-        parse_public_search(advanced_page(total=1, cards=cards), ADVANCED)
+    page = parse_public_search(advanced_page(total=1, cards=cards), ADVANCED)
+    item, = page.items
+    assert item.price is None and item.currency is None
+    assert not page.complete and page.diagnostics == ('price_unqualified',)
 
 
 def test_simple_search_native_counter_without_styling_class():

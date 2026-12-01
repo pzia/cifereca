@@ -75,16 +75,18 @@ def test_switching_same_facet_dimension_keeps_other_selected_dimensions():
      {"fltrLang": "english", "fltrPrice": "10"}),
 ])
 def test_dropped_or_multiple_changed_filters_rejected(selected, target):
-    with pytest.raises(PublicSearchParseError, match="invalid_facets") as exc:
-        page(source=url(**selected), facet=url(**target))
-    assert "jefferson" not in str(exc.value)
+    result = page(source=url(**selected), facet=url(**target))
+    assert len(result.items) == 1 and not result.facets and not result.complete
+    assert result.diagnostics == ('invalid_facets',)
+    assert "jefferson" not in repr(result.diagnostics)
 
 
 @pytest.mark.parametrize("page_index", ["1", "2", "99", "100"])
 def test_facet_link_cannot_jump_to_an_unobserved_search_page(page_index):
-    with pytest.raises(PublicSearchParseError, match="invalid_facets"):
-        page(source=url(fltrLang="fr"),
-             facet=url(fltrLang="fr", fltrPrice="5", GRID_PAGE=page_index))
+    result = page(source=url(fltrLang="fr"),
+                  facet=url(fltrLang="fr", fltrPrice="5", GRID_PAGE=page_index))
+    assert len(result.items) == 1 and not result.facets and not result.complete
+    assert result.diagnostics == ('invalid_facets',)
 
 
 def test_page_one_can_offer_a_filter_reset_to_page_zero():
@@ -102,12 +104,14 @@ def test_explicit_page_zero_for_a_facet_is_equivalent_to_default_first_page():
 
 def test_clearing_an_active_facet_is_unqualified_until_observed_upstream():
     # Removing a filter is NOT the same contract as applying a new one.
-    with pytest.raises(PublicSearchParseError, match="invalid_facets"):
-        page(source=url(fltrLang="fr", fltrPrice="5"),
-             facet=url(fltrPrice="5"))
+    result = page(source=url(fltrLang="fr", fltrPrice="5"), facet=url(fltrPrice="5"))
+    assert len(result.items) == 1 and not result.facets and not result.complete
+    assert result.diagnostics == ('invalid_facets',)
 
 
 def test_invalid_facet_does_not_fall_back_to_unfiltered_results():
-    with pytest.raises(PublicSearchParseError, match="invalid_facets"):
-        page(source=url(fltrLang="fr"),
-             facet=url(fltrPrice="5"), total=1)
+    source = url(fltrLang="fr")
+    result = page(source=source, facet=url(fltrPrice="5"), total=1)
+    assert len(result.items) == 1 and not result.facets and not result.complete
+    assert result.items[0].metadata['source_url'] == source
+    assert result.diagnostics == ('invalid_facets',)

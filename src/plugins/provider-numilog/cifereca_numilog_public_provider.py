@@ -350,8 +350,9 @@ class NumilogPublicSession(ProviderSession):
         from cifereca.plugin_api import ProviderSearchResponse, PublicSearchNotice
 
         rows, token, complete = self._search_retained_page(query, scope, page=page, field=field)
+        rows, partial, complete = filter_public_formats(rows, set(), complete)
         return ProviderSearchResponse(
-            results=list(rows), catalogue_complete=complete,
+            results=list(rows), catalogue_complete=complete, partial=partial,
             public_notices=tuple(PublicSearchNotice(row) for row in rows),
         ), token
 
