@@ -110,6 +110,94 @@ class Tests(unittest.TestCase):
         return dict(issue)
 
 
+    def test_stock_scope_cutoff_categories_and_protected(self):
+        self.staging_issue()
+        snap = c.snapshot(self.api, 123)
+        self.assertEqual([c.stock_category(n) for n in (0, 49, 50, 139, 140)],
+                         ["diffuse", "diffuse", "intermediate", "intermediate", "dense"])
+        self.assertEqual(c.stock_scope(snap, c.STOCK_CUTOFF, "diffuse"), 123)
+        with self.assertRaisesRegex(c.Refusal, "stock category drift"):
+            c.stock_scope(snap, c.STOCK_CUTOFF, "dense")
+        with self.assertRaisesRegex(c.Refusal, "outside historical stock"):
+            c.stock_scope(snap, "2026-11-26T00:00:00Z", "diffuse")
+        with self.assertRaisesRegex(c.Refusal, "stock cutoff exceeds"):
+            c.stock_scope(snap, "2026-12-02T00:00:00Z", "diffuse")
+        for n in (874, 3205, 8418, 8200, 8249, 8564):
+            protected = dict(snap, issue=dict(snap["issue"], number=n))
+            with self.assertRaisesRegex(c.Refusal, "protected stock issue"):
+                c.stock_scope(protected, c.STOCK_CUTOFF, "diffuse")
+        with self.assertRaisesRegex(c.Refusal, "protected stock issue"):
+            c.stock_scope(snap, c.STOCK_CUTOFF, "diffuse", {123})
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_preview_never_authorizes_mutation(self):
+        self.staging_issue()
+        result = c.unit_preview(self.api, 123, stock=(c.STOCK_CUTOFF, "diffuse"))
+        self.assertEqual(result["stock_category"], "diffuse")
+        self.assertEqual(result["stock_cutoff"], c.STOCK_CUTOFF)
+        self.assertEqual(result["generation"], self.api.issue["closed_at"])
+        self.assertFalse(result["destruction_enabled"])
+        self.assertFalse(result["authorization_verified"])
+        self.assertEqual(self.api.writes, [])
+        self.assertFalse(c.UNIT_WRITES_ENABLED)
+        self.assertFalse(c.LEGACY_3205_PURGE_ENABLED)
+        self.assertIn("BACKLOG.md", c.DOCS)
+
+    def test_stock_protection_requires_all_three_stagings(self):
+        stage = Stage()
+        raw = b"synthetic protected manifest"
+        stage.refs = {3205: (c.LEGACY_3205_COMMIT, b"x"),
+                      8418: (c.LEGACY_8418_COMMIT, b"y"),
+                      c.STOCK_874_KEY: (c.STOCK_874_COMMIT, raw)}
+        with patch.object(c, "unit_legacy_exclusions", return_value={8249, 987}), \
+                patch.object(c, "STOCK_874_DIGEST", c.sha256(raw)):
+            excluded = c.stock_exclusions(self.api, stage)
+            self.assertTrue({874, 3205, 8418, 8249, 987} <= excluded)
+            for key in (3205, 8418, c.STOCK_874_KEY):
+                original = stage.refs.pop(key)
+                with self.assertRaisesRegex(c.Refusal, "protected .*staging drift"):
+                    c.stock_exclusions(self.api, stage)
+                stage.refs[key] = original
+            stage.refs[c.STOCK_874_KEY] = (c.STOCK_874_COMMIT, b"changed")
+            with self.assertRaisesRegex(c.Refusal, "protected pilot staging drift"):
+                c.stock_exclusions(self.api, stage)
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_preview_cli_has_only_read_permissions(self):
+        with patch.object(c, "head", return_value=HEAD), \
+                patch.dict(c.os.environ, {"GITHUB_TOKEN": "synthetic-token"}), \
+                patch.object(c, "ReadOnlyAPI") as reader, \
+                patch.object(c, "WriteAPI") as writer, \
+                patch.object(c, "GitStage") as stage, \
+                patch.object(c, "stock_exclusions", return_value={874, 3205, 8418}), \
+                patch.object(c, "unit_preview", return_value={"status": "UNIT_READ_ONLY_PREVIEW"}) as preview, \
+                patch("builtins.print"):
+            self.assertEqual(c.main(["stock-preview", "--issues", "123",
+                                     "--stock-category", "diffuse"]), 0)
+            preview.assert_called_once_with(reader.return_value, 123, {874, 3205, 8418},
+                                            stock=(c.STOCK_CUTOFF, "diffuse"))
+            writer.assert_not_called()
+
+    def test_unit_postcheck_reused_without_extra_full_snapshot(self):
+        _, approval, stage = self.unit_fixture()
+        with patch.object(c, "snapshot", wraps=c.snapshot) as reads:
+            result = c.unit_apply(self.api, stage, 123, approval)
+        self.assertEqual(result["status"], "UNIT_DONE")
+        self.assertEqual(reads.call_count, 7)
+        self.assertEqual(self.api.writes, [("body", 123), ("comment", 8), ("mark", 123)])
+
+    def test_unit_postcheck_rejects_external_change_before_next_write(self):
+        _, approval, stage = self.unit_fixture()
+        write = self.api.replace_body
+        def concurrent(n, body):
+            write(n, body)
+            self.api.comments[0]["body"] = "external modification"
+        with patch.object(self.api, "replace_body", side_effect=concurrent):
+            with self.assertRaisesRegex(c.Refusal, "unexpected post-mutation state"):
+                c.unit_apply(self.api, stage, 123, approval)
+        self.assertEqual(self.api.writes, [("body", 123)])
+        self.assertIsNotNone(stage.remote_head(c.unit_key(self.api.issue)))
+
     def test_unit_plan_any_priority_and_reason(self):
         self.staging_issue()
         self.api.issue["body"] = "Long evidence #42 " * 100
