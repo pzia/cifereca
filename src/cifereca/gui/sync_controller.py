@@ -1415,7 +1415,10 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
             and all(type(row) is dict and row.get("status") == "success" for row in identities)
             and type(mirror) is dict and mirror.get("status") == "inventory_only"
         )
-        startup_sync_outcome(self, "success" if complete else "partial")
+        startup_sync_outcome(
+            self, ("unconfirmed" if summary.get("library_projection_complete") is False
+                   else "success") if complete else "partial",
+        )
         started = perf_counter()
         self._render_dashboard()
         record_gtk_phase("model_update", started)

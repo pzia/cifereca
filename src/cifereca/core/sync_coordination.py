@@ -15,6 +15,7 @@ import hashlib
 import logging
 from contextlib import ExitStack
 from inspect import getattr_static
+from pathlib import Path
 from .source_sync_timing import measure, timing_scope
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -37,6 +38,10 @@ _OPENING_SOURCE_INVENTORY_LEASES: ContextVar[list | None] = ContextVar(
 )
 from ..models import Account, Loan
 from ..providers import ProviderConfigurationError
+
+_OPENING_LOAN_READ_BATCH: ContextVar[Any] = ContextVar(
+    "cifereca.opening.loan_read_batch", default=None,
+)
 
 
 def _record_opening_observation_timing(detail: dict, phase: str, started: float) -> None:
@@ -669,26 +674,53 @@ def _opening_failed_configured_connections(self, identity_id: str, *, providers=
     return count
 
 
-def opening_sync(self, progress: Callable[[dict[str, Any]], None] | None=None, *, deep: bool=False, lock_factory, lock_path) -> dict[str, Any]:
-    """Synchronize remote state; filesystem reconciliation is opt-in/deep."""
-    lock = lock_factory(lock_path())
+def _run_opening_with_lease(self, lock, *, progress, deep, batch=None):
+    """The existing exclusive phase remains the only writer/executor."""
+    self._opening_library_loan_receipts = ()
+    lease_token = _OPENING_CANONICAL_LEASE.set(lock)
+    batch_token = _OPENING_LOAN_READ_BATCH.set(batch)
     try:
-        with lock:
-            # One volatile display receipt per actual opening cycle. A new
-            # attempt cannot inherit observations from the previous cycle.
-            self._opening_library_loan_receipts = ()
-            lease_token = _OPENING_CANONICAL_LEASE.set(lock)
+        with ExitStack() as inventory_stack:
+            stack_token = _OPENING_SOURCE_INVENTORY_STACK.set(inventory_stack)
+            leases_token = _OPENING_SOURCE_INVENTORY_LEASES.set([])
             try:
-                with ExitStack() as inventory_stack:
-                    stack_token = _OPENING_SOURCE_INVENTORY_STACK.set(inventory_stack)
-                    leases_token = _OPENING_SOURCE_INVENTORY_LEASES.set([])
-                    try:
-                        result = self._opening_sync_locked(progress=progress, deep=deep)
-                    finally:
-                        _OPENING_SOURCE_INVENTORY_LEASES.reset(leases_token)
-                        _OPENING_SOURCE_INVENTORY_STACK.reset(stack_token)
+                return self._opening_sync_locked(progress=progress, deep=deep)
             finally:
-                _OPENING_CANONICAL_LEASE.reset(lease_token)
+                _OPENING_SOURCE_INVENTORY_LEASES.reset(leases_token)
+                _OPENING_SOURCE_INVENTORY_STACK.reset(stack_token)
+    finally:
+        _OPENING_LOAN_READ_BATCH.reset(batch_token)
+        _OPENING_CANONICAL_LEASE.reset(lease_token)
+
+
+def opening_sync(self, progress: Callable[[dict[str, Any]], None] | None=None, *, deep: bool=False, lock_factory, lock_path) -> dict[str, Any]:
+    """One opening mission, optional pure reads, then the original exclusive writer."""
+    from .opening_loan_read_batch import OpeningLoanReadBatch
+    path = Path(lock_path())
+    # This reservation coalesces opening missions across processes. It is
+    # never used as acquisition/publication authority. All writers and
+    # physical reader handoffs still use the unchanged acquisition lock.
+    try:
+        with lock_factory(path.with_name("opening-sync.lock")):
+            lock = lock_factory(path)
+            with lock:
+                self._opening_library_loan_receipts = ()
+                batch = OpeningLoanReadBatch.prepare(self) if not deep else None
+                if batch is None:
+                    result = _run_opening_with_lease(
+                        self, lock, progress=progress, deep=deep,
+                    )
+            if batch is not None:
+                # No acquisition lock or canonical storage writer in workers.
+                batch.read()
+                lock = lock_factory(path)
+                with lock:
+                    batch.readmit(self)
+                    result = _run_opening_with_lease(
+                        self, lock, progress=progress, deep=deep, batch=batch,
+                    )
+                if isinstance(result, dict):
+                    result["opening_loan_read_stage"] = batch.summary()
         for summary in result.get("identities", ()) if isinstance(result, dict) else ():
             if not isinstance(summary, dict):
                 continue
@@ -925,6 +957,28 @@ def opening_library_loan_observation_dates(self, identity_id: str) -> dict:
     return result
 
 
+def _opening_library_projection_complete(self) -> bool:
+    """Only exact positively observed active loans can certify freshness.
+
+    SourceReference A is resource evidence, not a possession certificate.
+    Disabled, detached and unobserved historical rights remain descriptive.
+    No extra remote calls or changes to the entitlement table.
+    """
+    try:
+        dates = {}
+        for identity in self.identities:
+            dates.update(opening_library_loan_observation_dates(self, identity.identity_id))
+        return all(
+            row.get("entitlement_type") == "loan"
+            and (row.get("identity_id"), row.get("provider_id"),
+                 row.get("credential_id"), row.get("account_id"),
+                 row.get("item_id"), row.get("loan_id"), row.get("expires_at")) in dates
+            for row in self.storage.entitlements(state="active")
+        )
+    except Exception:
+        return False
+
+
 def _cache_validated_typed_loan_observation(
     self, account: Account, loans: list[Loan],
 ) -> None:
@@ -1081,9 +1135,15 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                     # One observation boundary, with v1 adapted to partial
                     # by the public Plugin API, never by the Core facade.
                     try:
-                        snapshot, account_loans = _sync_loan_inventory_observation(
-                            self, account, session, scope=typed_scope,
-                        )
+                        read_batch = _OPENING_LOAN_READ_BATCH.get()
+                        staged_read = read_batch is not None and read_batch.contains(account)
+                        if staged_read:
+                            snapshot = read_batch.consume(self, account, session)
+                            account_loans = list(snapshot.loans)
+                        else:
+                            snapshot, account_loans = _sync_loan_inventory_observation(
+                                self, account, session, scope=typed_scope,
+                            )
                     finally:
                         _record_opening_observation_timing(
                             detail, "loan_inventory", loan_started,
@@ -1165,7 +1225,10 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                         )
                         if not legacy_unverified:
                             typed_observed_at[source_id] = int(time.time())
-                        complete_scope = _complete_digital_loan_scope(account, snapshot, session)
+                        # Detached reads are positive-only. No branch absence
+                        # or old delivery offer crosses this new boundary.
+                        complete_scope = (None if staged_read else
+                                          _complete_digital_loan_scope(account, snapshot, session))
                         if complete_scope is not None and not inventory_partial:
                             complete_by_source[source_id] = complete_scope
 
@@ -1224,7 +1287,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                         # and independent loan/borrow/download reads stay fresh.
                         from .same_cycle_loan_inventory import opening_scoped_loan_inventory
                         with opening_scoped_loan_inventory(
-                            self, account, session, snapshot,
+                            self, account, session, None if staged_read else snapshot,
                         ):
                             canonical = observe_canonical_rights_in_sync(
                                 self, account, snapshot_sink=admitted_snapshots.append,
@@ -1307,6 +1370,8 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
             # after the last account read, before a single rights write.
             if any(
                 not _registered_typed_loan_scope_current(self, account, session, scope)
+                or (_OPENING_LOAN_READ_BATCH.get() is not None
+                    and not _OPENING_LOAN_READ_BATCH.get().commit_current(self, account, session))
                 for account, session, scope, _rows in typed_observations
             ):
                 raise ProviderConfigurationError("loan_source_scope_changed")
@@ -1605,6 +1670,9 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
         "expired_realized": expired_before, "identities": summaries, "catalog": catalog,
         "sync_mode": sync_mode, "acsm_cleanup": acsm_cleanup,
         "catalog_mirror": catalog_mirror,
+        # A successful run is not proof of every historical remote right.
+        # This is a conservative presentation-only veto, never an admission.
+        "library_projection_complete": _opening_library_projection_complete(self),
     }
 
 

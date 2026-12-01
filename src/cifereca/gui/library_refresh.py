@@ -104,6 +104,8 @@ def _set_library_startup_status(window, *, local_only):
         }.get(state, "Fichiers locaux · droits distants non confirmés.")
     elif state == "partial":
         text = "Synchronisation partielle · notices enregistrées, droits distants à vérifier."
+    elif state == "unconfirmed":
+        text = "Synchronisation terminée · notices enregistrées, droits distants à vérifier."
     else:
         text = "Projection après synchronisation · droits vérifiés à l’action."
     label.set_label(text)
@@ -112,13 +114,15 @@ def _set_library_startup_status(window, *, local_only):
 def startup_sync_outcome(window, status):
     local_only = getattr(window, "_startup_local_only", False) is True
     previous = getattr(window, "_startup_sync_state", None)
-    if not local_only and previous != "partial":
+    if not local_only and previous not in {"partial", "unconfirmed", "success"}:
         return
     # A failed retry cannot certify the previously partial remote snapshot.
-    if previous == "partial" and status == "failed":
+    if previous in {"partial", "unconfirmed", "success"} and status == "failed":
+        # A later failed observation must not turn old rights into fresh ones.
+        window._startup_sync_state = "unconfirmed"
         return
     window._startup_sync_state = status
-    if status in {"success", "partial"}:
+    if status in {"success", "partial", "unconfirmed"}:
         # Keep the old physical snapshot/label until the next read delivers.
         # Partial uses the same canonical projector, with unconfirmed rights.
         window._startup_local_only = False
@@ -216,7 +220,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     generation = self._identity_context_generation
     all_profiles = getattr(self, "_library_all_profiles", False) is True
     local_only = getattr(self, "_startup_local_only", False) is True
-    unconfirmed = not local_only and getattr(self, "_startup_sync_state", None) == "partial"
+    unconfirmed = not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed"}
     lookup = getattr(service, "identity_by_id", None)
     admitted_identity = lookup(identity_id) if callable(lookup) and identity_id else None
 
@@ -264,7 +268,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
         if (not self._identity_request_current(identity_id, generation)
                 or (scope is not None and not _same_library_scope(scope, _library_scope(self)))
                 or local_only != (getattr(self, "_startup_local_only", False) is True)
-                or unconfirmed != (not local_only and getattr(self, "_startup_sync_state", None) == "partial")):
+                or unconfirmed != (not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed"})):
             self.refresh_library(False)
             return
         self._show_library_entries(entries)

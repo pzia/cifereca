@@ -12,23 +12,22 @@ from tests.test_sync_state_contract import _service
 
 def test_nested_opening_request_is_rejected_without_duplicate_work(tmp_path, monkeypatch):
     service = _service(tmp_path)
-    entered = False
+    entered = set()
     paths = []
     calls = []
 
     class ControlledLock:
         def __init__(self, path):
+            self.path = path
             paths.append(path)
 
         def __enter__(self):
-            nonlocal entered
-            if entered:
+            if self.path in entered:
                 raise LockBusyError('busy')
-            entered = True
+            entered.add(self.path)
 
         def __exit__(self, *_args):
-            nonlocal entered
-            entered = False
+            entered.remove(self.path)
 
     def run(*, progress=None, deep=False):
         calls.append(deep)
@@ -42,7 +41,8 @@ def test_nested_opening_request_is_rejected_without_duplicate_work(tmp_path, mon
     try:
         assert service.opening_sync() == {'identities': []}
         assert calls == [False]
-        assert paths == [tmp_path / 'shared.lock'] * 2
+        assert paths == [tmp_path / 'opening-sync.lock', tmp_path / 'shared.lock',
+                         tmp_path / 'opening-sync.lock']
         assert not entered
         assert service.opening_sync(deep=True) == {'identities': []}
         assert calls == [False, True]
