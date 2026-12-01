@@ -141,10 +141,11 @@ class CatalogueLinks:
 
 class _Links(HTMLParser):
     def __init__(self, page_url: str, *, summary_query: str | None = None,
-                 summary_positive: bool = False):
+                 summary_positive: bool = False, summary_catalogue: bool = False):
         super().__init__(convert_charrefs=True)
         self.summary_query = summary_query
         self.summary_positive = summary_positive
+        self.summary_catalogue = summary_catalogue
         self.summary_zero = False
         self.summary_refused = False
         self._summary_stack = []
@@ -197,7 +198,7 @@ class _Links(HTMLParser):
                 or not self.summary_positive and tag == "a" and re.search(
                     r"(?:^|/)(?:book|search)(?:[/?#]|$)", str(values.get("href", "")), re.I)):
             self.summary_refused = True
-        if self.summary_positive and (tag == "base" or tag == "a" and any(
+        if (tag == "base" or tag == "a" and any(
                 ancestor == "a" for ancestor, _ in self._summary_stack)):
             self.summary_refused = True
         hidden = (tag in {"head", "script", "style", "template", "noscript", "textarea",
@@ -238,7 +239,10 @@ class _Links(HTMLParser):
             message = " ".join("".join(self._summary_text).split())
             prefix = "Aucun r\u00e9sultat pour la recherche "
             if message.startswith(prefix):
-                if message == prefix + self.summary_query:
+                if message in (prefix + self.summary_query,
+                               prefix + '"' + self.summary_query + '".'):
+                    # #8553: the native span quotes the exact query and ends
+                    # with a period. No fuzzy matching or generic punctuation stripping.
                     self.summary_zero = True
                 else:
                     self.summary_refused = True
@@ -273,7 +277,7 @@ class _Links(HTMLParser):
             if len(self._catalogue_stack) >= 128:
                 self._catalogue_depth_exceeded = True
                 return True
-            self._catalogue_stack.append((tag, bool(hidden)))
+            self._catalogue_stack.append((tag, bool(hidden), values))
         return bool(hidden)
 
     def handle_starttag(self, tag, attrs):
@@ -284,6 +288,16 @@ class _Links(HTMLParser):
             return
         self._book_anchor = None
         self._book_anchor_text = []
+        if self.summary_catalogue:
+            # #8553: all four native positive summaries expose the title
+            # as a direct child of div.title inside main#body. Image links
+            # and unrelated menu/CTA anchors are not notice evidence.
+            ancestors = self._catalogue_stack[:-1]
+            if (not ancestors or ancestors[-1][0] != "div"
+                    or "title" not in str(ancestors[-1][2].get("class", "")).split()
+                    or not any(t == "main" and a.get("id") == "body"
+                               for t, _, a in ancestors)):
+                return
         # A repeated evidence-bearing attribute has no unambiguous value.
         # HTMLParser preserves duplicates, while dict(attrs) keeps only the
         # last one. Never promote such an anchor to a book or next-page link.
@@ -423,13 +437,12 @@ def extract_summary_catalogue_links(request_url: str, html: str) -> CatalogueLin
     guard.close()
     if guard.summary_zero or guard.summary_refused or guard._summary_stack:
         return empty
-    parser = _Links(request_url)
+    parser = _Links(request_url, summary_catalogue=True)
     parser.feed(html)
     parser.close()
     if parser._catalogue_depth_exceeded:
         return empty
-    # A link alone can be a menu, image or CTA. The direct summary has no
-    # qualified card container yet: require its exact visible title as well.
+    # Only the native title container and exact visible title qualify.
     ids = tuple(ident for ident in parser.book_ids if ident in parser.book_titles)
     return CatalogueLinks(ids, None,
                           book_urls=tuple((ident, parser.book_urls[ident]) for ident in ids),
@@ -439,7 +452,7 @@ def extract_summary_catalogue_links(request_url: str, html: str) -> CatalogueLin
 def summary_attests_zero(request_url: str, html: str) -> bool:
     """Exact tenant/query and explicit standalone visible summary message.
 
-    The phrase is attested by #7162; the original markup is not distributed.
+    The legacy phrase (#7162) and quoted native form (#8553) are attested.
     Any other layout, conflicting navigation or login is still unqualified.
     """
     parts = _parts(request_url)
