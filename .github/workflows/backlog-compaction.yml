@@ -53,6 +53,36 @@ jobs:
           set -euo pipefail
           python3 scripts/backlog_compaction.py "$MODE" --issues="$ISSUES" --stock-category="$STOCK_CATEGORY"
 
+  stock-preview-scheduled:
+    if: >-
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && github.event_name == 'schedule' &&
+      vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
+      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true'
+    concurrency:
+      group: backlog-stock-preview-v1
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Receive bounded stock preview (receipt refs only)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
+          BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
+          BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
+        run: |
+          set -euo pipefail
+          python3 -m scripts.backlog_stock_preview
+
   reconcile:
     if: >-
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
