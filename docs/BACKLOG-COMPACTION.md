@@ -171,12 +171,36 @@ La revue ne vaut pas autorisation opérationnelle.
 Budget exceptionnel borné : 360 requêtes REST par exécution du writer FLUX
 pour une seule génération V1 avec revue, accordé une fois sur un port neuf.
 Les 198 requêtes de réserve du writer et le double inventaire intégral
-sont conservés ; les autres parcours restent à 300. À épuisement, refus ou
-reprise gardée, jamais de réduction des contrôles. La limite agent de 13
-appels GitHub par passage est indépendante. Exemple observé : 79 objets
-ouverts, 48 commentés, aucune relation native déclarée, soit au moins
-98 lectures pour deux inventaires ; la marge de 300 était insuffisante
-après ajout de la réserve et des vérifications préalables.
+sont conservés. Une allocation V2 distincte de 360 requêtes, fixe et unique
+par port writer neuf après validation de la politique permanente, couvre
+le budget nominal observé : 78 objets ouverts, 48 commentés, 98 lectures
+pour deux inventaires, quatre lectures d'exclusions et une attestation
+publique, soit 301 requêtes avec réserve (302 pour le rattrapage paginé),
+avant deux relectures supplémentaires de main exact (303/304 au total).
+Elle ne peut ni être rechargée ni se cumuler avec l'exception V1. Les autres
+parcours (lecture seule, V1 ordinaire, STOCK, purge) restent à 300. Si le
+plafond ne suffit plus, refus ou reprise gardée, jamais de réduction des
+contrôles ni de réserve. La limite agent de 13 appels GitHub par passage
+est indépendante. Cette allocation ne vaut pas activation V2 ni preuve
+de capacité pour tout inventaire futur.
+
+La politique V2 conserve le refus par défaut de toute GitHub App. Une option
+explicite `owner_connector` peut nommer exclusivement l'identité observée
+`{"id":1144995,"slug":"chatgpt-codex-connector"}`. Le compte propriétaire
+(login et ID), l'association OWNER, la provenance REST présente et exacte,
+la revue de quiescence, les labels, les références actives et toutes les
+exclusions restent exigés. L'identité de l'application ne constitue jamais
+une autorisation indépendante. Une politique sans cette option n'admet que
+les actions directes du propriétaire. Ne pas activer sans arbitrage séparé.
+
+Le raccordement nominal réutilise le job `flow-compact` existant, le même
+groupe `backlog-compaction` et la CLI `flow-cycle` pour fermeture et H:17.
+La branche nominale du job reste littéralement `false`, ainsi que les
+gardes Python curseur et compactage. Le port writer V2 contrôle main avant
+l'inventaire puis juste avant le writer ; la réserve de 198 reste disponible.
+Les autorisations séparées FLUX/STOCK peuvent coexister sous sérialisation ;
+le V1 nominatif, le pilote et le legacy sont incompatibles avec le nominal.
+Aucun switch n'est ouvert par ce raccordement.
 
 Pilote pressenti #8542 : [contrat et preuves locales](COREUI-P1-8542-LOCAL-FIRST-STARTUP.md).
 Aucune admission réelle sans inventaire complet, preuve reçue et manifeste
@@ -279,6 +303,27 @@ commentaire et main avant d'émettre `UNIT_READ_ONLY_PREVIEW` avec `comment_id`,
 de l'approbation. Vérifier le run exact et les jobs mutateurs ignorés. Aucun
 compactage, staging distant, purge ou droit d'activation ne résulte de ce reçu ;
 la revue des dépendances actives et l'autorisation V1 restent distinctes.
+
+Inventaire nominatif #8542 : même canal authentifié, même job en lecture seule,
+commentaire compact sur #8564 clos :
+
+```text
+BACKLOG-DELEGATED v1
+{"mode":"reference-inventory","main_sha":"<main>","request":{"number":8542}}
+```
+
+Le reçu `ACTIVE_REFERENCE_INVENTORY` contient uniquement le nombre d'objets,
+de commentaires et de relations natives parcourus, les identifiants des
+sources référentes et leurs SHA-256, ainsi que l'empreinte de deux inventaires
+concordants. Même scanner que le garde writer, budget 300, au plus 100
+références, aucune sortie de texte source, aucun port writer ou staging.
+Le commentaire, le dépôt public et main sont contrôlés, puis le commentaire
+et main relus. Toute dérive, pagination incomplète, relation native vers
+#8542 ou épuisement du budget interdit le reçu. Les références textuelles
+recensées ne valent pas dérogation : revue sémantique et preuves canoniques
+hachées restent indispensables, puis le writer répète ses propres contrôles.
+Aucune approbation automatique ; `authorization_verified=false`,
+`destruction_enabled=false`.
 
 Recette bornée, dans l'ordre :
 1. Réception CI du HEAD exact ; gardes fermées. Vérifier les refus synthétiques de principal, contexte, mode, limites, exclusions et dérive, et les ports communs.

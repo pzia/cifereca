@@ -141,7 +141,6 @@ def active_reference_guard(api, target, *, reserve=0, review=None, current=None)
     """
     target = number(target)
     require(type(reserve) is int and reserve >= 0, "invalid active reference reserve")
-    pattern = re.compile(r"(?:#|/issues/)" + str(target) + r"(?!\d)", re.IGNORECASE)
     # V1 only: exact, reviewed textual references with durable canonical evidence.
     # Native relations remain non-waivable. No review means the original refusal.
     expected = None
@@ -181,6 +180,27 @@ def active_reference_guard(api, target, *, reserve=0, review=None, current=None)
                     "invalid active reference review entry")
             expected[key] = digest
 
+    def on_match(key, digest):
+        require(expected is not None and key in expected, "active incoming reference")
+        require(digest == expected[key], "active reference review source drift")
+
+    def finish(matched):
+        require(expected is None or set(matched) == set(expected), "active reference review scope drift")
+
+    _active_reference_observations(api, target, reserve=reserve, on_match=on_match, finish=finish)
+    if expected is not None:
+        require(type(api.remaining) is int and api.remaining > reserve,
+                "active reference budget insufficient")
+        ref = api.get("/git/ref/heads/main")
+        require(ref.get("ref") == "refs/heads/main" and ref.get("object", {}).get("sha") == current,
+                "active reference review main or authorization drift")
+
+
+def _active_reference_observations(api, target, *, reserve, on_match, finish):
+    """Single scanner for the writer guard and the non-authorizing inventory."""
+    target = number(target)
+    require(type(reserve) is int and reserve >= 0, "invalid active reference reserve")
+    pattern = re.compile(r"(?:#|/issues/)" + str(target) + r"(?!\d)", re.IGNORECASE)
     def get(path):
         require(type(api.remaining) is int and api.remaining > reserve,
                 "active reference budget insufficient")
@@ -206,16 +226,19 @@ def active_reference_guard(api, target, *, reserve=0, review=None, current=None)
     def check_text(body, key, matched):
         require(body is None or type(body) is str, "invalid active reference text")
         if pattern.search(body or ""):
-            require(expected is not None and key in expected, "active incoming reference")
-            require(sha256(body.encode("utf-8")) == expected[key],
-                    "active reference review source drift")
-            matched.add(key)
+            digest = sha256(body.encode("utf-8"))
+            on_match(key, digest)
+            require(len(matched) < 100 and key not in matched,
+                    "active reference inventory limit or duplicate")
+            matched[key] = digest
 
     def scan():
-        matched = set()
+        matched = {}
         rows = pages("/issues?state=open&sort=created&direction=asc&per_page=100&page=")
         unique(rows, "number")
         observed = []
+        comment_count = 0
+        native_count = 0
         for row in rows:
             n = number(row["number"])
             require(row.get("state") == "open" and n != target,
@@ -229,6 +252,7 @@ def active_reference_guard(api, target, *, reserve=0, review=None, current=None)
             comments = pages(f"/issues/{n}/comments?per_page=100&page=") if count else []
             unique(comments, "id")
             require(len(comments) == count, "active reference pagination drift")
+            comment_count += len(comments)
             for comment in comments:
                 require(type(comment.get("body")) is str, "invalid active reference text")
                 check_text(comment["body"], (n, comment["id"]), matched)
@@ -242,16 +266,28 @@ def active_reference_guard(api, target, *, reserve=0, review=None, current=None)
                     child_ids = unique(children, "number")
                     require(len(children) == summary["total"], "active relation pagination drift")
                     require(target not in child_ids, "active incoming reference")
+            native_count += len(children)
             observed.append((row, sorted(comments, key=lambda x: x["id"]),
                              sorted(children, key=lambda x: x["number"])))
-        require(expected is None or matched == set(expected), "active reference review scope drift")
-        return fingerprint(observed)
+        finish(matched)
+        references = [{"number": n, "comment_id": cid, "body_sha256": digest}
+                      for (n, cid), digest in sorted(matched.items(),
+                          key=lambda item: (item[0][0], item[0][1] or 0))]
+        return {"inventory_sha256": fingerprint(observed), "objects": len(rows),
+                "comments": comment_count, "native_children": native_count,
+                "references": references}
 
-    require(scan() == scan(), "active reference observation drift")
-    if expected is not None:
-        ref = get("/git/ref/heads/main")
-        require(ref.get("ref") == "refs/heads/main" and ref.get("object", {}).get("sha") == current,
-                "active reference review main or authorization drift")
+    first = scan()
+    require(first == scan(), "active reference observation drift")
+    return first
+
+
+def active_reference_inventory(api, target, *, reserve=0):
+    """Read-only bounded observation; returns hashes and IDs, never authorization or text."""
+    require(type(api) is ReadOnlyAPI, "active reference inventory requires read-only port")
+    return _active_reference_observations(api, target, reserve=reserve,
+                                          on_match=lambda key, digest: None,
+                                          finish=lambda matched: None)
 
 
 def issue_data(api, n, closed=True):

@@ -14,7 +14,7 @@ from . import backlog_compaction as core
 
 DELEGATED_REQUESTS_ENABLED = False
 MODES = frozenset(("flow-purge", "stock-cycle", "stock-purge"))
-READ_ONLY_MODES = frozenset(("probe", "unit-preview"))
+READ_ONLY_MODES = frozenset(("probe", "unit-preview", "reference-inventory"))
 PREVIEW_NUMBER = 8542
 POLICY_KEY = "BACKLOG_DELEGATED_AUTHORITY"
 CONTROL_ISSUE = 8564
@@ -108,7 +108,7 @@ def comment_request(env, current):
     normalized = dict(env)
     if mode == "probe":
         core.require(command["request"] == {}, "probe request must be empty")
-    elif mode == "unit-preview":
+    elif mode in ("unit-preview", "reference-inventory"):
         core.exact_keys(command["request"], ("number",))
         core.require(core.number(command["request"]["number"]) == PREVIEW_NUMBER,
                      "outside named preview scope")
@@ -157,6 +157,19 @@ def named_preview(api, stage, current, comment):
     verify_comment(api, comment)
     core.main_guard(api, current)
     return {**result, "comment_id": comment["id"], "main_sha": current}
+
+
+def named_reference_inventory(api, current, comment):
+    """Reuse the exact writer scanner, but never construct a writer or Git stage."""
+    core.main_guard(api, current)
+    verify_comment(api, comment)
+    public_repository(api)
+    result = core.active_reference_inventory(api, PREVIEW_NUMBER, reserve=2)
+    verify_comment(api, comment)
+    core.main_guard(api, current)
+    return {**result, "status": "ACTIVE_REFERENCE_INVENTORY", "number": PREVIEW_NUMBER,
+            "main_sha": current, "comment_id": comment["id"],
+            "authorization_verified": False, "destruction_enabled": False}
 
 
 def flow_purge_request(env, current):
@@ -270,6 +283,9 @@ def main():
         if mode == "probe":
             core.require(comment is not None, "probe requires comment event")
             result = probe(core.ReadOnlyAPI(env.get("GITHUB_TOKEN", "")), current, comment)
+        elif mode == "reference-inventory":
+            core.require(comment is not None, "inventory requires comment event")
+            result = named_reference_inventory(core.ReadOnlyAPI(env.get("GITHUB_TOKEN", "")), current, comment)
         elif mode == "unit-preview":
             core.require(comment is not None, "preview requires comment event")
             token = env.get("GITHUB_TOKEN", "")

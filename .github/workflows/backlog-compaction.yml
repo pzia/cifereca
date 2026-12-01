@@ -134,6 +134,7 @@ jobs:
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 && vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
       vars.BACKLOG_FLOW_COMPACTION_ENABLED != 'true' &&
+      vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
       vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
       (github.event_name == 'issues' || github.event_name == 'schedule' ||
        (github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-cycle' &&
@@ -154,6 +155,9 @@ jobs:
       - name: Observe future information flow (cursor only)
         env:
           BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
+          BACKLOG_FLOW_COMPACTION_ENABLED: ${{ vars.BACKLOG_FLOW_COMPACTION_ENABLED }}
+          BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
+          BACKLOG_FLOW_PURGE_ENABLED: ${{ vars.BACKLOG_FLOW_PURGE_ENABLED }}
           BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
           BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
           BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
@@ -164,18 +168,24 @@ jobs:
           python3 scripts/backlog_compaction.py flow-cycle
 
   flow-compact:
-    # Temporary named V1 only. General FLUX and all other writers remain closed.
+    # Named V1 remains separately authorized. Nominal writer is hard-disabled.
     if: >-
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
-      github.run_attempt == 1 && github.event_name == 'workflow_dispatch' &&
-      inputs.mode == 'flow-v1-8542' &&
-      github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
-      vars.BACKLOG_FLOW_V1_8542_ENABLED == 'true' &&
-      vars.BACKLOG_FLOW_CURSOR_ENABLED != 'true' &&
-      vars.BACKLOG_FLOW_COMPACTION_ENABLED != 'true' &&
-      vars.BACKLOG_FLOW_PURGE_ENABLED != 'true' &&
-      vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
-      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true'
+      github.run_attempt == 1 &&
+      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-v1-8542' &&
+        github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
+        vars.BACKLOG_FLOW_V1_8542_ENABLED == 'true' &&
+        vars.BACKLOG_FLOW_PURGE_ENABLED != 'true' &&
+        vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
+        vars.BACKLOG_FLOW_CURSOR_ENABLED != 'true' &&
+        vars.BACKLOG_FLOW_COMPACTION_ENABLED != 'true') ||
+       (false && vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
+        vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
+        vars.BACKLOG_FLOW_COMPACTION_ENABLED == 'true' &&
+        (github.event_name == 'issues' || github.event_name == 'schedule' ||
+         (github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-cycle' &&
+          github.actor == 'pzia' && github.triggering_actor == 'pzia'))))
     concurrency:
       group: backlog-compaction
       cancel-in-progress: false
@@ -190,6 +200,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Compact named V1 only (shared writer)
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-v1-8542'
         env:
           BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
           BACKLOG_FLOW_V1_MODE: ${{ inputs.mode }}
@@ -205,6 +216,26 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m scripts.backlog_flow
+      - name: Compact nominal FLUX (shared writer and cursor)
+        if: >-
+          vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
+          vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' && vars.BACKLOG_FLOW_COMPACTION_ENABLED == 'true' &&
+          (github.event_name == 'issues' || github.event_name == 'schedule' ||
+           (github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-cycle'))
+        env:
+          BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
+          BACKLOG_FLOW_COMPACTION_ENABLED: ${{ vars.BACKLOG_FLOW_COMPACTION_ENABLED }}
+          BACKLOG_FLOW_APPROVALS: ${{ vars.BACKLOG_FLOW_APPROVALS }}
+          BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
+          BACKLOG_FLOW_PURGE_ENABLED: ${{ vars.BACKLOG_FLOW_PURGE_ENABLED }}
+          BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
+          BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
+          BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/backlog_compaction.py flow-cycle
 
   delegation-probe:
     if: >-
@@ -215,7 +246,8 @@ jobs:
       !github.event.issue.pull_request &&
       startsWith(github.event.comment.body, 'BACKLOG-DELEGATED v1') &&
       (contains(github.event.comment.body, '"mode":"probe"') ||
-       contains(github.event.comment.body, '"mode":"unit-preview"'))
+       contains(github.event.comment.body, '"mode":"unit-preview"') ||
+       contains(github.event.comment.body, '"mode":"reference-inventory"'))
     permissions:
       contents: read
       issues: read
@@ -226,7 +258,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify agent channel or run named preview without mutation
+      - name: Verify agent channel, named preview or inventory without mutation
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -246,7 +278,8 @@ jobs:
         github.event.issue.state == 'closed' && !github.event.issue.pull_request &&
         startsWith(github.event.comment.body, 'BACKLOG-DELEGATED v1') &&
         !contains(github.event.comment.body, '"mode":"probe"') &&
-        !contains(github.event.comment.body, '"mode":"unit-preview"'))) &&
+        !contains(github.event.comment.body, '"mode":"unit-preview"') &&
+        !contains(github.event.comment.body, '"mode":"reference-inventory"'))) &&
       (vars.BACKLOG_FLOW_PURGE_ENABLED == 'true' || vars.BACKLOG_STOCK_ENABLED == 'true' ||
        vars.BACKLOG_STOCK_PURGE_ENABLED == 'true')
     concurrency:
