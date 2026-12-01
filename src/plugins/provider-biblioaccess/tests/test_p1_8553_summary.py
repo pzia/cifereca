@@ -1,24 +1,34 @@
-"""Minimal expurgated structures from the six #8553 terrain bodies."""
+"""Expurgated synthetic structures from six #8553 HTTP 200 bodies (30/11).
+
+Cold: two positive and two explicit zero; warm: two positive repeats.
+No raw HTML, real search term, book identifier, token or account data.
+"""
 import httpx
 import pytest
 
 from test_biblioaccess_catalogue_provider import _session, provider
+from biblioaccess_observations import (
+    extract_summary_catalogue_links, search_summary_url, summary_attests_zero,
+)
 
 
-def _title(body):
-    return '<main id="body"><div class="title">' + body + '</div></main>'
+def _layout(content):
+    return '<main id="body"><div class="container-fluid"><div class="row"><div class="col-lg-9">' + content + '</div></div></div></main>'
+
+
+def _title(href, title):
+    return f'<div class="title"><a href="{href}">{title}</a></div>'
 
 
 def _cards():
-    return '<main id="body"><div class="container-fluid"><div class="row justify-content-center mt-2"><div class="col-lg-9">' + "".join(
-        f'<div><div class="row"><div class="col-lg-3 col-sm-3 col-4 img-shadow-1 text-center">'
-        f'<a href="/1409/Catalog/Book/{i}/titre"><img src="/synthetic.png"></a></div>'
+    return "".join(
+        f'<div><div class="row"><div class="col-lg-3 col-sm-3 col-4 img-shadow-1 text-center"><a href="/1409/Catalog/Book/{i}/titre"><img src="cover.png"></a></div>'
         f'<div class="col-lg-9 col-sm-9 col-8"><div class="row"><div class="col-lg-8 col-sm-8 text-md-left">'
-        f'<div class="title"><a href="/1409/Catalog/Book/{i}/titre">Titre {i}</a></div>'
-        '<div class="authors">Auteur fictif</div><div class="publisher">Éditeur fictif</div>'
-        '<div class="desc truncate-text">Description fictive</div></div></div></div></div></div>'
+        + _title(f"/1409/Catalog/Book/{i}/titre", f"Titre {i}")
+        + '<div class="authors">Auteur fictif</div><div class="publisher">Éditeur fictif</div>'
+        + '<div class="desc truncate-text">Description fictive</div></div></div></div></div></div>'
         for i in range(101, 106)
-    ) + '</div></div></div></main>'
+    )
 
 
 def test_direct_summary_five_public_notices_no_navigation_or_rights():
@@ -29,10 +39,10 @@ def test_direct_summary_five_public_notices_no_navigation_or_rights():
         assert request.url.path == "/1409/Catalog/SearchResultSummary"
         assert "authorization" not in request.headers and "cookie" not in request.headers
         return httpx.Response(200, headers={"content-type": "text/html"}, text=(
-            _cards() + _title('<a href="/1409/Catalog/Book/101/titre">Titre 101</a>')
-            '<a href="/1717/Catalog/Book/999/x">Autre tenant</a>'
-            '<a href="/1409/Account/Loans">Compte</a>'
-            '<a rel="next" href="/1409/Catalog/Search?query=roman&amp;pageindex=1">Suivant</a>'
+            _layout(_cards() + _title("/1409/Catalog/Book/101/titre", "Titre 101")
+            + _title("/1717/Catalog/Book/999/x", "Autre tenant")
+            + _title("/1409/Account/Loans", "Compte")
+            + '<a href="/1409/Catalog/Search?query=roman&amp;type=1">Voir les 22 résultats...</a>')
         ))
 
     session, client = _session(handler)
@@ -57,25 +67,26 @@ def test_direct_summary_five_public_notices_no_navigation_or_rights():
 
 
 @pytest.mark.parametrize("body", [
-    _title('<a href="/1717/Catalog/Book/1/x">Autre tenant</a>'),
-    _title('<a href="/1409/Catalog/Book/1/x?ticket=fictif">Lien privé</a>'),
-    _title('<a href="/1409/Catalog/Book/1/x" href="/1409/Catalog/Book/2/x">Ambigu</a>'),
-    _title('<a href="/1409/Catalog/Book/1/x">A</a><a href="/1409/Catalog/Book/1/x">B</a>'),
-    '<div hidden>' + _title('<a href="/1409/Catalog/Book/1/x">Titre</a>') + '</div>',
-    _title('<a href="/1409/Catalog/Book/1/x">Voir la fiche</a>'),
-    '<a href="/1409/Catalog/Book/1/x">Titre hors zone</a>',
-    '<div class="title"><a href="/1409/Catalog/Book/1/x">Titre hors main</a></div>',
-    _title('<a href="/1409/Catalog/Book/1/x"><img src="/synthetic.png"></a>'),
-    '<form action="/Account/Login"></form>' + _cards(),
-    '<input type="password">' + _cards(),
-    '<meta http-equiv="refresh" content="0">' + _cards(),
-    '<p>Aucun résultat pour la recherche roman</p>' + _cards(),
-    '<p>Aucun résultat pour la recherche autre</p>' + _cards(),
-    '<span>Aucun résultat pour la recherche "roman".</span>' + _cards(),
-    '<span>Aucun résultat pour la recherche "autre".</span>',
-    '<span>Aucun résultat pour la recherche "roman"</span>',
-    '<span hidden>Aucun résultat pour la recherche "roman".</span>',
-    '<base href="https://evil.example/">' + _cards(),
+    _layout(_title("/1717/Catalog/Book/1/x", "Autre tenant")),
+    _layout(_title("/1409/Catalog/Book/1/x?ticket=fictif", "Lien privé")),
+    _layout('<div class="title"><a href="/1409/Catalog/Book/1/x" href="/1409/Catalog/Book/2/x">Ambigu</a></div>'),
+    _layout(_title("/1409/Catalog/Book/1/x", "A") + _title("/1409/Catalog/Book/1/x", "B")),
+    _layout(_title("/1409/Catalog/Book/1/x", "A") + _title("/1409/Catalog/Book/1/y", "A")),
+    _layout('<div hidden>' + _title("/1409/Catalog/Book/1/x", "Titre") + '</div>'),
+    _layout('<div style="opacity:0">' + _title("/1409/Catalog/Book/1/x", "Titre") + '</div>'),
+    _layout('<div aria-hidden=" true ">' + _title("/1409/Catalog/Book/1/x", "Titre") + '</div>'),
+    _layout(_title("/1409/Catalog/Book/1/x", "Voir la fiche")),
+    _layout(_title("/1409/Catalog/Book/1/x", "<b>Titre</b>")),
+    _title("/1409/Catalog/Book/1/x", "Hors résultat"),
+    _layout('<a href="/1409/Catalog/Book/1/x">Hors titre</a>'),
+    '<main id="body">' + _title("/1409/Catalog/Book/1/x", "Hors colonne") + '</main>',
+    _layout(_cards()) + _layout("Autre main"),
+    '<form action="/Account/Login"></form>' + _layout(_cards()),
+    '<input type="password">' + _layout(_cards()),
+    '<meta http-equiv="refresh" content="0">' + _layout(_cards()),
+    '<p>Aucun résultat pour la recherche roman</p>' + _layout(_cards()),
+    '<p>Aucun résultat pour la recherche autre</p>' + _layout(_cards()),
+    '<base href="https://evil.example/">' + _layout(_cards()),
 ])
 def test_summary_unqualified_is_never_zero_or_positive(body):
     calls = []
@@ -95,8 +106,8 @@ def test_summary_unqualified_is_never_zero_or_positive(body):
 @pytest.mark.parametrize("query,body", [
     ("roman", "<p>Aucun résultat pour la recherche roman</p>"),
     ("Été", "<div>Aucun résultat pour la recherche <strong>Été</strong></div>"),
-    ("roman fictif", '<main id="body"><div class="row justify-content-center mt-2"><div class="col-lg-9"><span>Aucun résultat pour la recherche "roman fictif".</span></div></div></main>'),
-    ("Été", '<main id="body"><div class="row justify-content-center mt-2"><div class="col-lg-9"><span>Aucun résultat pour la recherche &quot;Été&quot;.</span></div></div></main>'),
+    ("roman", _layout('<span>Aucun résultat pour la recherche "roman".</span>')),
+    ("Été", _layout('<span>Aucun résultat pour la recherche "Été".</span>')),
 ])
 def test_summary_explicit_zero_keeps_existing_guard(query, body):
     session, _ = _session(lambda _: httpx.Response(
@@ -108,3 +119,40 @@ def test_summary_explicit_zero_keeps_existing_guard(query, body):
         assert response.catalogue_complete is True and response.partial is False
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("query", [
+    "roman exemple", "roman", "roman exemple", "roman",
+], ids=["cold_a", "cold_b", "warm_a", "warm_b"])
+def test_observed_positive_summary_shape(query):
+    url = search_summary_url(query)
+    # The repeated warm summaries retain the same shape as their cold witness.
+    encoded = url.split("?", 1)[1]
+    body = _layout(_cards() + f'<a href="/1409/Catalog/Search?{encoded}&amp;type=1">Voir les 22 résultats...</a>')
+    observation = extract_summary_catalogue_links(url, body)
+    assert observation.book_ids == tuple(str(i) for i in range(101, 106))
+    assert dict(observation.book_urls) == {
+        str(i): f"https://www.biblioaccess.com/1409/Catalog/Book/{i}/titre"
+        for i in range(101, 106)
+    }
+    assert dict(observation.book_titles) == {str(i): f"Titre {i}" for i in range(101, 106)}
+    assert observation.completeness == "partial" and observation.next_page_url is None
+    assert not summary_attests_zero(url, body)
+
+
+@pytest.mark.parametrize("body", [
+    '<span>Aucun résultat pour la recherche "roman".</span>',
+    _layout('<span>Aucun résultat pour la recherche "autre".</span>'),
+    _layout('<span>Aucun résultat pour la recherche "roman"</span>'),
+    _layout('<span>Aucun résultat pour la recherche "roman". Suite</span>'),
+    _layout('<span hidden>Aucun résultat pour la recherche "roman".</span>'),
+    _layout('<span style="opacity:0">Aucun résultat pour la recherche "roman".</span>'),
+    _layout('<span>Aucun résultat pour la recherche "roman".</span>' + _cards()),
+    _layout('<span>Aucun résultat pour la recherche "roman".</span>') + '<a href="/1409/Catalog/Search?query=roman">Résultats</a>',
+    _layout('<span>Aucun résultat pour la recherche "roman".</span>') + '<form action="/Account/Login"></form>',
+    '<base href="https://evil.example/">' + _layout('<span>Aucun résultat pour la recherche "roman".</span>'),
+])
+def test_native_zero_refuses_unqualified_or_contradictory_evidence(body):
+    url = search_summary_url("roman")
+    assert not summary_attests_zero(url, body)
+    assert not extract_summary_catalogue_links(url, body).book_ids
