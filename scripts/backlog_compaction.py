@@ -911,6 +911,12 @@ def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generat
     commit = stage.remote_head(key)
     require(len(refs) == int(commit is not None), "other generation or ref drift")
     admitted = False
+    if flow_cost:
+        terminal = flow_purge_terminal(live, commit)
+        if terminal is not None:
+            require(snapshot(api, n) == live and stage.remote_head(key) == commit,
+                    "flow terminal observation drift")
+            return terminal
     if commit is None:
         if stock is not None:
             stock_scope(live, stock[0], stock[1], excluded)
@@ -1003,12 +1009,44 @@ def unit_compacted_digest(clean):
     issue.pop("updated_at", None)
     return fingerprint({"issue": issue, "comments": clean["comments"]})
 
-def unit_review(review, current, excluded, action, evidence_at):
+def flow_purge_terminal(live, observed):
+    """Recognize exact authenticated purge journals without reopening the writer."""
+    clean, journals = unit_split(live)
+    if not any(j.startswith((UNIT_PURGE_START, UNIT_PURGED)) for j in journals):
+        return None
+    markers = journals[1:] if journals and journals[0].startswith(UNIT_ADMITTED) else journals
+    require(len(markers) in (2, 3) and markers[0].startswith(UNIT_DONE),
+            "unit journal state conflict")
+    receipt = markers[0][len(UNIT_DONE):]
+    require(bool(re.fullmatch(r"[0-9a-f]{64} [0-9a-f]{40}", receipt)),
+            "unit journal state conflict")
+    digest, commit = receipt.split(" ")
+    admitted, markers = unit_admission_tail(journals, receipt)
+    prefix = UNIT_PURGE_START + receipt + " "
+    require(markers[1].startswith(prefix), "unit journal state conflict")
+    binding = markers[1][len(prefix):]
+    require(bool(re.fullmatch(r"[0-9a-f]{64} [0-9a-f]{64}", binding))
+            and binding.split(" ")[1] == unit_compacted_digest(clean),
+            "unit journal state conflict")
+    require(observed in (None, commit), "other generation or ref drift")
+    if len(markers) == 3:
+        require(markers[2] == UNIT_PURGED + receipt and observed is None,
+                "unit journal state conflict")
+    return {"number": number(live["issue"]["number"]), "generation": live["issue"]["closed_at"],
+            "status": "FLOW_PURGED" if len(markers) == 3 else "FLOW_PURGE_PENDING",
+            "manifest_sha256": digest, "stage_sha": commit,
+            "staging_retained": observed is not None,
+            "admission_receipt_verified": admitted, "destruction_enabled": False}
+
+
+def unit_review(review, current, excluded, action, evidence_at, *, allow_prior_main=False):
     exact_keys(review, ("action", "number", "generation", "stage_sha", "manifest_sha256",
                         "main_sha", "reviewed", "reason", "evidence"))
     n = number(review["number"])
     require(n not in UNIT_EXCLUDED and n not in excluded, "protected issue")
-    require(review["action"] == action and review["reviewed"] is True and review["main_sha"] == current
+    checked_sha(review["main_sha"])
+    require(review["action"] == action and review["reviewed"] is True
+            and (review["main_sha"] == current or (action == "purge" and allow_prior_main))
             and type(review["reason"]) is str and 0 < len(review["reason"].strip()) <= 500
             and type(review["evidence"]) is list and len(review["evidence"]) <= 30
             and type(review["manifest_sha256"]) is str
@@ -1026,7 +1064,7 @@ def unit_review(review, current, excluded, action, evidence_at):
 
 def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_evidence):
     """Purge only after exact Backlog review, even without new documents."""
-    n, commit = unit_review(review, current, excluded, "purge", evidence_at)
+    n, commit = unit_review(review, current, excluded, "purge", evidence_at, allow_prior_main=True)
     main_guard(api, current)
     live = snapshot(api, n)
     require(live["issue"]["closed_at"] == review["generation"], "review generation drift")
@@ -1038,6 +1076,10 @@ def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_e
     done = UNIT_DONE + receipt
     purged = UNIT_PURGED + receipt
     observed = stage.remote_head(key)
+    # An old review is usable only to resume its exact authenticated START.
+    # Evidence is checked at current main by unit_review, not just at the old SHA.
+    require(review["main_sha"] == current or journals in ([done, start], [done, start, purged]),
+            "prior-main review has no matching purge authorization journal")
     before = None
     if observed is not None:
         require(observed == commit, "purge ref drift")
@@ -1222,7 +1264,7 @@ def stock_purge_admission(env, current):
 
 
 def stock_purge(api, stage, review, current, excluded):
-    n, _ = unit_review(review, current, excluded, "purge", canonical_evidence)
+    n, _ = unit_review(review, current, excluded, "purge", canonical_evidence, allow_prior_main=True)
     require(n not in STOCK_PROTECTED and timestamp(review["generation"]) <= timestamp(STOCK_CUTOFF),
             "outside historical stock")
     previous = stage.remote_head("cursor-v2")

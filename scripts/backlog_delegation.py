@@ -142,7 +142,6 @@ def flow_purge_request(env, current):
     authority = authorize(env, current, "flow-purge")
     core.require(env.get("BACKLOG_FLOW_PURGE_ENABLED") == "true"
                  and all(env.get(k) != "true" for k in (
-                     "BACKLOG_STOCK_ENABLED", "BACKLOG_STOCK_PURGE_ENABLED",
                      "BACKLOG_UNIT_ENABLED", "BACKLOG_LEGACY_3205_ENABLED")),
                  "flow purge switch closed or conflicting")
     raw = env.get("BACKLOG_FLOW_REVIEW", "")
@@ -156,7 +155,8 @@ def flow_purge_request(env, current):
                  and n != CONTROL_ISSUE
                  and core.timestamp(review["generation"]) > core.timestamp(core.STOCK_CUTOFF)
                  and review["action"] == "purge" and review["reviewed"] is True
-                 and review["main_sha"] == current, "outside delegated flow review scope")
+                 , "outside delegated flow review scope")
+    core.checked_sha(review["main_sha"])
     return authority, review
 
 
@@ -189,9 +189,7 @@ def stock_request(env, current, mode):
     core.require((core.STOCK_WRITES_ENABLED if writing else core.STOCK_PURGE_ENABLED)
                  and env.get("BACKLOG_STOCK_ENABLED" if writing else "BACKLOG_STOCK_PURGE_ENABLED") == "true"
                  and all(env.get(k) != "true" for k in (
-                     "BACKLOG_STOCK_PURGE_ENABLED" if writing else "BACKLOG_STOCK_ENABLED",
-                     "BACKLOG_UNIT_ENABLED", "BACKLOG_LEGACY_3205_ENABLED",
-                     "BACKLOG_FLOW_PURGE_ENABLED")), "stock switch closed or conflicting")
+                     "BACKLOG_UNIT_ENABLED", "BACKLOG_LEGACY_3205_ENABLED")), "stock switch closed or conflicting")
     raw = env.get("BACKLOG_STOCK_POLICY" if writing else "BACKLOG_STOCK_REVIEW", "")
     core.require(type(raw) is str and 0 < len(raw.encode("utf-8")) <= 65536,
                  "invalid delegated stock request size")
@@ -212,7 +210,8 @@ def stock_request(env, current, mode):
                  and review["number"] != CONTROL_ISSUE
                  and core.timestamp(review["generation"]) <= core.timestamp(limits["cutoff"])
                  and review["action"] == "purge" and review["reviewed"] is True
-                 and review["main_sha"] == current, "outside delegated stock review scope")
+                 , "outside delegated stock review scope")
+    core.checked_sha(review["main_sha"])
     return authority, review
 
 

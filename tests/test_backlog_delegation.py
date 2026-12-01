@@ -56,8 +56,7 @@ def test_exact_delegate_admitted(activated):
     ("GITHUB_REF", "refs/heads/topic"), ("GITHUB_SHA", "d" * 40),
     ("GITHUB_EVENT_NAME", "issues"), ("GITHUB_REPOSITORY", "other/repo"),
     ("GITHUB_WORKFLOW_REF", "other/workflow"), ("BACKLOG_DELEGATED_AUTHORITY", ""),
-    ("BACKLOG_FLOW_PURGE_ENABLED", "false"), ("BACKLOG_STOCK_ENABLED", "true"),
-    ("BACKLOG_STOCK_PURGE_ENABLED", "true"), ("BACKLOG_UNIT_ENABLED", "true"),
+    ("BACKLOG_FLOW_PURGE_ENABLED", "false"), ("BACKLOG_UNIT_ENABLED", "true"),
     ("BACKLOG_LEGACY_3205_ENABLED", "true"),
 ])
 def test_context_refusals_precede_remote_access(activated, key, value):
@@ -92,7 +91,7 @@ def test_mode_authority_is_not_transferable(activated):
 
 @pytest.mark.parametrize("key,value", [
     ("number", 874), ("number", 3205), ("number", 8418),
-    ("generation", core.STOCK_CUTOFF), ("main_sha", "d" * 40),
+    ("generation", core.STOCK_CUTOFF), ("main_sha", "invalid"),
     ("reviewed", False), ("action", "restore"),
 ])
 def test_review_envelope_refused_before_remote_access(activated, key, value):
@@ -264,3 +263,24 @@ def test_probe_is_read_only_without_activating_delegation(tmp_path):
     guard.assert_called_once_with(api, SHA)
     assert result["status"] == "DELEGATION_CHANNEL_VERIFIED"
     assert result["destruction_enabled"] is False
+
+
+def test_flow_purge_authority_coexists_with_stock(activated):
+    env = context()
+    env.update(BACKLOG_STOCK_ENABLED="true", BACKLOG_STOCK_PURGE_ENABLED="true")
+    assert delegation.flow_purge_request(env, SHA)[1]["number"] == 9000
+
+
+def test_stock_campaign_authority_coexists_with_flow_and_stock_purge(activated, monkeypatch):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    env = stock_context()
+    env.update(BACKLOG_FLOW_PURGE_ENABLED="true", BACKLOG_STOCK_PURGE_ENABLED="true")
+    assert 1010 in delegation.stock_request(env, SHA, "stock-cycle")[1][1]
+
+
+def test_prior_main_review_is_forwarded_to_common_writer(activated):
+    env = context()
+    review = json.loads(env["BACKLOG_FLOW_REVIEW"])
+    review["main_sha"] = "d" * 40
+    env["BACKLOG_FLOW_REVIEW"] = json.dumps(review)
+    assert delegation.flow_purge_request(env, SHA)[1] == review

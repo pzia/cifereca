@@ -134,7 +134,6 @@ jobs:
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 && vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
       vars.BACKLOG_FLOW_COMPACTION_ENABLED != 'true' &&
-      vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
       vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
       (github.event_name == 'issues' || github.event_name == 'schedule' ||
        (github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-cycle' &&
@@ -170,7 +169,6 @@ jobs:
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 && vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
       vars.BACKLOG_FLOW_COMPACTION_ENABLED == 'true' &&
-      vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
       vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
       (github.event_name == 'issues' || github.event_name == 'schedule' ||
        (github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-cycle' &&
