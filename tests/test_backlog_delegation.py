@@ -78,10 +78,12 @@ def test_unapproved_principal_cannot_expand_delegation(activated, principal):
     policy = json.loads(env["BACKLOG_DELEGATED_AUTHORITY"])
     policy["principal"] = principal
     env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(policy)
-    env.update(GITHUB_ACTOR=principal["login"], GITHUB_TRIGGERING_ACTOR=principal["login"],
-               GITHUB_ACTOR_ID=str(principal["id"]))
+    # Keep the actual actor authenticated as pzia: a request cannot replace
+    # the principal in the permanent policy. Actor spoofing is tested separately.
+    api, stage = Mock(), Mock()
     with pytest.raises(core.Refusal, match="invalid delegated principal"):
-        delegation.flow_purge_request(env, SHA)
+        delegation.run_flow_purge(env, SHA, api=api, stage=stage)
+    assert not api.mock_calls and not stage.mock_calls
 
 
 def test_mode_authority_is_not_transferable(activated):

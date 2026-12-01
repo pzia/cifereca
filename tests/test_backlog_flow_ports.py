@@ -156,8 +156,11 @@ class TestFlowPorts(unittest.TestCase):
                "GITHUB_EVENT_NAME": "schedule"}
         with patch.object(f, "FLOW_CURSOR_WRITES_ENABLED", True):
             self.assertEqual(f.workflow_context(env, current, c), "schedule")
+            self.assertEqual(f.workflow_context(dict(env, BACKLOG_STOCK_ENABLED="true",
+                                                    BACKLOG_STOCK_PURGE_ENABLED="true"), current, c), "schedule")
             for k, v in (("GITHUB_REF", "refs/heads/test"), ("GITHUB_RUN_ATTEMPT", "2"),
-                         ("BACKLOG_STOCK_ENABLED", "true"), ("GITHUB_EVENT_NAME", "push"),
+                         ("BACKLOG_UNIT_ENABLED", "true"), ("BACKLOG_LEGACY_3205_ENABLED", "true"),
+                         ("GITHUB_EVENT_NAME", "push"),
                          ("GITHUB_EVENT_NAME", "workflow_dispatch")):
                 with self.assertRaises(c.Refusal):
                     f.workflow_context(dict(env, **{k: v}), current, c)
@@ -201,6 +204,7 @@ class TestFlow(unittest.TestCase):
         self.live = {"issue": self.row, "comments": []}
         self.e.snapshot.return_value = self.live
         self.e.unit_key.return_value = "key"
+        self.e.flow_purge_terminal.return_value = None
         self.e.unit_plan.return_value = {"manifest": 1}
         self.e.encode.return_value = b"manifest"
         self.e.sha256.return_value = "digest"
@@ -264,6 +268,17 @@ class TestFlow(unittest.TestCase):
         self.e.unit_split.return_value = (self.live, ["done digest " + commit])
         self.e.unit_reconcile.return_value = ([], 1)
         self.assertEqual(inspect(9000, **self.ports)["status"], "FLOW_DONE")
+
+
+    def test_terminal_observation_never_replans(self):
+        for status in ("FLOW_PURGE_PENDING", "FLOW_PURGED"):
+            terminal = {"number": 9000, "status": status, "destruction_enabled": False}
+            self.e.flow_purge_terminal.return_value = terminal
+            self.assertEqual(inspect(9000, **self.ports), terminal)
+            self.e.flow_purge_terminal.assert_called_with(self.live, None)
+        self.e.unit_plan.assert_not_called()
+        self.e.unit_apply.assert_not_called()
+        self.stage.publish.assert_not_called()
 
     def test_previous_generation(self):
         self.stage.run.return_value = ("a" * 40 + "\trefs/heads/staging/backlog/issue-9000-old\n").encode()
@@ -581,7 +596,7 @@ class TestStandingFlow(unittest.TestCase):
         issue = dict(author, number=9000, closed_by={"id": c.OWNER_ID}, locked=False,
                      milestone=None, labels=[], sub_issues_summary={"total": 0},
                      closed_at=self.generation, updated_at=self.generation)
-        comment = dict(author, updated_at=self.generation)
+        comment = dict(author, updated_at=self.generation, body="Original synthetic comment")
         live = {"issue": issue, "comments": [comment]}
         manifest = {"snapshot": {"issue": dict(deepcopy(issue), author={"id": c.OWNER_ID}),
                                  "comments": [dict(deepcopy(comment), author={"id": c.OWNER_ID})]}}
