@@ -341,6 +341,9 @@ def workflow_context(env, current, engine):
 # Permanent admission is separate from cursor permission. Never infer consent
 # from a closure, a public URL, a label, or a successful preview.
 FLOW_COMPACTION_ENABLED = False
+# Separate, bounded headroom for one exact V1 reference review. No change to
+# snapshot/writer reserves, ordinary FLUX, STOCK, purge or read-only budgets.
+FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS = 360
 
 
 def flow_policy(env, engine):
@@ -359,13 +362,18 @@ def flow_policy(env, engine):
     engine.require(type(rows) is list and 0 < len(rows) <= 100, "invalid flow policy scope")
     result = {}
     for row in rows:
-        engine.exact_keys(row, ("number", "generation", "manifest_sha256", "public_and_inactive"))
+        keys = ("number", "generation", "manifest_sha256", "public_and_inactive")
+        reviewed = type(row) is dict and "reference_review" in row
+        engine.exact_keys(row, keys + ("reference_review",) if reviewed else keys)
+        if reviewed:
+            engine.require(type(row["reference_review"]) is dict, "invalid active reference review")
         n = engine.number(row["number"])
         engine.require(n not in result and engine.timestamp(row["generation"]) > engine.timestamp(CUTOFF),
                        "invalid flow generation or duplicate admission")
         approval = {k: row[k] for k in ("number", "manifest_sha256", "public_and_inactive")}
         engine.unit_authorized(n, approval, PROTECTED)
-        result[n] = (row["generation"], approval)
+        result[n] = ((row["generation"], approval, row["reference_review"]) if reviewed
+                     else (row["generation"], approval))
     return result
 
 
@@ -432,7 +440,7 @@ def apply_candidate(n, *, engine, api, stage, excluded, approvals, now=None):
         approval = None
         options = {"flow_admit": admit}
     elif n in approvals:
-        generation, approval = approvals[n]
+        generation, approval = approvals[n][:2]
         received = [approval["manifest_sha256"]]
         options = {"flow_generation": generation}
     else:
@@ -456,6 +464,21 @@ def apply_candidate(n, *, engine, api, stage, excluded, approvals, now=None):
     return result
 
 
+def grant_reference_review_budget(approvals, engine, api):
+    """Grant once per fresh port, only for one named V1 reference review."""
+    if "standing" in approvals or not any(len(entry) == 3 for entry in approvals.values()):
+        return
+    engine.require(len(approvals) == 1, "reference review requires one named generation")
+    if getattr(api, "_flow_reference_budget_granted", False) is True:
+        return
+    engine.require(api.remaining == engine.MAX_API_REQUESTS,
+                   "reference review requires fresh API budget")
+    engine.require(FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS >= engine.MAX_API_REQUESTS,
+                   "invalid reference review budget")
+    api.remaining = FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS
+    api._flow_reference_budget_granted = True
+
+
 def run_flow(env, current, now, *, engine, api, stage, accept):
     """Existing workflow only; default read-only, separate guarded writer delegation.
     Caller must serialize it in backlog-compaction. No purge.
@@ -465,6 +488,7 @@ def run_flow(env, current, now, *, engine, api, stage, accept):
     approvals = flow_policy(env, engine) if writing else None
     if writing:
         engine.require(isinstance(api, engine.WriteAPI), "flow writer port required")
+        grant_reference_review_budget(approvals, engine, api)
     if kind == "issues":
         n = engine.unit_event_number(env)
         if n in PROTECTED or n in engine.UNIT_EXCLUDED:
@@ -477,9 +501,19 @@ def run_flow(env, current, now, *, engine, api, stage, accept):
         if n not in PROTECTED and n not in engine.UNIT_EXCLUDED and n not in excluded:
             if "standing" in approvals or n in approvals:
                 try:
-                    engine.active_reference_guard(api, n, reserve=reserve)
+                    entry = approvals.get(n)
+                    if entry is not None and len(entry) == 3:
+                        require_public_repository(api, engine)
+                        engine.active_reference_guard(api, n, reserve=reserve,
+                                                      review=entry[2], current=current)
+                    else:
+                        engine.active_reference_guard(api, n, reserve=reserve)
                 except engine.Refusal as exc:
-                    if str(exc) not in {"active incoming reference", "active reference budget insufficient"}:
+                    if str(exc) not in {"active incoming reference", "active reference budget insufficient",
+                            "active reference review main or authorization drift",
+                            "active reference evidence missing", "active reference evidence drift",
+                            "invalid active reference review scope", "invalid active reference review entry",
+                            "active reference review source drift", "active reference review scope drift"}:
                         raise
                     return {"number": n, "status": "REFUSED", "reason": str(exc)}
         return apply_candidate(n, engine=engine, api=api, stage=stage,
