@@ -32,7 +32,7 @@ def _file_signature(info):
 
 
 @contextmanager
-def _verified_variant_file(path: Path, digest: str, *, expected_size=None):
+def _verified_variant_file(path: Path, digest: str, *, expected_size=None, _leased_file=None):
     """Pin a regular file, hash its bytes, recheck its named inode on demand.
 
     No-follow traversal covers every directory component. Holding the FD is
@@ -47,8 +47,14 @@ def _verified_variant_file(path: Path, digest: str, *, expected_size=None):
         try:
             directory_fd = _open_root(path.parent)
             directory_info = os.fstat(directory_fd)
-            file_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW |
-                              os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory_fd)
+            if _leased_file is not None:
+                from .library_organizer_file_lease import _RelocationFileLease
+                if type(_leased_file) is not _RelocationFileLease:
+                    raise ValueError("organizer_file_lease_type")
+                file_fd = _leased_file.duplicate(path)
+            else:
+                file_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW |
+                                  os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory_fd)
             before = os.fstat(file_fd)
             if (not stat.S_ISREG(before.st_mode) or before.st_size <= 0
                     or (expected_size is not None and before.st_size != expected_size)):
@@ -56,7 +62,9 @@ def _verified_variant_file(path: Path, digest: str, *, expected_size=None):
             checksum = hashlib.sha256()
             remaining = before.st_size
             while remaining:
-                block = os.read(file_fd, min(1024 * 1024, remaining))
+                length = min(1024 * 1024, remaining)
+                block = (os.pread(file_fd, length, before.st_size - remaining)
+                         if _leased_file is not None else os.read(file_fd, length))
                 if not block:
                     break
                 checksum.update(block)
@@ -70,6 +78,8 @@ def _verified_variant_file(path: Path, digest: str, *, expected_size=None):
         def recheck():
             current_fd = None
             try:
+                if _leased_file is not None:
+                    _leased_file.require_named(path)
                 current_fd = _open_root(path.parent)
                 current_dir = os.fstat(current_fd)
                 named = os.stat(path.name, dir_fd=current_fd, follow_symlinks=False)

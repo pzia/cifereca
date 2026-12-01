@@ -36,11 +36,12 @@ def _admitted_execution_current(scope, lock, still_current):
         and owner._scope is scope and owner._lock is lock
         and owner._disposable_authority is not None
         and owner._disposable_authority.current(scope, lock)
+        and (owner._file_lease is None or owner._file_lease.current())
     )
 
 
 def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=False,
-                            still_current=lambda: True, receipt_current=None):
+                            still_current=lambda: True, receipt_current=None, manifest=None):
     """Isolated recipe for exact independent relocations, never keeper.
 
     Delegate all writes to the existing maintenance broker. A postcheck
@@ -135,7 +136,8 @@ def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=Fal
                 return stopped({"status": "blocked", "changed": 0})
         result = _execute_reviewed_entry(
             scope, entry, stamp, shared_lock=shared_lock,
-            still_current=still_current, receipt_current=receipt)
+            still_current=still_current, receipt_current=receipt,
+            **({"manifest": manifest, "accepted": accepted} if manifest is not None else {}))
         if result["status"] not in ("renamed", "classified"):
             return stopped(result)
         completed += 1
@@ -165,11 +167,13 @@ class _ReviewedRelocationControl:
 
 
 def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
-                            receipt_current):
+                            receipt_current, manifest=None, accepted=None):
     from ..artifact_runtime import LibraryMaintenanceBrokerImpl
     from ..plugin_api import LibraryMutationRequest
 
     invoked = False
+    lease = None
+    admission = getattr(still_current, "__self__", None)
     try:
         old = scope.root / scope.directory / entry.current
         new = scope.root / scope.directory / entry.proposed
@@ -218,11 +222,26 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
         # Write-ahead intent is outside SQLite freshness and library paths.
         # Only the independently admitted disposable route uses the journal;
         # historical isolated component recipes retain their old contract.
-        admission = getattr(still_current, "__self__", None)
         journal_token = None
         if (type(admission) is _NativeRelocationAdmission
                 and admission._disposable_authority is not None):
+            from .library_organizer_file_lease import _RelocationFileLease
             from .library_organizer_recovery_journal import begin_relocation
+
+            if admission._file_lease is not None:
+                return {"status": "blocked", "changed": 0}
+            lease = _RelocationFileLease(admission._disposable_authority.base, old, new)
+            admission._file_lease = lease
+        if manifest is not None:
+            from .library_organizer_pilot_manifest import _PilotManifest
+            if (type(manifest) is not _PilotManifest
+                    or not shared_lock.strict_current()
+                    or not manifest.entry_current(scope, accepted, entry, _leased_file=lease)
+                    or still_current() is not True):
+                return {"status": "blocked", "changed": 0}
+        if lease is not None:
+            if still_current() is not True:
+                return {"status": "blocked", "changed": 0}
             journal_token = begin_relocation(scope, shared_lock, entry, row, size)
             if still_current() is not True:
                 return {"status": "blocked", "changed": 0}
@@ -247,7 +266,9 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
         # A successful writer return is not a substitute for the named
         # physical proof. Reuse the no-follow Core verifier; never attempt
         # an additional write or rollback on a failed postcheck.
-        with _verified_variant_file(new, digest, expected_size=size) as recheck:
+        with _verified_variant_file(
+                new, digest, expected_size=size,
+                **({"_leased_file": lease} if lease is not None else {})) as recheck:
             recheck()
             if (sqlite_source_stamp(scope.database) != post_stamp
                     or scope.storage.placement_get(entry.placement_id) != current
@@ -262,11 +283,17 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
             return {"status": "recovery_required", "changed": None}
         if journal_token is not None:
             from .library_organizer_recovery_journal import complete_relocation
-            complete_relocation(scope, shared_lock, journal_token)
+            complete_relocation(scope, shared_lock, journal_token, _leased_file=lease)
         return {"status": "classified" if classification else "renamed", "changed": 1}
     except Exception:
         return {"status": "recovery_required" if invoked else "blocked",
                 "changed": None if invoked else 0}
+    finally:
+        if lease is not None:
+            if not lease.current():
+                admission._revoked = True
+            lease.close()
+            admission._file_lease = None
 
 
 class _NativeRelocationAdmission:
@@ -284,6 +311,7 @@ class _NativeRelocationAdmission:
         self._stamp = plan.anchor.stamp
         self._revoked = False
         self._disposable_authority = None
+        self._file_lease = None
 
     def _check(self, stamp, *, db=None, initial=True):
         from ..locking import InterProcessLock
@@ -297,6 +325,7 @@ class _NativeRelocationAdmission:
                      and self._lock.strict_current()
                      and (self._disposable_authority is None
                           or self._disposable_authority.current(self._scope, self._lock))
+                     and (self._file_lease is None or self._file_lease.current())
                      and type(self._plan) is OrganizerDryRunPlan
                      and self._plan.scope is self._scope
                      and self._plan.anchor.scope is self._scope
@@ -337,6 +366,11 @@ class _NativeRelocationAdmission:
                        if owner / entry.current == old_path and owner / entry.proposed == new_path]
             if len(matches) != 1:
                 raise ValueError("review_entry_changed")
+            if self._disposable_authority is not None:
+                if self._file_lease is None:
+                    raise ValueError("review_file_lease_missing")
+                self._file_lease.require_named(old_path)
+                self._file_lease.require_named(new_path)
             expected = old_path if initial else new_path
             if db.execute(
                     "SELECT placement_id FROM placements WHERE path=? AND identity_id=? "
@@ -434,7 +468,8 @@ def _run_native_reviewed_rename(scope, report, plan, lock, *, view_current,
         admission._disposable_authority = _disposable_authority(scope, lock)
     return execute_reviewed_rename(
         scope, report, plan, shared_lock=lock, confirmed=True,
-        still_current=admission.current, receipt_current=admission.accept_receipt)
+        still_current=admission.current, receipt_current=admission.accept_receipt,
+        manifest=manifest)
 
 
 class _NativePilotConsent:

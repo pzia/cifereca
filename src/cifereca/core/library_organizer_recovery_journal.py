@@ -133,7 +133,7 @@ def begin_relocation(scope, lock, entry, row, size):
         os.close(fd)
 
 
-def _seal_clean_receipt(scope, lock, fd, token, *, current):
+def _seal_clean_receipt(scope, lock, fd, token, *, current, _leased_file=None):
     """Only acknowledge a completed relocation; never move or unlink books."""
     intents, complete = _records(fd)
     if (set(intents) - complete != {token} or not current()
@@ -141,7 +141,8 @@ def _seal_clean_receipt(scope, lock, fd, token, *, current):
         raise ValueError("organizer_journal_receipt_unbound")
     record = intents[token]
     stamp = sqlite_source_stamp(scope.database)
-    if stamp is None or _inspect(scope, record) != "committed_clean":
+    physical = {"_leased_file": _leased_file} if _leased_file is not None else {}
+    if stamp is None or _inspect(scope, record, **physical) != "committed_clean":
         raise ValueError("organizer_journal_postcheck")
     # Keep durable ordering even when acknowledging after a process exit.
     owner = scope.root / scope.directory
@@ -152,7 +153,7 @@ def _seal_clean_receipt(scope, lock, fd, token, *, current):
             os.fsync(parent_fd)
         finally:
             os.close(parent_fd)
-    if (_inspect(scope, record) != "committed_clean"
+    if (_inspect(scope, record, **physical) != "committed_clean"
             or sqlite_source_stamp(scope.database) != stamp
             or not current() or not lock.strict_current()):
         raise ValueError("organizer_journal_postcheck")
@@ -161,19 +162,22 @@ def _seal_clean_receipt(scope, lock, fd, token, *, current):
         raise ValueError("organizer_journal_revoked")
 
 
-def complete_relocation(scope, lock, token):
+def complete_relocation(scope, lock, token, *, _leased_file=None):
     authority = _disposable_authority(scope, lock)
     if authority is None:
         raise ValueError("organizer_journal_authority")
     fd = _directory(authority, create=False)
     try:
-        _seal_clean_receipt(scope, lock, fd, token,
-                            current=lambda: authority.current(scope, lock))
+        _seal_clean_receipt(
+            scope, lock, fd, token,
+            current=lambda: authority.current(scope, lock)
+            and (_leased_file is None or _leased_file.current()),
+            _leased_file=_leased_file)
     finally:
         os.close(fd)
 
 
-def _physical(path, digest, size):
+def _physical(path, digest, size, *, _leased_file=None):
     try:
         path.lstat()
     except FileNotFoundError:
@@ -181,11 +185,13 @@ def _physical(path, digest, size):
         if path.resolve(strict=False) != path:
             raise ValueError("organizer_recovery_path_changed")
         return None
-    with _verified_variant_file(path, digest, expected_size=size) as recheck:
+    with _verified_variant_file(
+            path, digest, expected_size=size,
+            **({"_leased_file": _leased_file} if _leased_file is not None else {})) as recheck:
         return recheck()
 
 
-def _inspect(scope, record):
+def _inspect(scope, record, *, _leased_file=None):
     from pathlib import Path
     if (set(record) != {"schema", "identity", "directory", "placement", "operation",
                        "source", "destination", "artifact", "provider", "source_item", "size"}
@@ -229,7 +235,9 @@ def _inspect(scope, record):
                    for entry in catalogue)):
         return "ambiguous"
     digest, size = record["artifact"][7:], record["size"]
-    old_sig, new_sig = _physical(old, digest, size), _physical(new, digest, size)
+    physical = {"_leased_file": _leased_file} if _leased_file is not None else {}
+    old_sig = _physical(old, digest, size, **physical)
+    new_sig = _physical(new, digest, size, **physical)
     if sqlite_source_stamp(scope.database) != stamp or not scope.bound():
         return "ambiguous"
     if old_sig is not None and new_sig is not None:

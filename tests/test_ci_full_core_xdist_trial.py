@@ -11,7 +11,12 @@ def test_three_workers_only_in_exhaustive_pr_core_mode():
     assert content.count('if [[ "$CORE_TEST_MODE" == "full" ]]; then') == 1
     runner = content.split("- name: Run Core tests", 1)[1]
     runner = runner.split("\n      - name:", 1)[0]
-    assert 'python -m pytest -q --durations=10 -n 3 --dist=loadfile $CORE_TEST_TARGETS' in runner
+    assert 'python -m pytest -q --durations=10 -n 3 --dist=loadfile --junitxml="$RUNNER_TEMP/core-tests.xml" $CORE_TEST_TARGETS' in runner
+    assert runner.count("python -m pytest ") == 2
+    assert 'ET.parse(sys.argv[1]).findall(".//testcase")' in runner
+    assert 'assert len(matches) == 1' in runner
+    assert '("skipped", "failure", "error")' in runner
+    assert 'ORGANIZER_WRITER_QUALIFICATION: 20 PASS, 0 SKIP' in runner
     assert 'python -m pytest -q --durations=10 $CORE_TEST_TARGETS' in runner
     assert 'if [[ "$CORE_TEST_MODE" == "full" ]]' in runner
     assert 'else\n            python -m pytest -q --durations=10 $CORE_TEST_TARGETS' in runner

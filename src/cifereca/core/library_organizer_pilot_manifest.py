@@ -77,6 +77,40 @@ def _destination_parent(target, owner, required):
         os.close(fd)
 
 
+def _observe_entry(scope, entry, owner, remaining, *, _leased_file=None):
+    old, new = owner / entry.current, owner / entry.proposed
+    if (not old.is_relative_to(owner) or not new.is_relative_to(owner)
+            or ".." in old.parts or ".." in new.parts
+            or old == owner or new == owner):
+        return None
+    row = scope.storage.placement_get(entry.placement_id)
+    if (not row or row.get("identity_id") != scope.identity
+            or row.get("path") != str(old) or row.get("state") != "present"
+            or scope.storage.placement_for_path(new) is not None):
+        return None
+    artifact = row.get("artifact_id")
+    if type(artifact) is not str or not artifact.startswith("sha256:"):
+        return None
+    size = old.lstat().st_size
+    if not 0 < size <= remaining:
+        return None
+    with _verified_variant_file(
+            old, artifact[7:], expected_size=size,
+            **({"_leased_file": _leased_file} if _leased_file is not None else {})) as recheck:
+        signature = recheck()
+        # Conservatively reserve the full batch budget at each destination
+        # even if the native writer can use a same-filesystem hardlink.
+        parent = _destination_parent(new, owner, _MAX_HASH_BYTES)
+        if signature[0] != parent[1]:
+            return None
+        if recheck() != signature:
+            return None
+    return _ManifestEntry(
+        entry.placement_id, entry.operation, entry.current, entry.proposed,
+        artifact, row.get("provider_id"), row.get("source_item_id"),
+        signature, parent)
+
+
 def _observe(scope, report, plan):
     if (type(scope) is not OrganizerScope or type(plan) is not OrganizerDryRunPlan
             or plan.scope is not scope or plan.anchor.scope is not scope
@@ -92,36 +126,11 @@ def _observe(scope, report, plan):
     observed = []
     remaining = _MAX_HASH_BYTES
     for entry in plan.entries:
-        old, new = owner / entry.current, owner / entry.proposed
-        if (not old.is_relative_to(owner) or not new.is_relative_to(owner)
-                or ".." in old.parts or ".." in new.parts
-                or old == owner or new == owner):
+        evidence = _observe_entry(scope, entry, owner, remaining)
+        if evidence is None:
             return None
-        row = scope.storage.placement_get(entry.placement_id)
-        if (not row or row.get("identity_id") != scope.identity
-                or row.get("path") != str(old) or row.get("state") != "present"
-                or scope.storage.placement_for_path(new) is not None):
-            return None
-        artifact = row.get("artifact_id")
-        if type(artifact) is not str or not artifact.startswith("sha256:"):
-            return None
-        size = old.lstat().st_size
-        if not 0 < size <= remaining:
-            return None
-        remaining -= size
-        with _verified_variant_file(old, artifact[7:], expected_size=size) as recheck:
-            signature = recheck()
-            # Conservatively reserve the full batch budget at each destination
-            # even if the native writer can use a same-filesystem hardlink.
-            parent = _destination_parent(new, owner, _MAX_HASH_BYTES)
-            if signature[0] != parent[1]:
-                return None
-            if recheck() != signature:
-                return None
-        observed.append(_ManifestEntry(
-            entry.placement_id, entry.operation, entry.current, entry.proposed,
-            artifact, row.get("provider_id"), row.get("source_item_id"),
-            signature, parent))
+        remaining -= evidence.signature[3]
+        observed.append(evidence)
     if not scope.bound() or sqlite_source_stamp(scope.database) != stamp:
         return None
     return tuple(observed)
@@ -140,6 +149,7 @@ class _PilotManifest:
                    e.provider, e.source_item, e.signature, e.parent) for e in entries),
         )).encode()).hexdigest()
         self._used = False
+        self._confirmed = False
         self._lock = Lock()
 
     @property
@@ -157,11 +167,31 @@ class _PilotManifest:
                 return False
             self._used = True
         try:
-            return (type(challenge) is str
+            accepted = (type(challenge) is str
                     and secrets.compare_digest(challenge, self._challenge)
                     and monotonic() < self._expires
                     and _observe(self._scope, self._report, self._plan) == self._entries
                     and monotonic() < self._expires)
+            with self._lock:
+                self._confirmed = accepted
+            return accepted
+        except Exception:
+            return False
+
+    def entry_current(self, scope, plan, entry, *, _leased_file=None):
+        """Revalidate the exact entry; native execution borrows its inode lease."""
+        try:
+            with self._lock:
+                if not self._confirmed or monotonic() >= self._expires:
+                    return False
+            if (scope is not self._scope or plan is not self._plan
+                    or entry not in plan.entries or not scope.bound()):
+                return False
+            expected = [e for e in self._entries if e.placement == entry.placement_id]
+            return (len(expected) == 1
+                    and _observe_entry(scope, entry, scope.root / scope.directory,
+                                       _MAX_HASH_BYTES, _leased_file=_leased_file) == expected[0]
+                    and scope.bound() and monotonic() < self._expires)
         except Exception:
             return False
 
