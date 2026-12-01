@@ -132,7 +132,7 @@ class WriteAPI(ReadOnlyAPI):
     def replace_comment(self, comment_id, body):
         return self._request("PATCH", f"/issues/comments/{number(comment_id)}", 200, {"body": body})
 
-def active_reference_guard(api, target, *, reserve=0):
+def active_reference_guard(api, target, *, reserve=0, review=None, current=None):
     """Fail closed on active issue/PR conversation references before FLUX writes.
 
     Two complete bounded observations, including native children and comments.
@@ -142,6 +142,44 @@ def active_reference_guard(api, target, *, reserve=0):
     target = number(target)
     require(type(reserve) is int and reserve >= 0, "invalid active reference reserve")
     pattern = re.compile(r"(?:#|/issues/)" + str(target) + r"(?!\d)", re.IGNORECASE)
+    # V1 only: exact, reviewed textual references with durable canonical evidence.
+    # Native relations remain non-waivable. No review means the original refusal.
+    expected = None
+    if review is not None:
+        exact_keys(review, ("main_sha", "reviewed", "references", "evidence"))
+        checked_sha(current)
+        require(review["main_sha"] == current and review["reviewed"] is True,
+                "active reference review main or authorization drift")
+        evidence = review["evidence"]
+        require(type(evidence) is list and 0 < len(evidence) <= 30,
+                "active reference evidence missing")
+        paths = set()
+        for entry in evidence:
+            exact_keys(entry, ("path", "sha256"))
+            path = entry["path"]
+            require(type(path) is str and path not in paths
+                    and sha256(canonical_evidence(current, path)) == entry["sha256"],
+                    "active reference evidence drift")
+            paths.add(path)
+        refs = review["references"]
+        require(type(refs) is list and 0 < len(refs) <= 100,
+                "invalid active reference review scope")
+        expected = {}
+        for entry in refs:
+            exact_keys(entry, ("number", "comment_id", "body_sha256", "evidence_paths"))
+            source = number(entry["number"])
+            cid = entry["comment_id"]
+            if cid is not None:
+                number(cid)
+            key = (source, cid)
+            digest = entry["body_sha256"]
+            linked = entry["evidence_paths"]
+            require(source != target and key not in expected and type(digest) is str
+                    and bool(re.fullmatch(r"[0-9a-f]{64}", digest))
+                    and type(linked) is list and bool(linked)
+                    and all(type(p) is str and p in paths for p in linked),
+                    "invalid active reference review entry")
+            expected[key] = digest
 
     def get(path):
         require(type(api.remaining) is int and api.remaining > reserve,
@@ -165,11 +203,16 @@ def active_reference_guard(api, target, *, reserve=0):
         require(len(ids) == len(set(ids)), "active reference pagination drift")
         return ids
 
-    def check_text(body):
+    def check_text(body, key, matched):
         require(body is None or type(body) is str, "invalid active reference text")
-        require(not pattern.search(body or ""), "active incoming reference")
+        if pattern.search(body or ""):
+            require(expected is not None and key in expected, "active incoming reference")
+            require(sha256(body.encode("utf-8")) == expected[key],
+                    "active reference review source drift")
+            matched.add(key)
 
     def scan():
+        matched = set()
         rows = pages("/issues?state=open&sort=created&direction=asc&per_page=100&page=")
         unique(rows, "number")
         observed = []
@@ -177,7 +220,7 @@ def active_reference_guard(api, target, *, reserve=0):
             n = number(row["number"])
             require(row.get("state") == "open" and n != target,
                     "active reference scope drift")
-            check_text(row.get("body"))
+            check_text(row.get("body"), (n, None), matched)
             count = row.get("comments")
             require(type(count) is int and count >= 0, "invalid active comment count")
             # Both independent inventories attest the comment count. A zero
@@ -188,7 +231,7 @@ def active_reference_guard(api, target, *, reserve=0):
             require(len(comments) == count, "active reference pagination drift")
             for comment in comments:
                 require(type(comment.get("body")) is str, "invalid active reference text")
-                check_text(comment["body"])
+                check_text(comment["body"], (n, comment["id"]), matched)
             children = []
             if "pull_request" not in row:
                 summary = row.get("sub_issues_summary")
@@ -201,9 +244,14 @@ def active_reference_guard(api, target, *, reserve=0):
                     require(target not in child_ids, "active incoming reference")
             observed.append((row, sorted(comments, key=lambda x: x["id"]),
                              sorted(children, key=lambda x: x["number"])))
+        require(expected is None or matched == set(expected), "active reference review scope drift")
         return fingerprint(observed)
 
     require(scan() == scan(), "active reference observation drift")
+    if expected is not None:
+        ref = get("/git/ref/heads/main")
+        require(ref.get("ref") == "refs/heads/main" and ref.get("object", {}).get("sha") == current,
+                "active reference review main or authorization drift")
 
 
 def issue_data(api, n, closed=True):
