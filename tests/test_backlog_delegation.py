@@ -113,10 +113,12 @@ def test_reuses_writer_after_protected_inventory(activated):
     api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
     with patch.object(core, "main_guard") as guard, \
          patch.object(core, "stock_exclusions", return_value={777}) as exclusions, \
+         patch.object(core, "active_reference_guard") as incoming, \
          patch.object(core, "unit_purge", return_value={"status": "UNIT_PURGED", "number": 9000}) as purge:
         result = delegation.run_flow_purge(env, SHA, api=api, stage=stage)
         guard.assert_called_once_with(api, SHA)
         exclusions.assert_called_once_with(api, stage)
+        incoming.assert_called_once_with(api, 9000, reserve=6 * (2 + core.MAX_PAGES))
         purge.assert_called_once_with(api, stage, json.loads(env["BACKLOG_FLOW_REVIEW"]), SHA,
                                       core.STOCK_PROTECTED | {777, 8564})
     assert result["delegated_authority"]["id"] == core.OWNER_ID
@@ -286,3 +288,15 @@ def test_prior_main_review_is_forwarded_to_common_writer(activated):
     review["main_sha"] = "d" * 40
     env["BACKLOG_FLOW_REVIEW"] = json.dumps(review)
     assert delegation.flow_purge_request(env, SHA)[1] == review
+
+
+def test_active_reference_refusal_prevents_flow_purge(activated):
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    with patch.object(core, "main_guard"), \
+         patch.object(core, "stock_exclusions", return_value=set()), \
+         patch.object(core, "active_reference_guard", side_effect=core.Refusal("active incoming reference")), \
+         patch.object(core, "unit_purge") as purge:
+        with pytest.raises(core.Refusal, match="active incoming reference"):
+            delegation.run_flow_purge(context(), SHA, api=api, stage=stage)
+        purge.assert_not_called()

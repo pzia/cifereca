@@ -473,7 +473,19 @@ def run_flow(env, current, now, *, engine, api, stage, accept):
         require_public_repository(api, engine)
     excluded = engine.stock_exclusions(api, stage)
     reserve = 9 * (2 + engine.MAX_PAGES) if writing else snapshot_budget(engine, api)
-    visit = (lambda n: apply_candidate(n, engine=engine, api=api, stage=stage, excluded=excluded, approvals=approvals, now=now)) if writing else None
+    def guarded_visit(n):
+        if n not in PROTECTED and n not in engine.UNIT_EXCLUDED and n not in excluded:
+            if "standing" in approvals or n in approvals:
+                try:
+                    engine.active_reference_guard(api, n, reserve=reserve)
+                except engine.Refusal as exc:
+                    if str(exc) not in {"active incoming reference", "active reference budget insufficient"}:
+                        raise
+                    return {"number": n, "status": "REFUSED", "reason": str(exc)}
+        return apply_candidate(n, engine=engine, api=api, stage=stage,
+                               excluded=excluded, approvals=approvals, now=now)
+
+    visit = guarded_visit if writing else None
     if kind == "issues":
         if api.remaining < reserve:
             return {"status": "FLOW_BUDGET_DEFERRED", "destruction_enabled": False}
