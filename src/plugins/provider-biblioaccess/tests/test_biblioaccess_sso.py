@@ -1606,3 +1606,86 @@ def test_3104_myloans_parsed_cover_reaches_exact_core_decision():
         assert "PRIVATE" not in repr(inventory)
     finally:
         session.close()
+
+
+def test_2433_myloans_shared_projection_uses_original_observation_and_fresh_offer():
+    from cifereca.plugin_api import read_loan_inventory
+    session, _, calls = _synced_session(rows=[_canonical_row()])
+    try:
+        account, = session.connect()
+        account.identity_id = "identity-a"
+        inventory = read_loan_inventory(session, account)
+        assert inventory.status == "success" and inventory.observed_at
+        shared = session.downloadable_resource_snapshot_from_loan_inventory(
+            account, loan_inventory=inventory,
+        )
+        assert shared.status == shared.coverage == "partial"
+        assert shared.observed_at == inventory.observed_at
+        resource, = shared.resources
+        assert resource.observed_at == inventory.observed_at
+        assert resource.capability.downloadable
+        assert calls.count("live_loans") == 1
+        with pytest.raises(mod.ProviderCapabilityError, match="same_cycle_inventory_unverified"):
+            session.downloadable_resource_snapshot_from_loan_inventory(
+                account, loan_inventory=inventory,
+            )
+        assert calls.count("live_loans") == 1
+        fresh = session.downloadable_selected_offer_snapshot(
+            account, edition_id=resource.source.edition_id,
+            resource_id=resource.source.resource_id, kind="loan",
+            branch="biblioaccess", explicit_user_action=True,
+        )
+        assert fresh.resources[0].source == resource.source
+        assert fresh.resources[0].capability == resource.capability
+        assert calls.count("live_loans") == 2 and calls.count("post") == 1
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("attack", ["row", "offer", "timestamp", "new_read", "same_clock", "client", "ttl", "partial"])
+def test_2433_myloans_shared_projection_rejects_stale_or_altered_proof(monkeypatch, attack):
+    from dataclasses import replace
+    from cifereca.plugin_api import read_loan_inventory
+    session, client, calls = _synced_session(
+        rows=[_canonical_row()], pagination=attack == "partial",
+    )
+    try:
+        account, = session.connect()
+        account.identity_id = "identity-a"
+        inventory = read_loan_inventory(session, account)
+        if attack == "row":
+            inventory.loans[0].record_id = "99999"
+        elif attack == "offer":
+            inventory.loans[0].raw.clear()
+        elif attack == "timestamp":
+            inventory = replace(inventory, observed_at="2026-01-01T00:00:00+00:00")
+        elif attack == "new_read":
+            session.downloadable_resource_snapshot(account)
+        elif attack == "same_clock":
+            from datetime import datetime
+            stamp = datetime.fromisoformat(inventory.observed_at)
+
+            class Frozen(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return stamp
+
+            monkeypatch.setattr(mod, "datetime", Frozen)
+            newer = session.loan_inventory_snapshot(account)
+            assert newer.observed_at == inventory.observed_at
+        elif attack == "client":
+            from types import SimpleNamespace
+            session._http = SimpleNamespace(close=lambda: None)
+        elif attack == "ttl":
+            expired_at = session._last_typed_loan_marker[5] + 61
+            monkeypatch.setattr(mod, "monotonic", lambda: expired_at)
+        before = calls.count("live_loans")
+        with pytest.raises(mod.ProviderCapabilityError, match="same_cycle_inventory_unverified"):
+            session.downloadable_resource_snapshot_from_loan_inventory(
+                account, loan_inventory=inventory,
+            )
+        assert calls.count("live_loans") == before
+        assert session._last_typed_loan_marker is None
+    finally:
+        session._http = client
+        session.close()

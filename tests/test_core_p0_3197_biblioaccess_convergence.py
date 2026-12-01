@@ -32,7 +32,7 @@ def test_biblioaccess_core_canonical_convergence(
     service = _service(tmp_path)
     row = _canonical_row()
     row.due_at_local = "08/11/2099 12:30:00"
-    session, _, _ = _synced_session(rows=[row])
+    session, _, myloans_calls = _synced_session(rows=[row])
     try:
         account, = session.connect()
         account.identity_id = "default"
@@ -141,6 +141,8 @@ def test_biblioaccess_core_canonical_convergence(
         def sync(opening):
             if opening:
                 result = service.opening_sync()
+                if scenario == "off":
+                    assert result["opening_loan_read_stage"]["consumed"] == 1
                 return next(item for item in result["identities"]
                             if item["identity_id"] == "default")
             return service.synchronize_account_source(account)
@@ -177,6 +179,11 @@ def test_biblioaccess_core_canonical_convergence(
             checkpoint = engine.record_completed_delivery_for_recovery
             monkeypatch.setattr(engine, "record_completed_delivery_for_recovery", unavailable)
         first = sync(first_opening)
+        if scenario == "off":
+            # Same real Core A/B wiring and persisted source binding, no
+            # acquisition. Opening shares one GET; explicit Sync stays fresh.
+            assert myloans_calls.count("live_loans") == (1 if first_opening else 2)
+            assert myloans_calls.count("post") == 1
         assert first.get("canonical_execution", {}).get("downloaded", 0) == int(expected_download)
         if scenario == "receipt_failed":
             monkeypatch.setattr(engine, "record_completed_delivery_for_recovery", checkpoint)

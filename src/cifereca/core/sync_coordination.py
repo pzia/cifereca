@@ -1294,8 +1294,19 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                         # a read-only projection. No state survives this with,
                         # and independent loan/borrow/download reads stay fresh.
                         from .same_cycle_loan_inventory import opening_scoped_loan_inventory
+                        detached_projection = (
+                            staged_read
+                            and getattr_static(session,
+                                "opening_detached_loan_inventory_projection", False) is True
+                            and callable(getattr_static(session,
+                                "downloadable_resource_snapshot_from_loan_inventory", None))
+                        )
                         with opening_scoped_loan_inventory(
-                            self, account, session, None if staged_read else snapshot,
+                            self, account, session,
+                            snapshot if not staged_read or detached_projection else None,
+                            admission_current=(
+                                lambda: read_batch.commit_current(self, account, session)
+                            ) if detached_projection else None,
                         ):
                             canonical = observe_canonical_rights_in_sync(
                                 self, account, snapshot_sink=admitted_snapshots.append,

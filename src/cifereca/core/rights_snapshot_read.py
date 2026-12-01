@@ -257,6 +257,9 @@ def read_account_rights_snapshot(service, account: Account, *,
             health_call = begin_account_read(service, session, account, "rights")
         raw = (reader(account, loan_inventory=same_cycle_inventory)
                if share else reader(account))
+        if share and current_scoped_loan_inventory(
+                service, account, session) is not same_cycle_inventory:
+            return unavailable()
         candidates, omissions = (), ()
         if capture_purchase:
             if (type(raw) is not PurchaseEnrichmentObservation
