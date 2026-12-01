@@ -595,7 +595,7 @@ class TestStandingFlow(unittest.TestCase):
         author = {"user": {"id": c.OWNER_ID}, "author_association": "OWNER", "performed_via_github_app": None}
         issue = dict(author, number=9000, closed_by={"id": c.OWNER_ID}, locked=False,
                      milestone=None, labels=[], sub_issues_summary={"total": 0},
-                     closed_at=self.generation, updated_at=self.generation)
+                     comments=1, closed_at=self.generation, updated_at=self.generation)
         comment = dict(author, updated_at=self.generation, body="Original synthetic comment")
         live = {"issue": issue, "comments": [comment]}
         manifest = {"snapshot": {"issue": dict(deepcopy(issue), author={"id": c.OWNER_ID}),
