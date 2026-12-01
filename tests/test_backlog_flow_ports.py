@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from scripts import backlog_compaction as c, backlog_flow as f
 
 
@@ -97,8 +97,331 @@ class TestFlowPorts(unittest.TestCase):
         with self.assertRaises(c.Refusal):
             f.workflow_context({"BACKLOG_FLOW_CURSOR_ENABLED": "true"}, "a" * 40, c)
 
-    def test_inherited_synthetic_adapter_cases(self):
-        self.assertTrue(f._selftest())
+    def test_create_race_after_accept(self):
+        a, b, reader = self.set_up_remote()
+        def race(_):
+            self.receive(b, self.proposal(turn="replay"))
+            return True
+        with self.assertRaises(c.Refusal):
+            self.receive(a, self.proposal(), accept=race)
+        self.assertEqual(f.load_cursor(c, reader)[0], self.proposal(turn="replay")["next_cursor"])
 
-    def test_inherited_synthetic_runtime_cases(self):
-        self.assertTrue(f._runtime_selftest())
+    def test_stale_refused_before_accept(self):
+        a, _, reader = self.set_up_remote()
+        x = self.receive(a, self.proposal())
+        accept = Mock(return_value=True)
+        with self.assertRaises(c.Refusal):
+            self.receive(a, self.proposal(turn="replay"), accept=accept)
+        accept.assert_not_called()
+        self.assertEqual(reader.remote_head(f.CURSOR_KEY), x)
+
+    def test_rejection_invalid_and_deferred_leave_ref_absent(self):
+        a, _, reader = self.set_up_remote()
+        with self.assertRaises(c.Refusal):
+            self.receive(a, self.proposal(), accept=lambda _: False)
+        for proposal in (dict(self.proposal(), cursor_key="cursor-v2"),
+                         dict(self.proposal(), next_cursor=b"{}", cursor_bytes=2),
+                         dict(self.proposal(), destruction_enabled=True)):
+            with self.assertRaises(c.Refusal):
+                self.receive(a, proposal)
+        accept = Mock()
+        self.assertIsNone(self.receive(a, {"status": "FLOW_BUDGET_DEFERRED", "next_cursor": None}, accept=accept))
+        accept.assert_not_called()
+        self.assertIsNone(reader.remote_head(f.CURSOR_KEY))
+        self.assertIsNone(reader.remote_head("cursor-v2"))
+
+    def test_readback_drift_refused(self):
+        a, b, reader = self.set_up_remote()
+        original = a.read_remote
+        def drift(key, commit):
+            raw = original(key, commit)
+            b.replace_flow_cursor(commit, self.proposal(turn="replay")["next_cursor"])
+            return raw
+        with patch.object(a, "read_remote", side_effect=drift):
+            with self.assertRaises(c.Refusal):
+                self.receive(a, self.proposal())
+        self.assertEqual(f.load_cursor(c, reader)[0], self.proposal(turn="replay")["next_cursor"])
+
+    def test_workflow_context_and_closed_entrypoint(self):
+        current = "a" * 40
+        api, stage, accept = Mock(), Mock(), Mock()
+        with self.assertRaises(c.Refusal):
+            f.run_flow({}, current, f.CUTOFF, engine=c, api=api, stage=stage, accept=accept)
+        self.assertEqual(api.mock_calls, [])
+        self.assertEqual(stage.mock_calls, [])
+        accept.assert_not_called()
+        env = {"BACKLOG_FLOW_CURSOR_ENABLED": "true", "GITHUB_ACTIONS": "true",
+               "GITHUB_REPOSITORY": c.REPO, "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_SHA": current, "GITHUB_WORKFLOW_REF": c.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
+               "GITHUB_EVENT_NAME": "schedule"}
+        with patch.object(f, "FLOW_CURSOR_WRITES_ENABLED", True):
+            self.assertEqual(f.workflow_context(env, current, c), "schedule")
+            for k, v in (("GITHUB_REF", "refs/heads/test"), ("GITHUB_RUN_ATTEMPT", "2"),
+                         ("BACKLOG_STOCK_ENABLED", "true"), ("GITHUB_EVENT_NAME", "push"),
+                         ("GITHUB_EVENT_NAME", "workflow_dispatch")):
+                with self.assertRaises(c.Refusal):
+                    f.workflow_context(dict(env, **{k: v}), current, c)
+
+    def test_budget_and_terminal_refusals(self):
+        engine = Mock(MAX_PAGES=20, require=c.require, Refusal=c.Refusal, UNIT_SCAN_REFUSALS={"no unit gain"})
+        self.assertEqual(f.snapshot_budget(engine, Mock(remaining=300)), 132)
+        with self.assertRaises(c.Refusal):
+            f.snapshot_budget(engine, Mock(remaining=True))
+        for reason in f.FLOW_TERMINAL_REFUSALS | {"no unit gain"}:
+            with patch.object(f, "inspect", side_effect=c.Refusal(reason)):
+                self.assertEqual(f.observe(9000, engine=engine)["status"], "REFUSED")
+        with patch.object(f, "inspect", side_effect=c.Refusal("GitHub request failed; do not retry mutations")):
+            with self.assertRaises(c.Refusal):
+                f.observe(9000, engine=engine)
+
+
+# Synthetic adapter fixtures (no transport). Exact Git ports are tested above.
+from scripts.backlog_flow import (CUTOFF, PAGE_SIZE, CURSOR_KEY, observe, inspect,
+    cursor_step, cursor_decode, new_cursor, flow_page, in_scope, measurement, gain_summary)
+
+
+class Refusal(Exception):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Refusal(reason)
+
+
+class TestFlow(unittest.TestCase):
+    def setUp(self):
+        self.e = Mock(REPO="pzia/cifereca", UNIT_EXCLUDED={8564},
+                      UNIT_SCAN_REFUSALS={"no unit gain"}, UNIT_DONE="done ",
+                      Refusal=Refusal)
+        self.e.require.side_effect = require
+        self.e.number.side_effect = lambda n: n if type(n) is int and n > 0 else require(False, "id")
+        self.e.timestamp.side_effect = lambda s: s
+        self.row = {"number": 9000, "state": "closed", "closed_at": "2026-12-01T01:00:00Z"}
+        self.live = {"issue": self.row, "comments": []}
+        self.e.snapshot.return_value = self.live
+        self.e.unit_key.return_value = "key"
+        self.e.unit_plan.return_value = {"manifest": 1}
+        self.e.encode.return_value = b"manifest"
+        self.e.sha256.return_value = "digest"
+        self.e.unit_reconcile.return_value = ([(None, "target")], 0)
+        self.stage = Mock(remote="origin")
+        self.stage.run.return_value = b""
+        self.stage.remote_head.return_value = None
+        self.e.stage_ref.return_value = "refs/heads/staging/backlog/issue-9000-key"
+        self.e.checked_sha.side_effect = lambda v: v
+        self.ports = dict(engine=self.e, api=Mock(), stage=self.stage, excluded={9001})
+        self.event = {"action": "closed", "repository": {"full_name": self.e.REPO}, "issue": self.row}
+
+    def test_duplicate_observation_is_same_preview(self):
+        first = observe(9000, **self.ports)
+        self.assertEqual(first, observe(9000, **self.ports))
+        self.assertEqual(first["status"], "FLOW_PREVIEW")
+        self.assertFalse(first["authorization_verified"])
+        self.e.unit_apply.assert_not_called()
+        self.stage.publish.assert_not_called()
+        self.stage.remote_head.assert_not_called()
+        self.assertEqual(self.stage.run.call_count, 4)
+
+    def test_invalid_event_refuses_before_exclusions(self):
+        self.e.unit_event_number.side_effect = Refusal("invalid unit closure event")
+        with patch.object(f, "workflow_context", return_value="issues"):
+            with self.assertRaises(Refusal):
+                f.run_flow({}, "a" * 40, CUTOFF, engine=self.e, api=self.ports["api"],
+                           stage=self.stage, accept=Mock())
+        self.e.stock_exclusions.assert_not_called()
+        self.e.snapshot.assert_not_called()
+
+    def test_protected_event_no_remote_access(self):
+        self.e.unit_event_number.return_value = 874
+        with patch.object(f, "workflow_context", return_value="issues"):
+            result = f.run_flow({}, "a" * 40, CUTOFF, engine=self.e, api=self.ports["api"],
+                                stage=self.stage, accept=Mock())
+        self.assertEqual(result["status"], "EXCLUDED")
+        self.e.stock_exclusions.assert_not_called()
+        self.e.snapshot.assert_not_called()
+        self.stage.assert_not_called()
+
+    def test_protected(self):
+        for n in (874, 3205, 8418, 8564, 9001):
+            self.assertEqual(inspect(n, **self.ports)["status"], "EXCLUDED")
+        self.e.snapshot.assert_not_called()
+
+    def test_boundary_and_reopen(self):
+        for patch in ({"closed_at": CUTOFF}, {"state": "open", "closed_at": None}):
+            self.e.snapshot.return_value = {"issue": dict(self.row, **patch), "comments": []}
+            self.assertEqual(inspect(9000, **self.ports)["status"], "EXCLUDED")
+        self.e.unit_plan.assert_not_called()
+
+    def test_existing_generation(self):
+        commit = "a" * 40
+        self.stage.run.return_value = (commit + "\t" + self.e.stage_ref.return_value + "\n").encode()
+        self.e.unit_bound_stage.return_value = (b"manifest", {"manifest": 1})
+        self.e.unit_split.return_value = (self.live, [])
+        self.assertEqual(inspect(9000, **self.ports)["status"], "FLOW_RECONCILE")
+        self.e.unit_plan.assert_not_called()
+        self.e.unit_split.return_value = (self.live, ["done digest " + commit])
+        self.e.unit_reconcile.return_value = ([], 1)
+        self.assertEqual(inspect(9000, **self.ports)["status"], "FLOW_DONE")
+
+    def test_previous_generation(self):
+        self.stage.run.return_value = ("a" * 40 + "\trefs/heads/staging/backlog/issue-9000-old\n").encode()
+        with self.assertRaises(Refusal):
+            inspect(9000, **self.ports)
+        self.e.unit_plan.assert_not_called()
+
+    def test_drift(self):
+        self.e.snapshot.side_effect = [self.live, {"issue": dict(self.row, state="open")}]
+        with self.assertRaises(Refusal):
+            inspect(9000, **self.ports)
+
+    def test_refusal_and_transport(self):
+        self.e.unit_plan.side_effect = Refusal("no unit gain")
+        self.assertEqual(observe(9000, **self.ports)["status"], "REFUSED")
+        self.e.unit_plan.side_effect = Refusal("GitHub request failed; do not retry mutations")
+        with self.assertRaises(Refusal):
+            observe(9000, **self.ports)
+
+class TestCycle(unittest.TestCase):
+    def setUp(self):
+        import json
+        import hashlib
+        self.e = Mock(REPO="pzia/cifereca", UNIT_EXCLUDED={8564}, MAX_PAGES=20,
+                      UNIT_SCAN_REFUSALS={"no unit gain"}, Refusal=Refusal)
+        self.e.require.side_effect = require
+        self.e.number.side_effect = lambda n: n if type(n) is int and n > 0 else require(False, "id")
+        self.e.timestamp.side_effect = lambda s: s
+        self.e.checked_sha.side_effect = lambda s: s if s == "a" * 40 else require(False, "sha")
+        self.e.strict_json.side_effect = json.loads
+        self.e.encode.side_effect = lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")).encode()
+        self.e.exact_keys.side_effect = lambda obj, keys: require(type(obj) is dict and set(obj) == set(keys), "keys")
+        self.e.metrics.side_effect = lambda texts: {"bytes": sum(len(t.encode()) for t in texts)}
+        self.e.issue_texts.side_effect = lambda snap: [snap["issue"]["body"]] + [c["body"] for c in snap["comments"]]
+        self.e.unit_replacement.side_effect = lambda t, n: "stub"
+        self.e.sha256.side_effect = lambda b: hashlib.sha256(b).hexdigest()
+        self.api = Mock(remaining=300)
+        self.stage = Mock()
+        self.rows = [{"number": n, "state": "closed", "closed_at": "2026-12-01T01:00:00Z"}
+                     for n in range(9000, 9005)]
+        self.now = "2026-12-01T03:00:00Z"
+        self.read = Mock(return_value=self.rows)
+        self.ports = dict(engine=self.e, api=self.api, stage=self.stage, excluded={9004}, read_page=self.read)
+
+    def test_cursor_roundtrip_and_identity(self):
+        raw = self.e.encode(new_cursor(self.e))
+        self.assertEqual(cursor_decode(raw, self.e), new_cursor(self.e))
+        for change in ({"repository": "other"}, {"version": True}, {"turn": "stock"}):
+            with self.assertRaises(Refusal):
+                cursor_decode(self.e.encode(dict(new_cursor(self.e), **change)), self.e)
+        with self.assertRaises(Refusal):
+            cursor_decode(raw + b" ", self.e)
+
+    def test_budget_closed(self):
+        self.api.remaining = 0
+        r = cursor_step(None, None, self.now, **self.ports)
+        self.assertEqual(r["status"], "FLOW_BUDGET_DEFERRED")
+        self.assertIsNone(r["next_cursor"])
+        self.read.assert_not_called()
+
+    def test_partial_queue_and_alternation(self):
+        from unittest.mock import patch
+        def consume(n, **ports):
+            self.api.remaining -= 100
+            return {"number": n, "status": "FLOW_PREVIEW"}
+        with patch.object(f, "observe", side_effect=consume):
+            a = cursor_step(None, None, self.now, **self.ports)
+            self.assertEqual([x["number"] for x in a["results"]], [9000, 9001])
+            state = cursor_decode(a["next_cursor"], self.e)
+            self.assertEqual(state["recent"]["pending"], [9002, 9003])
+            self.assertEqual(state["turn"], "replay")
+            self.api.remaining = 300
+            self.read.return_value = []
+            b = cursor_step(a["next_cursor"], "a" * 40, self.now, **self.ports)
+            self.api.remaining = 300
+            c = cursor_step(b["next_cursor"], "a" * 40, self.now, **self.ports)
+            self.assertEqual([x["number"] for x in c["results"]], [9002, 9003])
+            self.assertEqual(self.read.call_count, 2)
+            self.assertEqual(cursor_decode(c["next_cursor"], self.e)["recent"]["page"], 2)
+            self.assertEqual(c["expected_revision"], "a" * 40)
+            self.assertEqual(c["cursor_key"], CURSOR_KEY)
+
+    def test_recent_overlap_and_fixed_replay(self):
+        self.read.return_value = []
+        a = cursor_step(None, None, self.now, **self.ports)
+        state = cursor_decode(a["next_cursor"], self.e)
+        self.assertEqual(state["recent"]["since"], "2026-12-01T02:00:00Z")
+        b = cursor_step(a["next_cursor"], "a" * 40, self.now, **self.ports)
+        self.assertEqual(cursor_decode(b["next_cursor"], self.e)["replay"]["since"], CUTOFF)
+        self.assertEqual(self.read.call_args.args[0], CUTOFF)
+
+    def test_transport_stops_without_proposal(self):
+        from unittest.mock import patch
+        with patch.object(f, "observe", side_effect=Refusal("GitHub request failed; do not retry mutations")):
+            with self.assertRaises(Refusal):
+                cursor_step(None, None, self.now, **self.ports)
+        self.stage.assert_not_called()
+
+    def test_drift_does_not_starve_neighbors(self):
+        from unittest.mock import patch
+        self.read.return_value = self.rows[:2]
+        with patch.object(f, "observe", side_effect=[Refusal("unit text divergence"), {"number": 9001}]):
+            r = cursor_step(None, None, self.now, **self.ports)
+        self.assertEqual(r["results"][0]["status"], "FLOW_RETRY_ON_REPLAY")
+        self.assertEqual(r["results"][1]["number"], 9001)
+
+    def test_revision_and_clock(self):
+        raw = self.e.encode(new_cursor(self.e))
+        for args in ((raw, None, self.now), (None, "a" * 40, self.now),
+                     (raw, "bad", self.now), (raw, "a" * 40, "2026-11-30T00:00:00Z")):
+            with self.assertRaises(Refusal):
+                cursor_step(*args, **self.ports)
+        self.read.assert_not_called()
+
+    def test_measurement_counts_staging_and_receipts(self):
+        original = {"issue": {"body": "x" * 1000}, "comments": []}
+        live = {"issue": {"body": "stub"}, "comments": [{"body": "done"}]}
+        m = measurement(self.e, {"snapshot": original, "number": 9000}, live, b"x" * 1100, "commit")
+        self.assertEqual(m["observed_delta_bytes"], -108)
+        self.assertEqual(m["projected_retained_bytes"], 1664)
+        row = {"number": 9000, "generation": self.now, "measurement": m}
+        g = gain_summary([row], cursor_bytes=100, document_delta_bytes=20)
+        self.assertEqual(g["observed_net_gain_bytes"], -228)
+        self.assertEqual(g["conditional_purge_gain_bytes"], 316)
+        self.assertFalse(g["global_gain_proven"])
+        with self.assertRaises(ValueError):
+            gain_summary([row, row], cursor_bytes=0, document_delta_bytes=0)
+
+    def test_read_path_and_suspended_filter(self):
+        flow_page(self.api, CUTOFF, 1, PAGE_SIZE)
+        self.api.get.assert_called_once_with("/issues?state=closed&sort=updated&direction=asc&per_page=5&since=2026-12-01T00%3A00%3A00Z&page=1")
+        self.assertFalse(in_scope(dict(self.rows[0], labels=[{"name": "PU"}]), self.e, set()))
+
+    def test_low_budget_can_filter_page_without_snapshots(self):
+        self.api.remaining = 1
+        self.read.return_value = [dict(row, closed_at=CUTOFF) for row in self.rows]
+        with patch.object(f, "observe") as obs:
+            result = cursor_step(None, None, self.now, **self.ports)
+        obs.assert_not_called()
+        self.assertEqual(cursor_decode(result["next_cursor"], self.e)["recent"]["page"], 2)
+
+    def test_low_budget_keeps_unprocessed_candidate(self):
+        self.api.remaining = 1
+        self.read.return_value = self.rows[:1]
+        with patch.object(f, "observe") as obs:
+            result = cursor_step(None, None, self.now, **self.ports)
+        obs.assert_not_called()
+        self.assertEqual(cursor_decode(result["next_cursor"], self.e)["recent"]["pending"], [9000])
+
+    def test_page_rejects_duplicate_and_overflow(self):
+        for rows in ([self.rows[0], self.rows[0]], self.rows + [self.rows[0]]):
+            self.read.return_value = rows
+            with self.assertRaises(Refusal):
+                cursor_step(None, None, self.now, **self.ports)
+
+    def test_gain_refuses_inconsistent_measurement(self):
+        m = {"original_bytes": 100, "visible_bytes": 50, "staging_bytes": 0,
+             "observed_delta_bytes": 100, "projected_retained_bytes": 80,
+             "projected_after_authorized_purge_bytes": 70}
+        with self.assertRaises(ValueError):
+            gain_summary([{"number": 9000, "generation": self.now, "measurement": m}],
+                         cursor_bytes=1, document_delta_bytes=0)
