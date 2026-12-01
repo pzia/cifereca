@@ -61,6 +61,7 @@ def test_unqualified_secondary_price_does_not_create_free_or_erase_exact_card(pr
     row = result.items[0]
     assert row.price is None and row.currency is None and 'free_offer_observed' not in row.metadata
     assert row.metadata['warnings']
+    assert not result.complete and result.diagnostics == ('price_unqualified',)
     assert result.items[1].price == '9.99'
 
 
@@ -90,6 +91,15 @@ def test_unqualified_legacy_query_is_not_followable(raw):
     assert len(page.items) == 1 and not page.complete
     assert page.next_url is None and not page.pagination_links and not page.facets
     assert page.items[0].metadata['public_search_partial'] is True
+
+
+def test_literal_legacy_looking_query_never_becomes_a_navigation_capability():
+    raw = '%25u00c9t%C3%A9'
+    nav = '<nav class="pagination"><span class="PagerCurrentPage">1</span>' + link(
+        raw, '&GRID_PAGE=1', '2') + '</nav>'
+    page = parse_public_search(body(card(1), 2, nav), public_search_url('%u00c9té'))
+    assert len(page.items) == 1 and not page.complete and page.next_url is None
+    assert page.diagnostics == ('invalid_search_url',)
 
 
 def test_partial_public_projection_both_entrypoints_without_private_io(monkeypatch):

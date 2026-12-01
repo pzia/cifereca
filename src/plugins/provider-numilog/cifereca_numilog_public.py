@@ -224,6 +224,11 @@ def _search_link(href, source_url, *, allow_advanced=False, expected_query=None)
                 expected = {**target, 'query': expected_query}
                 if _query(normalized) == expected:
                     return normalized, expected
+    if (expected_query is not None and target.get('query') == expected_query
+            and re.search(r'%u[0-9a-f]{4}', expected_query, re.I)):
+        # A literal legacy-looking query is indistinguishable from an
+        # upstream escape in a navigation link. Refuse that transition.
+        _fail('invalid_search_url')
     return value, target
 
 
@@ -242,13 +247,21 @@ def _product_link(href, source_url):
 
 def _price(card):
     columns = _nodes(card, 'ColPrice')
+    price_classes = {'ColPrice', 'LblPrice', 'LblDecimal', 'LblSeparatorPrice'}
+    visible_card = {id(node) for node in _visible_walk(card)}
+    hidden_price = any(classes(node) & price_classes and id(node) not in visible_card
+                       for node in card.walk())
     if not columns:
+        if hidden_price:
+            _fail('hidden_field')
         return None
     if len(columns) != 1:
         _fail('ambiguous_price')
     major, fraction, symbol = (_optional(columns[0], name, 16) for name in
                                ('LblPrice', 'LblDecimal', 'LblSeparatorPrice'))
     if major is None and fraction is None and symbol is None:
+        if hidden_price:
+            _fail('hidden_field')
         return None
     if major == 'Gratuit':
         # The observed native shape contains an explicit empty decimal
