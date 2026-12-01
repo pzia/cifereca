@@ -465,7 +465,8 @@ def _run_native_reviewed_rename(scope, report, plan, lock, *, view_current,
                 or not admission.current()):
             return {"status": "blocked", "changed": 0}
         from .library_organizer_disposable import _disposable_authority
-        admission._disposable_authority = _disposable_authority(scope, lock)
+        admission._disposable_authority = _disposable_authority(
+            scope, lock, _manifest=manifest)
     return execute_reviewed_rename(
         scope, report, plan, shared_lock=lock, confirmed=True,
         still_current=admission.current, receipt_current=admission.accept_receipt,

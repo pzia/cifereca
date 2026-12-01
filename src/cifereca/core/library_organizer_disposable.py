@@ -28,8 +28,11 @@ def _inode(path, *, directory):
 
 
 class _DisposableAuthority:
-    def __init__(self, base, core):
+    def __init__(self, base, core, *, _session=None):
         self.base, self.core = base, core
+        self._session = _session
+        self._manifest = None
+        self._manifest_lock = None
         self.pid = os.getpid()
         self.root = base / "library"
         self.database = base / "state.sqlite"
@@ -41,7 +44,27 @@ class _DisposableAuthority:
         self.base_stamp = _inode(base, directory=True)
         self.live = True
 
+    def bind_manifest(self, scope, lock, manifest):
+        """The independent route admits exactly one confirmed manifest."""
+        if self._session is None:
+            return True
+        from time import monotonic
+        from .library_organizer_pilot_manifest import _PilotManifest
+        with _guard:
+            if (self._manifest is not None or not self.live
+                    or type(manifest) is not _PilotManifest
+                    or manifest._scope is not scope or not manifest._confirmed
+                    or monotonic() >= manifest._expires
+                    or scope.service is not self.core.library):
+                self.live = False
+                self._session.close()
+                return False
+            self._manifest = manifest
+            self._manifest_lock = lock
+        return self.current(scope, lock)
+
     def current(self, scope, lock):
+        from time import monotonic
         from ..locking import InterProcessLock
         try:
             with _guard:
@@ -49,6 +72,13 @@ class _DisposableAuthority:
                     return False
             return (
                 self.pid == os.getpid()
+                and (self._session is None or (
+                    self._manifest is not None
+                    and self._manifest._scope is scope
+                    and self._manifest._confirmed
+                    and monotonic() < self._manifest._expires
+                    and self._manifest_lock is lock
+                    and self._session.current()))
                 and scope.service is self.core.library
                 and scope.storage is self.core.storage
                 and scope.config is self.core.config
@@ -192,7 +222,52 @@ def disposable_organizer_runtime(*, _seed_existing=None):
                             authority.live = False
                             _active.pop(key, None)
 
-def _disposable_authority(scope, lock):
+@contextmanager
+def _independent_organizer_runtime(witness):
+    """Private synthetic admission, only from an authenticated root supervisor.
+
+    The launcher owns the allocation from its creation and is responsible for
+    UID exclusion. An arbitrary library path or ordinary witness without a
+    supervisor-pinned canonical lock cannot enroll. No production opener.
+    """
+    from .library_organizer_session_witness import _IndependentSessionWitness
+    from .runtime import CiferecaCore
+
+    if type(witness) is not _IndependentSessionWitness:
+        raise ValueError("independent_session_required")
+    base = witness._base
+    try:
+        if (not base.parent.name.startswith("cifereca-independent-")
+                or not _isolated_paths(base)
+                or not witness.claim(paths.acquisition_lock_file(create=False))):
+            raise ValueError("independent_session_not_isolated")
+        with CiferecaCore.open(
+            config_path=base / "config.json", database_path=base / "state.sqlite",
+            builtin_ui=False, no_plugins=True, activate_plugins=False,
+            diagnostics_enabled=False,
+        ) as core:
+            if not witness.current() or not _isolated_paths(base):
+                raise ValueError("independent_session_changed")
+            authority = _DisposableAuthority(base, core, _session=witness)
+            with _guard:
+                if id(core.library) in _active:
+                    raise ValueError("independent_session_already_registered")
+                _active[id(core.library)] = authority
+            try:
+                yield core
+            finally:
+                with _guard:
+                    authority.live = False
+                    _active.pop(id(core.library), None)
+    finally:
+        witness.close()
+
+
+def _disposable_authority(scope, lock, *, _manifest=None):
     with _guard:
         authority = _active.get(id(scope.service))
-    return authority if authority is not None and authority.current(scope, lock) else None
+    if authority is None:
+        return None
+    if _manifest is not None and not authority.bind_manifest(scope, lock, _manifest):
+        return None
+    return authority if authority.current(scope, lock) else None

@@ -5,6 +5,7 @@ admission. The trusted privileged launcher must provision a dedicated UID,
 exclude untrusted processes of that UID and establish the synthetic scope.
 Neither the socket nor DAC alone proves those external conditions.
 """
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -48,13 +49,34 @@ def _coordinates(base, uid):
     return result
 
 
-def _supervisor_session_packet(base, uid):
+def _lock_coordinates(base, uid, path):
+    path = Path(path)
+    if (not path.is_absolute() or not path.is_relative_to(base / "state")
+            or path.name != "local-acquisition.lock"
+            or path.resolve(strict=True) != path):
+        raise ValueError("organizer_session_lock_path")
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+            or info.st_nlink != 1 or info.st_mode & 0o022):
+        raise ValueError("organizer_session_lock_inode")
+    return [str(path), info.st_dev, info.st_ino, info.st_mode, info.st_uid]
+
+
+def _config_digest(base):
+    return sha256((base / "config.json").read_bytes()).hexdigest()
+
+
+def _supervisor_session_packet(base, uid, *, lock_path=None):
     """Trusted root launcher observes the corpus before spawning its worker."""
     if os.geteuid() != 0:
         raise ValueError("organizer_session_supervisor_uid")
-    return json.dumps({"schema": 1, "uid": uid,
-                       "coordinates": _coordinates(Path(base), uid)},
-                      separators=(",", ":"), sort_keys=True).encode("ascii")
+    base = Path(base)
+    packet = {"schema": 1, "uid": uid,
+              "coordinates": _coordinates(base, uid)}
+    if lock_path is not None:
+        packet["lock"] = _lock_coordinates(base, uid, lock_path)
+        packet["config_digest"] = _config_digest(base)
+    return json.dumps(packet, separators=(",", ":"), sort_keys=True).encode("ascii")
 
 
 class _IndependentSessionWitness:
@@ -72,6 +94,9 @@ class _IndependentSessionWitness:
         self._parent = os.getppid()
         self._uid = os.geteuid()
         self._revoked = False
+        self._claimed = False
+        self._lock_stamp = None
+        self._config_stamp = None
         try:
             if not self._peer_current():
                 raise ValueError("organizer_session_peer")
@@ -82,7 +107,16 @@ class _IndependentSessionWitness:
             self._coordinates = _coordinates(self._base, self._uid)
             expected = {"schema": 1, "uid": self._uid,
                         "coordinates": self._coordinates}
-            if json.loads(raw) != expected or not self.current():
+            received = json.loads(raw)
+            if type(received) is not dict:
+                raise ValueError("organizer_session_packet")
+            if "lock" in received:
+                self._lock_stamp = _lock_coordinates(
+                    self._base, self._uid, received["lock"][0])
+                self._config_stamp = _config_digest(self._base)
+                expected.update(lock=self._lock_stamp,
+                                config_digest=self._config_stamp)
+            if received != expected or not self.current():
                 raise ValueError("organizer_session_packet")
         except BaseException:
             self.close()
@@ -109,6 +143,10 @@ class _IndependentSessionWitness:
             valid = (self._peer_current()
                      and not select.select([self._channel], [], [], 0)[0]
                      and _coordinates(self._base, self._uid) == self._coordinates
+                     and (self._lock_stamp is None or (
+                         _lock_coordinates(self._base, self._uid, self._lock_stamp[0])
+                         == self._lock_stamp
+                         and _config_digest(self._base) == self._config_stamp))
                      and self._peer_current()
                      and not select.select([self._channel], [], [], 0)[0])
         except Exception:
@@ -116,6 +154,18 @@ class _IndependentSessionWitness:
         if not valid:
             self.close()
         return valid
+
+    def claim(self, lock_path):
+        """Consume this witness for precisely one independently opened Core."""
+        if self._claimed:
+            self.close()
+            return False
+        self._claimed = True
+        if (self._lock_stamp is None or str(lock_path) != self._lock_stamp[0]
+                or not self.current()):
+            self.close()
+            return False
+        return True
 
     def close(self):
         self._revoked = True
