@@ -674,6 +674,9 @@ def opening_sync(self, progress: Callable[[dict[str, Any]], None] | None=None, *
     lock = lock_factory(lock_path())
     try:
         with lock:
+            # One volatile display receipt per actual opening cycle. A new
+            # attempt cannot inherit observations from the previous cycle.
+            self._opening_library_loan_receipts = ()
             lease_token = _OPENING_CANONICAL_LEASE.set(lock)
             try:
                 with ExitStack() as inventory_stack:
@@ -903,6 +906,25 @@ def _registered_typed_loan_scope_current(
         return False
 
 
+def opening_library_loan_observation_dates(self, identity_id: str) -> dict:
+    """Historical positive reads from the latest committed opening cycle.
+
+    No entitlement, provider I/O, action authority or negative evidence.
+    Only exact persisted loan coordinates can consume this receipt; an
+    account/session replacement or source epoch change drops its evidence.
+    """
+    receipts = getattr(self, "_opening_library_loan_receipts", ())
+    result = {}
+    for account, session, scope, keys, observed_at in receipts:
+        if (scope[0] == identity_id
+                and _registered_typed_loan_scope_current(self, account, session, scope)):
+            for key in keys:
+                result[key] = observed_at
+    if getattr(self, "_opening_library_loan_receipts", ()) is not receipts:
+        return {}
+    return result
+
+
 def _cache_validated_typed_loan_observation(
     self, account: Account, loans: list[Loan],
 ) -> None:
@@ -975,6 +997,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
     expired_before = self.acquisition_reconciler.realize_expired_loans()
     summaries: list[dict[str, Any]] = []
     all_loans: list[Loan] = []
+    committed_loan_receipts = []
     # This is a read-only dashboard projection. Resolve an ADEPT profile
     # only for its explicitly bound identity; never enumerate every runtime
     # profile or accidentally publish another identity's profile metadata.
@@ -1033,6 +1056,8 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
             # Each typed reader is pinned to the Core registry/epoch. Recheck
             # the whole staged set just before the identity-level rights write.
             typed_observations: list[tuple[Account, Any, tuple[Any, ...], list[Loan]]] = []
+            typed_observed_at: dict[str, int] = {}
+            identity_loan_receipts = []
             complete_by_source: dict[str, tuple[str, str, str]] = {}
             accounts = sorted(
                 [a for a in self.accounts_for_identity(identity.identity_id) if self.sync_source_enabled(a)],
@@ -1138,6 +1163,8 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                         typed_observations.append(
                             (account, session, typed_scope, list(account_loans)),
                         )
+                        if not legacy_unverified:
+                            typed_observed_at[source_id] = int(time.time())
                         complete_scope = _complete_digital_loan_scope(account, snapshot, session)
                         if complete_scope is not None and not inventory_partial:
                             complete_by_source[source_id] = complete_scope
@@ -1306,6 +1333,23 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                 # authority. If publication races with a logout, drop cache
                 # rather than publishing an observation for the old binding.
                 if _registered_typed_loan_scope_current(self, account, session, scope):
+                    # The positive batch above has committed. Keep only the
+                    # immutable coordinates that identify the exact stored
+                    # loan, not the provider response or any download URI.
+                    stamp = typed_observed_at.get(self.sync_source_id(account))
+                    if stamp is not None:
+                        keys = frozenset(
+                            (row.identity_id, row.source_provider,
+                             row.source_credential, row.source_account_id,
+                             str(row.record_id or row.id), row.id, row.due_at)
+                            for row in observed
+                            if row.medium == "digital"
+                            and (row.due_at is None or type(row.due_at) is str)
+                        )
+                        if keys:
+                            identity_loan_receipts.append(
+                                (account, session, scope, keys, stamp),
+                            )
                     try:
                         _cache_validated_typed_loan_observation(self, account, observed)
                     except Exception:
@@ -1410,6 +1454,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                 )
             else:
                 status = "success"
+            committed_loan_receipts.extend(identity_loan_receipts)
         except Exception:
             # Persist a stable reason, never an identity/storage/provider
             # exception that may disclose database paths or loan credentials.
@@ -1552,6 +1597,9 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
     else:
         catalog = {"mode": "fast", "filesystem_scan": "skipped", "entries": len(self.storage.catalog_entries())}
         sync_mode = "fast"
+    # Publish only after the existing opening phases have completed. The
+    # read side revalidates the original exact account and session scope.
+    self._opening_library_loan_receipts = tuple(committed_loan_receipts)
     return {
         "started_at": started, "finished_at": int(time.time()), "recovered_interrupted": recovered,
         "expired_realized": expired_before, "identities": summaries, "catalog": catalog,

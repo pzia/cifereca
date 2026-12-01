@@ -30,3 +30,5 @@ def source_context_mutation(service):
 def revoke_source_context(service):
     with source_context_mutation(service):
         service._source_context_epoch = source_context_epoch(service) + 1
+        if hasattr(service, "_opening_library_loan_receipts"):
+            service._opening_library_loan_receipts = ()

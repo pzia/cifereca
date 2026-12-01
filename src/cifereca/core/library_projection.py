@@ -1582,6 +1582,10 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         ),
     )
     loans_by_key = {} if local_only else _scoped_loan_display_index(self, identity_id)
+    observation_dates = {}
+    if unconfirmed_remote:
+        from .sync_coordination import opening_library_loan_observation_dates
+        observation_dates = opening_library_loan_observation_dates(self, identity_id)
 
     for entitlement in loan_entitlements:
         if not _entitlement_visible_in_library(entitlement):
@@ -1716,6 +1720,14 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         if existing.get("state") == "remote_owned" and remote_state == "remote_archived":
             remote_state = "remote_owned"
         possession={"identity_id": entitlement_identity, "provider_id": provider_id, "item_id": item_id, "kind": entitlement_type, "account_id": entitlement.get("account_id"), "credential_id": entitlement.get("credential_id"), "entitlement_id": entitlement.get("entitlement_id"), "expires_at": entitlement.get("expires_at"), "state": entitlement.get("state") or "active"}
+        if unconfirmed_remote and entitlement_type == "loan" and status == "active":
+            observed_at = observation_dates.get((
+                *exact_scope, entitlement.get("loan_id"), entitlement.get("expires_at"),
+            ))
+            if observed_at is not None:
+                # The date is a positive observation, not current validity.
+                # The partial projector below still marks the right unconfirmed.
+                possession["opening_observed_at"] = observed_at
         if existing:
             add_unique(existing.setdefault("providers", []), provider_id)
             add_unique(existing.setdefault("identity_ids", []), entitlement_identity)
