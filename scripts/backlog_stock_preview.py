@@ -13,6 +13,11 @@ COHORT = (
     (1012, "2026-10-13T03:06:09Z",
      "6d91de6d5a03096158363e546aedf8b82ad8f0295491750c824e4758d9eb6818"),
 )
+# Two snapshots per preview; three scans per snapshot, each with two issue
+# reads and at most MAX_PAGES comment pages. Reserve both main guards too.
+# A category drift can require the full scan, so do not budget from the
+# expected (small) comment count.
+PREVIEW_REST_COST = 2 * 3 * (2 + core.MAX_PAGES) + 2
 PREFIX = "refs/heads/staging/backlog/stock-preview-v1-"
 SWITCHES = ("BACKLOG_STOCK_ENABLED", "BACKLOG_STOCK_PURGE_ENABLED",
             "BACKLOG_UNIT_ENABLED", "BACKLOG_LEGACY_3205_ENABLED")
@@ -132,29 +137,44 @@ def cycle(api, stage, store, current, run_id, *,
     # Existing immutable receipts are the cursor. A hole is a refusal, not a rescan.
     received = [store.read(n) for n, _, _ in COHORT]
     pending = [i for i, receipt in enumerate(received) if receipt is None]
+    count = len(COHORT) - len(pending)
+    result = {"status": "STOCK_PREVIEW_PROGRESS" if pending else "STOCK_PREVIEW_DONE",
+              "campaign": CAMPAIGN, "received": count, "new": 0}
     if not pending:
-        return {"status": "STOCK_PREVIEW_DONE", "campaign": CAMPAIGN,
-                "received": len(COHORT), "new": 0}
-    index = pending[0]
-    core.require(all(r is None for r in received[index:]), "preview receipt cursor hole")
+        return result
+    core.require(all(r is None for r in received[pending[0]:]), "preview receipt cursor hole")
 
     def main_guard():
         ref = api.get("/git/ref/heads/main")
         core.require(ref.get("ref") == "refs/heads/main"
                      and ref.get("object", {}).get("sha") == current, "preview main drift")
 
-    main_guard()
-    n, _, reconstruction = COHORT[index]
-    p = preview(api, n, exclusions(api, stage), stock=(core.STOCK_CUTOFF, "diffuse"))
-    receipt = {"version": 1, "repository": core.REPO, "campaign": CAMPAIGN,
-               "source_sha": current, "run_id": run_id, "preview": p,
-               "matches_reconstruction": p["manifest_sha256"] == reconstruction}
-    validate_receipt(receipt, n)
-    main_guard()
-    store.publish(n, receipt)
-    return {"status": "STOCK_PREVIEW_DONE" if index + 1 == len(COHORT)
+    # Read the protected inventory once per read-only batch, then account for
+    # its actual REST cost. No new observation starts without full reserve.
+    if api.remaining < PREVIEW_REST_COST:
+        return result
+    excluded = exclusions(api, stage)
+    new = []
+    for index in pending:
+        if api.remaining < PREVIEW_REST_COST:
+            break
+        main_guard()
+        n, _, reconstruction = COHORT[index]
+        p = preview(api, n, excluded, stock=(core.STOCK_CUTOFF, "diffuse"))
+        receipt = {"version": 1, "repository": core.REPO, "campaign": CAMPAIGN,
+                   "source_sha": current, "run_id": run_id, "preview": p,
+                   "matches_reconstruction": p["manifest_sha256"] == reconstruction}
+        validate_receipt(receipt, n)
+        main_guard()
+        # Persist every candidate before moving on. Any refusal/timeout leaves
+        # the previous immutable receipts usable by the next passage.
+        store.publish(n, receipt)
+        new.append(receipt)
+    count += len(new)
+    return {"status": "STOCK_PREVIEW_DONE" if count == len(COHORT)
             else "STOCK_PREVIEW_PROGRESS", "campaign": CAMPAIGN,
-            "received": index + 1, "new": 1, "receipt": receipt}
+            "received": count, "new": len(new),
+            **({"receipts": new} if new else {})}
 
 
 def main():
