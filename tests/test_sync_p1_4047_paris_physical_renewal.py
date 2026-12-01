@@ -6,8 +6,10 @@ authoritative fresh CanRenew/borrower/at-most-once check.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import RLock
 from types import SimpleNamespace as NS
 
 import pytest
@@ -73,12 +75,53 @@ def test_paris_provider_physical_scope_can_reach_authorized_core_dispatch():
     posted = []
     session = NS(
         provider_id="paris", credential_id="card",
+        _loan_inventory_lock=RLock(), _last_typed_loan_marker=object(),
         client=NS(renew_loan=lambda *args: (
             posted.append(args) or {"Renewed": True}
         )),
     )
     assert _provider_renew()(session, selected, a) == {"Renewed": True}
     assert len(posted) == 1
+    assert session._last_typed_loan_marker is None
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_paris_renewal_revokes_inventory_marker_before_dispatch(uncertain):
+    """#2433: no concurrent inventory reader during POST, even on failure."""
+    a = account()
+    selected = loan(a, raw=True)
+    marker = object()
+    lock = RLock()
+    posted = []
+    session = NS(
+        provider_id="paris", credential_id="card",
+        _loan_inventory_lock=lock, _last_typed_loan_marker=marker,
+    )
+
+    def competing_reader():
+        acquired = lock.acquire(blocking=False)
+        if acquired:
+            lock.release()
+        return acquired
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def dispatch(*args):
+            posted.append(args)
+            assert session._last_typed_loan_marker is None
+            assert pool.submit(competing_reader).result(timeout=5) is False
+            if uncertain:
+                raise TimeoutError("synthetic uncertain POST")
+            return {"Renewed": True}
+
+        session.client = NS(renew_loan=dispatch)
+        if uncertain:
+            with pytest.raises(TimeoutError, match="synthetic uncertain POST"):
+                _provider_renew()(session, selected, a)
+        else:
+            assert _provider_renew()(session, selected, a) == {"Renewed": True}
+        assert len(posted) == 1
+        assert session._last_typed_loan_marker is None
+        assert pool.submit(competing_reader).result(timeout=5) is True
 
 
 @pytest.mark.parametrize("variant", [
