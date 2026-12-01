@@ -39,6 +39,8 @@ preuve d'exécution d'un compte fournisseur authentifié.
 
 **Délégation Backlog #8564 (M : orchestration mutatrice sous garde)** : `scripts/backlog_delegation.py` — point d'entrée CI/CD `python3 -m scripts.backlog_delegation` avec mode exact `flow-purge`, `stock-cycle` ou `stock-purge`. Refuse hors workflow main et première tentative, authentifie pzia (agents sous autorité propriétaire), exige la politique de dépôt et les limites de campagne. Canal agent : commentaire créé et relu exactement sur #8564, ou dispatch manuel ; sonde en lecture seule indépendante des gardes mutatrices. Réutilise exclusivement le writer et les exclusions de `backlog_compaction.py` ; aucune autorité par simple input. Gardes statiques et variables fermées jusqu'à réception et autorisation. Pas d'exécution locale sur corpus réel. Voir [contrat](BACKLOG-COMPACTION.md).
 
+**Recette nominative FLUX V1 #8564 (classe M : compactage GitHub sous garde)** : `scripts/backlog_flow.py` — `python3 -m scripts.backlog_flow`, exclusivement depuis le job `flow-compact` du workflow Backlog sur main exact, dispatch manuel propriétaire pzia authentifié, première tentative, mode `flow-v1-8542` et variable dédiée `BACKLOG_FLOW_V1_8542_ENABLED=true`. Manifeste et génération #8542 figés, revue exacte des références et preuves, exclusions historiques et réserve writer vérifiées ; staging intégral puis compactage par le writer commun. Aucun curseur, déclenchement automatique, purge ou STOCK ; refuse hors contexte et en cas de garde concurrente. Ne pas lancer localement sur corpus réel. Autorisation distincte requise avant activation. Voir [contrat](BACKLOG-COMPACTION.md).
+
 ## Légende : effets réels, pas étiquettes marketing
 
 | Classe | Sens | Effet à anticiper |

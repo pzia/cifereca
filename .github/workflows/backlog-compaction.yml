@@ -16,7 +16,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [flow-cycle, flow-purge, audit, unit-preview, unit-scan, stock-preview, stock-cycle, stock-purge, unit-cycle, legacy-3205-purge]
+        options: [flow-cycle, flow-v1-8542, flow-purge, audit, unit-preview, unit-scan, stock-preview, stock-cycle, stock-purge, unit-cycle, legacy-3205-purge]
         default: audit
       issues:
         description: Issue numbers for audit, one number for preview, or scan page
@@ -164,15 +164,18 @@ jobs:
           python3 scripts/backlog_compaction.py flow-cycle
 
   flow-compact:
+    # Temporary named V1 only. General FLUX and all other writers remain closed.
     if: >-
-      false &&
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
-      github.run_attempt == 1 && vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
-      vars.BACKLOG_FLOW_COMPACTION_ENABLED == 'true' &&
-      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
-      (github.event_name == 'issues' || github.event_name == 'schedule' ||
-       (github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-cycle' &&
-        github.actor == 'pzia' && github.triggering_actor == 'pzia'))
+      github.run_attempt == 1 && github.event_name == 'workflow_dispatch' &&
+      inputs.mode == 'flow-v1-8542' &&
+      github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
+      vars.BACKLOG_FLOW_V1_8542_ENABLED == 'true' &&
+      vars.BACKLOG_FLOW_CURSOR_ENABLED != 'true' &&
+      vars.BACKLOG_FLOW_COMPACTION_ENABLED != 'true' &&
+      vars.BACKLOG_FLOW_PURGE_ENABLED != 'true' &&
+      vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
+      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true'
     concurrency:
       group: backlog-compaction
       cancel-in-progress: false
@@ -186,11 +189,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Compact admitted future flow (shared writer only)
+      - name: Compact named V1 only (shared writer)
         env:
+          BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
+          BACKLOG_FLOW_V1_MODE: ${{ inputs.mode }}
+          BACKLOG_FLOW_V1_REVIEW: ${{ inputs.review }}
           BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
           BACKLOG_FLOW_COMPACTION_ENABLED: ${{ vars.BACKLOG_FLOW_COMPACTION_ENABLED }}
-          BACKLOG_FLOW_APPROVALS: ${{ vars.BACKLOG_FLOW_APPROVALS }}
+          BACKLOG_FLOW_PURGE_ENABLED: ${{ vars.BACKLOG_FLOW_PURGE_ENABLED }}
           BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
           BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
           BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
@@ -198,7 +204,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 scripts/backlog_compaction.py flow-cycle
+          python3 -m scripts.backlog_flow
 
   delegation-probe:
     if: >-
