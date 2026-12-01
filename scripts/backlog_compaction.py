@@ -16,7 +16,7 @@ from collections import Counter
 
 REPO = "pzia/cifereca"
 API = "https://api.github.com/repos/" + REPO
-DOCS = ("AGENTS.md", *(".agents/roles/" + n + ".md" for n in
+DOCS = ("AGENTS.md", "BACKLOG.md", *(".agents/roles/" + n + ".md" for n in
         ("README", "backlog", "cicd", "core", "focus", "plugins", "ux")),
         "docs/AGENT-DELIVERY-POLICY.md", "docs/CORE-P1-3913-DIAGNOSTIC-TOOLS.md",
         "docs/BACKLOG-COMPACTION.md")
@@ -420,6 +420,43 @@ LEGACY_3205_PURGED = "BACKLOG-STAGING-3205-PURGED v1 "
 UNIT_EXCLUDED = frozenset({8195, 8200, 8207, 8249, 8418, 8460, 8524, 8564}) | LEGACY_3205_MEMBERS
 UNIT_PREFIX = "Corpus transféré — issue #"
 
+# Stock campaign only: conservative boundary preceding its authorization.
+# No event/scheduled writer is introduced here.
+STOCK_CUTOFF = "2026-12-01T00:00:00Z"
+STOCK_CATEGORIES = frozenset({"dense", "intermediate", "diffuse"})
+STOCK_PROTECTED = frozenset({874, 3205, 8418}) | UNIT_EXCLUDED
+STOCK_874_KEY = "issue-874-832e03ae9203ae87160797c78661c19d800a01f1b94db9bdcc519fad8e881229"
+STOCK_874_COMMIT = "d77641481579c17b8a1e26d554abd2a00cbf3630"
+STOCK_874_DIGEST = "105b9cf62cd829b7ace200a883494313391bd8c651e666601b533ffdb9f67496"
+
+def stock_category(count):
+    require(type(count) is int and count >= 0, "invalid stock comment count")
+    return "dense" if count >= 140 else "intermediate" if count >= 50 else "diffuse"
+
+def stock_scope(snap, cutoff, category, excluded=()):
+    """Category is a selection filter, never a write or public-scope authorization."""
+    require(category in STOCK_CATEGORIES, "invalid stock category")
+    limit = timestamp(cutoff)
+    require(limit <= timestamp(STOCK_CUTOFF), "stock cutoff exceeds campaign boundary")
+    issue = snap["issue"]
+    n = number(issue["number"])
+    require(n not in STOCK_PROTECTED and n not in excluded, "protected stock issue")
+    require(issue["state"] == "closed" and "pull_request" not in issue,
+            "not a closed repository issue")
+    require(timestamp(issue["closed_at"]) <= limit, "outside historical stock")
+    require(stock_category(len(snap["comments"])) == category, "stock category drift")
+    return n
+
+def stock_exclusions(api, stage):
+    """The stock campaign cannot rely on a terminal legacy-purge receipt."""
+    excluded = unit_legacy_exclusions(api, stage) | STOCK_PROTECTED
+    require(stage.remote_head(3205) == LEGACY_3205_COMMIT, "protected stock staging drift")
+    require(stage.remote_head(8418) == LEGACY_8418_COMMIT, "protected stock staging drift")
+    require(stage.remote_head(STOCK_874_KEY) == STOCK_874_COMMIT
+            and sha256(stage.read_remote(STOCK_874_KEY, STOCK_874_COMMIT)) == STOCK_874_DIGEST,
+            "protected pilot staging drift")
+    return excluded
+
 def unit_eligible(snap, excluded=()):
     issue = snap["issue"]
     n = number(issue["number"])
@@ -518,8 +555,10 @@ def unit_reconcile(manifest, snap, *, restoring=False):
             pending.append((cid, target))
     return pending, applied
 
-def unit_preview(api, n, excluded=()):
+def unit_preview(api, n, excluded=(), *, stock=None):
     first = snapshot(api, n)
+    if stock is not None:
+        stock_scope(first, stock[0], stock[1], excluded)
     manifest = unit_plan(first, excluded)
     require(snapshot(api, n) == first, "unit snapshot drift")
     pending, applied = unit_reconcile(manifest, first)
@@ -529,7 +568,9 @@ def unit_preview(api, n, excluded=()):
             "manifest_sha256": sha256(encode(manifest)), "before": before,
             "after": after, "pending": len(pending), "applied": applied,
             "stage_bytes": len(encode(manifest)), "destruction_enabled": False,
-            "authorization_verified": False}
+            "authorization_verified": False,
+            **({"stock_cutoff": stock[0], "stock_category": stock[1],
+                "generation": manifest["generation"]} if stock is not None else {})}
 
 
 def legacy_3205_receipt():
@@ -835,30 +876,35 @@ def unit_apply(api, stage, n, approval, excluded=()):
     require(sha256(raw) == approval["manifest_sha256"], "unit approval drift")
     require(stage.read_remote(key, commit) == raw, "unit staging drift")
     receipt = sha256(raw) + " " + commit
-    def guard(before=None):
+    def guard(before=None, change=None):
         require(stage.remote_head(key) == commit, "unit staging drift")
         seen = snapshot(api, n)
-        require(before is None or same_after_write(before, seen), "unit concurrent edit")
+        if change is not None:
+            expected_change(before, seen, **change)
+        else:
+            require(before is None or same_after_write(before, seen), "unit concurrent edit")
         clean, journals = unit_split(seen)
         pending, applied = unit_reconcile(manifest, clean)
         require(journals in ([], [UNIT_DONE + receipt]), "unit journal state conflict")
         require(not journals or not pending, "unit incomplete with DONE")
         return seen, pending, applied, journals
     live, pending, applied, journals = guard()
+    # The full post-mutation snapshot is also the next pre-mutation snapshot.
+    # No extra transport or unrelated work between them; retain the exact ref
+    # check before every write and verify every field after it. GitHub has no
+    # atomic issue/comment compare-and-swap; this does not claim one.
     for cid, target in pending[:UNIT_BATCH]:
-        live, remaining, applied, journals = guard(live)
-        require(remaining and remaining[0] == (cid, target) and not journals, "unit plan drift")
+        require(pending and pending[0] == (cid, target) and not journals, "unit plan drift")
+        require(stage.remote_head(key) == commit, "unit staging drift")
         if cid is None:
             api.replace_body(n, target)
             change = {"body": target}
         else:
             api.replace_comment(cid, target)
             change = {"comment": (cid, target)}
-        after = snapshot(api, n)
-        expected_change(live, after, **change)
-        live = after
-    live, pending, applied, journals = guard(live)
+        live, pending, applied, journals = guard(live, change)
     if not pending and not journals:
+        require(stage.remote_head(key) == commit, "unit staging drift")
         live = unit_mark(api, n, live, UNIT_DONE + receipt)
         live, pending, applied, journals = guard(live)
     return {"status": "UNIT_PARTIAL" if pending else "UNIT_DONE",
@@ -1084,8 +1130,10 @@ def unit_event_number(env):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "unit-cycle", "unit-purge", "unit-restore", "legacy-3205-purge"))
+    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "stock-preview", "unit-cycle", "unit-purge", "unit-restore", "legacy-3205-purge"))
     parser.add_argument("--issues", default="")
+    parser.add_argument("--stock-cutoff", default=STOCK_CUTOFF)
+    parser.add_argument("--stock-category", choices=sorted(STOCK_CATEGORIES))
     args = parser.parse_args(argv)
     try:
         current = head()
@@ -1103,6 +1151,13 @@ def main(argv=None):
                 excluded = unit_legacy_exclusions(api, stage)
                 # No scheduler cursor, purge, restore, or other issue in the pilot.
                 result = unit_apply(api, stage, 874, approval, excluded)
+        elif args.mode == "stock-preview":
+            require(bool(re.fullmatch(r"[1-9]\d*", args.issues))
+                    and args.stock_category is not None, "invalid stock preview arguments")
+            with tempfile.TemporaryDirectory(prefix="backlog-stock-preview-") as directory:
+                excluded = stock_exclusions(api, GitStage(directory, token))
+                result = unit_preview(api, int(args.issues), excluded,
+                                      stock=(args.stock_cutoff, args.stock_category))
         elif args.mode in ("unit-preview", "unit-scan"):
             require(bool(re.fullmatch(r"[1-9]\d*", args.issues)), "invalid unit number or page")
             with tempfile.TemporaryDirectory(prefix="backlog-unit-preview-") as directory:
