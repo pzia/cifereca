@@ -136,6 +136,8 @@ def show_route(window, route: str, *, Gtk, idle_add=None) -> None:
         # navigation; the loaded Library snapshot is reused unchanged.
         window._render_readers()
     elif route == "recent":
+        from .library_refresh import retire_outdated_recent_snapshot
+        retire_outdated_recent_snapshot(window)
         window._render_recent(window._recent_entries_cache)
         if (
             is_current() and not window._recent_entries_cache

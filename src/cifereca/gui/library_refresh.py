@@ -74,6 +74,69 @@ def retire_outdated_library_snapshot(window):
     return False
 
 
+def _recent_scope(window):
+    scope = _library_scope(window)
+    return scope[:4] if scope is not None else None
+
+
+def retire_outdated_recent_snapshot(window):
+    loaded = getattr(window, "_recent_loaded_scope", None)
+    if loaded is not None and not _same_library_scope(loaded, _recent_scope(window)):
+        window._recent_loaded_scope = None
+        window._recent_loaded_generation = -1
+        window._recent_entries_cache = []
+        return True
+    return False
+
+
+def _set_library_startup_status(window, *, local_only):
+    if not hasattr(window, "_startup_local_only"):
+        return
+    label = getattr(getattr(window, "library_page", None), "subtitle_label", None)
+    if label is None:
+        return
+    if local_only:
+        state = getattr(window, "_startup_sync_state", "pending")
+        text = {
+            "pending": "Fichiers locaux · synchronisation en attente.",
+            "partial": "Fichiers locaux · synchronisation partielle, droits distants non confirmés.",
+            "failed": "Fichiers locaux · synchronisation indisponible, droits distants non confirmés.",
+        }.get(state, "Fichiers locaux · droits distants non confirmés.")
+    else:
+        text = "Projection après synchronisation · droits vérifiés à l’action."
+    label.set_label(text)
+
+
+def startup_sync_outcome(window, status):
+    if getattr(window, "_startup_local_only", False) is not True:
+        return
+    window._startup_sync_state = status
+    if status == "success":
+        # Keep the local view and label until the next canonical delivery.
+        window._startup_local_only = False
+    else:
+        _set_library_startup_status(window, local_only=True)
+
+
+def refresh_startup_local_views(window):
+    """Admit local reads independently of the connection/Sync future."""
+    if (getattr(window, "_closed", False)
+            or getattr(window, "_startup_local_only", False) is not True):
+        return
+    if retire_outdated_library_snapshot(window):
+        window._show_library_entries([])
+    if retire_outdated_recent_snapshot(window):
+        window._show_recent_entries([])
+    if not _same_library_scope(
+        getattr(window, "_library_loaded_scope", None), _library_scope(window)
+    ):
+        passive_library_refresh(window)
+    if not _same_library_scope(
+        getattr(window, "_recent_loaded_scope", None), _recent_scope(window)
+    ):
+        window.refresh_recent()
+
+
 def passive_library_refresh(window):
     """Only route navigation may join a pending same-scope snapshot.
 
@@ -144,6 +207,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     identity_id = selected.identity_id if selected is not None else None
     generation = self._identity_context_generation
     all_profiles = getattr(self, "_library_all_profiles", False) is True
+    local_only = getattr(self, "_startup_local_only", False) is True
     lookup = getattr(service, "identity_by_id", None)
     admitted_identity = lookup(identity_id) if callable(lookup) and identity_id else None
 
@@ -162,11 +226,16 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             # rows; never scan or call a supplier in this browse mode.
             from .library_global_projection import global_library_display_rows
             return global_library_display_rows(
-                service.library_entries_all_profiles(),
+                (service.library_entries_all_profiles(local_only=True)
+                 if local_only else service.library_entries_all_profiles()),
                 viewing_identity_id=identity_id,
             )
         if refresh_covers:
             service.catalog_scan(force_covers=True)
+        if local_only:
+            if scan and not refresh_covers:
+                service.catalog_scan()
+            return service.local_library_entries(identity_id=identity_id)
         return service.library_entries(identity_id=identity_id, scan=scan and not refresh_covers)
     def ok(entries: list[dict[str, Any]]) -> None:
         if (getattr(self, "_closed", False) or self.service is not service
@@ -181,10 +250,12 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             self.refresh_library(False)
             return
         if (not self._identity_request_current(identity_id, generation)
-                or (scope is not None and not _same_library_scope(scope, _library_scope(self)))):
+                or (scope is not None and not _same_library_scope(scope, _library_scope(self)))
+                or local_only != (getattr(self, "_startup_local_only", False) is True)):
             self.refresh_library(False)
             return
         self._show_library_entries(entries)
+        _set_library_startup_status(self, local_only=local_only)
         # The same scoped snapshot drives the Library provider selector:
         # no provider I/O, no filesystem scan and no cross-profile hint.
         from .query_widget_factory_controller import refresh_library_origin_choices
@@ -261,6 +332,7 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
     identity = service.current_identity
     identity_id = identity.identity_id if identity is not None else None
     generation = self._identity_context_generation
+    scope = _recent_scope(self)
     def work() -> list[dict[str, Any]]:
         # This already-admitted recent/SQLite read is scoped to the captured
         # Core instance and identity. UI navigation or window teardown is
@@ -277,11 +349,13 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
             self._recent_refresh_dirty = False
             self.refresh_recent()
             return
-        if not self._identity_request_current(identity_id, generation):
+        if (not self._identity_request_current(identity_id, generation)
+                or (scope is not None and not _same_library_scope(scope, _recent_scope(self)))):
             self.refresh_recent()
             return
         self._show_recent_entries(items)
         self._recent_loaded_generation = generation
+        self._recent_loaded_scope = scope
     def err(exc: BaseException) -> None:
         if (getattr(self, "_closed", False) or self.service is not service or
                 request_generation != self._recent_refresh_generation):
@@ -292,7 +366,8 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
             self._recent_refresh_dirty = False
             self.refresh_recent()
             return
-        if not self._identity_request_current(identity_id, generation):
+        if (not self._identity_request_current(identity_id, generation)
+                or (scope is not None and not _same_library_scope(scope, _recent_scope(self)))):
             self.refresh_recent()
             return
         self.diagnostics.add("UI", "recent refresh", "error", detail={"code": "recent_refresh_failed"})

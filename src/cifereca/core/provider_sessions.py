@@ -1192,16 +1192,25 @@ def reconnect_expired_configured_source_once(
 
 
 def connect_configured(self, *, logger, caller_category: str = "other",
-                       source_scope: tuple[str, str, str] | None = None) -> dict[str, Any]:
+                       source_scope: tuple[str, str, str] | None = None,
+                       startup_local_ready=None) -> dict[str, Any]:
     # The existing TaskRunner can execute distinct tasks concurrently. A
     # scoped activation and explicit full sweep must not replace each other.
+    if startup_local_ready is not None and (
+        caller_category != "startup/connect_configured" or source_scope is not None
+        or not callable(startup_local_ready)
+    ):
+        raise ValueError("startup_local_ready_scope")
     with provider_activation.sweep_lock(self):
         return _connect_configured(self, logger=logger, caller_category=caller_category,
-                                   source_scope=source_scope)
+                                   source_scope=source_scope,
+                                   **({"startup_local_ready": startup_local_ready}
+                                      if startup_local_ready is not None else {}))
 
 
 def _connect_configured(self, *, logger, caller_category: str,
-                        source_scope: tuple[str, str, str] | None) -> dict[str, Any]:
+                        source_scope: tuple[str, str, str] | None,
+                        startup_local_ready=None) -> dict[str, Any]:
     """Connect all enabled provider identities from local preferences.
 
     Failures are isolated per provider account: one unavailable source does
@@ -1233,6 +1242,13 @@ def _connect_configured(self, *, logger, caller_category: str,
     else:
         self.disconnect_configured()
         self._connection_sweep_started = True
+        # Notify after epoch revocation, before any provider I/O.
+        # The callback only queues GTK work; it conveys no action authority.
+        if startup_local_ready is not None:
+            try:
+                startup_local_ready()
+            except Exception:
+                logger.warning("TRACE startup local projection notification failed")
     all_accounts: list[Account] = []
     connected: list[str] = []
     errors: dict[str, str] = {}

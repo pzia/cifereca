@@ -1407,16 +1407,25 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
                 # Optional performance capture may never break Sync delivery.
                 pass
 
+        from .library_refresh import startup_sync_outcome
+        identities = summary.get("identities")
+        mirror = summary.get("catalog_mirror")
+        complete = (
+            type(identities) is list
+            and all(type(row) is dict and row.get("status") == "success" for row in identities)
+            and type(mirror) is dict and mirror.get("status") == "inventory_only"
+        )
+        startup_sync_outcome(self, "success" if complete else "partial")
         started = perf_counter()
         self._render_dashboard()
         record_gtk_phase("model_update", started)
         started = perf_counter()
         self._populate_loans(self.service.last_loans)
         record_gtk_phase("render", started)
-        self.refresh_library(False)
-        # Publication may have completed after the pending Recent read.
-        # Ordinary navigation can join that read; a commit cannot.
-        from .library_refresh import invalidate_recent
+        # Both views must observe the commit even when an explicit or
+        # automatic read was already in flight.
+        from .library_refresh import invalidate_library, invalidate_recent
+        invalidate_library(self)
         invalidate_recent(self)
         acquisitions = sum(int(x.get("new_acquisitions") or 0) for x in summary.get("identities", []))
         attention = sum(int(x.get("attention_required") or 0) for x in summary.get("identities", []))
@@ -1450,6 +1459,8 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
     def err(exc: BaseException) -> None:
         if not opening_scope_current():
             return
+        from .library_refresh import startup_sync_outcome
+        startup_sync_outcome(self, "failed")
         from cifereca.locking import LockBusyError
         if isinstance(exc, LockBusyError):
             self.diagnostics.add("SYNC", "opening sync", "warning",

@@ -9,7 +9,7 @@ from typing import Any
 
 
 def build_library_page(window, *, Gtk, MasterDetailPage):
-    page = MasterDetailPage(window, "Bibliothèque", "", "Bibliothèque vide", "Fichiers locaux, livres possédés et empruntés.")
+    page = MasterDetailPage(window, "Bibliothèque", "Fichiers locaux · droits distants non confirmés.", "Bibliothèque vide", "Fichiers locaux, livres possédés et empruntés.")
     window.library_filter = "all"
     controls = window._query_controls(lambda: window._render_library(), lambda: window._render_library(), library=True)
     window.library_controls = controls; window.library_filter_entry = controls.entry

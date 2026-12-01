@@ -251,3 +251,61 @@ def test_recent_postcommit_invalidation_never_restarts_after_close():
     library_refresh.invalidate_recent(host)
     assert len(host.runner.requests) == 1
     assert host.recent_shown == []
+
+
+def test_startup_projection_reads_while_connection_has_no_result():
+    from cifereca.gui import startup_coordinator
+    host = _harness()
+    host._startup_local_only = True
+    host._startup_sync_state = "pending"
+    host.service.local_library_entries = lambda *, identity_id: [{"identity_id": identity_id, "local": True}]
+    idle = []
+    def connect(*, local_ready):
+        host.service._source_context_epoch = 1
+        local_ready()
+        return {"connected": [], "errors": {}}
+    host.service.connect_configured = lambda: pytest.fail("legacy connection")
+    host.service.connect_configured_for_startup = connect
+    startup_coordinator.connect_configured_sources(host, idle_add=idle.append)
+    assert len(host.runner.requests) == 1
+    connection = host.runner.requests[0]
+    connection.work()
+    assert len(idle) == 1
+    idle[0]()  # GTK delivery before connection.ok / any opening Sync
+    assert len(host.runner.requests) == 3
+    for request in host.runner.requests[1:]:
+        request.ok(request.work())
+    assert host.library_shown == [[{"identity_id": "alice", "local": True}]]
+    assert host.recent_shown == [[{"identity_id": "alice"}]]
+    library_refresh.refresh_startup_local_views(host)
+    assert len(host.runner.requests) == 3
+
+
+def test_opening_commit_promotes_library_once_after_local_read():
+    host = _harness()
+    host._startup_local_only = True
+    host.service.local_library_entries = lambda **_: [{"title": "local"}]
+    host.service.library_entries = lambda **_: [{"title": "canonical"}]
+    host.refresh_library()
+    old = host.runner.requests[-1]
+    library_refresh.startup_sync_outcome(host, "success")
+    library_refresh.invalidate_library(host)
+    old.ok(old.work())
+    assert host.library_shown == []
+    assert len(host.runner.requests) == 2
+    new = host.runner.requests[-1]
+    new.ok(new.work())
+    assert host.library_shown == [[{"title": "canonical"}]]
+
+
+@pytest.mark.parametrize("status", ["partial", "failed"])
+def test_failed_or_partial_opening_does_not_promote_persisted_rights(status):
+    host = _harness()
+    host._startup_local_only = True
+    host.service.local_library_entries = lambda **_: [{"title": "local"}]
+    host.service.library_entries = lambda **_: pytest.fail("unconfirmed rights")
+    library_refresh.startup_sync_outcome(host, status)
+    host.refresh_library()
+    request = host.runner.requests[-1]
+    request.ok(request.work())
+    assert host.library_shown == [[{"title": "local"}]]

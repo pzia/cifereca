@@ -115,8 +115,10 @@ class MasterDetailPage(Gtk.Box):
         headings.set_hexpand(True)
         header.append(headings)
         heading = Gtk.Label(label=title, xalign=0); add_css(heading, "page-title"); headings.append(heading)
+        self.subtitle_label = None
         if subtitle:
             desc = Gtk.Label(label=subtitle, xalign=0); desc.set_wrap(True); add_css(desc, "dim-label"); headings.append(desc)
+            self.subtitle_label = desc
         self.count_label = Gtk.Label(label="", xalign=1)
         self._count_total_only = False
         add_css(self.count_label, "caption", "dim-label")

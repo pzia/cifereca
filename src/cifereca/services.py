@@ -1608,6 +1608,13 @@ class LibraryService:
             source_scope=(identity, provider, credential),
         )
 
+    def connect_configured_for_startup(self, *, local_ready) -> dict[str, Any]:
+        """Internal startup notification after revocation, before provider I/O."""
+        return provider_sessions.connect_configured(
+            self, logger=_TRACE_LOG, caller_category="startup/connect_configured",
+            startup_local_ready=local_ready,
+        )
+
     def connect_configured_with_caller(self, *, caller_category: str) -> dict[str, Any]:
         """Core-owned GUI entrypoint carrying an attested, closed caller kind.
 
@@ -4036,7 +4043,7 @@ class LibraryService:
             include_public_documentary=True,
         )
 
-    def library_entries_all_profiles(self) -> list[dict[str, Any]]:
+    def library_entries_all_profiles(self, *, local_only: bool = False) -> list[dict[str, Any]]:
         """Read the shared Library without conflating placements across owners.
 
         A profile is an optional view filter, not a confidentiality boundary.
@@ -4051,7 +4058,11 @@ class LibraryService:
             if type(identity_id) is not str or not identity_id or identity_id in seen:
                 continue
             seen.add(identity_id)
-            for entry in self.library_entries(identity_id=identity_id, scan=False):
+            entries = (
+                self.local_library_entries(identity_id=identity_id)
+                if local_only else self.library_entries(identity_id=identity_id, scan=False)
+            )
+            for entry in entries:
                 result.append({"identity_id": identity_id, "entry": entry})
         return result
 
