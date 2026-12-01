@@ -423,6 +423,35 @@ jobs:
                                "late_collision", "late_bytes")
               ],
           }
+          consumers = {
+              "test_core_p0_8524_consumer_entrypoints": [
+                  f"test_same_thread_consumer_cannot_borrow_native_lease[{kind}]"
+                  for kind in ("scan", "index", "import")
+              ] + [f"test_sync_admission_rejects_strict_lineage_before_get[{flag}]"
+                   for flag in ("False", "True")],
+              "test_core_p0_8524_publication_usb_consumers": [
+                  f"{name}[{flag}]"
+                  for name in ("test_direct_publication_cannot_borrow_native_lease",
+                               "test_usb_copy_cannot_read_under_native_lease")
+                  for flag in ("False", "True")
+              ],
+              "test_core_p0_8524_synchronous_artifact_consumers": [
+                  f"test_synchronous_consumer_holds_ordinary_lease[{flag}-{kind}]"
+                  for flag in ("False", "True") for kind in ("transform", "transfer")
+              ],
+              "test_core_p0_8524_shared_physical_readers": [
+                  "test_shared_readers_coexist_and_strict_or_ordinary_writer_cannot_borrow",
+                  "test_shared_reader_rechecks_named_inode",
+              ] + [f"test_cold_cover_and_qualification_refuse_strict_while_warm_cache_remains_available[{flag}]"
+                   for flag in ("False", "True")],
+              "test_core_p0_8524_epub_witness_consumer": [
+                  f"test_epub_witness_refuses_strict_lease[{flag}]"
+                  for flag in ("False", "True")
+              ],
+          }
+          assert sum(map(len, expected.values())) == 20
+          assert sum(map(len, consumers.values())) == 19
+          expected.update(consumers)
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
           for module, names in expected.items():
               for name in names:
@@ -434,6 +463,7 @@ jobs:
                              ("skipped", "failure", "error")), (module, name)
                   print(f"{module}::{name} PASS")
           print("ORGANIZER_WRITER_QUALIFICATION: 20 PASS, 0 SKIP")
+          print("ORGANIZER_CONSUMER_QUALIFICATION: 19 PASS, 0 SKIP")
           PY
             fi
           else

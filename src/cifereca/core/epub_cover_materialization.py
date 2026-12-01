@@ -218,55 +218,60 @@ class EpubCoverPhysicalCache:
     ) -> str | None:
         """Recover the exact published member, without re-resolving the book."""
         try:
-            fd = os.open(
-                source_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0),
-            )
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode)
-                        or not 0 < info.st_size <= _MAX_EPUB_BYTES):
-                    return None
-                def stamp(value):
-                    return (value.st_dev, value.st_ino, value.st_size,
-                            value.st_mtime_ns, value.st_ctime_ns)
-
-                def unchanged():
-                    # A stable open inode alone does not attest that the
-                    # authorized Placement still names this exact file.
-                    return (stamp(os.fstat(stream.fileno())) == stamp(info)
-                            and stamp(os.stat(source_path, follow_symlinks=False)) == stamp(info))
-
-                # Never hash a growing file beyond its admitted size. Read
-                # at most one extra byte to distinguish growth from EOF.
-                digest = hashlib.sha256()
-                remaining = info.st_size
-                while remaining:
-                    chunk = stream.read(min(1024 * 1024, remaining))
-                    if not chunk:
+            from ..locking import shared_physical_reader
+            from ..paths import acquisition_lock_file
+            with shared_physical_reader(acquisition_lock_file()) as reader_current:
+                fd = os.open(
+                    source_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0),
+                )
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(info.st_mode)
+                            or not 0 < info.st_size <= _MAX_EPUB_BYTES):
                         return None
-                    remaining -= len(chunk)
-                    digest.update(chunk)
-                if (stream.read(1) or not unchanged()
-                        or digest.hexdigest() != source.artifact_sha256):
-                    return None
-                stream.seek(0)
-                _bounded_directory(stream)
-                with zipfile.ZipFile(stream) as archive:
-                    if len(archive.infolist()) > MAX_ENTRIES:
+                    def stamp(value):
+                        return (value.st_dev, value.st_ino, value.st_size,
+                                value.st_mtime_ns, value.st_ctime_ns)
+
+                    def unchanged():
+                        # A stable open inode alone does not attest that the
+                        # authorized Placement still names this exact file.
+                        return (reader_current() and stamp(os.fstat(stream.fileno())) == stamp(info)
+                                and stamp(os.stat(source_path, follow_symlinks=False)) == stamp(info))
+
+                    # Never hash a growing file beyond its admitted size. Read
+                    # at most one extra byte to distinguish growth from EOF.
+                    digest = hashlib.sha256()
+                    remaining = info.st_size
+                    while remaining:
+                        chunk = stream.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            return None
+                        remaining -= len(chunk)
+                        digest.update(chunk)
+                    if (stream.read(1) or not unchanged()
+                            or digest.hexdigest() != source.artifact_sha256):
                         return None
-                    image = _read(archive, source.member, MAX_IMAGE)
-                if not unchanged():
+                    stream.seek(0)
+                    _bounded_directory(stream)
+                    with zipfile.ZipFile(stream) as archive:
+                        if len(archive.infolist()) > MAX_ENTRIES:
+                            return None
+                        image = _read(archive, source.member, MAX_IMAGE)
+                    if not unchanged():
+                        return None
+                kind = _image_kind(image)
+                if (kind is None or source.cache_name != (
+                        hashlib.sha256(image).hexdigest() + "." + kind)):
                     return None
-            kind = _image_kind(image)
-            if (kind is None or source.cache_name != (
-                    hashlib.sha256(image).hexdigest() + "." + kind)):
-                return None
-            if _publish_cover(image, kind) != source.cache_name:
-                return None
-            target = cover_cache_dir() / source.cache_name
-            return (target.resolve().as_uri()
-                    if valid_cached_cover_path(target) else None)
+                if not reader_current():
+                    return None
+                if _publish_cover(image, kind) != source.cache_name:
+                    return None
+                target = cover_cache_dir() / source.cache_name
+                return (target.resolve().as_uri()
+                        if valid_cached_cover_path(target) else None)
         except Exception:
             # Never expose untrusted path/member or ZIP error text to callers.
             return None
