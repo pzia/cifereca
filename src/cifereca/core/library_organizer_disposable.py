@@ -1,4 +1,4 @@
-"""Private acceptance runtime, never an admission for an existing library.
+"""Private acceptance runtime, never an admission for an external library.
 
 The factory owns a freshly allocated directory and the complete local Core.
 No caller-supplied library, database, service, flag or plugin DTO can enroll.
@@ -93,11 +93,14 @@ def _disposable_directory():
 
 
 @contextmanager
-def disposable_organizer_runtime():
+def disposable_organizer_runtime(*, _seed_existing=None):
     """Yield fresh directory and one-shot opener for isolated acceptance.
 
     The opener is bound to this allocation, not an arbitrary supplied path.
     Set isolated XDG paths in the dedicated test process before opening.
+    The optional private fixture seeder runs in an ordinary held Core, which
+    is closed before the independently owned allocation admits a second Core.
+    No path, prior writer grant or seeder verdict can authorize a write.
     """
     with _disposable_directory() as base:
         used = False
@@ -126,11 +129,38 @@ def disposable_organizer_runtime():
             config.set("providers.accounts", [])
             config.set("identities", [{"id": "A", "label": "A", "directory_name": "A"}])
             config.save()
-            with CiferecaCore.open(
-                config_path=config_path, database_path=base / "state.sqlite",
-                builtin_ui=False, no_plugins=True, activate_plugins=False,
-                diagnostics_enabled=False,
-            ) as core:
+            database_path = base / "state.sqlite"
+
+            def open_runtime():
+                return CiferecaCore.open(
+                    config_path=config_path, database_path=database_path,
+                    builtin_ui=False, no_plugins=True, activate_plugins=False,
+                    diagnostics_enabled=False,
+                )
+
+            def coordinates():
+                return (_inode(base, directory=True), _inode(root, directory=True),
+                        _inode(database_path, directory=False),
+                        _inode(config_path, directory=False), config_path.read_bytes())
+
+            sealed = None
+            if _seed_existing is not None:
+                # The first Core is deliberately not registered in _active.
+                # Preserve the configuration and the physical coordinates;
+                # a seeder may populate the catalogue but cannot replace them.
+                with open_runtime() as seed:
+                    sealed = coordinates()
+                    _seed_existing(seed)
+                    if coordinates() != sealed:
+                        raise ValueError("disposable_seed_coordinates_changed")
+                with opener_guard:
+                    if (not live or coordinates() != sealed
+                            or not _isolated_paths(base)):
+                        raise ValueError("disposable_seed_coordinates_changed")
+
+            with open_runtime() as core:
+                if sealed is not None and coordinates() != sealed:
+                    raise ValueError("disposable_seed_coordinates_changed")
                 account, = core.library.accounts
                 if (account.provider_id, account.credential_id, account.unique_id) != (
                         "local", "local", "local"):

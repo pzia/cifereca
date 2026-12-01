@@ -400,7 +400,7 @@ jobs:
         run: |
           echo "Core test mode: $CORE_TEST_MODE"
           if [[ "$CORE_TEST_MODE" == "full" ]]; then
-            python -m pytest -q --durations=10 -n 3 --dist=loadfile --junitxml="$RUNNER_TEMP/core-tests.xml" $CORE_TEST_TARGETS
+            python -m pytest -q -rs --durations=10 -n 3 --dist=loadfile --junitxml="$RUNNER_TEMP/core-tests.xml" $CORE_TEST_TARGETS
             if [[ -f tests/test_core_p0_8524_confined_writer_lease.py ]]; then
               python - "$RUNNER_TEMP/core-tests.xml" <<'PY'
           import sys
@@ -474,6 +474,16 @@ jobs:
           expected["test_core_p0_8524_confined_writer_lease"].append(
               "test_independent_supervisor_death_revokes_writer")
           assert sum(map(len, expected.values())) == 57
+          existing = [
+              f"test_real_manifest_worker_on_preexisting_synthetic_core[{case}]"
+              for case in ("rename", "classify", "wrong", "revoked")
+          ] + [
+              f"test_existing_synthetic_seed_cannot_replace_coordinates[{coordinate}]"
+              for coordinate in ("root", "config")
+          ]
+          assert len(existing) == 6
+          expected["test_core_p0_8524_disposable_native_writer"].extend(existing)
+          assert sum(map(len, expected.values())) == 63
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
           for module, names in expected.items():
               for name in names:
@@ -488,6 +498,7 @@ jobs:
           print("ORGANIZER_CONSUMER_QUALIFICATION: 19 PASS, 0 SKIP")
           print("ORGANIZER_RECOVERY_QUALIFICATION: 17 PASS, 0 SKIP")
           print("ORGANIZER_SUPERVISOR_QUALIFICATION: 1 PASS, 0 SKIP")
+          print("ORGANIZER_EXISTING_SYNTHETIC_QUALIFICATION: 6 PASS, 0 SKIP")
           PY
             fi
           else

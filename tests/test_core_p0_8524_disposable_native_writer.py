@@ -17,7 +17,45 @@ from tests.test_core_p0_8524_pilot_consumer_contention import _snapshot
 
 @pytest.mark.parametrize("case", ["rename", "classify", "wrong", "revoked", "changed", "config_replaced", "account_changed"])
 def test_real_manifest_worker_on_disposable_core(monkeypatch, case):
-    with disposable_organizer_runtime() as (base, open_core):
+    _exercise_manifest_worker(monkeypatch, case, existing=False)
+
+
+@pytest.mark.parametrize("case", ["rename", "classify", "wrong", "revoked"])
+def test_real_manifest_worker_on_preexisting_synthetic_core(monkeypatch, case):
+    _exercise_manifest_worker(monkeypatch, case, existing=True)
+
+
+def _exercise_manifest_worker(monkeypatch, case, *, existing):
+    seeded = []
+
+    def seed(core):
+        service = core.library
+        owner = service.current_identity
+        root = base / "library"
+        old = root / owner.directory_name / "Acquisitions" / "opaque.epub"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        body = _book(TYPED).getvalue()
+        old.write_bytes(body)
+        assert service.catalog_index_path(
+            old, title="Roman commun", item_id="isolated-local-occurrence",
+            identity_id=owner.identity_id, provider_id="local")["status"] == "indexed"
+        row = core.storage.placement_for_path(old)
+        entry, = core.storage.catalog_entries(placement_id=row["placement_id"])
+        core.storage.catalog_entry_put({**entry, "title": "Roman commun", "author": "Autrice"})
+        lock_path = acquisition_lock_file()
+        with InterProcessLock(lock_path):
+            pass
+        if existing:
+            from cifereca.core.library_organizer_disposable import _disposable_authority
+            from cifereca.core.library_organizer_review import admit_organizer_review
+            with InterProcessLock(lock_path, existing_nofollow=True) as lock:
+                scope = admit_organizer_review(service)
+                assert scope is not None
+                assert execution._execution_fence_current(scope, lock) is False
+                assert _disposable_authority(scope, lock) is None
+        seeded.append((old, body, row))
+
+    with disposable_organizer_runtime(_seed_existing=seed if existing else None) as (base, open_core):
         with monkeypatch.context() as environment:
             for name in ("CONFIG", "DATA", "CACHE", "STATE"):
                 environment.setenv("XDG_" + name + "_HOME", str(base / name.lower()))
@@ -25,19 +63,12 @@ def test_real_manifest_worker_on_disposable_core(monkeypatch, case):
                 service = core.library
                 owner = service.current_identity
                 root = base / "library"
-                old = root / owner.directory_name / "Acquisitions" / "opaque.epub"
-                old.parent.mkdir(parents=True, exist_ok=True)
-                body = _book(TYPED).getvalue()
-                old.write_bytes(body)
-                assert service.catalog_index_path(
-                    old, title="Roman commun", item_id="isolated-local-occurrence",
-                    identity_id=owner.identity_id, provider_id="local")["status"] == "indexed"
-                row = core.storage.placement_for_path(old)
-                entry, = core.storage.catalog_entries(placement_id=row["placement_id"])
-                core.storage.catalog_entry_put({**entry, "title": "Roman commun", "author": "Autrice"})
+                if not existing:
+                    seed(core)
+                (old, body, row), = seeded
+                assert old.read_bytes() == body
+                assert core.storage.placement_for_path(old) == row
                 lock_path = acquisition_lock_file()
-                with InterProcessLock(lock_path):
-                    pass
                 lock_bytes = lock_path.read_bytes()
                 manager = PluginManager(
                     package_store=PackageStore(base / "organizer-packages"),
@@ -192,3 +223,27 @@ def test_disposable_registration_cannot_outlive_parent(monkeypatch, tmp_path):
     finally:
         if not expired:
             supervisor.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize("coordinate", ["root", "config"])
+def test_existing_synthetic_seed_cannot_replace_coordinates(monkeypatch, coordinate):
+    def replace_coordinate(core):
+        if coordinate == "root":
+            root = base / "library"
+            root.rename(base / "old-library")
+            root.mkdir(mode=0o700)
+        else:
+            config = base / "config.json"
+            replacement = base / "replacement.json"
+            replacement.write_bytes(config.read_bytes())
+            replacement.replace(config)
+
+    with disposable_organizer_runtime(_seed_existing=replace_coordinate) as (base, open_core):
+        for name in ("CONFIG", "DATA", "CACHE", "STATE"):
+            monkeypatch.setenv("XDG_" + name + "_HOME", str(base / name.lower()))
+        with pytest.raises(ValueError, match="disposable_seed_coordinates_changed"):
+            with open_core():
+                pytest.fail("substituted coordinates enrolled")
+        with pytest.raises(ValueError, match="disposable_runtime_consumed"):
+            with open_core():
+                pytest.fail("consumed seed replayed")
