@@ -1171,10 +1171,15 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                         snapshot is not None and snapshot.status == "partial"
                         and snapshot.reason_code == "legacy_unverified"
                     )
-                    inventory_partial = (
+                    provider_partial = (
                         snapshot is not None and snapshot.status == "partial"
                     )
-                    if inventory_partial:
+                    # Deliberately reduced coverage is not a provider error,
+                    # but must not be reported as a complete source inventory.
+                    inventory_partial = provider_partial or staged_read
+                    if staged_read and not provider_partial:
+                        reason(source_id, "loan_detached_positive_only")
+                    if provider_partial:
                         reason(source_id, "loan_legacy_unverified" if legacy_unverified else "loan_partial_failure")
                         # Unknown v1 coverage is not a *provider error*: do
                         # not inflate failure counts (or blame an acquisition).
@@ -1224,7 +1229,10 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                             (account, session, typed_scope, list(account_loans)),
                         )
                         if not legacy_unverified:
-                            typed_observed_at[source_id] = int(time.time())
+                            typed_observed_at[source_id] = (
+                                read_batch.observed_wall_at(account)
+                                if staged_read else int(time.time())
+                            )
                         # Detached reads are positive-only. No branch absence
                         # or old delivery offer crosses this new boundary.
                         complete_scope = (None if staged_read else

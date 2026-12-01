@@ -2256,6 +2256,25 @@ class Storage:
             self._connections.add(connection)
             return connection
 
+    def close_thread_connection(self) -> None:
+        """Release only this ephemeral worker's SQLite handle.
+
+        Persistent TaskRunner workers keep their existing reusable connections.
+        No other thread's transaction or final Storage lifecycle is affected.
+        Use only outside a transaction and outside the storage lock.
+        """
+        with self._lock, self._connections_lock:
+            connection = getattr(self._thread_local, "connection", None)
+            if connection is None:
+                return
+            del self._thread_local.connection
+            if connection in self._connections:
+                self._connections.remove(connection)
+                try:
+                    connection.close()
+                except sqlite3.Error:
+                    pass
+
     def close(self, *, final: bool = False) -> None:
         """Drain the active locked transaction before closing its connection.
 

@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from inspect import getattr_static
-from time import monotonic
+from time import monotonic, time
 
 from ..models import Account
 from ..providers import ProviderConfigurationError
@@ -67,9 +67,11 @@ class _Read:
     upstream_registry: object
     descriptor: object
     policy_revision: object
+    storage: object
     health: object = None
     snapshot: object = None
     observed_at: float = 0.0
+    observed_wall_at: int = 0
     elapsed_ms: int = 0
     admitted: bool = False
     consumed: bool = False
@@ -79,6 +81,7 @@ class _Read:
             state = _inert_session_state(self.session)
             return (
                 state is not None
+                and service.storage is self.storage
                 and service.accounts is self.account_registry
                 and service._sessions is self.session_registry
                 and state.get("_accounts") is self.upstream_registry
@@ -106,9 +109,13 @@ class _Read:
                 scope_current=lambda: self.current(service), typed_only=True,
             )
             self.observed_at = monotonic()
+            self.observed_wall_at = int(time())
         except Exception:
             self.snapshot = None
         finally:
+            # The executor is short-lived, unlike TaskRunner's pool. Its
+            # thread-local handle would otherwise remain in Storage forever.
+            self.storage.close_thread_connection()
             self.elapsed_ms = int((monotonic() - start) * 1000)
 
     def fresh(self, service):
@@ -154,6 +161,7 @@ class OpeningLoanReadBatch:
                     state.get("_epoch"), service.accounts, service._sessions,
                     state.get("_accounts"), getattr_static(session, "descriptor", None),
                     consent_generation(service.storage, scope_for_account(account)),
+                    service.storage,
                 )
                 if read.current(service):
                     reads[id(account)] = read
@@ -214,6 +222,10 @@ class OpeningLoanReadBatch:
             loan_snapshot=read.snapshot,
         )
         return read.snapshot
+
+    def observed_wall_at(self, account):
+        read = self._reads.get(id(account))
+        return read.observed_wall_at if read is not None and read.consumed else None
 
     def commit_current(self, service, account, session):
         if not self.contains(account):

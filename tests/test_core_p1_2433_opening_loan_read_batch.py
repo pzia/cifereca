@@ -12,6 +12,7 @@ from cifereca.plugin_api.loan_inventory import LoanInventorySnapshot, LoanInvent
 from cifereca.providers.base import ProviderDescriptor, ProviderCapabilities, ProviderSession
 from cifereca.providers import ProviderConfigurationError
 from tests.test_sync_state_contract import _service
+from tests.test_core_p0_8524_pilot_manifest import pilot_core
 
 
 class _Reader(ProviderSession):
@@ -54,7 +55,7 @@ class _Reader(ProviderSession):
 def _attach(service, index, entered, release, *, mutator=False):
     account = Account(
         provider_id="fixture-" + str(index), credential_id="card-" + str(index),
-        unique_id="reader", identity_id="default", is_primary=True,
+        unique_id="reader", identity_id=service.current_identity.identity_id, is_primary=True,
     )
     row = dict(identity_id=account.identity_id, provider_id=account.provider_id,
                credential_id=account.credential_id, enabled=True)
@@ -114,6 +115,8 @@ def test_opening_two_reads_overlap_local_consumer_and_revalidate_before_commit(t
         assert sa.calls == sb.calls == 1
         assert result["opening_loan_read_stage"]["sources"] == 2
         if revoke == "none":
+            default = next(row for row in result["identities"] if row["identity_id"] == "default")
+            assert default["status"] == "partial"  # detached positive-only coverage
             assert result["opening_loan_read_stage"]["consumed"] == 2
             assert len(commit_seen) == 2
             assert len(service.storage.entitlements(state="active")) == 2
@@ -155,6 +158,9 @@ def test_mutation_capable_source_keeps_serialized_path(tmp_path, monkeypatch):
 def test_opening_success_does_not_certify_old_unobserved_possession(tmp_path, monkeypatch):
     service = _service(tmp_path)
     try:
+        # This is the zero-remote-source case, not an unsuccessful read of
+        # the initial local pseudo-account without a provider session.
+        service.accounts = []
         service.storage.entitlement_put({
             "identity_id": "default", "provider_id": "fixture",
             "credential_id": "retired-card", "account_id": "reader",
@@ -167,3 +173,88 @@ def test_opening_success_does_not_certify_old_unobserved_possession(tmp_path, mo
         assert result["library_projection_complete"] is False
     finally:
         service.close()
+
+
+def test_ephemeral_batch_closes_only_its_worker_connections(tmp_path):
+    from cifereca.core.opening_loan_read_batch import OpeningLoanReadBatch
+    service = _service(tmp_path)
+    release = Event()
+    release.set()
+    _attach(service, 1, Event(), release)
+    _attach(service, 2, Event(), release)
+    try:
+        with service.storage._lock, service.storage._connect() as main:
+            before = set(service.storage._connections)
+        for _ in range(3):
+            batch = OpeningLoanReadBatch.prepare(service)
+            assert batch is not None
+            batch.read()
+            assert set(service.storage._connections) == before
+            batch.readmit(service)
+            for account in service.accounts:
+                if batch.contains(account):
+                    session = service._sessions[service._session_key(account.provider_id, account.credential_id)]
+                    assert batch.consume(service, account, session).loans
+                    assert type(batch.observed_wall_at(account)) is int
+            with service.storage._lock, service.storage._connect() as db:
+                assert db is main
+                assert db.execute("SELECT 1").fetchone() == (1,)
+        assert set(service.storage._connections) == before
+    finally:
+        service.close()
+
+
+def test_local_open_callback_during_detached_read_and_exclusive_commit(pilot_core, monkeypatch):
+    """Actual GTK controller callback, real local Placement/lease, fake OS launcher."""
+    from cifereca.gui.local_book_action_controller import add_local_book_actions
+    from tests.test_core_ui_1129_local_book_actions import _environment
+    core, root, source, path = pilot_core
+    service = core.library
+    owner = service.current_identity.identity_id
+    entered, release = Event(), Event()
+    committing, finish = Event(), Event()
+    service.accounts = []
+    _, session = _attach(service, 1, entered, release)
+    placement = core.storage.placement_for_path(source)
+    item = {"placement_id": placement["placement_id"], "identity_id": owner,
+            "provider_id": "local", "item_id": "isolated-local-occurrence", "local": True}
+    window, _, detail, actions, events, _, launched, deps = _environment(
+        item=item, identities=(owner,),
+    )
+    window.service = service
+    def launch(uri, _context):
+        assert uri == source.as_uri()
+        assert (path.parent / "organizer-external-reader-held").read_bytes() == b"external-reader-lifetime-unverified-v1\n"
+        launched.append(uri)
+    deps["Gio"].AppInfo.launch_default_for_uri = launch
+    add_local_book_actions(window, detail, item, **deps)
+    opening = next(button for button in actions if button._cifereca_action_id == "open-local")
+    original = service._persist_active_loans
+    def persist(identity, loans):
+        if loans:
+            committing.set()
+            assert finish.wait(10)
+        return original(identity, loans)
+    monkeypatch.setattr(service, "_persist_active_loans", persist)
+    monkeypatch.setattr(service, "_reconcile_identity_adept_inventory", lambda _id: {})
+    monkeypatch.setattr(service, "mirror_personal_libraries", lambda: {})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(service.opening_sync)
+        try:
+            assert entered.wait(5)
+            opening.click()
+            assert launched == [source.as_uri()]
+            assert not future.done()
+            release.set()
+            assert committing.wait(5)
+            opening.click()
+            assert launched == [source.as_uri()]
+            assert events[-1] == ("error", "Ouverture du livre impossible")
+        finally:
+            release.set()
+            finish.set()
+        result = future.result(timeout=20)
+    opening.click()
+    assert launched == [source.as_uri(), source.as_uri()]
+    assert session.calls == 1
+    assert result["opening_loan_read_stage"]["consumed"] == 1

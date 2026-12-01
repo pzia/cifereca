@@ -106,26 +106,43 @@ def _set_library_startup_status(window, *, local_only):
         text = "Synchronisation partielle · notices enregistrées, droits distants à vérifier."
     elif state == "unconfirmed":
         text = "Synchronisation terminée · notices enregistrées, droits distants à vérifier."
+    elif state == "stale":
+        text = "Synchronisation indisponible · notices enregistrées, droits distants à vérifier."
     else:
         text = "Projection après synchronisation · droits vérifiés à l’action."
     label.set_label(text)
 
 
 def startup_sync_outcome(window, status):
+    if getattr(window, "_closed", False):
+        return
     local_only = getattr(window, "_startup_local_only", False) is True
     previous = getattr(window, "_startup_sync_state", None)
-    if not local_only and previous not in {"partial", "unconfirmed", "success"}:
+    if not local_only and previous not in {"partial", "unconfirmed", "success", "stale"}:
         return
-    # A failed retry cannot certify the previously partial remote snapshot.
-    if previous in {"partial", "unconfirmed", "success"} and status == "failed":
-        # A later failed observation must not turn old rights into fresh ones.
-        window._startup_sync_state = "unconfirmed"
-        return
-    window._startup_sync_state = status
+    if not local_only and status == "failed":
+        # A failed retry cannot keep displaying the last confirmed snapshot.
+        window._startup_sync_state = "stale"
+    else:
+        window._startup_sync_state = status
+    if previous == "success" and status != "success":
+        # Retire the rendered rights and their action widgets immediately.
+        # Reuse the canonical projector below; don't create a second GUI
+        # rights projector. Récents' physical snapshot remains available.
+        window._library_loaded_scope = None
+        window._library_loaded_generation = -1
+        window._library_entries_cache = []
+        show = getattr(window, "_show_library_entries", None)
+        if callable(show):
+            show([])
     if status in {"success", "partial", "unconfirmed"}:
-        # Keep the old physical snapshot/label until the next read delivers.
-        # Partial uses the same canonical projector, with unconfirmed rights.
         window._startup_local_only = False
+        # Successful/partial completion owns the existing invalidation.
+        if previous == "success" and status != "success":
+            _set_library_startup_status(window, local_only=False)
+    elif not local_only:
+        _set_library_startup_status(window, local_only=False)
+        invalidate_library(window)
     else:
         _set_library_startup_status(window, local_only=True)
 
@@ -220,7 +237,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     generation = self._identity_context_generation
     all_profiles = getattr(self, "_library_all_profiles", False) is True
     local_only = getattr(self, "_startup_local_only", False) is True
-    unconfirmed = not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed"}
+    unconfirmed = not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed", "stale"}
     lookup = getattr(service, "identity_by_id", None)
     admitted_identity = lookup(identity_id) if callable(lookup) and identity_id else None
 
@@ -268,7 +285,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
         if (not self._identity_request_current(identity_id, generation)
                 or (scope is not None and not _same_library_scope(scope, _library_scope(self)))
                 or local_only != (getattr(self, "_startup_local_only", False) is True)
-                or unconfirmed != (not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed"})):
+                or unconfirmed != (not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed", "stale"})):
             self.refresh_library(False)
             return
         self._show_library_entries(entries)
@@ -301,7 +318,9 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             self.refresh_library(False)
             return
         if (not self._identity_request_current(identity_id, generation)
-                or (scope is not None and not _same_library_scope(scope, _library_scope(self)))):
+                or (scope is not None and not _same_library_scope(scope, _library_scope(self)))
+                or local_only != (getattr(self, "_startup_local_only", False) is True)
+                or unconfirmed != (not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed", "stale"})):
             self.refresh_library(False)
             return
         self.diagnostics.add("UI", "library refresh", "error", detail={"code": "library_refresh_failed"})

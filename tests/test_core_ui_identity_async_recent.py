@@ -336,3 +336,56 @@ def test_failed_or_partial_opening_does_not_promote_persisted_rights(status):
         request = host.runner.requests[-1]
         request.ok(request.work())
         assert host.library_shown[-1] == [{"title": "canonical"}]
+
+
+@pytest.mark.parametrize("completion", ["ok", "err"])
+def test_failed_retry_retires_confirmed_library_and_coalesces_unconfirmed_read(completion):
+    host = _harness()
+    host._startup_local_only = False
+    host._startup_sync_state = "success"
+    labels = []
+    host.library_page = NS(subtitle_label=NS(set_label=labels.append))
+    host.service.library_entries = lambda **_: [{"title": "Previously confirmed"}]
+    host.service.local_library_entries = lambda **kw: (
+        [{"title": "Historical", "state": "remote_unconfirmed"}]
+        if kw.get("include_unconfirmed") is True else pytest.fail("lost notices")
+    )
+    host.refresh_library()
+    first = host.runner.requests[-1]
+    first.ok(first.work())
+    host.refresh_recent()
+    recent = host.runner.requests[-1]
+    recent.ok(recent.work())
+    host.refresh_library()
+    old = host.runner.requests[-1]
+    library_refresh.startup_sync_outcome(host, "failed")
+    assert host._startup_sync_state == "stale"
+    assert host.library_shown[-1] == []
+    assert host._library_loaded_scope is None
+    assert "indisponible" in labels[-1]
+    assert host.recent_shown == [[{"identity_id": "alice"}]]
+    assert len(host.runner.requests) == 3
+    getattr(old, completion)(old.work() if completion == "ok" else RuntimeError("retired read"))
+    assert host.library_shown[-1] == []
+    assert len(host.runner.requests) == 4
+    fresh = host.runner.requests[-1]
+    fresh.ok(fresh.work())
+    assert host.library_shown[-1] == [{"title": "Historical", "state": "remote_unconfirmed"}]
+    assert "indisponible" in labels[-1]
+    assert len(host.runner.requests) == 4
+
+
+def test_failed_retry_from_partial_keeps_notices_unconfirmed_and_refreshes_dates():
+    host = _harness()
+    host._startup_local_only = False
+    host._startup_sync_state = "partial"
+    calls = []
+    def read(**kwargs):
+        calls.append(kwargs)
+        return [{"title": "Historical", "state": "remote_unconfirmed"}]
+    host.service.local_library_entries = read
+    library_refresh.startup_sync_outcome(host, "failed")
+    assert host._startup_sync_state == "stale"
+    request, = host.runner.requests
+    request.ok(request.work())
+    assert calls == [{"identity_id": "alice", "include_unconfirmed": True}]
