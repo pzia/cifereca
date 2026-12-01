@@ -17,6 +17,9 @@ def test_three_workers_only_in_exhaustive_pr_core_mode():
     assert 'assert len(matches) == 1' in runner
     assert '("skipped", "failure", "error")' in runner
     assert 'ORGANIZER_WRITER_QUALIFICATION: 20 PASS, 0 SKIP' in runner
+    assert 'ORGANIZER_CONSUMER_QUALIFICATION: 19 PASS, 0 SKIP' in runner
+    assert 'ORGANIZER_RECOVERY_QUALIFICATION: 17 PASS, 0 SKIP' in runner
+    assert 'ORGANIZER_SUPERVISOR_QUALIFICATION: 1 PASS, 0 SKIP' in runner
     assert 'python -m pytest -q --durations=10 $CORE_TEST_TARGETS' in runner
     assert 'if [[ "$CORE_TEST_MODE" == "full" ]]' in runner
     assert 'else\n            python -m pytest -q --durations=10 $CORE_TEST_TARGETS' in runner
