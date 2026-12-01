@@ -1269,7 +1269,8 @@ def _unlinked_remote_entitlement_key(entitlement: dict[str, Any],
 
 
 def library_entries(self, *, identity_id: str, scan: bool=False, logger,
-                    include_public_documentary: bool=False) -> list[dict[str, Any]]:
+                    include_public_documentary: bool=False,
+                    local_only: bool=False) -> list[dict[str, Any]]:
     """Canonical Library projection for a profile pinned before worker admission.
 
     Local rows are grouped by content identity (SHA-256/Artifact) rather than
@@ -1282,6 +1283,8 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         return []
     if type(include_public_documentary) is not bool or (include_public_documentary and scan is not False):
         raise ValueError("library_documentary_read_only")
+    if type(local_only) is not bool or (local_only and (scan or include_public_documentary)):
+        raise ValueError("library_local_projection_read_only")
     _lib_started = time.monotonic()
     logger.info("TRACE library-entries begin identity=%s filesystem_scan=%s", identity_id, "requested" if scan else "skipped")
     if scan:
@@ -1346,6 +1349,10 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         # compatibility path; we cannot silently invent a Placement for them.
         metadata = dict(row.get("metadata") or {})
         placement_id = str(row.get("placement_id") or "")
+        # The opening view is a physical projection, not the legacy
+        # declaration-only compatibility path or a cached provider right.
+        if local_only and not placement_id:
+            continue
         scoped_local_path = None
         if placement_id or metadata.get("imported_from") == "backup_items":
             if not placement_id or not any(
@@ -1546,8 +1553,8 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
     # a narrow verified legacy display bridge until receipt migration, never
     # the former global (provider_id,item_id) catalogue alias.
     legacy_exact_aliases: dict[tuple[str, ...], set[str]] = {}
-    for scope, artifact, placement in _verified_legacy_receipt_aliases(
-        self.storage, identity_id=identity_id,
+    for scope, artifact, placement in (() if local_only else
+        _verified_legacy_receipt_aliases(self.storage, identity_id=identity_id)
     ):
         local_key = local_keys.get((placement, artifact))
         if local_key is not None:
@@ -1561,8 +1568,8 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
     # stored provider, never a branded Core selector. The reader accepts
     # only legacy fields that the generic manual-import writer can produce.
     # These hints remain display-only; an OriginLink always takes priority.
-    loan_entitlements = self.storage.entitlements()
-    observed_loan_display_aliases = observed_import_links_for_sources(
+    loan_entitlements = [] if local_only else self.storage.entitlements()
+    observed_loan_display_aliases = {} if local_only else observed_import_links_for_sources(
         self.storage,
         [p for rows in placements_by_artifact.values() for p in rows],
         local_keys,
@@ -1571,7 +1578,7 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
             if type(row) is dict and row.get("entitlement_type") == "loan"
         ),
     )
-    loans_by_key = _scoped_loan_display_index(self, identity_id)
+    loans_by_key = {} if local_only else _scoped_loan_display_index(self, identity_id)
 
     for entitlement in loan_entitlements:
         if not _entitlement_visible_in_library(entitlement):
@@ -1735,7 +1742,7 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
     # an entitlement. Expose it as a *remote catalogue* card even when the
     # historical entitlement projector has been physically removed. A click
     # still needs the exact live account/session and a fresh selected offer.
-    for observed in self.storage.catalog_entries():
+    for observed in (() if local_only else self.storage.catalog_entries()):
         # Keep compatibility with Storage's existing read-only catalogue API
         # and lightweight projection fixtures; do not issue a provider read.
         if (observed.get("local_state") != "remote_catalog"
@@ -1839,7 +1846,8 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         project_local_origin_public_c(
             self.storage, result, identity_id=identity_id,
         )
-    from .notice_c_purchase_library_projection import project_purchase_library_notices
-    project_purchase_library_notices(self.storage, result, identity_id=identity_id)
+    if not local_only:
+        from .notice_c_purchase_library_projection import project_purchase_library_notices
+        project_purchase_library_notices(self.storage, result, identity_id=identity_id)
     logger.info("TRACE library-entries end identity=%s count=%s dt=%.3fs", identity_id, len(result), time.monotonic()-_lib_started)
     return result

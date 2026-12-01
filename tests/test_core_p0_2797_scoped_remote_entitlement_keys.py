@@ -117,3 +117,41 @@ def test_originlink_positive_still_folds_scoped_right_to_local_artifact(tmp_path
         assert len(rows[0]["possessions"]) == 1
     finally:
         service.close()
+
+
+def test_opening_local_projection_keeps_verified_file_not_persisted_right(tmp_path):
+    service = _service(tmp_path)
+    try:
+        artifact, pid = _local_artifact(service, tmp_path, owner="alice")
+        _source_origin(
+            service, identity="alice", provider="numilog",
+            credential="card-a", account="buyer-a",
+            edition="edition-a", artifact_id=artifact, token="canonical-a",
+        )
+        _entitlement(
+            service, identity="alice", credential="card-a",
+            account="buyer-a", edition="edition-a",
+        )
+        _right(service, entitlement_id="remote-only", item="remote-edition")
+        service.storage.catalog_entry_put({
+            "catalog_entry_id": "catalog:manual",
+            "identity_id": "alice", "provider_id": "local",
+            "item_id": "manual-edition", "title": "Unbound declaration",
+            "local_state": "local", "metadata": {"path": str(tmp_path / "absent.epub")},
+        })
+        before = service.storage.entitlements()
+        local = service.local_library_entries(identity_id="alice")
+        assert len(local) == 1
+        assert local[0]["artifact_id"] == artifact
+        assert local[0]["placement_id"] == pid
+        assert local[0]["local"] is True and local[0]["state"] == "local"
+        assert local[0]["possessions"] == []
+        assert local[0]["entitlement_type"] is None
+        assert service.local_library_entries(identity_id="bob") == []
+        assert service.local_library_entries(identity_id="unknown") == []
+        full = service.library_entries(identity_id="alice", scan=False)
+        assert any(row["artifact_id"] == artifact and row["possessions"] for row in full)
+        assert any(row.get("entitlement_id") == "remote-only" for row in full)
+        assert service.storage.entitlements() == before
+    finally:
+        service.close()

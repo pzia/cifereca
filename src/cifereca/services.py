@@ -4011,6 +4011,21 @@ class LibraryService:
             self, identity_id=admitted_identity, scan=scan, logger=_TRACE_LOG,
         )
 
+    def local_library_entries(self, *, identity_id: str) -> list[dict[str, Any]]:
+        """Opening snapshot: exact physical placements, never a remote right.
+
+        Reuse the canonical projector without a scan or provider read. The
+        caller still needs its own scope/publication guard and all action
+        admission remains unchanged.
+        """
+        if (type(identity_id) is not str or not identity_id
+                or self.identity_by_id(identity_id) is None):
+            return []
+        return library_projection.library_entries(
+            self, identity_id=identity_id, scan=False, logger=_TRACE_LOG,
+            local_only=True,
+        )
+
     def library_documentary_entries(self, *, identity_id: str) -> list[dict[str, Any]]:
         """Additive read-only facade; never borrow the legacy GTK selection."""
         if (type(identity_id) is not str or not 0 < len(identity_id) <= 256
