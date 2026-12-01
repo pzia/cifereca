@@ -21,6 +21,50 @@ recette = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(recette)
 
 
+def _read_xvfb_display(read_fd):
+    """Read the complete, newline-terminated -displayfd reply within one deadline."""
+    import select
+
+    deadline = time.monotonic() + 10
+    data = b""
+    while not data.endswith(b"\n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
+            raise AssertionError("Xvfb did not send a complete display number")
+        chunk = os.read(read_fd, 100 - len(data))
+        if not chunk:
+            raise AssertionError("Xvfb closed displayfd before newline")
+        data += chunk
+        if len(data) >= 100:
+            raise AssertionError("Xvfb display number too long")
+    if not data[:-1].isdigit():
+        raise AssertionError("Xvfb sent an invalid display number")
+    return data[:-1].decode("ascii")
+
+
+class XvfbDisplayProtocolTests(unittest.TestCase):
+    def test_fragmented_display_reply_and_truncated_reply(self):
+        # Xorg writes the display number and newline separately. Force a
+        # short read even when the kernel could coalesce those writes.
+        real_read = os.read
+        for payload, expected in ((b"12\n", "12"), (b"12", None)):
+            with self.subTest(payload=payload):
+                read_fd, write_fd = os.pipe()
+                try:
+                    try:
+                        os.write(write_fd, payload)
+                    finally:
+                        os.close(write_fd)
+                    with patch.object(os, "read", side_effect=lambda fd, n: real_read(fd, min(n, 1))):
+                        if expected is None:
+                            with self.assertRaisesRegex(AssertionError, "before newline"):
+                                _read_xvfb_display(read_fd)
+                        else:
+                            self.assertEqual(_read_xvfb_display(read_fd), expected)
+                finally:
+                    os.close(read_fd)
+
+
 class RecipeFixture(unittest.TestCase):
     def setUp(self):
         self.previous_umask = os.umask(0o077)
@@ -850,14 +894,14 @@ class Storage:
             if os.environ.get("CIFERECA_REQUIRE_SANDBOX_TESTS") == "1":
                 self.fail("Xvfb and dbus-run-session required in acceptance CI")
             self.skipTest("Xvfb/dbus-run-session unavailable")
-        import select
         read_fd, write_fd = os.pipe()
         with subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "800x600x24", "-nolisten", "tcp", "-ac"], pass_fds=(write_fd,)) as display:
             os.close(write_fd)
             try:
-                self.assertTrue(select.select([read_fd], [], [], 10)[0], "Xvfb did not start")
-                number = os.read(read_fd, 100).decode().strip()
-                os.close(read_fd)
+                try:
+                    number = _read_xvfb_display(read_fd)
+                finally:
+                    os.close(read_fd)
                 root = self.base / "mounted-volume" / "recipes" if alternate else None
                 target = self.create_fixture(root=root, target=(root / "nested/T1") if root else None)
                 with patch.dict(os.environ, {"DISPLAY": ":" + number, "HOME": str(self.base), "XAUTHORITY": str(self.base / "no-auth")}):

@@ -452,6 +452,28 @@ jobs:
           assert sum(map(len, expected.values())) == 20
           assert sum(map(len, consumers.values())) == 19
           expected.update(consumers)
+          recovery = {
+              "test_core_p0_8524_native_journal_process_restart": [
+                  f"test_native_manifest_journal_survives_process_exit[{boundary}-{code}-{state}-{hold}-{operation}]"
+                  for boundary, code, state, hold in (
+                      ("before_commit", 41, "staged_before_commit", False),
+                      ("after_commit", 42, "committed_cleanup_pending", False),
+                      ("after_cleanup", 43, "committed_clean", False),
+                      ("before_commit", 41, "staged_before_commit", True),
+                      ("after_commit", 42, "committed_cleanup_pending", True),
+                  ) for operation in ("rename", "classify")
+              ],
+              "test_core_p0_8524_recovery_journal": [
+                  f"test_pending_journal_blocks_new_intents_and_classifies_without_mutation[{case}]"
+                  for case in ("unstarted", "staged_before_commit", "committed_cleanup_pending",
+                               "committed_clean", "ambiguous", "corrupt", "substituted_inode")
+              ],
+          }
+          assert sum(map(len, recovery.values())) == 17
+          expected.update(recovery)
+          expected["test_core_p0_8524_confined_writer_lease"].append(
+              "test_independent_supervisor_death_revokes_writer")
+          assert sum(map(len, expected.values())) == 57
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
           for module, names in expected.items():
               for name in names:
@@ -464,6 +486,8 @@ jobs:
                   print(f"{module}::{name} PASS")
           print("ORGANIZER_WRITER_QUALIFICATION: 20 PASS, 0 SKIP")
           print("ORGANIZER_CONSUMER_QUALIFICATION: 19 PASS, 0 SKIP")
+          print("ORGANIZER_RECOVERY_QUALIFICATION: 17 PASS, 0 SKIP")
+          print("ORGANIZER_SUPERVISOR_QUALIFICATION: 1 PASS, 0 SKIP")
           PY
             fi
           else
