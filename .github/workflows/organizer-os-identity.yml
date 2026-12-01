@@ -4,7 +4,11 @@ on:
     paths:
       - tests/test_core_p0_8524_os_identity.py
       - tests/test_core_p0_8524_independent_session_witness.py
+      - tests/test_core_p0_8524_independent_native_writer.py
+      - tests/organizer_independent_supervisor.py
       - src/cifereca/core/library_organizer_session_witness.py
+      - src/cifereca/core/library_organizer_disposable.py
+      - src/cifereca/core/library_organizer_execution.py
       - .github/workflows/organizer-os-identity.yml
 permissions:
   contents: read
@@ -12,7 +16,7 @@ jobs:
   privileged-synthetic:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
@@ -21,32 +25,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # RUNNER_TEMP is not traversable by the distinct reader UID.
-          # Only this fresh synthetic allocation is made traversable.
           umask 022
           scratch="$(mktemp -d /tmp/cifereca-os-XXXXXXXX)"
           chmod 0755 "$scratch"
           trap 'sudo -n rm -rf -- "$scratch"' EXIT
           python3 -m venv "$scratch/venv"
           py="$scratch/venv/bin/python"
-          "$py" -m pip install pytest==8.3.5
+          mkdir "$scratch/source"
+          # Exact tracked checkout, no .git credentials or runner home.
+          git archive HEAD | tar -xf - -C "$scratch/source"
+          "$py" -m pip install pytest==8.3.5 "$scratch/source"
           probe=tests/test_core_p0_8524_os_identity.py
           session_probe=tests/test_core_p0_8524_independent_session_witness.py
+          native_probe=tests/test_core_p0_8524_independent_native_writer.py
           witness=src/cifereca/core/library_organizer_session_witness.py
-          for file in "$probe" "$session_probe" "$witness"; do
+          for file in "$probe" "$session_probe" "$native_probe" "$witness" tests/organizer_independent_supervisor.py src/cifereca/core/library_organizer_disposable.py src/cifereca/core/library_organizer_execution.py; do
             printf "%s " "$file"
             git hash-object "$file"
           done
-          # The isolated hosted runner is disposable. No library, secrets,
-          # global sysctl changes or repository write token are supplied.
-          mkdir "$scratch/probe"
-          cp "$probe" "$session_probe" "$witness" "$scratch/probe/"
-          cd "$scratch/probe"
+          cd "$scratch/source"
           sudo -n -u '#65534' "$py" -I -c 'import os; assert os.geteuid() == 65534'
-          sudo -n "$py" -m pytest -vv -rs --junitxml=result.xml "$(basename "$probe")" "$(basename "$session_probe")"
-          "$py" - <<'PY'
+          sudo -n "$py" -m pytest -vv -rs --junitxml="$scratch/result.xml" "$probe" "$session_probe" "$native_probe"
+          "$py" - "$scratch/result.xml" <<'PY'
+          import sys
           import xml.etree.ElementTree as ET
-          cases = ET.parse("result.xml").findall(".//testcase")
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
           os_expected = {
               "test_distinct_uid_namespace_and_preopened_descriptor",
               "test_dac_and_lease_composition",
@@ -57,12 +60,18 @@ jobs:
               *(f"test_root_parent_session_witness[{event}]" for event in
                 ("close", "second_packet", "config_replaced", "bad_packet")),
           }
+          native_expected = {
+              f"test_independent_native_writer[{case}]" for case in
+              ("rename", "classify", "wrong", "revoked", "contention",
+               "lock_replaced", "replay")
+          }
           expected = {
               "test_core_p0_8524_os_identity": os_expected,
               "test_core_p0_8524_independent_session_witness": session_expected,
+              "test_core_p0_8524_independent_native_writer": native_expected,
           }
-          assert len(cases) == 8
-          assert len(os_expected) == 3 and len(session_expected) == 5
+          assert len(cases) == 15
+          assert [len(v) for v in expected.values()] == [3, 5, 7]
           for module, names in expected.items():
               for name in sorted(names):
                   matches = [c for c in cases
@@ -74,4 +83,5 @@ jobs:
                   print(f"{module}::{name} PASS")
           print("OS_IDENTITY_QUALIFICATION: 3 PASS, 0 SKIP")
           print("INDEPENDENT_SESSION_QUALIFICATION: 5 PASS, 0 SKIP")
+          print("INDEPENDENT_NATIVE_QUALIFICATION: 7 PASS, 0 SKIP")
           PY

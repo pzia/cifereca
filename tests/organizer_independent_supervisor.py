@@ -1,23 +1,15 @@
-"""Privileged synthetic-only launcher; never accept an existing library.
-
-The trusted isolated runner is the security boundary against root and other
-processes that could acquire the selected numeric UID. No UID is reused by
-this launcher, and the worker cannot change the root-owned allocation parent.
-This module is private test infrastructure, not an installed user command.
-"""
+"""Privileged synthetic-only launcher; no caller-provided library path."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
 import pwd
 import secrets
-import signal
 import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 from cifereca.core.library_organizer_session_witness import _supervisor_session_packet
-
 
 _issued_uids = set()
 
@@ -77,13 +69,11 @@ def _fresh_synthetic_allocation():
         try:
             yield base, uid
         finally:
-            # Only processes of this freshly selected, private test UID.
-            # Refuse reuse; no host library or caller path can be targeted.
-            for pid in _uid_processes(uid):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            # Do not signal arbitrary PIDs selected by numeric UID. The
+            # launched children are reaped explicitly; unexpected survivors
+            # invalidate the qualification on the disposable hosted runner.
+            if _uid_processes(uid):
+                raise RuntimeError("independent_uid_not_quiescent")
 
 
 def _spawn(base, uid, argv, *, pass_fds=(), **kwargs):
@@ -96,17 +86,26 @@ def _spawn(base, uid, argv, *, pass_fds=(), **kwargs):
     )
 
 
+def _reap(child):
+    if child.poll() is None:
+        child.kill()
+    child.wait(timeout=10)
+
+
 @contextmanager
 def _supervised_synthetic_worker(seed_argv, worker_argv, *, lock_relative):
-    """Seed in a separate held Core process, then supervise a fresh worker.
+    """The trusted hosted runner owns the namespace and exclusively grants UID.
 
-    argv is trusted test code, never a request from a plugin or user.
-    The worker receives only the inherited socket FD and the synthetic base.
+    The seed process must exit before the second process receives the witness.
+    Root and privileged actors able to assign this UID remain trusted.
     """
     with _fresh_synthetic_allocation() as (base, uid):
-        with _spawn(base, uid, [*seed_argv, str(base)]) as seed:
+        seed = _spawn(base, uid, [*seed_argv, str(base)])
+        try:
             if seed.wait(timeout=60) != 0:
                 raise RuntimeError("independent_seed_failed")
+        finally:
+            _reap(seed)
         if _uid_processes(uid):
             raise RuntimeError("independent_seed_not_quiescent")
         packet = _supervisor_session_packet(
@@ -114,19 +113,19 @@ def _supervised_synthetic_worker(seed_argv, worker_argv, *, lock_relative):
         supervisor, child_socket = socket.socketpair(
             socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with supervisor, child_socket:
-            with _spawn(
+            worker = _spawn(
                 base, uid, [*worker_argv, str(base), str(child_socket.fileno())],
                 pass_fds=(child_socket.fileno(),), stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            ) as worker:
-                child_socket.close()
-                try:
-                    if _uid_processes(uid) != {worker.pid}:
-                        raise RuntimeError("independent_worker_uid_not_exclusive")
-                    supervisor.send(packet)
-                    yield worker, supervisor
-                finally:
-                    supervisor.close()
-                    if worker.poll() is None:
-                        worker.kill()
-                    worker.wait(timeout=10)
+            )
+            child_socket.close()
+            try:
+                if _uid_processes(uid) != {worker.pid}:
+                    raise RuntimeError("independent_worker_uid_not_exclusive")
+                supervisor.send(packet)
+                yield worker, supervisor, base, uid
+            finally:
+                supervisor.close()
+                _reap(worker)
+                for stream in (worker.stdin, worker.stdout, worker.stderr):
+                    stream.close()
