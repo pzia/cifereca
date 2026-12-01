@@ -364,7 +364,7 @@ class TestCycle(unittest.TestCase):
     def test_drift_does_not_starve_neighbors(self):
         from unittest.mock import patch
         self.read.return_value = self.rows[:2]
-        with patch.object(f, "observe", side_effect=[Refusal("unit text divergence"), {"number": 9001}]):
+        with patch.object(f, "observe", side_effect=[Refusal("unit text divergence"), {"number": 9001, "status": "FLOW_PREVIEW"}]):
             r = cursor_step(None, None, self.now, **self.ports)
         self.assertEqual(r["results"][0]["status"], "FLOW_RETRY_ON_REPLAY")
         self.assertEqual(r["results"][1]["number"], 9001)
@@ -558,3 +558,120 @@ class TestFlowAdmission(unittest.TestCase):
             self.assertEqual(third["status"], "UNIT_DONE")
         api.replace_body.assert_called_once_with(self.n, "target")
         stage.publish.assert_called_once()
+
+class TestStandingFlow(unittest.TestCase):
+    now = "2026-12-03T00:00:00Z"
+    generation = "2026-12-01T01:00:00Z"
+
+    def policy(self, **kw):
+        return dict({"version": 2, "repository": c.REPO, "cutoff": f.CUTOFF,
+                     "scope": "owner-public-quiescent", "public_and_inactive": True,
+                     "quiet_hours": 24, "allowed_labels": []}, **kw)
+
+    def approved(self, policy):
+        env = {"BACKLOG_FLOW_COMPACTION_ENABLED": "true", "BACKLOG_FLOW_APPROVALS": c.encode(policy).decode()}
+        with patch.object(f, "FLOW_COMPACTION_ENABLED", True):
+            return f.flow_policy(env, c)
+
+    def fixture(self):
+        from copy import deepcopy
+        author = {"user": {"id": c.OWNER_ID}, "author_association": "OWNER", "performed_via_github_app": None}
+        issue = dict(author, number=9000, closed_by={"id": c.OWNER_ID}, locked=False,
+                     milestone=None, labels=[], sub_issues_summary={"total": 0},
+                     closed_at=self.generation, updated_at=self.generation)
+        comment = dict(author, updated_at=self.generation)
+        live = {"issue": issue, "comments": [comment]}
+        manifest = {"snapshot": {"issue": dict(deepcopy(issue), author={"id": c.OWNER_ID}),
+                                 "comments": [dict(deepcopy(comment), author={"id": c.OWNER_ID})]}}
+        return live, manifest
+
+    def test_standing_policy_requires_explicit_scope(self):
+        self.assertEqual(self.approved(self.policy()), {"standing": self.policy()})
+        for changes in ({"public_and_inactive": False}, {"quiet_hours": True}, {"quiet_hours": 0},
+                        {"allowed_labels": ["PU"]}, {"allowed_labels": ["a", "a"]},
+                        {"scope": "all"}, {"cutoff": self.now}, {"extra": 1}):
+            with self.subTest(changes=changes), self.assertRaises(c.Refusal):
+                self.approved(self.policy(**changes))
+
+    def test_public_repo_is_fixed_and_verified(self):
+        api = c.ReadOnlyAPI("synthetic")
+        good = {"full_name": c.REPO, "private": False, "visibility": "public"}
+        with patch.object(api, "_request", return_value=good) as request:
+            f.require_public_repository(api, c)
+            request.assert_called_once_with("GET", "", 200)
+        for changes in ({"private": True}, {"visibility": "internal"}, {"full_name": "other/repo"}):
+            with self.subTest(changes=changes), self.assertRaises(c.Refusal):
+                f.require_public_repository(Mock(get=Mock(return_value=dict(good, **changes))), c)
+
+    def test_standing_digest_and_resume_ignore_own_timestamp(self):
+        live, manifest = self.fixture()
+        raw = c.encode(manifest)
+        approval = f.standing_approval(self.policy(), self.now, c, live, manifest, raw, False)
+        self.assertEqual(approval, {"number": 9000, "manifest_sha256": c.sha256(raw), "public_and_inactive": True})
+        live["issue"]["updated_at"] = self.now
+        with patch.object(c, "unit_split", return_value=(live, [])):
+            self.assertEqual(f.standing_approval(self.policy(), self.now, c, live, manifest, raw, True), approval)
+        with self.assertRaises(c.Refusal):
+            f.standing_approval(self.policy(), self.now, c, live, manifest, raw, False)
+
+    def test_standing_rejects_foreign_or_unattested_scope(self):
+        for change in ({"user": None}, {"author_association": "CONTRIBUTOR"},
+                       {"closed_by": {"id": 1}}, {"performed_via_github_app": {}},
+                       {"labels": [{"name": "active"}]}, {"milestone": {}},
+                       {"sub_issues_summary": {"total": 1}}, {"locked": True}):
+            live, manifest = self.fixture()
+            live["issue"].update(change)
+            with self.subTest(change=change), self.assertRaises(c.Refusal):
+                f.standing_approval(self.policy(), self.now, c, live, manifest, c.encode(manifest), False)
+        live, manifest = self.fixture()
+        live["comments"][0]["user"] = {"id": 1}
+        with self.assertRaises(c.Refusal):
+            f.standing_approval(self.policy(), self.now, c, live, manifest, c.encode(manifest), False)
+
+    def test_standing_writer_refuses_before_publish(self):
+        live, manifest = self.fixture()
+        api, stage = Mock(remaining=300), Mock(remote="local")
+        stage.run.return_value = b""
+        stage.remote_head.return_value = None
+        def reject(*args):
+            raise c.Refusal("flow standing provenance or scope refused")
+        with patch.multiple(c, snapshot=lambda *_: live, unit_key=lambda _: "key", unit_plan=lambda *_: manifest):
+            with self.assertRaises(c.Refusal):
+                c.unit_apply(api, stage, 9000, None, f.PROTECTED, flow_admit=reject)
+        stage.publish.assert_not_called()
+        api.replace_body.assert_not_called()
+        api.replace_comment.assert_not_called()
+
+    def test_standing_delegation_binds_exact_digest(self):
+        live, manifest = self.fixture()
+        raw = c.encode(manifest)
+        def writer(api, stage, n, approval, excluded, *, flow_admit):
+            self.assertIsNone(approval)
+            self.assertEqual(excluded, f.PROTECTED)
+            proof = flow_admit(live, manifest, raw, False)
+            return {"status": "UNIT_DONE", "number": n, "pending": 0, "manifest_sha256": proof["manifest_sha256"]}
+        with patch.object(c, "unit_apply", side_effect=writer) as port:
+            result = f.apply_candidate(9000, engine=c, api=Mock(), stage=Mock(), excluded=set(),
+                                       approvals=self.approved(self.policy()), now=self.now)
+            self.assertEqual(result["manifest_sha256"], c.sha256(raw))
+            port.assert_called_once()
+
+    def test_partial_queue_retained_and_neighbor_not_starved(self):
+        state = f.new_cursor(c)
+        api = Mock(remaining=300)
+        rows = [{"number": n, "state": "closed", "closed_at": self.generation} for n in (9000, 9001)]
+        visit = Mock(side_effect=[{"number": 9000, "status": "UNIT_PARTIAL"}, {"number": 9001, "status": "UNIT_DONE"}])
+        result = f.cursor_step(None, None, self.now, engine=c, api=api, stage=Mock(), excluded=set(),
+                               read_page=lambda *_: rows, visit=visit, reserve=198)
+        next_state = f.cursor_decode(result["next_cursor"], c)
+        self.assertEqual(next_state["recent"]["pending"], [9000])
+        self.assertEqual(next_state["turn"], "replay")
+        self.assertEqual(visit.call_count, 2)
+
+    def test_shared_writer_protects_reserved_issues_without_caller_filter(self):
+        api, stage = Mock(remaining=300), Mock()
+        for n in (874, 3205, 8418):
+            with self.subTest(n=n), self.assertRaises(c.Refusal):
+                c.unit_apply(api, stage, n, None, flow_admit=Mock())
+        self.assertEqual(api.mock_calls, [])
+        self.assertEqual(stage.mock_calls, [])

@@ -88,7 +88,7 @@ class ReadOnlyAPI:
         flow = re.fullmatch(r"/issues\?state=closed&sort=updated&direction=asc&per_page=5&since=(\d{4}-\d\d-\d\dT\d\d%3A\d\d%3A\d\dZ)&page=[1-9]\d{0,3}", path)
         if flow:
             timestamp(flow.group(1).replace("%3A", ":"))
-        require(bool(flow) or path == "/git/ref/heads/main" or re.fullmatch(
+        require(bool(flow) or path in ("", "/git/ref/heads/main") or re.fullmatch(
             r"/issues\?state=closed&sort=created&direction=asc&per_page=5&page=[1-9]\d{0,3}", path) or re.fullmatch(
             r"/issues/[1-9]\d*(?:/(?:comments|sub_issues)\?per_page=100&page=[1-9]\d*)?", path),
             "forbidden API path")
@@ -869,21 +869,27 @@ def unit_authorized(n, approval, excluded):
             and bool(re.fullmatch(r"[0-9a-f]{64}", approval["manifest_sha256"])),
             "unit authorization missing")
 
-def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generation=None):
+def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generation=None, flow_admit=None):
     """Bounded writer for the exact Backlog-approved public, quiescent snapshot.
     The immutable ref is the durable START. No new control issue or cursor journal.
     Production admission belongs to the workflow; this function is tested offline.
     """
-    unit_authorized(n, approval, excluded)
+    if flow_admit is None:
+        unit_authorized(n, approval, excluded)
+    else:
+        require(approval is None and flow_generation is None and callable(flow_admit)
+                and number(n) not in UNIT_EXCLUDED and n not in excluded, "invalid standing flow admission")
     flow_cost = 0
-    if flow_generation is not None:
-        require(stock is None and timestamp(flow_generation) > timestamp(STOCK_CUTOFF),
+    if flow_generation is not None or flow_admit is not None:
+        require(n not in STOCK_PROTECTED, "protected flow issue")
+        require(stock is None and (flow_generation is None or timestamp(flow_generation) > timestamp(STOCK_CUTOFF)),
                 "invalid flow writer scope")
         flow_cost = 3 * (2 + MAX_PAGES)
         require(api.remaining >= 3 * flow_cost, "flow API budget insufficient for staging")
     live = snapshot(api, n)
-    if flow_generation is not None:
-        require(live["issue"]["closed_at"] == flow_generation, "flow generation drift")
+    if flow_cost:
+        require(timestamp(live["issue"]["closed_at"]) > timestamp(STOCK_CUTOFF)
+                and (flow_generation is None or live["issue"]["closed_at"] == flow_generation), "flow generation drift")
         require("PU" not in {label["name"] for label in live["issue"]["labels"]}, "suspended issue")
     key = unit_key(live["issue"])
     # Never begin a second generation while any earlier generation exists.
@@ -897,11 +903,17 @@ def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generat
             stock_scope(live, stock[0], stock[1], excluded)
         manifest = unit_plan(live, excluded)
         raw = encode(manifest)
+        if flow_admit is not None:
+            approval = flow_admit(live, manifest, raw, False)
+            unit_authorized(n, approval, excluded)
         require(sha256(raw) == approval["manifest_sha256"], "unit approval drift")
         require(snapshot(api, n) == live, "unit snapshot drift")
         commit = stage.publish(key, raw)
     else:
         raw, manifest = unit_bound_stage(stage, key, commit)
+        if flow_admit is not None:
+            approval = flow_admit(live, manifest, raw, True)
+            unit_authorized(n, approval, excluded)
     require(sha256(raw) == approval["manifest_sha256"], "unit approval drift")
     if stock is not None:
         stock_scope(manifest["snapshot"], stock[0], stock[1], excluded)
@@ -1322,6 +1334,8 @@ def main(argv=None):
             engine = sys.modules[__name__]
             # Refuse before instantiating any remote-capable port.
             flow.workflow_context(os.environ, current, engine)
+            writing = os.environ.get("BACKLOG_FLOW_COMPACTION_ENABLED") == "true"
+            require(not writing or flow.FLOW_COMPACTION_ENABLED, "flow compaction not activated")
             token = os.environ.get("GITHUB_TOKEN", "")
             def accept(results):
                 print(json.dumps({"status": "FLOW_OBSERVATIONS", "results": results},
@@ -1329,7 +1343,7 @@ def main(argv=None):
                 return True
             with tempfile.TemporaryDirectory(prefix="backlog-flow-") as directory:
                 result = flow.run_flow(os.environ, current, dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                       engine=engine, api=ReadOnlyAPI(token), stage=GitStage(directory, token), accept=accept)
+                                       engine=engine, api=(WriteAPI if writing else ReadOnlyAPI)(token), stage=GitStage(directory, token), accept=accept)
             if result["status"] == "FLOW_CURSOR_PROPOSAL":
                 result.pop("results", None)  # Already emitted before cursor CAS.
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))

@@ -193,8 +193,9 @@ def cursor_step(raw, revision, now, *, engine, api, stage, excluded, read_page, 
     retryable = {"flow observation drift", "unit metadata drift",
                  "unit identity or generation drift", "unit text divergence",
                  "issue changed during scan", "unstable issue timestamp during scan"}
-    while lane["pending"] and api.remaining >= cost:
-        n = lane["pending"][0]
+    for n in list(lane["pending"]):
+        if api.remaining < cost:
+            break
         try:
             result = (observe(n, engine=engine, api=api, stage=stage, excluded=excluded,
                               measure=measurement) if visit is None else visit(n))
@@ -203,7 +204,9 @@ def cursor_step(raw, revision, now, *, engine, api, stage, excluded, read_page, 
                 raise
             result = {"number": n, "status": "FLOW_RETRY_ON_REPLAY", "reason": str(exc)}
         results.append(result)
-        lane["pending"].pop(0)
+        lane["pending"].remove(n)
+        if result["status"] == "UNIT_PARTIAL":
+            lane["pending"].append(n)
     if not lane["pending"]:
         if lane["full"]:
             lane["page"] += 1
@@ -337,10 +340,12 @@ def flow_policy(env, engine):
     raw = env.get("BACKLOG_FLOW_APPROVALS", "")
     engine.require(type(raw) is str and 0 < len(raw.encode()) <= 65536, "invalid flow policy size")
     policy = engine.strict_json(raw)
-    engine.exact_keys(policy, ("version", "repository", "cutoff", "approvals"))
-    engine.require(type(policy["version"]) is int and policy["version"] == 1
+    engine.require(type(policy["version"]) is int and policy["version"] in (1, 2)
                    and policy["repository"] == engine.REPO and policy["cutoff"] == CUTOFF,
                    "invalid flow policy identity")
+    if policy["version"] == 2:
+        return standing_policy(policy, engine)
+    engine.exact_keys(policy, ("version", "repository", "cutoff", "approvals"))
     rows = policy["approvals"]
     engine.require(type(rows) is list and 0 < len(rows) <= 100, "invalid flow policy scope")
     result = {}
@@ -355,24 +360,85 @@ def flow_policy(env, engine):
     return result
 
 
-def apply_candidate(n, *, engine, api, stage, excluded, approvals):
+def standing_policy(policy, engine):
+    """Owner-approved class, not an inference that public content is safe."""
+    engine.exact_keys(policy, ("version", "repository", "cutoff", "scope",
+                              "public_and_inactive", "quiet_hours", "allowed_labels"))
+    labels = policy["allowed_labels"]
+    engine.require(policy["scope"] == "owner-public-quiescent"
+                   and policy["public_and_inactive"] is True
+                   and type(policy["quiet_hours"]) is int and 1 <= policy["quiet_hours"] <= 168
+                   and type(labels) is list and len(labels) <= 20
+                   and all(type(x) is str and 0 < len(x) <= 64 for x in labels)
+                   and len(labels) == len(set(labels)) and "PU" not in labels,
+                   "invalid standing flow policy")
+    return {"standing": policy}
+
+
+def require_public_repository(api, engine):
+    repo = api.get("")
+    engine.require(repo.get("full_name") == engine.REPO and repo.get("private") is False
+                   and repo.get("visibility") == "public", "flow public repository not attested")
+
+
+def standing_approval(policy, now, engine, live, manifest, raw, staged):
+    """Derive exact digest only within the approved class; never publish here."""
+    from datetime import timedelta
+    clean = engine.unit_split(live)[0] if staged else live
+    issue = clean["issue"]
+    original = manifest["snapshot"]
+    def owner(row):
+        return ((row.get("user") or {}).get("id") == engine.OWNER_ID
+                and row.get("author_association") == "OWNER"
+                and row.get("performed_via_github_app") is None)
+    engine.require(owner(issue) and all(owner(c) for c in clean["comments"])
+                   and (issue.get("closed_by") or {}).get("id") == engine.OWNER_ID
+                   and issue.get("locked") is False and issue.get("milestone") is None
+                   and {label["name"] for label in issue["labels"]} <= set(policy["allowed_labels"])
+                   and issue.get("sub_issues_summary", {}).get("total") == 0
+                   and original["issue"]["author"]["id"] == engine.OWNER_ID
+                   and all(c["author"]["id"] == engine.OWNER_ID for c in original["comments"]),
+                   "flow standing provenance or scope refused")
+    quiet = engine.timestamp(now) - timedelta(hours=policy["quiet_hours"])
+    # The verified original timestamps avoid delaying a resume on our own edits.
+    timing = original if staged else clean
+    engine.require(all(engine.timestamp(v) <= quiet for v in
+        [timing["issue"]["closed_at"], timing["issue"]["updated_at"],
+         *(c["updated_at"] for c in timing["comments"])]),
+        "flow standing quiescence pending")
+    return {"number": issue["number"], "manifest_sha256": engine.sha256(raw),
+            "public_and_inactive": True}
+
+
+def apply_candidate(n, *, engine, api, stage, excluded, approvals, now=None):
     """Only the common writer may publish staging or change issue text."""
     if n in PROTECTED or n in engine.UNIT_EXCLUDED or n in excluded:
         return {"number": n, "status": "EXCLUDED"}
-    if n not in approvals:
+    if "standing" in approvals:
+        received = []
+        def admit(live, manifest, raw, staged):
+            approval = standing_approval(approvals["standing"], now, engine, live, manifest, raw, staged)
+            received.append(approval["manifest_sha256"])
+            return approval
+        approval = None
+        options = {"flow_admit": admit}
+    elif n in approvals:
+        generation, approval = approvals[n]
+        received = [approval["manifest_sha256"]]
+        options = {"flow_generation": generation}
+    else:
         return {"number": n, "status": "FLOW_NOT_AUTHORIZED"}
-    generation, approval = approvals[n]
     try:
-        result = engine.unit_apply(api, stage, n, approval, PROTECTED | set(excluded),
-                                   flow_generation=generation)
+        result = engine.unit_apply(api, stage, n, approval, PROTECTED | set(excluded), **options)
     except engine.Refusal as exc:
         if str(exc) not in engine.UNIT_SCAN_REFUSALS | FLOW_TERMINAL_REFUSALS | {
                 "unit approval drift", "flow generation drift", "unit identity or generation drift",
-                "unit metadata drift", "unit text divergence"}:
+                "unit metadata drift", "unit text divergence", "flow standing provenance or scope refused",
+                "flow standing quiescence pending"}:
             raise
         return {"number": n, "status": "REFUSED", "reason": str(exc)}
     engine.require(result["status"] in ("UNIT_PARTIAL", "UNIT_DONE")
-                   and result["number"] == n and result["manifest_sha256"] == approval["manifest_sha256"]
+                   and result["number"] == n and received == [result["manifest_sha256"]]
                    and (result["status"] != "UNIT_DONE" or result["pending"] == 0),
                    "unexpected flow writer receipt")
     return result
@@ -391,9 +457,11 @@ def run_flow(env, current, now, *, engine, api, stage, accept):
         n = engine.unit_event_number(env)
         if n in PROTECTED or n in engine.UNIT_EXCLUDED:
             return {"number": n, "status": "EXCLUDED", "destruction_enabled": False}
+    if writing and "standing" in approvals:
+        require_public_repository(api, engine)
     excluded = engine.stock_exclusions(api, stage)
     reserve = 9 * (2 + engine.MAX_PAGES) if writing else snapshot_budget(engine, api)
-    visit = (lambda n: apply_candidate(n, engine=engine, api=api, stage=stage, excluded=excluded, approvals=approvals)) if writing else None
+    visit = (lambda n: apply_candidate(n, engine=engine, api=api, stage=stage, excluded=excluded, approvals=approvals, now=now)) if writing else None
     if kind == "issues":
         if api.remaining < reserve:
             return {"status": "FLOW_BUDGET_DEFERRED", "destruction_enabled": False}
@@ -406,4 +474,4 @@ def run_flow(env, current, now, *, engine, api, stage, accept):
     # No raw cursor, text, secrets or unbounded logs in the workflow report.
     return {"status": proposal["status"], "cursor_sha": commit,
             "cursor_bytes": proposal.get("cursor_bytes", 0), "results": proposal["results"],
-            "destruction_enabled": False}
+            "compaction_enabled": writing, "destruction_enabled": False}
