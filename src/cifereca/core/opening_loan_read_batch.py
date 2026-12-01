@@ -2,8 +2,9 @@
 
 One account per independent session; no provider loan mutator, legacy
 opening acquisition, or personal-library batch may consume this shortcut.
-The canonical rights/offer/delivery reader remains fresh under its old
-exclusive lease. No new writer, absence inference, signed GET or POST.
+An explicitly qualified same-read projection may attest positive A only
+under the original exclusive lease; selected offers and delivery remain fresh.
+No new writer, absence inference, signed GET or POST.
 """
 from __future__ import annotations
 

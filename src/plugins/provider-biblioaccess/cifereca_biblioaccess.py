@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import json
 import logging
 from threading import RLock
+from time import monotonic
 from urllib.parse import urlsplit
 
 import cifereca.plugin_api as plugin_api
@@ -187,6 +188,10 @@ def _observed_logon_script(paths: tuple[str, ...]) -> str:
 class LaRochelleSession(ProviderSession):
     """Per-credential HTTP CAS session with read-only loan sync or explicit test."""
 
+    # #2433: the existing #4281 projection may consume a readmitted detached
+    # inventory. This opt-in never covers selected offers or actual delivery.
+    opening_detached_loan_inventory_projection = True
+
     def __init__(self, *, diagnostics=None, client_factory=None, **kwargs: Any) -> None:
         super().__init__(descriptor=DESCRIPTOR, **kwargs)
         self._diagnostics = diagnostics
@@ -197,6 +202,8 @@ class LaRochelleSession(ProviderSession):
         self._last_probe_phase = "not_attempted"
         self._http = None
         self._sync_auth_live = False
+        self._last_typed_loan_marker = None
+        self._myloans_last_observed_at = None
         # A closed, provider-owned signal consumed only by an opt-in Core
         # source Sync after its *existing* session loses CAS authority.
         self.sync_reconnect_reason = None
@@ -299,6 +306,7 @@ class LaRochelleSession(ProviderSession):
 
     def connect(self):
         with self._lock:
+            self._last_typed_loan_marker = None
             self.sync_reconnect_reason = None
             self.connected = False
             self._accounts = []
@@ -497,15 +505,30 @@ class LaRochelleSession(ProviderSession):
         an instruction to return/expire a loan or remove local artifacts.
         """
         with self._lock:
+            # Even a failed new read supersedes the previous proof.
+            self._last_typed_loan_marker = None
             self._validate_local_account(account)
             scope = LoanInventoryScope.for_account(account)
+            client, accounts = self._http, self._accounts
+            epoch = getattr(self, "_epoch", None)
             try:
-                observation = self._http.read_authenticated_loans()
+                observation = client.read_authenticated_loans()
+                read_done = monotonic()
+                read_at = datetime.now(timezone.utc)
+                observed_at = read_at.isoformat()
+                # Never reissue a proof with the same or earlier wall time.
+                # Do not fabricate a newer timestamp after a clock rollback.
+                unique_observation = (self._myloans_last_observed_at is None
+                                      or read_at > self._myloans_last_observed_at)
+                if unique_observation:
+                    self._myloans_last_observed_at = read_at
                 # Account objects are mutable for Core identity registration.
                 # Reject a mid-GET scope change rather than publish an
                 # observation as if it belonged to the new borrower/session.
                 self._validate_local_account(account)
-                if LoanInventoryScope.for_account(account) != scope:
+                if (LoanInventoryScope.for_account(account) != scope
+                        or self._http is not client or self._accounts is not accounts
+                        or getattr(self, "_epoch", None) != epoch):
                     raise ProviderCapabilityError("biblioaccess_loan_account_unbound")
                 if not observation.logout_form_observed:
                     raise ProviderCapabilityError(
@@ -566,8 +589,15 @@ class LaRochelleSession(ProviderSession):
                         pagination_complete=True if complete else None,
                         reason_code=reason,
                     ),),
-                    reason_code=reason,
+                    reason_code=reason, observed_at=observed_at,
                 )
+                if complete and unique_observation:
+                    # No retained mutable Loan or signed URL. Only the exact
+                    # positive projection coordinates of this completed GET.
+                    self._last_typed_loan_marker = (
+                        client, account, accounts, epoch,
+                        self._myloans_projection_key(snapshot), read_done,
+                    )
                 self._last_probe_phase = "loan_inventory_observed"
                 self.sync_reconnect_reason = None
                 # Count and coverage only. No borrower, book, title,
@@ -662,44 +692,86 @@ class LaRochelleSession(ProviderSession):
         )
         return "biblioaccess:offer:" + sha256(data.encode("ascii")).hexdigest()
 
+    @staticmethod
+    def _myloans_projection_key(inventory):
+        # The frozen envelope defensively copies Loan, but Loan itself is
+        # mutable. Compare every coordinate and offer bit used by A.
+        return (
+            inventory.scope, inventory.status, inventory.branches,
+            inventory.observed_at,
+            tuple((loan.id, loan.record_id, loan.medium, loan.identity_id,
+                   loan.source_provider, loan.source_credential,
+                   loan.source_account_id, loan.due_at,
+                   loan.raw.get("acsm_offer_present") is True)
+                  for loan in inventory.loans),
+        )
+
     def downloadable_resource_snapshot(self, account):
         """Attest positive exact MyLoans resources, without any signed GET."""
         with self._lock:
             scope = self._resource_scope(account)
             inventory = self.loan_inventory_snapshot(account)
+            # Ordinary A/selected-offer reads are independently fresh and do
+            # not leave a lease available to a subsequent action.
+            self._last_typed_loan_marker = None
             if self._resource_scope(account) != scope:
                 raise ProviderCapabilityError("biblioaccess_loan_account_unbound")
-            observed = datetime.now(timezone.utc).isoformat()
-            resources = {}
-            ambiguous = set()
-            for loan in inventory.loans:
-                try:
-                    source = self._source_reference(
-                        scope, loan.record_id, loan.id, "loan", "biblioaccess",
-                    )
-                except (ValueError, ProviderCapabilityError):
-                    continue
-                # A duplicated product reference may not name a unique action.
-                if loan.id in resources or loan.id in ambiguous:
-                    resources.pop(loan.id, None)
-                    ambiguous.add(loan.id)
-                    continue
-                available = loan.raw.get("acsm_offer_present") is True
-                resources[loan.id] = ResourceObservation(
-                    source=source,
-                    capability=DownloadCapability(
-                        "available" if available else "unknown",
-                        self._offer_id(source) if available else "",
-                    ),
-                    evidence_ref="biblioaccess.myloans.authenticated",
-                    observed_at=observed,
+            return self._project_myloans_resources(scope, inventory)
+
+    def downloadable_resource_snapshot_from_loan_inventory(self, account, *, loan_inventory):
+        """#4281/#2433: consume the exact completed GET once; no provider I/O."""
+        with self._lock:
+            marker = self._last_typed_loan_marker
+            self._last_typed_loan_marker = None
+            scope = self._resource_scope(account)
+            if (type(loan_inventory) is not LoanInventorySnapshot
+                    or loan_inventory.scope != LoanInventoryScope.for_account(account)
+                    or not loan_inventory.branch_claims_complete("biblioaccess", "digital")
+                    or not loan_inventory.observed_at
+                    or marker is None
+                    or marker[0] is not self._http or marker[1] is not account
+                    or marker[2] is not self._accounts
+                    or marker[3] != getattr(self, "_epoch", None)
+                    or not 0 <= monotonic() - marker[5] <= 60
+                    or marker[4] != self._myloans_projection_key(loan_inventory)):
+                raise ProviderCapabilityError("biblioaccess_same_cycle_inventory_unverified")
+            return self._project_myloans_resources(scope, loan_inventory)
+
+    def _project_myloans_resources(self, scope, inventory):
+        """Single positive-only projection for fresh and shared observations."""
+        observed = inventory.observed_at
+        if not observed:
+            raise ProviderCapabilityError("biblioaccess_inventory_timestamp_missing")
+        resources = {}
+        ambiguous = set()
+        for loan in inventory.loans:
+            try:
+                source = self._source_reference(
+                    scope, loan.record_id, loan.id, "loan", "biblioaccess",
                 )
-            # Do not extend MyLoans screen completeness to resource absence.
-            return ResourceSnapshot(
-                scope=scope, branch="biblioaccess",
-                resources=tuple(resources.values()), status="partial",
-                coverage="partial", observed_at=observed,
+            except (ValueError, ProviderCapabilityError):
+                continue
+            # A duplicated product reference may not name a unique action.
+            if loan.id in resources or loan.id in ambiguous:
+                resources.pop(loan.id, None)
+                ambiguous.add(loan.id)
+                continue
+            available = loan.raw.get("acsm_offer_present") is True
+            resources[loan.id] = ResourceObservation(
+                source=source,
+                capability=DownloadCapability(
+                    "available" if available else "unknown",
+                    self._offer_id(source) if available else "",
+                ),
+                evidence_ref="biblioaccess.myloans.authenticated",
+                observed_at=observed,
             )
+        # Do not extend MyLoans screen completeness to resource absence.
+        return ResourceSnapshot(
+            scope=scope, branch="biblioaccess",
+            resources=tuple(resources.values()), status="partial",
+            coverage="partial", observed_at=observed,
+        )
 
     def downloadable_selected_offer_snapshot(
         self, account, *, edition_id, resource_id, kind, branch,
@@ -783,6 +855,7 @@ class LaRochelleSession(ProviderSession):
         local publication, caching and force-refresh when requested.
         """
         with self._lock:
+            self._last_typed_loan_marker = None
             self._validate_local_account(account)
             if (type(loan) is not Loan
                     or loan.source_provider != PROVIDER_ID
@@ -951,6 +1024,7 @@ class LaRochelleSession(ProviderSession):
 
     def close(self) -> None:
         with self._lock:
+            self._last_typed_loan_marker = None
             self._closed = True
             self.connected = False
             self._accounts = []

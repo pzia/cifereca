@@ -128,3 +128,53 @@ def test_cancelled_or_disabled_source_never_consumes_offered_snapshot():
         disabled = read_account_rights_snapshot(service, account)
         assert disabled.status == "failed"
     assert session.reuse == session.calls == 0
+
+
+def test_detached_complete_lease_revoked_before_projection_does_not_retry():
+    service, account, session = _rig()
+    current = [True]
+    with opening_scoped_loan_inventory(
+            service, account, session, _inventory(account),
+            admission_current=lambda: current[0]):
+        current[0] = False
+        report = read_account_rights_snapshot(service, account)
+    assert report.status == "failed" and not report.rights
+    assert session.calls == session.reuse == 0
+
+
+def test_detached_lease_revoked_during_projection_refuses_positive_a():
+    service, account, session = _rig()
+    current = [True]
+    original = session.downloadable_resource_snapshot_from_loan_inventory
+
+    def revoked(selected, *, loan_inventory):
+        result = original(selected, loan_inventory=loan_inventory)
+        current[0] = False
+        return result
+
+    session.downloadable_resource_snapshot_from_loan_inventory = revoked
+    with opening_scoped_loan_inventory(
+            service, account, session, _inventory(account),
+            admission_current=lambda: current[0]):
+        report = read_account_rights_snapshot(service, account)
+    assert report.status == "failed" and not report.rights
+    assert session.reuse == 1 and session.calls == 0
+
+
+def test_detached_incomplete_inventory_was_never_offered_and_reads_fresh():
+    service, account, session = _rig()
+    with opening_scoped_loan_inventory(
+            service, account, session, _inventory(account, status="partial"),
+            admission_current=lambda: True):
+        report = read_account_rights_snapshot(service, account)
+    assert len(report.rights) == 1 and session.calls == 1 and session.reuse == 0
+
+
+def test_detached_revoked_before_lease_is_not_an_ordinary_read():
+    service, account, session = _rig()
+    with pytest.raises(ValueError, match="detached_loan_inventory_revoked"):
+        with opening_scoped_loan_inventory(
+                service, account, session, _inventory(account),
+                admission_current=lambda: False):
+            pytest.fail("revoked detached observation")
+    assert session.calls == session.reuse == 0
