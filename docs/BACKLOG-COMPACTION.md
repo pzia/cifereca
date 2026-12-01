@@ -25,7 +25,68 @@ secrets n'est pas une garantie de confidentialité.
   d'admission couvre les références entrantes actives et les preuves uniques.
   Refus en cas de doute. Ne pas traiter les anciens inventaires implicitement.
 
-## Pilote propriétaire #874 (activation séparée)
+## Stock historique — campagne finie, gardes fermées
+
+Arbitrage propriétaire du 01/12/2026 : réutiliser exclusivement #8564,
+accepter la perte historique non essentielle, viser au moins 30 % de
+réduction nette, consolider les documents existants et résorber
+ultérieurement les nouveaux stagings sous autorisation séparée.
+L'adaptation technique ne vaut ni autorisation de compactage, ni de purge.
+
+- Borne conservatrice : clôture au plus tard le 01/12/2026 à 00:00 UTC.
+  Catégories par nombre de commentaires originaux : dense (>=140),
+  intermédiaire (50–139), diffuse (0–49). Une catégorie ne suffit pas
+  à autoriser une écriture : snapshots exacts et revue Backlog de
+  publicité, quiescence, dépendances actives et preuves uniques.
+- Exclusions impératives : #874, #3205, #8418 et toutes les exclusions
+  héritées ; les trois stagings doivent rester présents aux empreintes
+  attendues. Aucune mutation de leur contenu ou de leurs refs.
+- `stock-preview --issues=N --stock-category=dense` : lecture seule ;
+  `--stock-cutoff` peut uniquement réduire la borne. Retourne notamment
+  l'empreinte, la génération et les métriques du candidat.
+- `stock-cycle` : dispatch manuel propriétaire sur main exact, garde
+  `STOCK_WRITES_ENABLED = False` et variable `BACKLOG_STOCK_ENABLED`.
+  La politique JSON du dispatch contient `cutoff`, `category`,
+  `approvals` (format unitaire ci-dessous, 100 maximum) et éventuellement
+  `predecessor` (SHA-256 de la cohorte précédente reçue, absent pour
+  la première). Aucun déclenchement de ce mode par événement ou cron.
+- Un seul curseur `cursor-v2` lie la politique avant la première écriture,
+  puis avance après DONE, sans boucle automatique. Une nouvelle cohorte
+  exige la réception terminale et l'empreinte de la précédente ; aucune
+  admission en double. Limite cumulée de 10 000 numéros. Le writer
+  unitaire reste unique : un ticket par dispatch, jusqu'à 25 mutations
+  selon budget REST résiduel, avec réserve de relecture et DONE.
+- `stock-purge` : garde indépendante `STOCK_PURGE_ENABLED = False`,
+  variable `BACKLOG_STOCK_PURGE_ENABLED` et revue exacte unitaire
+  décrite plus bas. Cohorte reçue, numéro admis, génération historique,
+  staging exact, DONE authentifié et preuve canonique revérifiée.
+  Les switches stock, purge stock, pilote et purge héritée sont
+  mutuellement exclusifs dans le workflow. Aucun nouveau workflow.
+
+Les contrôles complets après chaque PATCH servent aussi de précontrôle
+du suivant ; la ref est recontrôlée avant chaque écriture. La fenêtre REST
+non atomique subsiste : quiescence procédurale requise. L'économie réelle,
+les cas de pagination instable et la reprise doivent être qualifiés
+avant toute activation. Le flux futur reste hors périmètre.
+
+### Réception quantitative
+
+`python3 scripts/backlog_compaction.py stock-report < rapport.json`
+agrège localement les mesures existantes, sans requête GitHub. Le JSON
+contient `scope` (numéros éligibles figés), `before` et `after`
+(lignes `{"number":N,"bytes":B,"staging_bytes":S}`, une par numéro dans
+chaque état), `before_main`, `after_main` (commits disponibles localement)
+et `cursor_bytes`. Les documents sont lus aux deux SHA exacts, dont
+BACKLOG.md et TEST-ORGANIZATION.md. Les octets des tickets après doivent
+inclure les journaux ; ceux des stagings incluent les manifestes résiduels.
+Inclure les tickets éligibles non traités, sans sélection a posteriori.
+La mesure rapporte la différence nette et le seuil de 30 % sur le
+périmètre déclaré ; elle ne certifie pas les mesures importées ni
+l'exhaustivité du stock global. Ne déclarer le gain global reçu qu'après
+validation de la couverture et des preuves, hors stagings historiques
+protégés inchangés. Aucun gain physique GitHub n'est présumé.
+
+## Pilote propriétaire #874 (historique, reçu et suspendu)
 
 L'autorisation du 30/11/2026 est limitée à #874, sans purge ni restauration.
 Le writer général reste fermé (`UNIT_WRITES_ENABLED = False`). Le pilote
@@ -55,12 +116,12 @@ ou issue, aucune mutation de titre, état, relation, label ou priorité. Les
 textes longs sont remplacés uniquement si raccourcis, avec références
 explicites conservées. Pas de contenu dans les journaux CI.
 
-Après activation distincte, `issues.closed` traite le ticket admis ; la tâche
-horaire et `unit-cycle` rattrapent les événements perdus et les interruptions
-sur le même writer, cinq admissions par passage. Le curseur `cursor-v2`
-avance sous bail Git. Le manifeste/ref est le START durable ; la comparaison
+Le parcours événementiel et horaire est une capacité préparée, non activée ;
+le flux futur n'est pas qualifié ni autorisé par la campagne de stock.
+Le curseur `cursor-v2` avance sous bail Git. Le manifeste/ref est le START durable ; la comparaison
 original/cible permet de reprendre sans rejouer un PATCH déjà effectif.
-Cinq mutations maximum par ticket et 300 requêtes REST par exécution ; échec
+Cinq mutations maximum par passage unitaire historique (stock : budget adaptatif
+ci-dessus), 300 requêtes REST par exécution ; échec
 transport/quota = arrêt, pas de rejeu automatique de la requête ; réconciliation
 au passage suivant. DONE authentifié seulement après vérification intégrale.
 La sérialisation des workflows ne constitue pas un CAS REST : le gel
@@ -78,8 +139,9 @@ nouveau ni de contenu historique dans les variables ou entrées de workflow.
 Revue sommaire mutualisée par domaine ; produire uniquement une connaissance
 utile. Perte historique non essentielle acceptée. Backlog réceptionne puis
 autorise la purge logique, sur référence et empreintes exactes ; CI/CD exécute.
-Aucune purge d'un ticket incomplet, restauré ou divergent. Dispatch propriétaire
-`unit-purge` (ou `unit-restore` pour restaurer) avec `review` JSON exact :
+Aucune purge d'un ticket incomplet, restauré ou divergent. Le dispatch stock
+`stock-purge` réutilise `unit_purge` sous garde fermée ; le parcours unitaire
+général et la restauration ne sont pas ouverts. Entrée `review` JSON exacte :
 
 ```json
 {"action":"purge","number":123,"generation":"2026-11-30T12:00:00Z","stage_sha":"<commit>","manifest_sha256":"<sha256>","main_sha":"<main>","reviewed":true,"reason":"Aucune connaissance nouvelle utile après revue","evidence":[]}
@@ -93,7 +155,8 @@ PURGED après absence de ref ; reprise de réception possible si interruption.
 La suppression de ref n'est pas une garantie d'effacement physique GitHub.
 
 Mesurer caractères, octets, tokens estimés, coût API/CI, staging résiduel,
-journaux et documentation ; le gain avant purge est contextuel seulement.
+journaux et documentation ; le gain avant purge doit compter le staging, et
+ne se confond pas avec le gain contextuel.
 Le reçu de purge mesure le gain textuel du ticket, pas un gain global
 documentaire ni physique.
 

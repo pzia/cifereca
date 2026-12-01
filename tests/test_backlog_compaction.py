@@ -86,9 +86,11 @@ class Stage:
         c.require(self.remote_head(key) == commit, "staging changed")
         del self.refs[key]
 
-    def advance_cursor(self, previous, page):
+    def advance_cursor(self, previous, page, *, campaign=None, stock_total=None, stock_ids=None):
         c.require(self.remote_head("cursor-v2") == previous, "cursor ref drift")
-        self.refs["cursor-v2"] = (STAGE, c.encode({"version": 2, "repository": c.REPO, "next_page": page}))
+        self.refs["cursor-v2"] = (STAGE, c.encode({"version": 2, "repository": c.REPO,
+            "next_page": page, **({"campaign": campaign, "stock_total": stock_total, "stock_ids": stock_ids}
+                                  if campaign is not None else {})}))
 
 
 class Tests(unittest.TestCase):
@@ -109,6 +111,256 @@ class Tests(unittest.TestCase):
             created_at="2026-11-27T11:00:00Z", updated_at="2026-11-27T11:00:00Z")
         return dict(issue)
 
+
+    def test_stock_scope_cutoff_categories_and_protected(self):
+        self.staging_issue()
+        snap = c.snapshot(self.api, 123)
+        self.assertEqual([c.stock_category(n) for n in (0, 49, 50, 139, 140)],
+                         ["diffuse", "diffuse", "intermediate", "intermediate", "dense"])
+        self.assertEqual(c.stock_scope(snap, c.STOCK_CUTOFF, "diffuse"), 123)
+        with self.assertRaisesRegex(c.Refusal, "stock category drift"):
+            c.stock_scope(snap, c.STOCK_CUTOFF, "dense")
+        with self.assertRaisesRegex(c.Refusal, "outside historical stock"):
+            c.stock_scope(snap, "2026-11-26T00:00:00Z", "diffuse")
+        with self.assertRaisesRegex(c.Refusal, "stock cutoff exceeds"):
+            c.stock_scope(snap, "2026-12-02T00:00:00Z", "diffuse")
+        for n in (874, 3205, 8418, 8200, 8249, 8564):
+            protected = dict(snap, issue=dict(snap["issue"], number=n))
+            with self.assertRaisesRegex(c.Refusal, "protected stock issue"):
+                c.stock_scope(protected, c.STOCK_CUTOFF, "diffuse")
+        with self.assertRaisesRegex(c.Refusal, "protected stock issue"):
+            c.stock_scope(snap, c.STOCK_CUTOFF, "diffuse", {123})
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_preview_never_authorizes_mutation(self):
+        self.staging_issue()
+        result = c.unit_preview(self.api, 123, stock=(c.STOCK_CUTOFF, "diffuse"))
+        self.assertEqual(result["stock_category"], "diffuse")
+        self.assertEqual(result["stock_cutoff"], c.STOCK_CUTOFF)
+        self.assertEqual(result["generation"], self.api.issue["closed_at"])
+        self.assertFalse(result["destruction_enabled"])
+        self.assertFalse(result["authorization_verified"])
+        self.assertEqual(self.api.writes, [])
+        self.assertFalse(c.UNIT_WRITES_ENABLED)
+        self.assertFalse(c.LEGACY_3205_PURGE_ENABLED)
+        self.assertIn("BACKLOG.md", c.DOCS)
+
+    def test_stock_protection_requires_all_three_stagings(self):
+        stage = Stage()
+        raw = b"synthetic protected manifest"
+        stage.refs = {3205: (c.LEGACY_3205_COMMIT, b"x"),
+                      8418: (c.LEGACY_8418_COMMIT, b"y"),
+                      c.STOCK_874_KEY: (c.STOCK_874_COMMIT, raw)}
+        with patch.object(c, "unit_legacy_exclusions", return_value={8249, 987}), \
+                patch.object(c, "STOCK_874_DIGEST", c.sha256(raw)):
+            excluded = c.stock_exclusions(self.api, stage)
+            self.assertTrue({874, 3205, 8418, 8249, 987} <= excluded)
+            for key in (3205, 8418, c.STOCK_874_KEY):
+                original = stage.refs.pop(key)
+                with self.assertRaisesRegex(c.Refusal, "protected .*staging drift"):
+                    c.stock_exclusions(self.api, stage)
+                stage.refs[key] = original
+            stage.refs[c.STOCK_874_KEY] = (c.STOCK_874_COMMIT, b"changed")
+            with self.assertRaisesRegex(c.Refusal, "protected pilot staging drift"):
+                c.stock_exclusions(self.api, stage)
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_preview_cli_has_only_read_permissions(self):
+        with patch.object(c, "head", return_value=HEAD), \
+                patch.dict(c.os.environ, {"GITHUB_TOKEN": "synthetic-token"}), \
+                patch.object(c, "ReadOnlyAPI") as reader, \
+                patch.object(c, "WriteAPI") as writer, \
+                patch.object(c, "GitStage") as stage, \
+                patch.object(c, "stock_exclusions", return_value={874, 3205, 8418}), \
+                patch.object(c, "unit_preview", return_value={"status": "UNIT_READ_ONLY_PREVIEW"}) as preview, \
+                patch("builtins.print"):
+            self.assertEqual(c.main(["stock-preview", "--issues", "123",
+                                     "--stock-category", "diffuse"]), 0)
+            preview.assert_called_once_with(reader.return_value, 123, {874, 3205, 8418},
+                                            stock=(c.STOCK_CUTOFF, "diffuse"))
+            writer.assert_not_called()
+
+    def test_unit_postcheck_reused_without_extra_full_snapshot(self):
+        _, approval, stage = self.unit_fixture()
+        with patch.object(c, "snapshot", wraps=c.snapshot) as reads:
+            result = c.unit_apply(self.api, stage, 123, approval)
+        self.assertEqual(result["status"], "UNIT_DONE")
+        self.assertEqual(reads.call_count, 7)
+        self.assertEqual(self.api.writes, [("body", 123), ("comment", 8), ("mark", 123)])
+
+    def test_unit_postcheck_rejects_external_change_before_next_write(self):
+        _, approval, stage = self.unit_fixture()
+        write = self.api.replace_body
+        def concurrent(n, body):
+            write(n, body)
+            self.api.comments[0]["body"] = "external modification"
+        with patch.object(self.api, "replace_body", side_effect=concurrent):
+            with self.assertRaisesRegex(c.Refusal, "unexpected post-mutation state"):
+                c.unit_apply(self.api, stage, 123, approval)
+        self.assertEqual(self.api.writes, [("body", 123)])
+        self.assertIsNotNone(stage.remote_head(c.unit_key(self.api.issue)))
+
+    def test_stock_admission_requires_distinct_manual_authorization(self):
+        _, approval, _ = self.unit_fixture()
+        policy = {"cutoff": c.STOCK_CUTOFF, "category": "diffuse", "approvals": [approval]}
+        env = self.pilot_env()
+        env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_ENABLED="true",
+                   BACKLOG_STOCK_POLICY=c.encode(policy).decode())
+        with self.assertRaisesRegex(c.Refusal, "stock writes not activated"):
+            c.stock_admission(env, HEAD)
+        with patch.object(c, "STOCK_WRITES_ENABLED", True):
+            self.assertEqual(c.stock_admission(env, HEAD), (policy, {123: approval}))
+            for changes in ({"GITHUB_EVENT_NAME": "schedule"},
+                            {"BACKLOG_UNIT_ENABLED": "true"},
+                            {"BACKLOG_LEGACY_3205_ENABLED": "true"},
+                            {"GITHUB_ACTOR": "other"}):
+                with self.assertRaises(c.Refusal):
+                    c.stock_admission(dict(env, **changes), HEAD)
+            bad = dict(policy, approvals=[dict(approval, number=874)])
+            with self.assertRaisesRegex(c.Refusal, "invalid stock admissions"):
+                c.stock_admission(dict(env, BACKLOG_STOCK_POLICY=c.encode(bad).decode()), HEAD)
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_cycle_finite_resume_and_campaign_binding(self):
+        stage = Stage()
+        approvals = {n: {"number": n, "manifest_sha256": "a"*64,
+                         "public_and_inactive": True} for n in (123, 124)}
+        stock = (c.STOCK_CUTOFF, "diffuse")
+        with patch.object(c, "unit_apply", side_effect=[
+                {"status": "UNIT_PARTIAL"}, {"status": "UNIT_DONE"},
+                {"status": "UNIT_DONE"}]) as apply:
+            partial = c.unit_cycle(self.api, stage, approvals, (), stock=stock)
+            self.assertEqual((partial["status"], partial["next_page"]), ("STOCK_PROGRESS", 1))
+            self.assertIsNotNone(stage.remote_head("cursor-v2"))
+            with self.assertRaisesRegex(c.Refusal, "campaign drift"):
+                c.unit_cycle(self.api, stage, approvals, (), stock=(c.STOCK_CUTOFF, "dense"))
+            progress = c.unit_cycle(self.api, stage, approvals, (), stock=stock)
+            self.assertEqual(progress["next_page"], 2)
+            with self.assertRaisesRegex(c.Refusal, "campaign drift"):
+                c.unit_cycle(self.api, stage, approvals, (), stock=(c.STOCK_CUTOFF, "dense"))
+            done = c.unit_cycle(self.api, stage, approvals, (), stock=stock)
+            self.assertEqual((done["status"], done["next_page"]), ("STOCK_DONE", 3))
+            self.assertEqual(c.unit_cycle(self.api, stage, approvals, (), stock=stock)["status"],
+                             "STOCK_DONE")
+            self.assertEqual([call.args[2] for call in apply.call_args_list], [123, 123, 124])
+        with self.assertRaisesRegex(c.Refusal, "manual bounded"):
+            c.unit_cycle(self.api, stage, approvals, (), closure=123, stock=stock)
+        with self.assertRaisesRegex(c.Refusal, "protected stock admission"):
+            c.unit_cycle(self.api, stage, approvals, {124}, stock=stock)
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_cycle_cli_closed_even_with_environment_switch(self):
+        env = self.pilot_env()
+        env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_ENABLED="true")
+        with patch.object(c, "head", return_value=HEAD), patch.dict(c.os.environ, env), \
+                patch.object(c, "WriteAPI") as writer, patch.object(c, "GitStage") as stage, \
+                patch.object(c, "unit_cycle") as cycle, patch("builtins.print"):
+            self.assertEqual(c.main(["stock-cycle"]), 2)
+            stage.assert_not_called()
+            cycle.assert_not_called()
+            writer.return_value.replace_body.assert_not_called()
+
+    def test_stock_apply_adaptive_batch_and_exact_resume(self):
+        self.staging_issue()
+        self.api.comments = [dict(self.api.comments[0], id=i+1000) for i in range(12)]
+        self.api.issue["comments"] = len(self.api.comments)
+        approval = {"number": 123, "manifest_sha256": c.sha256(c.encode(c.unit_plan(c.snapshot(self.api, 123)))),
+                    "public_and_inactive": True}
+        stage = Stage()
+        self.api.remaining = 90
+        stock = (c.STOCK_CUTOFF, "diffuse")
+        result = c.unit_apply(self.api, stage, 123, approval, stock=stock)
+        self.assertEqual((result["status"], result["applied"]), ("UNIT_PARTIAL", 7))
+        self.api.remaining = 300
+        result = c.unit_apply(self.api, stage, 123, approval, stock=stock)
+        self.assertEqual((result["status"], result["applied"]), ("UNIT_DONE", 13))
+        self.assertEqual(stage.published, 1)
+        self.assertEqual(len(self.api.writes), 14)
+
+    def test_stock_cohorts_require_completed_predecessor_and_disjoint_scope(self):
+        stage = Stage()
+        def approval(n):
+            return {n: {"number": n, "manifest_sha256": "a"*64, "public_and_inactive": True}}
+        stock = (c.STOCK_CUTOFF, "diffuse")
+        with patch.object(c, "unit_apply", return_value={"status": "UNIT_PARTIAL"}) as apply:
+            first = c.unit_cycle(self.api, stage, approval(123), (), stock=stock)
+            successor = (c.STOCK_CUTOFF, "dense", first["campaign"])
+            with self.assertRaisesRegex(c.Refusal, "campaign drift"):
+                c.unit_cycle(self.api, stage, approval(124), (), stock=successor)
+            apply.return_value = {"status": "UNIT_DONE"}
+            self.assertEqual(c.unit_cycle(self.api, stage, approval(123), (), stock=stock)["status"],
+                             "STOCK_DONE")
+            with self.assertRaisesRegex(c.Refusal, "already recorded"):
+                c.unit_cycle(self.api, stage, approval(123), (), stock=successor)
+            with self.assertRaisesRegex(c.Refusal, "campaign drift"):
+                c.unit_cycle(self.api, stage, approval(124), (), stock=(c.STOCK_CUTOFF, "dense"))
+            second = c.unit_cycle(self.api, stage, approval(124), (), stock=successor)
+            self.assertEqual(second["status"], "STOCK_DONE")
+            self.assertEqual(c.stock_cursor(stage, stage.remote_head("cursor-v2"))["stock_ids"], [123, 124])
+            self.assertEqual([x.args[2] for x in apply.call_args_list], [123, 123, 124])
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_purge_distinct_gate_and_received_scope(self):
+        _, approval, stage = self.unit_fixture()
+        review = self.review(approval)
+        env = self.pilot_env()
+        env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_PURGE_ENABLED="true",
+                   BACKLOG_STOCK_REVIEW=c.encode(review).decode())
+        with self.assertRaisesRegex(c.Refusal, "stock purge not activated"):
+            c.stock_purge_admission(env, HEAD)
+        with patch.object(c, "STOCK_PURGE_ENABLED", True):
+            self.assertEqual(c.stock_purge_admission(env, HEAD), review)
+            for change in ({"BACKLOG_STOCK_ENABLED": "true"}, {"GITHUB_EVENT_NAME": "schedule"},
+                           {"GITHUB_ACTOR": "other"}):
+                with self.assertRaises(c.Refusal):
+                    c.stock_purge_admission(dict(env, **change), HEAD)
+        with patch.object(c, "unit_purge", return_value={"status": "UNIT_PURGED"}) as purge:
+            with self.assertRaisesRegex(c.Refusal, "stock campaign missing"):
+                c.stock_purge(self.api, stage, review, HEAD, ())
+            stage.advance_cursor(None, 1, campaign="a"*64, stock_total=1, stock_ids=[123])
+            with self.assertRaisesRegex(c.Refusal, "campaign not received"):
+                c.stock_purge(self.api, stage, review, HEAD, ())
+            stage.advance_cursor(STAGE, 2, campaign="a"*64, stock_total=1, stock_ids=[123])
+            with self.assertRaises(c.Refusal):
+                c.stock_purge(self.api, stage, dict(review, number=874), HEAD, ())
+            with self.assertRaisesRegex(c.Refusal, "outside historical stock"):
+                c.stock_purge(self.api, stage, dict(review, generation="2026-12-02T00:00:00Z"), HEAD, ())
+            purge.assert_not_called()
+            self.assertEqual(c.stock_purge(self.api, stage, review, HEAD, ())["status"], "UNIT_PURGED")
+            purge.assert_called_once_with(self.api, stage, review, HEAD, ())
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_gain_counts_staging_documents_and_cursor_on_fixed_scope(self):
+        report = {"scope": [123, 124], "before_main": HEAD, "after_main": STAGE,
+                  "before": [{"number": 123, "bytes": 600, "staging_bytes": 0},
+                             {"number": 124, "bytes": 300, "staging_bytes": 0}],
+                  "after": [{"number": 123, "bytes": 100, "staging_bytes": 200},
+                            {"number": 124, "bytes": 300, "staging_bytes": 0}],
+                  "cursor_bytes": 10}
+        docs = lambda ref: {"BACKLOG.md": "x" * (100 if ref == HEAD else 90)}
+        result = c.stock_gain(report, docs)
+        self.assertEqual((result["before_bytes"], result["after_bytes"], result["net_gain_bytes"]),
+                         (1000, 700, 300))
+        self.assertTrue(result["target_met_on_reported_scope"])
+        self.assertFalse(result["global_gain_proven"])
+        self.assertFalse(c.stock_gain(dict(report, cursor_bytes=11), docs)["target_met_on_reported_scope"])
+        for bad in (dict(report, scope=[123, 123]), dict(report, scope=[123, 874]),
+                    dict(report, after=report["after"][:1]),
+                    dict(report, after=[report["after"][0]]*2),
+                    dict(report, cursor_bytes=-1)):
+            with self.assertRaises(c.Refusal):
+                c.stock_gain(bad, docs)
+
+    def test_stock_purge_cli_closed_even_with_environment_switch(self):
+        env = self.pilot_env()
+        env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_PURGE_ENABLED="true")
+        with patch.object(c, "head", return_value=HEAD), patch.dict(c.os.environ, env), \
+                patch.object(c, "WriteAPI") as writer, patch.object(c, "GitStage") as stage, \
+                patch.object(c, "stock_purge") as purge, patch("builtins.print"):
+            self.assertEqual(c.main(["stock-purge"]), 2)
+            stage.assert_not_called()
+            purge.assert_not_called()
+            writer.return_value.replace_body.assert_not_called()
 
     def test_unit_plan_any_priority_and_reason(self):
         self.staging_issue()
