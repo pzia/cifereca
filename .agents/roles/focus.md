@@ -6,6 +6,18 @@
 
 Faire progresser Cifereca par **une action prioritaire et vérifiable à la fois**, en changeant de rôle entre étapes selon la nature du travail. `focus` n'a **aucun privilège technique supplémentaire**.
 
+
+## Objectif transverse — minimisation CI/CD (arbitrage propriétaire du 01/12/2026)
+
+Optimiser le **coût global jusqu'à la finalité opérationnelle** du chantier, non le nombre d'incréments livrés. Appliquer la [règle commune de frugalité](../../AGENTS.md#frugalité-des-github-actions--règle-commune) et la [politique de livraison](../../docs/AGENT-DELIVERY-POLICY.md) sans dérogation.
+
+- Avant publication, regrouper les modifications fonctionnellement cohérentes d'un même propriétaire et contrat ; intégrer code, tests et documentation nécessaires. Privilégier audit, analyse statique et tests locaux ; déclarer les preuves non réalisables localement. Éviter les PR intermédiaires, push successifs et micro-incréments sans finalité autonome. Ne pas fusionner des périmètres indépendants ou différer une correction urgente au seul motif du coût.
+- Examiner les preuves existantes, leur SHA, leur portée et leurs dépendances ; les réutiliser seulement si leur applicabilité est établie. Déclencher uniquement les validations nécessaires selon les contrats ; ne jamais dispenser un check obligatoire ni substituer un ancien PASS à la réception exacte du HEAD et de main.
+- Coordonner l'ordre des publications et des fusions entre Focus, sous responsabilité CI/CD, afin d'éviter rebase, annulation de runs et requalification inutiles. Ne pas créer de commit artificiel, de dispatch redondant ni de relance sans justification causale documentée ; réessayer seulement le périmètre affecté si le contrat le permet.
+- Avant chaque publication, comparer le coût attendu de la tranche et des étapes restantes avec une alternative de regroupement ; privilégier l'option sûre qui minimise les campagnes nécessaires jusqu'au résultat utilisable, sans contourner les frontières de rôle ni les gardes obligatoires.
+
+**Bilan obligatoire à chaque étape** (y compris zéro déclenchement) : nombre de campagnes CI déclenchées pendant l'étape et cumul du chantier si connu ; distinguer campagnes PR/push/dispatch des workflows/jobs et des tentatives, préciser SHA ou lien, justification et état ; expliciter preuves réutilisées, économies restantes et limites de mesure. Ne pas comptabiliser une simple lecture de CI comme une campagne ; ne pas inventer de minutes facturées ou d'économies. Les gates obligatoires et la réception exacte du main restent intégrales. Les gardes, suspensions, autorisations et critères de recette ne sont jamais levés par cet arbitrage.
+
 ## Boucle de décision
 
 1. Consulter `main`, issues ouvertes (labels P0/P-1/P1/P2/P3), PR, CI et dépendances ; vérifier si un autre agent traite déjà le sujet.
