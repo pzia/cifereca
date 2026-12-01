@@ -119,7 +119,7 @@ class ReadOnlyAPI:
 class WriteAPI(ReadOnlyAPI):
     """Fixed issue mutation endpoints; staging must be verified first."""
     def mark(self, pilot, marker):
-        require(marker.startswith((UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED, UNIT_RESTORE_START, UNIT_RESTORED))
+        require(marker.startswith((UNIT_ADMITTED, UNIT_DONE, UNIT_PURGE_START, UNIT_PURGED, UNIT_RESTORE_START, UNIT_RESTORED))
                 or (pilot == 3205 and LEGACY_3205_PURGE_ENABLED
                     and marker.startswith((LEGACY_3205_START, LEGACY_3205_PURGED))),
                 "invalid staging marker")

@@ -44,6 +44,17 @@ L'adaptation technique ne vaut ni autorisation de compactage, ni de purge.
 - `stock-preview --issues=N --stock-category=dense` : lecture seule ;
   `--stock-cutoff` peut uniquement réduire la borne. Retourne notamment
   l'empreinte, la génération et les métriques du candidat.
+- `python3 -m scripts.backlog_stock_preview` : prévisualisation autonome
+  via le cron existant, exclusivement sur main exact et switches mutateurs
+  fermés. Cohorte initiale fixe #1010 puis #1012 ; un candidat par passage.
+  Reçus canoniques v1 sur `staging/backlog/stock-preview-v1-N`, création
+  sous bail d'absence, sans texte source ni admission implicite. Chaque reçu
+  lie génération, empreinte, métriques, SHA source et identifiant de run ;
+  la comparaison avec la reconstruction INC-025 est explicite. Les reçus
+  constituent le curseur : trou ou dérive bloquants, aucune nouvelle
+  observation après réception complète. Le job horaire peut encore démarrer,
+  mais ne rescane plus la cohorte reçue. Aucune modification des issues ou
+  des refs de corpus protégées. Ces reçus ne sont pas un staging intégral.
 - `stock-cycle` : dispatch manuel propriétaire sur main exact, garde
   `STOCK_WRITES_ENABLED = False` et variable `BACKLOG_STOCK_ENABLED`.
   La politique JSON du dispatch contient `cutoff`, `category`,
@@ -135,6 +146,14 @@ Une preuve de prévisualisation seule ne vaut pas approbation. Pas de secret
 nouveau ni de contenu historique dans les variables ou entrées de workflow.
 
 ## Capitalisation différée
+
+Arbitrage commun STOCK/FLUX du 01/12/2026 ([#8564, décision propriétaire](https://github.com/pzia/cifereca/issues/8564#issuecomment-7303365403)) :
+le compactage des textes admissibles peut suivre le staging intégral relu
+et vérifié par empreinte exacte, sous admission et gardes applicables ;
+la capitalisation n'est pas un préalable au compactage initial. Elle précède
+la purge de la dernière copie intégrale dans le dispositif. Cette séparation
+vaut aussi pour le flux futur, qui devra déléguer au même moteur ; elle ne
+constitue ni mise en service du flux ni levée d'une garde mutatrice.
 
 Revue sommaire mutualisée par domaine ; produire uniquement une connaissance
 utile. Perte historique non essentielle acceptée. Backlog réceptionne puis
