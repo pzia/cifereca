@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
@@ -15,7 +16,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from cifereca.models import Account, Loan
-from cifereca.plugin_api import ProviderCapabilityError
+from cifereca.plugin_api import ProviderCapabilityError, ProviderConfigurationError
 from cifereca.gui.loan_renewal_visibility import physical_loan_renewal_visible
 from tests.test_core_p1_3121_paris_renewal_one_post import account, loan
 
@@ -23,23 +24,28 @@ from tests.test_core_p1_3121_paris_renewal_one_post import account, loan
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _provider_renew():
+def _provider_method(name, **extra_env):
     path = ROOT / "src/plugins/provider-paris/cifereca_paris.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     owner = next(node for node in tree.body
                  if isinstance(node, ast.ClassDef) and
                  node.name == "ParisProviderSession")
     fn = next(node for node in owner.body
-              if isinstance(node, ast.FunctionDef) and node.name == "renew")
+              if isinstance(node, ast.FunctionDef) and node.name == name)
     module = ast.fix_missing_locations(ast.Module(
         body=[ast.ImportFrom(module="__future__", names=[
             ast.alias(name="annotations")
         ], level=0), fn], type_ignores=[],
     ))
     env = {"Loan": Loan, "Account": Account,
-           "ProviderCapabilityError": ProviderCapabilityError}
+           "ProviderCapabilityError": ProviderCapabilityError,
+           "ProviderConfigurationError": ProviderConfigurationError, **extra_env}
     exec(compile(module, str(path), "exec"), env)
-    return env["renew"]
+    return env[name]
+
+
+def _provider_renew():
+    return _provider_method("renew")
 
 
 @pytest.mark.parametrize("variant", [
@@ -91,11 +97,13 @@ def test_paris_renewal_revokes_inventory_marker_before_dispatch(uncertain):
     a = account()
     selected = loan(a, raw=True)
     marker = object()
+    generation = object()
     lock = RLock()
     posted = []
     session = NS(
         provider_id="paris", credential_id="card",
         _loan_inventory_lock=lock, _last_typed_loan_marker=marker,
+        _loan_mutation_generation=generation,
     )
 
     def competing_reader():
@@ -108,6 +116,7 @@ def test_paris_renewal_revokes_inventory_marker_before_dispatch(uncertain):
         def dispatch(*args):
             posted.append(args)
             assert session._last_typed_loan_marker is None
+            assert session._loan_mutation_generation is not generation
             assert pool.submit(competing_reader).result(timeout=5) is False
             if uncertain:
                 raise TimeoutError("synthetic uncertain POST")
@@ -122,6 +131,55 @@ def test_paris_renewal_revokes_inventory_marker_before_dispatch(uncertain):
         assert len(posted) == 1
         assert session._last_typed_loan_marker is None
         assert pool.submit(competing_reader).result(timeout=5) is True
+
+
+def test_paris_offer_lease_revoked_across_contexts_by_renewal():
+    """A same-scope lease in another task cannot survive an uncertain POST."""
+    a = account()
+    selected = loan(a, raw=True)
+    scope = object()
+    generation = object()
+    session = NS(
+        provider_id="paris", credential_id="card", connected=True,
+        descriptor=object(), _accounts=[a], _epoch=0,
+        _loan_inventory_lock=RLock(), _last_typed_loan_marker=object(),
+        _loan_mutation_generation=generation,
+        _source_sync_offer_lease=ContextVar("test_lease", default=None),
+    )
+    lease = {"scope": scope, "epoch": 0, "accounts_id": id(session._accounts),
+             "account_object_id": id(a), "mutation_generation": generation}
+    session._source_sync_offer_lease.set(lease)
+    current = _provider_method("_current_source_sync_offer_lease",
+        LoanInventoryScope=NS(for_account=lambda *args, **kwargs: scope))
+    assert current(session, a) is lease
+
+    def fail(*args):
+        raise TimeoutError("uncertain")
+
+    session.client = NS(renew_loan=fail)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(TimeoutError):
+            pool.submit(_provider_renew(), session, selected, a).result(timeout=5)
+    assert current(session, a) is None
+
+
+@pytest.mark.parametrize("operation", ["close", "_connect_locked"])
+def test_paris_session_transition_revokes_before_failure(operation):
+    generation = object()
+
+    def fail():
+        raise TimeoutError("uncertain")
+
+    session = NS(
+        _loan_inventory_lock=RLock(), _last_typed_loan_marker=object(),
+        _loan_mutation_generation=generation, connected=True,
+        _accounts=[account()], credentials={}, client=NS(close=fail),
+    )
+    expected = TimeoutError if operation == "close" else ProviderConfigurationError
+    with pytest.raises(expected):
+        _provider_method(operation)(session)
+    assert session._last_typed_loan_marker is None
+    assert session._loan_mutation_generation is not generation
 
 
 @pytest.mark.parametrize("variant", [
