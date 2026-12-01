@@ -214,23 +214,24 @@ jobs:
       github.event.issue.number == 8564 && github.event.issue.state == 'closed' &&
       !github.event.issue.pull_request &&
       startsWith(github.event.comment.body, 'BACKLOG-DELEGATED v1') &&
-      contains(github.event.comment.body, '"mode":"probe"')
+      (contains(github.event.comment.body, '"mode":"probe"') ||
+       contains(github.event.comment.body, '"mode":"unit-preview"'))
     permissions:
       contents: read
       issues: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify agent comment channel without mutation
+      - name: Verify agent channel or run named preview without mutation
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 -m scripts.backlog_delegation probe
+          python3 -m scripts.backlog_delegation read-only
 
   delegated:
     if: >-
@@ -244,7 +245,8 @@ jobs:
        (github.event_name == 'issue_comment' && github.event.issue.number == 8564 &&
         github.event.issue.state == 'closed' && !github.event.issue.pull_request &&
         startsWith(github.event.comment.body, 'BACKLOG-DELEGATED v1') &&
-        !contains(github.event.comment.body, '"mode":"probe"'))) &&
+        !contains(github.event.comment.body, '"mode":"probe"') &&
+        !contains(github.event.comment.body, '"mode":"unit-preview"'))) &&
       (vars.BACKLOG_FLOW_PURGE_ENABLED == 'true' || vars.BACKLOG_STOCK_ENABLED == 'true' ||
        vars.BACKLOG_STOCK_PURGE_ENABLED == 'true')
     concurrency:

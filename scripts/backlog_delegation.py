@@ -14,6 +14,8 @@ from . import backlog_compaction as core
 
 DELEGATED_REQUESTS_ENABLED = False
 MODES = frozenset(("flow-purge", "stock-cycle", "stock-purge"))
+READ_ONLY_MODES = frozenset(("probe", "unit-preview"))
+PREVIEW_NUMBER = 8542
 POLICY_KEY = "BACKLOG_DELEGATED_AUTHORITY"
 CONTROL_ISSUE = 8564
 COMMAND_PREFIX = "BACKLOG-DELEGATED v1\n"
@@ -100,12 +102,16 @@ def comment_request(env, current):
     command = core.strict_json(body[len(COMMAND_PREFIX):])
     core.exact_keys(command, ("mode", "main_sha", "request"))
     mode = command["mode"]
-    core.require(type(mode) is str and mode in MODES | {"probe"}
+    core.require(type(mode) is str and mode in MODES | READ_ONLY_MODES
                  and command["main_sha"] == current and type(command["request"]) is dict,
                  "invalid delegated comment scope")
     normalized = dict(env)
     if mode == "probe":
         core.require(command["request"] == {}, "probe request must be empty")
+    elif mode == "unit-preview":
+        core.exact_keys(command["request"], ("number",))
+        core.require(core.number(command["request"]["number"]) == PREVIEW_NUMBER,
+                     "outside named preview scope")
     else:
         key = {"flow-purge": "BACKLOG_FLOW_REVIEW", "stock-cycle": "BACKLOG_STOCK_POLICY",
                "stock-purge": "BACKLOG_STOCK_REVIEW"}[mode]
@@ -135,6 +141,22 @@ def probe(api, current, comment):
     verify_comment(api, comment)
     return {"status": "DELEGATION_CHANNEL_VERIFIED", "comment_id": comment["id"],
             "main_sha": current, "destruction_enabled": False}
+
+
+def named_preview(api, stage, current, comment):
+    """Same native preview and legacy exclusions as the manual audit job."""
+    core.main_guard(api, current)
+    verify_comment(api, comment)
+    excluded = core.unit_legacy_exclusions(api, stage)
+    result = core.unit_preview(api, PREVIEW_NUMBER, excluded)
+    core.require(result["status"] == "UNIT_READ_ONLY_PREVIEW"
+                 and result["number"] == PREVIEW_NUMBER
+                 and result["destruction_enabled"] is False
+                 and result["authorization_verified"] is False,
+                 "unexpected named preview receipt")
+    verify_comment(api, comment)
+    core.main_guard(api, current)
+    return {**result, "comment_id": comment["id"], "main_sha": current}
 
 
 def flow_purge_request(env, current):
@@ -240,11 +262,20 @@ def main():
         comment = None
         if env.get("GITHUB_EVENT_NAME") == "issue_comment":
             mode, env, comment = comment_request(env, current)
-            core.require((mode == "probe") == (sys.argv[1] == "probe"),
+            selector = sys.argv[1]
+            core.require((mode in READ_ONLY_MODES and
+                          (selector == "read-only" or selector == mode == "probe"))
+                         or (mode in MODES and selector not in READ_ONLY_MODES | {"read-only"}),
                          "delegated job mode mismatch")
         if mode == "probe":
             core.require(comment is not None, "probe requires comment event")
             result = probe(core.ReadOnlyAPI(env.get("GITHUB_TOKEN", "")), current, comment)
+        elif mode == "unit-preview":
+            core.require(comment is not None, "preview requires comment event")
+            token = env.get("GITHUB_TOKEN", "")
+            with tempfile.TemporaryDirectory(prefix="backlog-delegated-preview-") as directory:
+                result = named_preview(core.ReadOnlyAPI(token), core.GitStage(directory, token),
+                                       current, comment)
         else:
             core.require(mode in MODES, "invalid delegated mode")
             if mode == "flow-purge":
