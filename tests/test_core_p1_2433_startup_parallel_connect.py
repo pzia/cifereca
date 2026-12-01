@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from cifereca.core import provider_sessions
+from cifereca.core import provider_sessions, startup_parallel_connect
 from cifereca.models import Account
 from cifereca.providers import ProviderSession
 from tests.test_core_p0_1143_provider_connect_privacy import _rig
@@ -159,18 +159,54 @@ def test_non_startup_is_serial(caller):
     service.refresh_identity_loans.assert_called_once()
 
 
-def test_duplicate_provider_falls_back_to_serial():
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 0, 1), (0, 2, 1)])
+def test_multiple_exact_credentials_keep_same_provider_serial(order):
     coordinator = get_ident()
-    seen = []
+    paris_entered, bnf_entered = Event(), Event()
+    paris_finished, bnf_finished = Event(), Event()
 
-    def callback(session):
-        assert get_ident() == coordinator
-        seen.append(session.provider_id)
+    def paris(session):
+        if session.credential_id == "paris-other-card":
+            assert get_ident() == coordinator
+            assert paris_finished.is_set() and bnf_finished.is_set()
+        else:
+            assert get_ident() != coordinator
+            paris_entered.set()
+            assert bnf_entered.wait(5)
+            paris_finished.set()
 
-    service, _, rows = _pair({"paris": callback, "bnf-pret": callback})
-    rows.insert(1, dict(rows[0], id="paris-other-card"))
-    assert _run(service)["errors"] == {}
-    assert seen == ["paris", "paris", "bnf-pret"]
+    def bnf(session):
+        assert get_ident() != coordinator
+        bnf_entered.set()
+        assert paris_entered.wait(5)
+        bnf_finished.set()
+
+    service, plugins, rows = _pair({"paris": paris, "bnf-pret": bnf})
+    original = [rows[0], dict(rows[0], id="paris-other-card"), rows[1]]
+    rows[:] = [original[i] for i in order]
+    result = _run(service)
+    assert result["errors"] == {}
+    assert result["connected"] == [r["provider"] + ":" + r["id"] for r in rows]
+    assert [a.credential_id for a in result["accounts"]] == [r["id"] for r in rows]
+    assert service.primary is result["accounts"][0]
+    assert all(s.calls == 1 for p in plugins.values() for s in p.sessions)
+    assert len({id(s.client) for p in plugins.values() for s in p.sessions}) == 3
+    assert service.storage.provider_account_put.call_count == 3
+    service.refresh_identity_loans.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "legacy", "owner"])
+def test_ambiguous_sibling_preserves_serial_fallback(invalid):
+    service, _, rows = _pair({"paris": None, "bnf-pret": None})
+    sibling = dict(rows[0], id="paris-other-card")
+    if invalid == "duplicate":
+        sibling["id"] = rows[0]["id"]
+    elif invalid == "legacy":
+        sibling.pop("enabled")
+    else:
+        sibling["identity_id"] = ""
+    rows.insert(1, sibling)
+    assert startup_parallel_connect._candidates(service, rows) == {}
 
 
 def test_reconnect_startup_with_existing_session_is_serial():

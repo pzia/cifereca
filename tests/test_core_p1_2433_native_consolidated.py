@@ -59,10 +59,11 @@ BNF_HTML = ('<section class="active-loans"><div class="js-loan">'
             '</div></section>')
 
 
-@pytest.mark.parametrize(('fail_bnf', 'legacy_enabled'), [
-    (False, False), (True, False), (False, True),
+@pytest.mark.parametrize(('fail_bnf', 'legacy_enabled', 'multi_paris'), [
+    (False, False, False), (True, False, False), (False, True, False),
+    (False, False, True),
 ])
-def test_native_startup_pair(monkeypatch, fail_bnf, legacy_enabled):
+def test_native_startup_pair(monkeypatch, fail_bnf, legacy_enabled, multi_paris):
     """Native factory/connect, concurrent or legacy serial login, ordered publication."""
     monkeypatch.setattr(socket.socket, 'connect', _deny_network)
     monkeypatch.setattr(socket.socket, 'connect_ex', _deny_network)
@@ -70,11 +71,12 @@ def test_native_startup_pair(monkeypatch, fail_bnf, legacy_enabled):
     coordinator = get_ident()
     paris_entered, bnf_entered = Event(), Event()
     context = ContextVar('synthetic_startup_context', default=None)
-    clients = {}
+    clients = {'paris': []}
 
     class ParisClient:
         def __init__(self, **kwargs):
-            clients['paris'] = self
+            self.ordinal = len(clients['paris'])
+            clients['paris'].append(self)
             self.calls = []
             self.closed = False
             self.last_pairing_errors = []
@@ -83,7 +85,7 @@ def test_native_startup_pair(monkeypatch, fail_bnf, legacy_enabled):
         def login(self, username, password):
             self.calls.append('login')
             assert (username, password) == ('synthetic', 'synthetic')
-            assert (get_ident() == coordinator) is legacy_enabled
+            assert (get_ident() == coordinator) is (legacy_enabled or self.ordinal > 0)
             assert context.get() == 'startup'
             paris_entered.set()
             if not legacy_enabled:
@@ -132,6 +134,8 @@ def test_native_startup_pair(monkeypatch, fail_bnf, legacy_enabled):
                'bnf-pret': bnf_module.BnfProviderPlugin()}
     for row in rows:
         row['credentials'] = {'username': 'synthetic', 'password': 'synthetic'}
+    if multi_paris:
+        rows.insert(1, dict(rows[0], id='paris-other-card'))
     if legacy_enabled:
         # Config's documented default accepts a missing legacy enabled flag;
         # the parallel contract intentionally falls back to serial.
@@ -147,15 +151,21 @@ def test_native_startup_pair(monkeypatch, fail_bnf, legacy_enabled):
     try:
         result = _run(service)
         assert paris_entered.is_set() and bnf_entered.is_set()
-        assert clients['paris'] is not clients['bnf-pret']
-        assert clients['paris'].calls == ['login', ('summary', 'SYRACUSE', ''), 'pairings']
+        assert len(clients['paris']) == (2 if multi_paris else 1)
+        assert all(client is not clients['bnf-pret'] for client in clients['paris'])
+        assert all(client.calls == ['login', ('summary', 'SYRACUSE', ''), 'pairings']
+                   for client in clients['paris'])
         assert clients['bnf-pret'].calls == ['login']
         expected = ['paris:paris-card']
+        if multi_paris:
+            expected.append('paris:paris-other-card')
         if not fail_bnf:
             expected.append('bnf-pret:bnf-pret-card')
         assert result['connected'] == expected
-        assert [a.unique_id for a in result['accounts']] == (
-            ['', 'linked'] if fail_bnf else ['', 'linked', 'bnf-pret-card'])
+        expected_ids = ['', 'linked'] * (2 if multi_paris else 1)
+        if not fail_bnf:
+            expected_ids.append('bnf-pret-card')
+        assert [a.unique_id for a in result['accounts']] == expected_ids
         assert result['accounts'][0].is_primary is True
         assert result['accounts'][1].is_primary is False
         assert service.primary is result['accounts'][0]
@@ -269,7 +279,7 @@ def test_exact_baseline_package_replacement_and_native_import(tmp_path, monkeypa
             cwd=ROOT, env=env, capture_output=True, text=True, timeout=90,
         )
         assert child.returncode == 0, child.stdout + child.stderr
-        assert '3 passed' in child.stdout, child.stdout
+        assert '4 passed' in child.stdout, child.stdout
     finally:
         dev_updater._restore_plugins(ids, backup)
         for package_id in ids:

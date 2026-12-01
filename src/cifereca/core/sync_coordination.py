@@ -17,6 +17,7 @@ from contextlib import ExitStack
 from inspect import getattr_static
 from pathlib import Path
 from .source_sync_timing import measure, timing_scope
+from .canonical_presence_timing import presence_phase
 from datetime import datetime, timezone
 from typing import Any, Callable
 from ..locking import InterProcessLock, LockBusyError
@@ -439,24 +440,26 @@ def _run_observed_canonical_convergence(
         from .canonical_selected_offers import qualify_selected_offers
         session = self._session_for_account(account)
         root = self.library_dir()
-        qualified_snapshot = qualify_selected_offers(
-            self, account, session, admitted_snapshots[0],
-            admitted_epoch=admitted_epoch, shared_lock=sync_lease,
-            library_root=root, persisted_consent=(None if admitted_source_revision is not None else consent),
-            consent_still_current=current_consent,
-            expected_source_policy_revision=admitted_source_revision,
-            cancelled=cancelled_for_rights,
-        )
-        outcomes = execute_admitted_convergence(
-            self, account, session, qualified_snapshot,
-            admitted_epoch=admitted_epoch,
-            shared_lock=sync_lease, library_root=root,
-            persisted_consent=(None if admitted_source_revision is not None else consent),
-            consent_still_current=current_consent,
-            deliver=delivery, cancelled=cancelled_for_rights,
-            publication_guard=publication_consent,
-            expected_source_policy_revision=admitted_source_revision,
-        )
+        with presence_phase(self, account, "offer_preflight"):
+            qualified_snapshot = qualify_selected_offers(
+                self, account, session, admitted_snapshots[0],
+                admitted_epoch=admitted_epoch, shared_lock=sync_lease,
+                library_root=root, persisted_consent=(None if admitted_source_revision is not None else consent),
+                consent_still_current=current_consent,
+                expected_source_policy_revision=admitted_source_revision,
+                cancelled=cancelled_for_rights,
+            )
+        with presence_phase(self, account, "execution"):
+            outcomes = execute_admitted_convergence(
+                self, account, session, qualified_snapshot,
+                admitted_epoch=admitted_epoch,
+                shared_lock=sync_lease, library_root=root,
+                persisted_consent=(None if admitted_source_revision is not None else consent),
+                consent_still_current=current_consent,
+                deliver=delivery, cancelled=cancelled_for_rights,
+                publication_guard=publication_consent,
+                expected_source_policy_revision=admitted_source_revision,
+            )
         counts = {
             status: sum(row.status == status for row in outcomes)
             for status in ("downloaded", "recovered", "present_attested",
@@ -562,7 +565,8 @@ def synchronize_account_source(self, account: Account, *, deep: bool=False, cont
                     # costs. Keep both reads fresh; measure their wall time
                     # independently without treating elapsed time as an HTTP
                     # request count, and without altering their admission.
-                    with measure("canonical_resources_ms"):
+                    with (measure("canonical_resources_ms"),
+                          presence_phase(self, account, "observation")):
                         canonical = observe_canonical_rights_in_sync(
                             self, account, cancelled=cancelled_for_rights,
                             snapshot_sink=admitted_snapshots.append,
@@ -1307,7 +1311,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                             admission_current=(
                                 lambda: read_batch.commit_current(self, account, session)
                             ) if detached_projection else None,
-                        ):
+                        ), presence_phase(self, account, "observation"):
                             canonical = observe_canonical_rights_in_sync(
                                 self, account, snapshot_sink=admitted_snapshots.append,
                             )
