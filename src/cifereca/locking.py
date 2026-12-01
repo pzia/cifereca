@@ -32,7 +32,7 @@ def _open_existing_regular_lock(path: Path):
     """POSIX no-follow read-only open, all ancestors, no mkdir or truncate."""
     if os.name != "posix" or path.anchor != "/" or not path.name or ".." in path.parts:
         raise LockBusyError("strict_lock_path_unavailable")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     directory = os.open("/", flags)
     fd = None
     try:
@@ -239,7 +239,7 @@ def _bootstrap_reader_lock(path: Path):
     """Create an absent persistent lock without following or truncating names."""
     if path.anchor != "/" or not path.name or ".." in path.parts:
         raise LockBusyError("reader_lock_path_unavailable")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     directory = os.open("/", flags)
     try:
         for name in path.parent.parts[1:]:
@@ -248,7 +248,7 @@ def _bootstrap_reader_lock(path: Path):
             directory = child
         try:
             fd = os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
-                         os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+                         os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600, dir_fd=directory)
         except FileExistsError:
             return
         try:
