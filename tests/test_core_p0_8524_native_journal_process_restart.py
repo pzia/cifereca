@@ -161,6 +161,8 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
                 intents, complete = _records(fd)
                 assert not complete and set(intents) == {intent.stem}
                 record = intents[intent.stem]
+                assert record["schema"] == 2
+                assert len(record["attempt"]) == 32
                 assert _inspect(scope, record) == expected
             finally:
                 os.close(fd)
@@ -235,6 +237,14 @@ def test_native_manifest_journal_survives_process_exit(tmp_path, monkeypatch,
                     confirmed_token="0" * 64, confirmed_state=expected)
                 assert not resolve(scope, lease, intent.stem,
                     confirmed_token=intent.stem, confirmed_state="committed_clean")
+                # A non-cooperating preexisting descriptor vetoes cleanup
+                # even though the cooperative lock and journal are exact.
+                with authoritative.open("rb") as reader:
+                    assert not resolve(scope, lease, intent.stem,
+                        confirmed_token=intent.stem, confirmed_state=expected)
+                    assert reader.read() == keep_bytes
+                    assert redundant.samefile(authoritative)
+                    assert _snapshot(core, root) == before
                 extra = authoritative.with_name("third.epub")
                 os.link(authoritative, extra)
                 assert not resolve(scope, lease, intent.stem,

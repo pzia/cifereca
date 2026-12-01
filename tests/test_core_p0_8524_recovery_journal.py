@@ -22,7 +22,7 @@ from tests.test_core_p0_8524_pilot_consumer_contention import _snapshot
 
 @pytest.mark.parametrize("case", ["unstarted", "staged_before_commit",
                                   "committed_cleanup_pending", "committed_clean",
-                                  "ambiguous", "corrupt"])
+                                  "ambiguous", "corrupt", "substituted_inode"])
 def test_pending_journal_blocks_new_intents_and_classifies_without_mutation(monkeypatch, case):
     with disposable_organizer_runtime() as (base, open_core):
         with monkeypatch.context() as environment:
@@ -62,11 +62,17 @@ def test_pending_journal_blocks_new_intents_and_classifies_without_mutation(monk
                         old.unlink()
                     elif case == "ambiguous":
                         new.write_bytes(body)  # matching bytes but foreign inode
+                    elif case == "substituted_inode":
+                        original = old.with_name("original-held.epub")
+                        old.rename(original)
+                        old.write_bytes(body)
+                        os.link(old, new)
                     elif case == "corrupt":
                         intent.write_bytes(b"partial")
                     before = _snapshot(core, root)
                     journal = intent.read_bytes()
-                    expected = None if case == "corrupt" else ((token, case),)
+                    expected = (None if case == "corrupt" else
+                                ((token, "ambiguous" if case == "substituted_inode" else case),))
                     assert inspect_disposable_recovery(scope, lease) == expected
                     with pytest.raises(ValueError):
                         begin_relocation(scope, lease, entry, row, len(body))

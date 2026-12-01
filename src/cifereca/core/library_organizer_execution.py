@@ -242,7 +242,7 @@ def _execute_reviewed_entry(scope, entry, stamp, *, shared_lock, still_current,
         if lease is not None:
             if still_current() is not True:
                 return {"status": "blocked", "changed": 0}
-            journal_token = begin_relocation(scope, shared_lock, entry, row, size)
+            journal_token = begin_relocation(scope, shared_lock, entry, row, size, _leased_file=lease)
             if still_current() is not True:
                 return {"status": "blocked", "changed": 0}
         invoked = True
