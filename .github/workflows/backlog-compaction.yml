@@ -9,7 +9,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [audit, unit-preview, unit-scan, stock-preview, stock-cycle, unit-cycle, legacy-3205-purge]
+        options: [audit, unit-preview, unit-scan, stock-preview, stock-cycle, stock-purge, unit-cycle, legacy-3205-purge]
         default: audit
       issues:
         description: Issue numbers for audit, one number for preview, or scan page
@@ -59,10 +59,17 @@ jobs:
       github.run_attempt == 1 && github.event_name == 'workflow_dispatch' &&
       github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
       ((inputs.mode == 'stock-cycle' && vars.BACKLOG_STOCK_ENABLED == 'true' &&
-        vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true') ||
-       (inputs.mode == 'unit-cycle' && vars.BACKLOG_UNIT_ENABLED == 'true') ||
+        vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
+        vars.BACKLOG_STOCK_PURGE_ENABLED != 'true') ||
+       (inputs.mode == 'stock-purge' && vars.BACKLOG_STOCK_PURGE_ENABLED == 'true' &&
+        vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_UNIT_ENABLED != 'true' &&
+        vars.BACKLOG_LEGACY_3205_ENABLED != 'true') ||
+       (inputs.mode == 'unit-cycle' && vars.BACKLOG_UNIT_ENABLED == 'true' &&
+        vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
+        vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true') ||
        (inputs.mode == 'legacy-3205-purge' && vars.BACKLOG_LEGACY_3205_ENABLED == 'true' &&
-        vars.BACKLOG_UNIT_ENABLED != 'true'))
+        vars.BACKLOG_UNIT_ENABLED != 'true' &&
+        vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true'))
     concurrency:
       group: backlog-compaction
       cancel-in-progress: false
@@ -80,6 +87,8 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
+          BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
+          BACKLOG_STOCK_REVIEW: ${{ inputs.review }}
           BACKLOG_STOCK_POLICY: ${{ inputs.review }}
           BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
           BACKLOG_UNIT_APPROVALS: ${{ vars.BACKLOG_UNIT_APPROVALS }}
