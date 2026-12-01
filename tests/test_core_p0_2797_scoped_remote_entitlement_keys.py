@@ -155,3 +155,33 @@ def test_opening_local_projection_keeps_verified_file_not_persisted_right(tmp_pa
         assert service.storage.entitlements() == before
     finally:
         service.close()
+
+
+def test_partial_opening_projection_preserves_historical_notice_not_active_right(tmp_path):
+    service = _service(tmp_path)
+    try:
+        artifact, pid = _local_artifact(service, tmp_path, owner="alice")
+        _source_origin(
+            service, identity="alice", provider="numilog",
+            credential="card-a", account="buyer-a",
+            edition="edition-a", artifact_id=artifact, token="canonical-a",
+        )
+        _entitlement(service, identity="alice", credential="card-a",
+                     account="buyer-a", edition="edition-a")
+        _right(service, entitlement_id="remote-only", item="remote-edition")
+        _right(service, ident="bob", entitlement_id="foreign", item="foreign-edition")
+        before = service.storage.entitlements()
+        rows = service.local_library_entries(identity_id="alice", include_unconfirmed=True)
+        local, = [r for r in rows if r["local"]]
+        remote, = [r for r in rows if not r["local"]]
+        assert local["artifact_id"] == artifact and local["placement_id"] == pid
+        assert local["state"] == "local"
+        assert remote["state"] == "remote_unconfirmed"
+        assert remote["item_id"] == "remote-edition"
+        for row in rows:
+            assert row["identity_id"] == "alice"
+            assert row["entitlement_id"] is None
+            assert all(right["state"] != "active" for right in row["possessions"])
+        assert service.storage.entitlements() == before
+    finally:
+        service.close()

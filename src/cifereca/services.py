@@ -4018,19 +4018,21 @@ class LibraryService:
             self, identity_id=admitted_identity, scan=scan, logger=_TRACE_LOG,
         )
 
-    def local_library_entries(self, *, identity_id: str) -> list[dict[str, Any]]:
+    def local_library_entries(self, *, identity_id: str, include_unconfirmed: bool = False) -> list[dict[str, Any]]:
         """Opening snapshot: exact physical placements, never a remote right.
 
         Reuse the canonical projector without a scan or provider read. The
         caller still needs its own scope/publication guard and all action
         admission remains unchanged.
         """
+        if type(include_unconfirmed) is not bool:
+            raise ValueError("library_local_projection_read_only")
         if (type(identity_id) is not str or not identity_id
                 or self.identity_by_id(identity_id) is None):
             return []
         return library_projection.library_entries(
             self, identity_id=identity_id, scan=False, logger=_TRACE_LOG,
-            local_only=True,
+            local_only=not include_unconfirmed, unconfirmed_remote=include_unconfirmed,
         )
 
     def library_documentary_entries(self, *, identity_id: str) -> list[dict[str, Any]]:
@@ -4043,7 +4045,8 @@ class LibraryService:
             include_public_documentary=True,
         )
 
-    def library_entries_all_profiles(self, *, local_only: bool = False) -> list[dict[str, Any]]:
+    def library_entries_all_profiles(self, *, local_only: bool = False,
+                                     include_unconfirmed: bool = False) -> list[dict[str, Any]]:
         """Read the shared Library without conflating placements across owners.
 
         A profile is an optional view filter, not a confidentiality boundary.
@@ -4059,6 +4062,8 @@ class LibraryService:
                 continue
             seen.add(identity_id)
             entries = (
+                self.local_library_entries(identity_id=identity_id, include_unconfirmed=True)
+                if local_only and include_unconfirmed else
                 self.local_library_entries(identity_id=identity_id)
                 if local_only else self.library_entries(identity_id=identity_id, scan=False)
             )

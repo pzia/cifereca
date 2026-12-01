@@ -95,24 +95,32 @@ def _set_library_startup_status(window, *, local_only):
     label = getattr(getattr(window, "library_page", None), "subtitle_label", None)
     if label is None:
         return
+    state = getattr(window, "_startup_sync_state", "pending")
     if local_only:
-        state = getattr(window, "_startup_sync_state", "pending")
         text = {
             "pending": "Fichiers locaux · synchronisation en attente.",
-            "partial": "Fichiers locaux · synchronisation partielle, droits distants non confirmés.",
+            "partial": "Fichiers locaux · actualisation des notices en cours.",
             "failed": "Fichiers locaux · synchronisation indisponible, droits distants non confirmés.",
         }.get(state, "Fichiers locaux · droits distants non confirmés.")
+    elif state == "partial":
+        text = "Synchronisation partielle · notices enregistrées, droits distants à vérifier."
     else:
         text = "Projection après synchronisation · droits vérifiés à l’action."
     label.set_label(text)
 
 
 def startup_sync_outcome(window, status):
-    if getattr(window, "_startup_local_only", False) is not True:
+    local_only = getattr(window, "_startup_local_only", False) is True
+    previous = getattr(window, "_startup_sync_state", None)
+    if not local_only and previous != "partial":
+        return
+    # A failed retry cannot certify the previously partial remote snapshot.
+    if previous == "partial" and status == "failed":
         return
     window._startup_sync_state = status
-    if status == "success":
-        # Keep the local view and label until the next canonical delivery.
+    if status in {"success", "partial"}:
+        # Keep the old physical snapshot/label until the next read delivers.
+        # Partial uses the same canonical projector, with unconfirmed rights.
         window._startup_local_only = False
     else:
         _set_library_startup_status(window, local_only=True)
@@ -208,6 +216,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     generation = self._identity_context_generation
     all_profiles = getattr(self, "_library_all_profiles", False) is True
     local_only = getattr(self, "_startup_local_only", False) is True
+    unconfirmed = not local_only and getattr(self, "_startup_sync_state", None) == "partial"
     lookup = getattr(service, "identity_by_id", None)
     admitted_identity = lookup(identity_id) if callable(lookup) and identity_id else None
 
@@ -226,15 +235,18 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             # rows; never scan or call a supplier in this browse mode.
             from .library_global_projection import global_library_display_rows
             return global_library_display_rows(
-                (service.library_entries_all_profiles(local_only=True)
+                (service.library_entries_all_profiles(local_only=True, include_unconfirmed=True)
+                 if unconfirmed else service.library_entries_all_profiles(local_only=True)
                  if local_only else service.library_entries_all_profiles()),
                 viewing_identity_id=identity_id,
             )
         if refresh_covers:
             service.catalog_scan(force_covers=True)
-        if local_only:
+        if local_only or unconfirmed:
             if scan and not refresh_covers:
                 service.catalog_scan()
+            if unconfirmed:
+                return service.local_library_entries(identity_id=identity_id, include_unconfirmed=True)
             return service.local_library_entries(identity_id=identity_id)
         return service.library_entries(identity_id=identity_id, scan=scan and not refresh_covers)
     def ok(entries: list[dict[str, Any]]) -> None:
@@ -251,7 +263,8 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             return
         if (not self._identity_request_current(identity_id, generation)
                 or (scope is not None and not _same_library_scope(scope, _library_scope(self)))
-                or local_only != (getattr(self, "_startup_local_only", False) is True)):
+                or local_only != (getattr(self, "_startup_local_only", False) is True)
+                or unconfirmed != (not local_only and getattr(self, "_startup_sync_state", None) == "partial")):
             self.refresh_library(False)
             return
         self._show_library_entries(entries)

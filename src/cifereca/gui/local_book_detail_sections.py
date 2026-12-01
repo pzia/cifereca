@@ -21,6 +21,8 @@ def possession_usage_label(possession, provider_name: str) -> str:
     """
     kind = possession.get("kind") if type(possession) is dict else None
     state = possession.get("state") if type(possession) is dict else None
+    if state == "unconfirmed":
+        return f"Droit enregistré, non confirmé : {provider_name}"
     if kind == "owned" and state == "active":
         return f"Achat possédé en ligne : {provider_name}"
     if kind == "owned" and state == "archived":

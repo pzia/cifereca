@@ -1270,7 +1270,8 @@ def _unlinked_remote_entitlement_key(entitlement: dict[str, Any],
 
 def library_entries(self, *, identity_id: str, scan: bool=False, logger,
                     include_public_documentary: bool=False,
-                    local_only: bool=False) -> list[dict[str, Any]]:
+                    local_only: bool=False,
+                    unconfirmed_remote: bool=False) -> list[dict[str, Any]]:
     """Canonical Library projection for a profile pinned before worker admission.
 
     Local rows are grouped by content identity (SHA-256/Artifact) rather than
@@ -1283,7 +1284,9 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         return []
     if type(include_public_documentary) is not bool or (include_public_documentary and scan is not False):
         raise ValueError("library_documentary_read_only")
-    if type(local_only) is not bool or (local_only and (scan or include_public_documentary)):
+    if (type(local_only) is not bool or type(unconfirmed_remote) is not bool
+            or ((local_only or unconfirmed_remote) and (scan or include_public_documentary))
+            or (local_only and unconfirmed_remote)):
         raise ValueError("library_local_projection_read_only")
     _lib_started = time.monotonic()
     logger.info("TRACE library-entries begin identity=%s filesystem_scan=%s", identity_id, "requested" if scan else "skipped")
@@ -1351,7 +1354,7 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         placement_id = str(row.get("placement_id") or "")
         # The opening view is a physical projection, not the legacy
         # declaration-only compatibility path or a cached provider right.
-        if local_only and not placement_id:
+        if (local_only or unconfirmed_remote) and not placement_id:
             continue
         scoped_local_path = None
         if placement_id or metadata.get("imported_from") == "backup_items":
@@ -1846,7 +1849,27 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         project_local_origin_public_c(
             self.storage, result, identity_id=identity_id,
         )
-    if not local_only:
+    if unconfirmed_remote:
+        # Partial coverage is not evidence that a stored entitlement is
+        # current, nor evidence of its absence. Keep the descriptive card
+        # and its exact origin, but never project cached active rights as
+        # active. Native private-catalogue cards retain their existing exact
+        # selected-offer admission (fresh provider proof required on click).
+        for row in result:
+            if row.get("possessions"):
+                row["possessions"] = [
+                    {**right, "state": "unconfirmed"}
+                    if right.get("state") == "active" else right
+                    for right in row["possessions"]
+                ]
+                row["entitlement_type"] = None
+                row["entitlement_id"] = None
+                row["loan_id"] = None
+                row["due_at"] = None
+                row.pop("_exact_loan_cover_proofs", None)
+                if not row.get("local") and row["state"] != "remote_archived":
+                    row["state"] = "remote_unconfirmed"
+    elif not local_only:
         from .notice_c_purchase_library_projection import project_purchase_library_notices
         project_purchase_library_notices(self.storage, result, identity_id=identity_id)
     logger.info("TRACE library-entries end identity=%s count=%s dt=%.3fs", identity_id, len(result), time.monotonic()-_lib_started)

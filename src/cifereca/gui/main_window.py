@@ -1593,6 +1593,8 @@ class MainWindow(Adw.ApplicationWindow):
             return "Achetable"
         if state == "remote_catalog":
             return "Notice de catalogue · sans droit attesté"
+        if state == "remote_unconfirmed":
+            return "Notice enregistrée · droit distant non confirmé"
         if state == "missing":
             return "Fichier manquant"
         return state.replace("_", " ").strip().capitalize() or "Disponible"

@@ -254,31 +254,45 @@ def test_recent_postcommit_invalidation_never_restarts_after_close():
 
 
 def test_startup_projection_reads_while_connection_has_no_result():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
     from cifereca.gui import startup_coordinator
     host = _harness()
     host._startup_local_only = True
     host._startup_sync_state = "pending"
     host.service.local_library_entries = lambda *, identity_id: [{"identity_id": identity_id, "local": True}]
     idle = []
+    blocked, release = Event(), Event()
     def connect(*, local_ready):
         host.service._source_context_epoch = 1
         local_ready()
+        blocked.set()
+        assert release.wait(5), "synthetic provider release missing"
         return {"connected": [], "errors": {}}
     host.service.connect_configured = lambda: pytest.fail("legacy connection")
     host.service.connect_configured_for_startup = connect
     startup_coordinator.connect_configured_sources(host, idle_add=idle.append)
     assert len(host.runner.requests) == 1
     connection = host.runner.requests[0]
-    connection.work()
-    assert len(idle) == 1
-    idle[0]()  # GTK delivery before connection.ok / any opening Sync
-    assert len(host.runner.requests) == 3
-    for request in host.runner.requests[1:]:
-        request.ok(request.work())
-    assert host.library_shown == [[{"identity_id": "alice", "local": True}]]
-    assert host.recent_shown == [[{"identity_id": "alice"}]]
-    library_refresh.refresh_startup_local_views(host)
-    assert len(host.runner.requests) == 3
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        future = pool.submit(connection.work)
+        try:
+            assert blocked.wait(5)
+            assert not future.done()
+            assert len(idle) == 1
+            idle[0]()  # actual connection worker still blocked
+            assert len(host.runner.requests) == 3
+            reads = [(request, pool.submit(request.work)) for request in host.runner.requests[1:]]
+            for request, read in reads:
+                request.ok(read.result(timeout=5))
+            assert not future.done()
+            assert host.library_shown == [[{"identity_id": "alice", "local": True}]]
+            assert host.recent_shown == [[{"identity_id": "alice"}]]
+            library_refresh.refresh_startup_local_views(host)
+            assert len(host.runner.requests) == 3
+        finally:
+            release.set()
+        future.result(timeout=5)
 
 
 def test_opening_commit_promotes_library_once_after_local_read():
@@ -302,10 +316,23 @@ def test_opening_commit_promotes_library_once_after_local_read():
 def test_failed_or_partial_opening_does_not_promote_persisted_rights(status):
     host = _harness()
     host._startup_local_only = True
-    host.service.local_library_entries = lambda **_: [{"title": "local"}]
+    calls = []
+    def local_read(**kwargs):
+        calls.append(kwargs)
+        return [{"title": "local"}]
+    host.service.local_library_entries = local_read
     host.service.library_entries = lambda **_: pytest.fail("unconfirmed rights")
     library_refresh.startup_sync_outcome(host, status)
     host.refresh_library()
     request = host.runner.requests[-1]
     request.ok(request.work())
     assert host.library_shown == [[{"title": "local"}]]
+    assert calls == ([{"identity_id": "alice", "include_unconfirmed": True}]
+                     if status == "partial" else [{"identity_id": "alice"}])
+    if status == "partial":
+        host.service.library_entries = lambda **_: [{"title": "canonical"}]
+        library_refresh.startup_sync_outcome(host, "success")
+        library_refresh.invalidate_library(host)
+        request = host.runner.requests[-1]
+        request.ok(request.work())
+        assert host.library_shown[-1] == [{"title": "canonical"}]

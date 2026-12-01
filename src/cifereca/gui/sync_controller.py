@@ -1407,7 +1407,7 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
                 # Optional performance capture may never break Sync delivery.
                 pass
 
-        from .library_refresh import startup_sync_outcome
+        from cifereca.gui.library_refresh import startup_sync_outcome
         identities = summary.get("identities")
         mirror = summary.get("catalog_mirror")
         complete = (
@@ -1424,7 +1424,7 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
         record_gtk_phase("render", started)
         # Both views must observe the commit even when an explicit or
         # automatic read was already in flight.
-        from .library_refresh import invalidate_library, invalidate_recent
+        from cifereca.gui.library_refresh import invalidate_library, invalidate_recent
         invalidate_library(self)
         invalidate_recent(self)
         acquisitions = sum(int(x.get("new_acquisitions") or 0) for x in summary.get("identities", []))
@@ -1459,7 +1459,7 @@ def run_opening_sync(self, control: Gtk.Widget | None = None, *, deep: bool = Fa
     def err(exc: BaseException) -> None:
         if not opening_scope_current():
             return
-        from .library_refresh import startup_sync_outcome
+        from cifereca.gui.library_refresh import startup_sync_outcome
         startup_sync_outcome(self, "failed")
         from cifereca.locking import LockBusyError
         if isinstance(exc, LockBusyError):
