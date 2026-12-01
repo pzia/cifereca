@@ -173,10 +173,16 @@ def test_preview_records_digest_mismatch_without_authorizing_mutation():
     api, store = API(), Store()
     result = auto.cycle(api, None, store, SHA, "123",
                         exclusions=lambda *_: set(),
-                        preview=lambda *_, **kw: projection(1010, digest="f" * 64))
+                        preview=lambda _api, n, excluded, *, stock:
+                        projection(n, digest="f" * 64 if n == 1010 else None))
+    assert result["status"] == "STOCK_PREVIEW_DONE"
+    assert result["new"] == result["received"] == 2
+    assert [r["preview"]["number"] for r in result["receipts"]] == [1010, 1012]
     assert result["receipts"][0]["matches_reconstruction"] is False
-    assert store.receipts[1010]["preview"]["authorization_verified"] is False
-    assert store.receipts[1010]["preview"]["destruction_enabled"] is False
+    assert result["receipts"][1]["matches_reconstruction"] is True
+    for n in (1010, 1012):
+        assert store.receipts[n]["preview"]["authorization_verified"] is False
+        assert store.receipts[n]["preview"]["destruction_enabled"] is False
 
 
 @pytest.mark.parametrize("field,value", [
