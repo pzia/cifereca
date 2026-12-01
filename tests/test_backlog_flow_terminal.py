@@ -122,3 +122,49 @@ class TestFlowTerminal(unittest.TestCase):
         self.api.replace_body.assert_called_once_with(9000, "original")
         self.stage.purge.assert_not_called()
         self.assertEqual(c.unit_split(self.live)[1][-1], c.UNIT_RESTORED + self.receipt)
+
+    def test_prior_main_review_requires_exact_started_purge(self):
+        old = self.current
+        self.current = "d" * 40
+        with self.assertRaisesRegex(c.Refusal, "prior-main review"):
+            self.purge()
+        self.stage.purge.assert_not_called()
+        self.current = old
+        def lost(key, commit):
+            self.remove_ref(key, commit)
+            raise c.Refusal("ambiguous deletion acknowledgement")
+        self.stage.purge.side_effect = lost
+        with self.assertRaisesRegex(c.Refusal, "ambiguous deletion"):
+            self.purge()
+        self.current = "d" * 40
+        self.assertEqual(self.purge()["status"], "UNIT_PURGED")
+        self.assertEqual(self.purge()["status"], "UNIT_PURGED")
+        self.stage.purge.assert_called_once()
+
+    def test_prior_main_review_with_changed_evidence_refused(self):
+        self.review["evidence"] = [{"path": "AGENTS.md", "sha256": c.sha256(b"old")}]
+        def lost(key, commit):
+            self.remove_ref(key, commit)
+            raise c.Refusal("ambiguous deletion acknowledgement")
+        self.stage.purge.side_effect = lost
+        with self.assertRaisesRegex(c.Refusal, "ambiguous deletion"):
+            c.unit_purge(self.api, self.stage, self.review, self.current, evidence_at=lambda *_: b"old")
+        with self.assertRaisesRegex(c.Refusal, "canonical evidence changed"):
+            c.unit_purge(self.api, self.stage, self.review, "d" * 40, evidence_at=lambda *_: b"new")
+        self.assertFalse(c.unit_split(self.live)[1][-1].startswith(c.UNIT_PURGED))
+
+    def test_flow_terminal_recognizes_pending_and_purged_without_reopening(self):
+        def lost(key, commit):
+            self.remove_ref(key, commit)
+            raise c.Refusal("ambiguous deletion acknowledgement")
+        self.stage.purge.side_effect = lost
+        with self.assertRaisesRegex(c.Refusal, "ambiguous deletion"):
+            self.purge()
+        self.assertEqual(c.flow_purge_terminal(self.live, None)["status"], "FLOW_PURGE_PENDING")
+        self.assertEqual(self.purge()["status"], "UNIT_PURGED")
+        self.assertEqual(c.flow_purge_terminal(self.live, None)["status"], "FLOW_PURGED")
+        with self.assertRaisesRegex(c.Refusal, "journal state conflict"):
+            c.flow_purge_terminal(self.live, self.commit)
+        self.live["issue"]["body"] = "diverged"
+        with self.assertRaisesRegex(c.Refusal, "journal state conflict"):
+            c.flow_purge_terminal(self.live, None)

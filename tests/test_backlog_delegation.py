@@ -1,0 +1,288 @@
+"""#8564 delegated authorization and exact flow purge routing, synthetic ports."""
+import json
+from unittest.mock import Mock, patch
+
+import pytest
+
+from scripts import backlog_compaction as core
+from scripts import backlog_delegation as delegation
+
+
+SHA = "a" * 40
+
+
+def context():
+    policy = {"version": 1, "repository": core.REPO,
+              "principal": {"login": "pzia", "id": core.OWNER_ID},
+              "modes": ["flow-purge"]}
+    review = {"action": "purge", "number": 9000,
+              "generation": "2026-12-01T01:00:00Z",
+              "stage_sha": "b" * 40, "manifest_sha256": "c" * 64,
+              "main_sha": SHA, "reviewed": True, "reason": "No new knowledge after review",
+              "evidence": []}
+    return {
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": core.REPO,
+        "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA,
+        "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_WORKFLOW_REF": core.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
+        "GITHUB_ACTOR": "pzia", "GITHUB_TRIGGERING_ACTOR": "pzia",
+        "GITHUB_ACTOR_ID": str(core.OWNER_ID),
+        "BACKLOG_DELEGATED_AUTHORITY": json.dumps(policy),
+        "BACKLOG_FLOW_PURGE_ENABLED": "true",
+        "BACKLOG_FLOW_REVIEW": json.dumps(review),
+    }
+
+
+@pytest.fixture
+def activated(monkeypatch):
+    monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", True)
+
+
+def test_runtime_guard_is_closed():
+    assert delegation.DELEGATED_REQUESTS_ENABLED is False
+    with pytest.raises(core.Refusal, match="not activated"):
+        delegation.flow_purge_request(context(), SHA)
+
+
+def test_exact_delegate_admitted(activated):
+    authority, review = delegation.flow_purge_request(context(), SHA)
+    assert authority == {"login": "pzia", "id": core.OWNER_ID, "mode": "flow-purge"}
+    assert review["number"] == 9000
+
+
+@pytest.mark.parametrize("key,value", [
+    ("GITHUB_ACTOR", "other"), ("GITHUB_ACTOR_ID", "987654"),
+    ("GITHUB_TRIGGERING_ACTOR", "other"), ("GITHUB_RUN_ATTEMPT", "2"),
+    ("GITHUB_REF", "refs/heads/topic"), ("GITHUB_SHA", "d" * 40),
+    ("GITHUB_EVENT_NAME", "issues"), ("GITHUB_REPOSITORY", "other/repo"),
+    ("GITHUB_WORKFLOW_REF", "other/workflow"), ("BACKLOG_DELEGATED_AUTHORITY", ""),
+    ("BACKLOG_FLOW_PURGE_ENABLED", "false"), ("BACKLOG_UNIT_ENABLED", "true"),
+    ("BACKLOG_LEGACY_3205_ENABLED", "true"),
+])
+def test_context_refusals_precede_remote_access(activated, key, value):
+    env = context()
+    env[key] = value
+    api, stage = Mock(), Mock()
+    with pytest.raises(core.Refusal):
+        delegation.run_flow_purge(env, SHA, api=api, stage=stage)
+    assert not api.mock_calls and not stage.mock_calls
+
+
+@pytest.mark.parametrize("principal", [
+    {"login": "other", "id": core.OWNER_ID},
+    {"login": "PZIA", "id": 987654},
+    {"login": "pzia", "id": 987654},
+])
+def test_unapproved_principal_cannot_expand_delegation(activated, principal):
+    env = context()
+    policy = json.loads(env["BACKLOG_DELEGATED_AUTHORITY"])
+    policy["principal"] = principal
+    env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(policy)
+    # Keep the actual actor authenticated as pzia: a request cannot replace
+    # the principal in the permanent policy. Actor spoofing is tested separately.
+    api, stage = Mock(), Mock()
+    with pytest.raises(core.Refusal, match="invalid delegated principal"):
+        delegation.run_flow_purge(env, SHA, api=api, stage=stage)
+    assert not api.mock_calls and not stage.mock_calls
+
+
+def test_mode_authority_is_not_transferable(activated):
+    with pytest.raises(core.Refusal, match="mode not authorized"):
+        delegation.authorize(context(), SHA, "stock-cycle")
+
+
+@pytest.mark.parametrize("key,value", [
+    ("number", 874), ("number", 3205), ("number", 8418),
+    ("generation", core.STOCK_CUTOFF), ("main_sha", "invalid"),
+    ("reviewed", False), ("action", "restore"),
+])
+def test_review_envelope_refused_before_remote_access(activated, key, value):
+    env = context()
+    review = json.loads(env["BACKLOG_FLOW_REVIEW"])
+    review[key] = value
+    env["BACKLOG_FLOW_REVIEW"] = json.dumps(review)
+    api, stage = Mock(), Mock()
+    with pytest.raises(core.Refusal):
+        delegation.run_flow_purge(env, SHA, api=api, stage=stage)
+    assert not api.mock_calls and not stage.mock_calls
+
+
+def test_reuses_writer_after_protected_inventory(activated):
+    env = context()
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    with patch.object(core, "main_guard") as guard, \
+         patch.object(core, "stock_exclusions", return_value={777}) as exclusions, \
+         patch.object(core, "unit_purge", return_value={"status": "UNIT_PURGED", "number": 9000}) as purge:
+        result = delegation.run_flow_purge(env, SHA, api=api, stage=stage)
+        guard.assert_called_once_with(api, SHA)
+        exclusions.assert_called_once_with(api, stage)
+        purge.assert_called_once_with(api, stage, json.loads(env["BACKLOG_FLOW_REVIEW"]), SHA,
+                                      core.STOCK_PROTECTED | {777, 8564})
+    assert result["delegated_authority"]["id"] == core.OWNER_ID
+
+
+def test_dynamic_exclusion_prevents_purge(activated):
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    with patch.object(core, "main_guard"), \
+         patch.object(core, "stock_exclusions", return_value={9000}), \
+         patch.object(core, "unit_purge") as purge:
+        with pytest.raises(core.Refusal, match="protected issue"):
+            delegation.run_flow_purge(context(), SHA, api=api, stage=stage)
+        purge.assert_not_called()
+
+
+def stock_context():
+    env = context()
+    policy = json.loads(env["BACKLOG_DELEGATED_AUTHORITY"])
+    policy["modes"] = ["stock-cycle", "stock-purge"]
+    policy["stock_limits"] = {"max_issues": 1, "categories": ["diffuse"],
+                              "cutoff": core.STOCK_CUTOFF}
+    env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(policy)
+    env["BACKLOG_FLOW_PURGE_ENABLED"] = "false"
+    env["BACKLOG_STOCK_ENABLED"] = "true"
+    env["BACKLOG_STOCK_POLICY"] = json.dumps({
+        "cutoff": core.STOCK_CUTOFF, "category": "diffuse",
+        "approvals": [{"number": 1010, "manifest_sha256": "e" * 64, "public_and_inactive": True}],
+    })
+    return env
+
+
+def test_stock_delegation_retains_static_guard(activated):
+    with pytest.raises(core.Refusal, match="stock switch"):
+        delegation.stock_request(stock_context(), SHA, "stock-cycle")
+
+
+def test_stock_delegation_calls_common_campaign(activated, monkeypatch):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    env = stock_context()
+    with patch.object(core, "main_guard"), patch.object(core, "stock_exclusions", return_value=set()), \
+         patch.object(core, "unit_cycle", return_value={"status": "STOCK_DONE"}) as cycle:
+        result = delegation.run_stock(env, SHA, "stock-cycle", api=api, stage=stage)
+        policy = json.loads(env["BACKLOG_STOCK_POLICY"])
+        cycle.assert_called_once_with(api, stage, {1010: policy["approvals"][0]}, {8564},
+                                      stock=(core.STOCK_CUTOFF, "diffuse", None))
+    assert result["status"] == "STOCK_DONE"
+
+
+@pytest.mark.parametrize("change", ["category", "cohort", "cutoff", "missing_limits"])
+def test_stock_limits_refused_before_remote(activated, monkeypatch, change):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    env = stock_context()
+    policy = json.loads(env["BACKLOG_STOCK_POLICY"])
+    authority = json.loads(env["BACKLOG_DELEGATED_AUTHORITY"])
+    if change == "category":
+        policy["category"] = "dense"
+    elif change == "cohort":
+        policy["approvals"].append({"number": 1012, "manifest_sha256": "f" * 64, "public_and_inactive": True})
+    elif change == "cutoff":
+        authority["stock_limits"]["cutoff"] = "2026-11-01T00:00:00Z"
+    else:
+        del authority["stock_limits"]
+    env["BACKLOG_STOCK_POLICY"] = json.dumps(policy)
+    env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(authority)
+    api, stage = Mock(), Mock()
+    with pytest.raises(core.Refusal):
+        delegation.run_stock(env, SHA, "stock-cycle", api=api, stage=stage)
+    assert not api.mock_calls and not stage.mock_calls
+
+
+def comment_event(mode="flow-purge"):
+    request = json.loads(context()["BACKLOG_FLOW_REVIEW"]) if mode != "probe" else {}
+    user = {"login": "pzia", "id": core.OWNER_ID}
+    timestamp = "2026-12-01T08:00:00Z"
+    return {"action": "created", "repository": {"full_name": core.REPO},
+            "issue": {"number": 8564, "state": "closed"}, "sender": user,
+            "comment": {"id": 123456, "user": user, "created_at": timestamp,
+                        "updated_at": timestamp,
+                        "issue_url": core.API + "/issues/8564",
+                        "body": delegation.COMMAND_PREFIX + json.dumps(
+                            {"mode": mode, "main_sha": SHA, "request": request})}}
+
+
+def comment_context(tmp_path, event):
+    path = tmp_path / "event.json"
+    path.write_text(json.dumps(event), encoding="utf-8")
+    return {**context(), "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_EVENT_PATH": str(path)}
+
+
+def test_comment_ingress_binds_request_and_rereads_exact_comment(tmp_path, activated):
+    event = comment_event()
+    env = comment_context(tmp_path, event)
+    mode, normalized, comment = delegation.comment_request(env, SHA)
+    assert mode == "flow-purge"
+    assert delegation.flow_purge_request(normalized, SHA)[1] == json.loads(context()["BACKLOG_FLOW_REVIEW"])
+    api = Mock()
+    api.get.return_value = [event["comment"]]
+    delegation.verify_comment(api, comment)
+    api.get.assert_called_once_with("/issues/8564/comments?per_page=100&page=1")
+
+
+@pytest.mark.parametrize("change", ["author", "sender", "edited", "issue", "action", "main", "prefix"])
+def test_comment_ingress_refuses_drift(tmp_path, change):
+    event = comment_event()
+    if change == "author":
+        event["comment"]["user"] = {"login": "other", "id": 42}
+    elif change == "sender":
+        event["sender"] = {"login": "other", "id": 42}
+    elif change == "edited":
+        event["comment"]["updated_at"] = "2026-12-01T08:01:00Z"
+    elif change == "issue":
+        event["issue"]["number"] = 874
+    elif change == "action":
+        event["action"] = "edited"
+    elif change == "main":
+        event["comment"]["body"] = event["comment"]["body"].replace(SHA, "d" * 40)
+    else:
+        event["comment"]["body"] = "ordinary comment"
+    with pytest.raises(core.Refusal):
+        delegation.comment_request(comment_context(tmp_path, event), SHA)
+
+
+def test_comment_readback_refuses_edit_or_absence():
+    comment = comment_event()["comment"]
+    api = Mock()
+    api.get.return_value = [{**comment, "body": "edited"}]
+    with pytest.raises(core.Refusal, match="comment drift"):
+        delegation.verify_comment(api, comment)
+    api.get.return_value = []
+    with pytest.raises(core.Refusal, match="comment missing"):
+        delegation.verify_comment(api, comment)
+
+
+def test_probe_is_read_only_without_activating_delegation(tmp_path):
+    event = comment_event("probe")
+    mode, _, comment = delegation.comment_request(comment_context(tmp_path, event), SHA)
+    assert mode == "probe"
+    assert delegation.DELEGATED_REQUESTS_ENABLED is False
+    api = Mock(spec=core.ReadOnlyAPI)
+    api.get.return_value = [event["comment"]]
+    with patch.object(core, "main_guard") as guard:
+        result = delegation.probe(api, SHA, comment)
+    guard.assert_called_once_with(api, SHA)
+    assert result["status"] == "DELEGATION_CHANNEL_VERIFIED"
+    assert result["destruction_enabled"] is False
+
+
+def test_flow_purge_authority_coexists_with_stock(activated):
+    env = context()
+    env.update(BACKLOG_STOCK_ENABLED="true", BACKLOG_STOCK_PURGE_ENABLED="true")
+    assert delegation.flow_purge_request(env, SHA)[1]["number"] == 9000
+
+
+def test_stock_campaign_authority_coexists_with_flow_and_stock_purge(activated, monkeypatch):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    env = stock_context()
+    env.update(BACKLOG_FLOW_PURGE_ENABLED="true", BACKLOG_STOCK_PURGE_ENABLED="true")
+    assert 1010 in delegation.stock_request(env, SHA, "stock-cycle")[1][1]
+
+
+def test_prior_main_review_is_forwarded_to_common_writer(activated):
+    env = context()
+    review = json.loads(env["BACKLOG_FLOW_REVIEW"])
+    review["main_sha"] = "d" * 40
+    env["BACKLOG_FLOW_REVIEW"] = json.dumps(review)
+    assert delegation.flow_purge_request(env, SHA)[1] == review

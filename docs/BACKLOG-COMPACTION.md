@@ -223,3 +223,22 @@ La purge logique n'est pas une preuve d'effacement physique.
 #8200. Les deux nettoyeurs protègent `staging/backlog/*`. Le
 [contrat v1 historique](https://github.com/pzia/cifereca/blob/0ab5a86347f43582376d044971b8a920e999e64d/docs/BACKLOG-COMPACTION.md)
 est une référence de lecture uniquement. Aucune réactivation ni dégel global.
+
+### Réception de la délégation unifiée (#8564)
+
+Arbitrage propriétaire du 01/12/2026 : les agents opérant sous `pzia` sont habilités à agir sous délégation permanente bornée. L'identité GitHub authentifie l'action, la politique permanente autorise le mode et le périmètre ; aucune distinction technique entre agent et propriétaire n'est revendiquée. Le point d'entrée `scripts/backlog_delegation.py` est une frontière d'admission du workflow unique, pas un deuxième writer. La variable de dépôt `BACKLOG_DELEGATED_AUTHORITY` est administrée séparément des demandes. Exemple de structure, **non activé** :
+
+```json
+{"version":1,"repository":"pzia/cifereca","principal":{"login":"pzia","id":11092036},"modes":["flow-purge","stock-cycle","stock-purge"],"stock_limits":{"max_issues":1,"categories":["diffuse"],"cutoff":"2026-12-01T00:00:00Z"}}
+```
+
+Le connecteur agent permet de créer un commentaire, pas de lancer directement un dispatch Actions. Canal retenu : commentaire **créé** sur #8564 clos, première ligne `BACKLOG-DELEGATED v1`, suivie d'un objet JSON exact `{"mode":"flow-purge","main_sha":"<main>","request":{...}}` ; `request` contient la revue exacte ou la politique STOCK bornée selon le mode. Le workflow vérifie le contexte GitHub, login/ID/sender et ref main, relit le commentaire par ID sur #8564 et refuse modification, absence ou divergence. Aucun texte historique ni secret dans la demande. Le ticket de contrôle #8564 est exclu de façon permanente par UNIT_EXCLUDED, propagé à STOCK et FLUX. Le dispatch manuel reste compatible. Un commentaire de sonde avec mode `probe` et request vide, SHA main exact, peut qualifier le canal en lecture seule, sans activer les gardes. Les événements sans préfixe et ceux d'autres tickets n'allouent pas de job de délégation. La sérialisation des mutations reste commune. Une demande interrompue ou non reçue doit être réconciliée par l'agent, pas automatiquement considérée comme DONE ; GitHub concurrency ne garantit pas une file FIFO.
+
+Recette bornée, dans l'ordre :
+1. Réception CI du HEAD exact ; gardes fermées. Vérifier les refus synthétiques de principal, contexte, mode, limites, exclusions et dérive, et les ports communs.
+2. Recevoir la sonde réelle du canal agent sur main ; exclusion globale de #8564 déjà vérifiée. Faire recevoir la politique permanente FLUX (classe, labels, quiescence et exclusions) et les limites STOCK.
+3. Après autorisation opérationnelle explicite et bornée, recevoir un ticket FLUX éligible : clôture ou rattrapage H:17, staging vérifié avant écriture, DONE authentifié, capitalisation utile ou verdict motivé sans connaissance nouvelle. Tester reprise après interruption, sans réécrire un ticket terminal.
+4. Recevoir une revue exacte par Backlog habilité et purger logiquement via `unit_purge`. Rejouer l'autorisation exacte pour tester l'idempotence et la reprise après perte d'accusé. La reprise sur un main avancé requiert le SHA courant dans l'enveloppe de commande et la revue initiale inchangée, liée par empreinte au journal PURGE-START authentifié ; les preuves sont revérifiées sur main courant. Une revue ancienne sans START exact est refusée. Le FLUX reconnaît les états FLOW_PURGE_PENDING et FLOW_PURGED sans recréer de staging. Les autorisations permanentes FLUX/STOCK peuvent coexister sous le groupe de sérialisation commun ; pilote et legacy restent incompatibles.
+5. Qualifier ensuite une campagne STOCK finie déclenchée par l'agent habilité, reprendre jusqu'à STOCK_DONE, recevoir les purges autorisées et mesurer le gain net sur périmètre figé (issues, stagings, journaux, documents, curseurs), coûts et absence de perte indispensable. Ne déclarer RUN qu'après réception des preuves et de l'objectif applicable.
+
+Aucune activation, purge ou réouverture de #8564 par cette recette. #874, #3205, #8418 et Focus concurrents restent protégés.

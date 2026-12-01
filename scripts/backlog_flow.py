@@ -45,6 +45,12 @@ def inspect(n, *, engine, api, stage, excluded, measure=None):
         return {"number": n, "status": "EXCLUDED"}
     key = engine.unit_key(live["issue"])
     commit = generation_ref(n, key, engine, stage)
+    terminal = engine.flow_purge_terminal(live, commit)
+    if terminal is not None:
+        engine.require(engine.snapshot(api, n, closed=None) == live
+                       and generation_ref(n, key, engine, stage) == commit,
+                       "flow terminal observation drift")
+        return terminal
     if commit is None:
         manifest = engine.unit_plan(live, PROTECTED | set(excluded))
         raw = engine.encode(manifest)
@@ -321,8 +327,8 @@ def workflow_context(env, current, engine):
         "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": current,
         "GITHUB_WORKFLOW_REF": engine.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
     }.items()), "invalid flow workflow context")
-    engine.require(all(env.get(k) != "true" for k in ("BACKLOG_STOCK_ENABLED",
-        "BACKLOG_STOCK_PURGE_ENABLED", "BACKLOG_UNIT_ENABLED", "BACKLOG_LEGACY_3205_ENABLED")),
+    engine.require(all(env.get(k) != "true" for k in ("BACKLOG_UNIT_ENABLED",
+        "BACKLOG_LEGACY_3205_ENABLED")),
         "conflicting flow admission")
     kind = env.get("GITHUB_EVENT_NAME")
     engine.require(kind in ("issues", "schedule", "workflow_dispatch"), "invalid flow trigger")
@@ -440,6 +446,9 @@ def apply_candidate(n, *, engine, api, stage, excluded, approvals, now=None):
                 "flow standing quiescence pending", "flow staging admission missing", "unit admission receipt drift"}:
             raise
         return {"number": n, "status": "REFUSED", "reason": str(exc)}
+    if result["status"] in ("FLOW_PURGED", "FLOW_PURGE_PENDING"):
+        engine.require(result["number"] == n, "unexpected flow terminal receipt")
+        return result
     engine.require(result["status"] in ("UNIT_PARTIAL", "UNIT_DONE")
                    and result["number"] == n and received == [result["manifest_sha256"]]
                    and (result["status"] != "UNIT_DONE" or result["pending"] == 0),
