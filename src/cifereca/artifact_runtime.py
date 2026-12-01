@@ -1241,17 +1241,23 @@ class ArtifactExecutionBrokerImpl:
         from .locking import InterProcessLock, LockBusyError
         from .paths import acquisition_lock_file
         try:
-            with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True):
+            with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True) as consumer:
                 return self._execute_transform_under_lease(
                     request, transformer_plugin_id=transformer_plugin_id,
-                    control=control, admission=admission)
+                    control=control, admission=admission, consumer=consumer)
         except LockBusyError as error:
             raise _VariantConflict("Publication locale déjà en cours",
                                    code="artifact_variant_publication_busy") from error
 
     def _execute_transform_under_lease(self, request, *, transformer_plugin_id="", control=None,
-                                       admission=None):
-        owner, current, _transaction_current = admission or (None, lambda: None, None)
+                                       admission=None, consumer):
+        owner, admitted_current, _transaction_current = admission or (None, lambda: None, None)
+
+        def current():
+            if not consumer.consumer_current():
+                raise _VariantConflict("Lease de transformation révoquée",
+                                       code="artifact_variant_publication_busy")
+            admitted_current()
         if self._durable_variant_publication and admission is None:
             raise _VariantConflict("Confirmation de transformation requise",
                                    code="artifact_transform_scope_unverified")
@@ -3059,13 +3065,18 @@ class ArtifactRoutingBrokerImpl:
         from .locking import InterProcessLock, LockBusyError
         from .paths import acquisition_lock_file
         try:
-            with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True):
-                return self._transfer_under_lease(plan, control, admitted=admitted)
+            with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True) as consumer:
+                return self._transfer_under_lease(plan, control, admitted=admitted, consumer=consumer)
         except LockBusyError as error:
             raise _VariantConflict("Bibliothèque occupée : transfert indisponible",
                                    code="artifact_route_source_busy") from error
 
-    def _transfer_under_lease(self, plan, control=None, *, admitted=None):
+    def _transfer_under_lease(self, plan, control=None, *, admitted=None, consumer=None):
+        def require_consumer():
+            if consumer is None or not consumer.consumer_current():
+                raise _VariantConflict("Lease de transfert révoquée",
+                                       code="artifact_route_source_busy")
+
         recorder = getattr(self.service, "_record_action", None)
         try:
             # A caller can hold a previously constructed (or synthetic) plan
@@ -3076,6 +3087,7 @@ class ArtifactRoutingBrokerImpl:
                     "Transfert USB non autorisé : utiliser la synchronisation "
                     "USB canonique avec droits et confirmation vérifiés."
                 )
+            require_consumer()
             if control is not None: control.check_cancelled(); control.report(current=0,total=1,message=plan.summary)
             manager=getattr(self.service,"plugin_manager",None)
             if manager is None: raise RuntimeError("plugin manager unavailable")
@@ -3107,7 +3119,9 @@ class ArtifactRoutingBrokerImpl:
                                            code="artifact_route_scope_changed")
             importer=getattr(resolved.service,"import_artifact",None)
             if not callable(importer): raise UnsupportedOperation("La cible ne supporte pas import_artifact")
+            require_consumer()
             result=importer(ArtifactInput(path=lease.path,artifact_id=plan.request.artifact.artifact_id,title="",format=plan.request.artifact.format.format,sha256=plan.request.artifact.sha256),plan.target.target.target_id,filename=plan.filename)
+            require_consumer()
             destination=Path(result.path)
             if not destination.is_file(): raise NotFound("La cible n'a pas matérialisé le fichier", code="storage_transfer_missing")
             copied_sha=sha256_file(destination)
@@ -3119,6 +3133,7 @@ class ArtifactRoutingBrokerImpl:
                            != lease.source_directory_stamp):
                     raise _VariantConflict("Placement source modifié",
                                            code="artifact_route_scope_changed")
+            require_consumer()
             placement_id=self.service.storage.placement_put({"artifact_id":plan.request.artifact.artifact_id,"path":str(destination),"identity_id":lease.source_identity_id,"provider_id":"storage","state":"present","last_seen_at":int(time.time()),"metadata":{"placement_kind":"storage","storage_target_id":plan.target.target.target_id,"storage_plugin_id":plan.target.plugin_id,"relative_path":str(result.relative_path)}})
             row=self.service.storage.placement_get(placement_id); placement=_placement_ref(row) if row else None
             if control is not None: control.report(current=1,total=1,message="Transfert terminé")

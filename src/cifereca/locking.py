@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import stat
 import sys
@@ -31,7 +32,7 @@ def _open_existing_regular_lock(path: Path):
     """POSIX no-follow read-only open, all ancestors, no mkdir or truncate."""
     if os.name != "posix" or path.anchor != "/" or not path.name or ".." in path.parts:
         raise LockBusyError("strict_lock_path_unavailable")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     directory = os.open("/", flags)
     fd = None
     try:
@@ -232,3 +233,76 @@ class InterProcessLock:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.release()
+
+
+def _bootstrap_reader_lock(path: Path):
+    """Create an absent persistent lock without following or truncating names."""
+    if path.anchor != "/" or not path.name or ".." in path.parts:
+        raise LockBusyError("reader_lock_path_unavailable")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    directory = os.open("/", flags)
+    try:
+        for name in path.parent.parts[1:]:
+            child = os.open(name, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        try:
+            fd = os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+                         os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600, dir_fd=directory)
+        except FileExistsError:
+            return
+        try:
+            os.fsync(fd)
+            os.fsync(directory)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def shared_physical_reader(path: Path):
+    """Synchronous physical read lifetime, not a path-returning capability.
+
+    POSIX shared locks allow independent readers to coexist and exclude all
+    exclusive acquisition/writer locks. A same-thread ordinary writer may
+    nest a read under its own lineage, but a strict native writer may not
+    lend its authority. Windows retains the ordinary exclusive fallback.
+    """
+    path = Path(path)
+    key = os.path.normcase(os.path.abspath(os.path.expanduser(str(path))))
+    if os.name != "posix" or key in InterProcessLock._registry():
+        with InterProcessLock(path, reentrant=True, consumer=True) as lease:
+            if not lease.consumer_current():
+                raise LockBusyError("reader_lock_revoked")
+            yield lease.consumer_current
+        return
+    try:
+        handle = _open_existing_regular_lock(path)
+    except FileNotFoundError:
+        _bootstrap_reader_lock(path)
+        handle = _open_existing_regular_lock(path)
+    with handle:
+        import fcntl
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockBusyError("reader_lock_busy") from exc
+        original = os.fstat(handle.fileno())
+        pid, thread = os.getpid(), get_ident()
+
+        def current():
+            try:
+                if handle.closed or (os.getpid(), get_ident()) != (pid, thread):
+                    return False
+                with _open_existing_regular_lock(path) as named:
+                    live = os.fstat(named.fileno())
+                    return (live.st_dev, live.st_ino) == (original.st_dev, original.st_ino)
+            except (OSError, RuntimeError, ValueError):
+                return False
+
+        if not current():
+            raise LockBusyError("reader_lock_revoked")
+        # Closing the descriptor releases the kernel's shared lock. No lock
+        # bytes are changed on the read path.
+        yield current
