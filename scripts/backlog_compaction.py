@@ -19,7 +19,7 @@ API = "https://api.github.com/repos/" + REPO
 DOCS = ("AGENTS.md", "BACKLOG.md", *(".agents/roles/" + n + ".md" for n in
         ("README", "backlog", "cicd", "core", "focus", "plugins", "ux")),
         "docs/AGENT-DELIVERY-POLICY.md", "docs/CORE-P1-3913-DIAGNOSTIC-TOOLS.md",
-        "docs/BACKLOG-COMPACTION.md")
+        "docs/TEST-ORGANIZATION.md", "docs/BACKLOG-COMPACTION.md")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REFERENCE = re.compile(r"https?://[^\s<>()\]\`]+|(?<![\w/])#\d+\b")
 MAX_PAGES = 20
@@ -364,12 +364,13 @@ class GitStage:
             require(verifier.read_remote(n, commit) == raw, "remote staging verification failed")
         return commit
 
-    def advance_cursor(self, previous, page, *, campaign=None):
+    def advance_cursor(self, previous, page, *, campaign=None, stock_total=None, stock_ids=None):
         key = "cursor-v2"
         require(type(page) is int and 1 <= page <= 9999, "invalid scan page")
         require(self.remote_head(key) == previous, "cursor ref drift")
         raw = encode({"version": 2, "repository": REPO, "next_page": page,
-                      **({"campaign": campaign} if campaign is not None else {})})
+                      **({"campaign": campaign, "stock_total": stock_total, "stock_ids": stock_ids}
+                         if campaign is not None else {})})
         commit = self.make_commit(raw)
         ref = stage_ref(key)
         self.run("push", "--force-with-lease=" + ref + ":" + (previous or ""), self.remote, commit + ":" + ref)
@@ -1047,14 +1048,16 @@ def unit_restore(api, stage, review, current, excluded=(), evidence_at=canonical
 # General activation remains closed. Owner-authorized pilot #874 only.
 UNIT_WRITES_ENABLED = False
 STOCK_WRITES_ENABLED = False
+STOCK_PURGE_ENABLED = False
 UNIT_PILOT_ENABLED = True
 UNIT_PILOT_APPROVAL = {"number": 874,
                        "manifest_sha256": "105b9cf62cd829b7ace200a883494313391bd8c651e666601b533ffdb9f67496",
                        "public_and_inactive": True}
 
-def unit_workflow_context(env, current, *, manual=False, pilot=False, legacy=False, stock=False):
+def unit_workflow_context(env, current, *, manual=False, pilot=False, legacy=False, stock=False, stock_purge=False):
     require((STOCK_WRITES_ENABLED and stock and manual) or
-            (not stock and UNIT_WRITES_ENABLED) or (UNIT_PILOT_ENABLED and pilot and manual)
+            (STOCK_PURGE_ENABLED and stock_purge and manual) or
+            (not stock and not stock_purge and UNIT_WRITES_ENABLED) or (UNIT_PILOT_ENABLED and pilot and manual)
             or (LEGACY_3205_PURGE_ENABLED and legacy and manual),
             "unit mutations not activated")
     require(all(env.get(k) == v for k, v in {
@@ -1098,9 +1101,14 @@ def stock_admission(env, current):
     unit_workflow_context(env, current, manual=True, stock=True)
     require(env.get("BACKLOG_STOCK_ENABLED") == "true"
             and env.get("BACKLOG_UNIT_ENABLED") != "true"
-            and env.get("BACKLOG_LEGACY_3205_ENABLED") != "true", "stock switch closed or conflicting")
+            and env.get("BACKLOG_LEGACY_3205_ENABLED") != "true"
+            and env.get("BACKLOG_STOCK_PURGE_ENABLED") != "true", "stock switch closed or conflicting")
     policy = strict_json(env.get("BACKLOG_STOCK_POLICY", "{}"))
-    exact_keys(policy, ("cutoff", "category", "approvals"))
+    exact_keys(policy, ("cutoff", "category", "approvals", "predecessor")
+               if isinstance(policy, dict) and "predecessor" in policy else ("cutoff", "category", "approvals"))
+    predecessor = policy.get("predecessor")
+    require(predecessor is None or (type(predecessor) is str and
+            bool(re.fullmatch(r"[0-9a-f]{64}", predecessor))), "invalid stock predecessor")
     require(policy["category"] in STOCK_CATEGORIES, "invalid stock category")
     require(timestamp(policy["cutoff"]) <= timestamp(STOCK_CUTOFF), "stock cutoff exceeds campaign boundary")
     approvals = unit_policy(encode(policy["approvals"]))
@@ -1108,25 +1116,111 @@ def stock_admission(env, current):
     return policy, approvals
 
 
+def stock_cursor(stage, previous):
+    raw = stage.read_remote("cursor-v2", previous)
+    cursor = strict_json(raw)
+    exact_keys(cursor, ("version", "repository", "next_page", "campaign", "stock_total", "stock_ids"))
+    require(encode(cursor) == raw and cursor["version"] == 2 and cursor["repository"] == REPO
+            and type(cursor["campaign"]) is str and bool(re.fullmatch(r"[0-9a-f]{64}", cursor["campaign"])),
+            "invalid stock cursor")
+    ids = cursor["stock_ids"]
+    total, page = cursor["stock_total"], cursor["next_page"]
+    require(type(ids) is list and 1 <= len(ids) <= 10000 and
+            all(type(n) is int and n > 0 and n not in STOCK_PROTECTED for n in ids)
+            and ids == sorted(set(ids)) and type(total) is int and 1 <= total <= min(100, len(ids))
+            and type(page) is int and 1 <= page <= total + 1, "invalid stock cursor")
+    return cursor
+
+
+def stock_purge_admission(env, current):
+    require(STOCK_PURGE_ENABLED, "stock purge not activated")
+    unit_workflow_context(env, current, manual=True, stock_purge=True)
+    require(env.get("BACKLOG_STOCK_PURGE_ENABLED") == "true"
+            and all(env.get(k) != "true" for k in ("BACKLOG_STOCK_ENABLED",
+                "BACKLOG_UNIT_ENABLED", "BACKLOG_LEGACY_3205_ENABLED")), "stock purge switch closed or conflicting")
+    return strict_json(env.get("BACKLOG_STOCK_REVIEW", "{}"))
+
+
+def stock_purge(api, stage, review, current, excluded):
+    n, _ = unit_review(review, current, excluded, "purge", canonical_evidence)
+    require(n not in STOCK_PROTECTED and timestamp(review["generation"]) <= timestamp(STOCK_CUTOFF),
+            "outside historical stock")
+    previous = stage.remote_head("cursor-v2")
+    require(previous is not None, "stock campaign missing")
+    cursor = stock_cursor(stage, previous)
+    require(cursor["next_page"] == cursor["stock_total"] + 1 and n in cursor["stock_ids"],
+            "stock campaign not received")
+    return unit_purge(api, stage, review, current, excluded)
+
+
+def stock_gain(report, document_reader=doc_texts):
+    """Aggregate a fixed declared scope; imported measurements are not independently certified."""
+    exact_keys(report, ("scope", "before", "after", "before_main", "after_main", "cursor_bytes"))
+    scope = report["scope"]
+    require(type(scope) is list and 1 <= len(scope) <= 10000 and
+            all(type(n) is int and n > 0 and n not in STOCK_PROTECTED for n in scope)
+            and len(set(scope)) == len(scope), "invalid stock gain scope")
+    def count(value):
+        require(type(value) is int and 0 <= value < 2**63, "invalid stock byte count")
+        return value
+    def totals(rows, after):
+        require(type(rows) is list and len(rows) == len(scope), "incomplete stock gain scope")
+        seen, ticket_bytes, stage_bytes = set(), 0, 0
+        for row in rows:
+            exact_keys(row, ("number", "bytes", "staging_bytes"))
+            n = number(row["number"])
+            require(n not in seen, "duplicate stock gain row")
+            seen.add(n)
+            ticket_bytes += count(row["bytes"])
+            stage_bytes += count(row["staging_bytes"])
+        require(seen == set(scope), "stock gain scope drift")
+        return ticket_bytes, stage_bytes
+    before_tickets, before_stage = totals(report["before"], False)
+    after_tickets, after_stage = totals(report["after"], True)
+    before_docs = metrics(list(document_reader(checked_sha(report["before_main"])).values()))["bytes"]
+    after_docs = metrics(list(document_reader(checked_sha(report["after_main"])).values()))["bytes"]
+    cursor = count(report["cursor_bytes"])
+    before = before_tickets + before_stage + before_docs
+    after = after_tickets + after_stage + after_docs + cursor
+    require(before > 0, "empty stock gain baseline")
+    return {"status": "STOCK_REPORTED_GAIN", "scope_sha256": sha256(encode(sorted(scope))),
+            "issues": len(scope), "before_bytes": before, "after_bytes": after,
+            "net_gain_bytes": before - after, "target_met_on_reported_scope": 10 * (before - after) >= 3 * before,
+            "document_before_bytes": before_docs, "document_after_bytes": after_docs,
+            "staging_before_bytes": before_stage, "staging_after_bytes": after_stage,
+            "cursor_bytes": cursor, "global_gain_proven": False}
+
+
 def unit_cycle(api, stage, approvals, excluded, closure=None, *, stock=None):
-    """One bounded page, durable CAS cursor; the same writer handles close and sweep."""
     if stock is not None:
         require(closure is None and bool(approvals), "stock campaign requires manual bounded admissions")
         require(not (set(approvals) & (STOCK_PROTECTED | set(excluded))), "protected stock admission")
-        campaign = sha256(encode({"cutoff": stock[0], "category": stock[1],
+        predecessor = stock[2] if len(stock) == 3 else None
+        campaign = sha256(encode({"cutoff": stock[0], "category": stock[1], "predecessor": predecessor,
                                   "approvals": [approvals[n] for n in sorted(approvals)]}))
         ids = sorted(approvals)
         previous = stage.remote_head("cursor-v2")
-        page = 1
+        page, admitted, start = 1, ids, previous is None
         if previous:
-            raw = stage.read_remote("cursor-v2", previous)
-            cursor = strict_json(raw)
-            exact_keys(cursor, ("version", "repository", "next_page", "campaign"))
-            require(encode(cursor) == raw and cursor["version"] == 2
-                    and cursor["repository"] == REPO and cursor["campaign"] == campaign,
-                    "stock cursor campaign drift")
-            page = cursor["next_page"]
-        require(type(page) is int and 1 <= page <= len(ids) + 1, "invalid stock cursor")
+            cursor = stock_cursor(stage, previous)
+            if cursor["campaign"] == campaign:
+                page, admitted = cursor["next_page"], cursor["stock_ids"]
+                require(cursor["stock_total"] == len(ids) and set(ids) <= set(admitted), "stock cursor scope drift")
+            else:
+                require(cursor["next_page"] == cursor["stock_total"] + 1
+                        and predecessor == cursor["campaign"], "stock cursor campaign drift")
+                require(not (set(ids) & set(cursor["stock_ids"])), "stock admission already recorded")
+                admitted = sorted(set(ids) | set(cursor["stock_ids"]))
+                start = True
+        else:
+            require(predecessor is None, "stock predecessor missing")
+        require(len(admitted) <= 10000, "stock campaign limit")
+        if start:
+            # Bind the whole cohort before any issue or staging mutation.
+            stage.advance_cursor(previous, 1, campaign=campaign, stock_total=len(ids), stock_ids=admitted)
+            previous = stage.remote_head("cursor-v2")
+            require(previous is not None and stock_cursor(stage, previous)["campaign"] == campaign,
+                    "stock cursor start not verified")
         if page == len(ids) + 1:
             return {"status": "STOCK_DONE", "campaign": campaign, "next_page": page}
         n = ids[page - 1]
@@ -1134,7 +1228,7 @@ def unit_cycle(api, stage, approvals, excluded, closure=None, *, stock=None):
         require(result["status"] in ("UNIT_DONE", "UNIT_PARTIAL"), "unexpected stock result")
         next_page = page + int(result["status"] == "UNIT_DONE")
         if next_page != page:
-            stage.advance_cursor(previous, next_page, campaign=campaign)
+            stage.advance_cursor(previous, next_page, campaign=campaign, stock_total=len(ids), stock_ids=admitted)
         return {"status": "STOCK_DONE" if next_page == len(ids) + 1 else "STOCK_PROGRESS",
                 "campaign": campaign, "page": page, "next_page": next_page, "results": [result]}
     if not approvals:
@@ -1186,22 +1280,32 @@ def unit_event_number(env):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "stock-preview", "stock-cycle", "unit-cycle", "unit-purge", "unit-restore", "legacy-3205-purge"))
+    parser.add_argument("mode", choices=("audit", "unit-preview", "unit-scan", "stock-preview", "stock-cycle", "stock-purge", "stock-report", "unit-cycle", "unit-purge", "unit-restore", "legacy-3205-purge"))
     parser.add_argument("--issues", default="")
     parser.add_argument("--stock-cutoff", default=STOCK_CUTOFF)
     parser.add_argument("--stock-category", choices=sorted(STOCK_CATEGORIES))
     args = parser.parse_args(argv)
     try:
+        if args.mode == "stock-report":
+            raw = sys.stdin.buffer.read(STAGE_LIMIT + 1)
+            require(len(raw) <= STAGE_LIMIT, "stock report too large")
+            print(json.dumps(stock_gain(strict_json(raw)), ensure_ascii=False, sort_keys=True))
+            return 0
         current = head()
         token = os.environ.get("GITHUB_TOKEN", "")
-        api = (WriteAPI if args.mode in ("unit-cycle", "stock-cycle", "unit-purge", "unit-restore", "legacy-3205-purge") else ReadOnlyAPI)(token)
+        api = (WriteAPI if args.mode in ("unit-cycle", "stock-cycle", "stock-purge", "unit-purge", "unit-restore", "legacy-3205-purge") else ReadOnlyAPI)(token)
         if args.mode == "stock-cycle":
             policy, approvals = stock_admission(os.environ, current)
             with tempfile.TemporaryDirectory(prefix="backlog-stock-cycle-") as directory:
                 stage = GitStage(directory, token)
                 excluded = stock_exclusions(api, stage)
                 result = unit_cycle(api, stage, approvals, excluded,
-                                    stock=(policy["cutoff"], policy["category"]))
+                                    stock=(policy["cutoff"], policy["category"], policy.get("predecessor")))
+        elif args.mode == "stock-purge":
+            review = stock_purge_admission(os.environ, current)
+            with tempfile.TemporaryDirectory(prefix="backlog-stock-purge-") as directory:
+                stage = GitStage(directory, token)
+                result = stock_purge(api, stage, review, current, stock_exclusions(api, stage))
         elif args.mode == "legacy-3205-purge":
             review = strict_json(os.environ.get("BACKLOG_LEGACY_3205_REVIEW", "{}"))
             legacy_3205_authorize(os.environ, current, review)
