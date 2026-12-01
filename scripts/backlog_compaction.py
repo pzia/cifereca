@@ -88,7 +88,8 @@ class ReadOnlyAPI:
         flow = re.fullmatch(r"/issues\?state=closed&sort=updated&direction=asc&per_page=5&since=(\d{4}-\d\d-\d\dT\d\d%3A\d\d%3A\d\dZ)&page=[1-9]\d{0,3}", path)
         if flow:
             timestamp(flow.group(1).replace("%3A", ":"))
-        require(bool(flow) or path in ("", "/git/ref/heads/main") or re.fullmatch(
+        active = re.fullmatch(r"/issues\?state=open&sort=created&direction=asc&per_page=100&page=[1-9]\d{0,3}", path)
+        require(bool(flow) or bool(active) or path in ("", "/git/ref/heads/main") or re.fullmatch(
             r"/issues\?state=closed&sort=created&direction=asc&per_page=5&page=[1-9]\d{0,3}", path) or re.fullmatch(
             r"/issues/[1-9]\d*(?:/(?:comments|sub_issues)\?per_page=100&page=[1-9]\d*)?", path),
             "forbidden API path")
@@ -130,6 +131,77 @@ class WriteAPI(ReadOnlyAPI):
 
     def replace_comment(self, comment_id, body):
         return self._request("PATCH", f"/issues/comments/{number(comment_id)}", 200, {"body": body})
+
+def active_reference_guard(api, target, *, reserve=0):
+    """Fail closed on active issue/PR conversation references before FLUX writes.
+
+    Two complete bounded observations, including native children and comments.
+    No search-index dependency, no logs of source text. Not an atomic REST lock:
+    procedural quiescence remains necessary through the subsequent writer.
+    """
+    target = number(target)
+    require(type(reserve) is int and reserve >= 0, "invalid active reference reserve")
+    pattern = re.compile(r"(?:#|/issues/)" + str(target) + r"(?!\d)", re.IGNORECASE)
+
+    def get(path):
+        require(type(api.remaining) is int and api.remaining > reserve,
+                "active reference budget insufficient")
+        return api.get(path)
+
+    def pages(path):
+        rows = []
+        for page in range(1, MAX_PAGES + 1):
+            batch = get(path + str(page))
+            require(type(batch) is list and len(batch) <= 100,
+                    "invalid active reference page")
+            rows.extend(batch)
+            if len(batch) < 100:
+                return rows
+        raise Refusal("active reference pagination incomplete")
+
+    def unique(rows, key):
+        require(all(type(row) is dict for row in rows), "invalid active reference row")
+        ids = [number(row.get(key)) for row in rows]
+        require(len(ids) == len(set(ids)), "active reference pagination drift")
+        return ids
+
+    def check_text(body):
+        require(body is None or type(body) is str, "invalid active reference text")
+        require(not pattern.search(body or ""), "active incoming reference")
+
+    def scan():
+        rows = pages("/issues?state=open&sort=created&direction=asc&per_page=100&page=")
+        unique(rows, "number")
+        observed = []
+        for row in rows:
+            n = number(row["number"])
+            require(row.get("state") == "open" and n != target,
+                    "active reference scope drift")
+            check_text(row.get("body"))
+            count = row.get("comments")
+            require(type(count) is int and count >= 0, "invalid active comment count")
+            comments = pages(f"/issues/{n}/comments?per_page=100&page=")
+            unique(comments, "id")
+            require(len(comments) == count, "active reference pagination drift")
+            for comment in comments:
+                require(type(comment.get("body")) is str, "invalid active reference text")
+                check_text(comment["body"])
+            children = []
+            if "pull_request" not in row:
+                summary = row.get("sub_issues_summary")
+                require(type(summary) is dict and type(summary.get("total")) is int
+                        and summary["total"] >= 0, "active relation metadata missing")
+                if summary["total"]:
+                    children = pages(f"/issues/{n}/sub_issues?per_page=100&page=")
+                    child_ids = unique(children, "number")
+                    require(len(children) == summary["total"], "active relation pagination drift")
+                    require(target not in child_ids, "active incoming reference")
+            observed.append((row, sorted(comments, key=lambda x: x["id"]),
+                             sorted(children, key=lambda x: x["number"])))
+        return fingerprint(observed)
+
+    require(scan() == scan(), "active reference observation drift")
+
 
 def issue_data(api, n, closed=True):
     path = "/issues/" + str(number(n))

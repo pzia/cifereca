@@ -176,6 +176,7 @@ def run_flow_purge(env, current, *, api, stage):
     public_repository(api)
     excluded = set(core.stock_exclusions(api, stage)) | {CONTROL_ISSUE}
     core.require(review["number"] not in excluded, "protected issue")
+    core.active_reference_guard(api, review["number"], reserve=6 * (2 + core.MAX_PAGES))
     result = core.unit_purge(api, stage, review, current, core.STOCK_PROTECTED | excluded)
     core.require(result["status"] == "UNIT_PURGED"
                  and result["number"] == review["number"], "unexpected flow purge receipt")
