@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from functools import wraps
 from pathlib import Path, PurePosixPath
 import time
 from typing import Any, Callable
@@ -12,6 +13,26 @@ from .device_usb_dry_run import inspect_usb_dry_run
 from .device_usb_live_source import prepare_usb_live_source
 
 
+def _library_read_consumer(copy):
+    """Retain the common library lease across source preparation and copy."""
+    @wraps(copy)
+    def guarded(*args, **kwargs):
+        from ..locking import InterProcessLock, LockBusyError
+        from ..paths import acquisition_lock_file
+
+        lease = InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True)
+        try:
+            lease.acquire()
+        except LockBusyError:
+            return UsbCopyExecution("blocked", "usb_copy_library_busy")
+        try:
+            return copy(*args, **kwargs, _consumer_current=lease.consumer_current)
+        finally:
+            lease.release()
+    return guarded
+
+
+@_library_read_consumer
 def execute_usb_library_copy(
     *, storage: Any, journal: UsbCopyJournal | None = None, lock_root: Path, placement_id: str,
     mountpoint: Path, consent: UsbCopyConsent, rights: UsbCopyRightsEvidence | None = None,
@@ -19,6 +40,7 @@ def execute_usb_library_copy(
     policy_verifier: Callable[[UsbCopyRightsEvidence], bool] | None = None,
     plugin_manager: Any, plugin_id: str, registry_generation: int,
     check_cancelled: Callable[[], None] | None = None,
+    _consumer_current: Callable[[], bool],
 ) -> UsbCopyExecution:
     """Compose Core's live source guard, fresh inventory and supervised write.
 
@@ -26,6 +48,8 @@ def execute_usb_library_copy(
     Local copies need no independent rights verifier. The whole managed area is reviewed under the volume lock before
     consuming consent, so moved books are detected as well as name collisions.
     """
+    if not _consumer_current():
+        return UsbCopyExecution("blocked", "usb_copy_library_busy")
     if journal is None:
         from .device_usb_operation_journal import SqliteUsbOperationJournal
         journal = SqliteUsbOperationJournal(storage)
@@ -34,10 +58,14 @@ def execute_usb_library_copy(
         consent=consent, rights=rights, current_profile=current_profile,
         policy_verifier=policy_verifier,
     )
+    if not _consumer_current():
+        return UsbCopyExecution("blocked", "usb_copy_library_busy")
     if source is None:
         return UsbCopyExecution("blocked", "usb_copy_source_unverified")
 
     def review_target() -> bool:
+        if not _consumer_current():
+            return False
         reviewed = inspect_usb_dry_run(
             storage=storage, identity_id=consent.identity_id, device_id=consent.device_id,
             artifact_id=consent.artifact_id, identity_root=source.identity_root,
@@ -50,9 +78,13 @@ def execute_usb_library_copy(
             return False
         row = reviewed.rows[0]
         return (
-            row.artifact_id == consent.artifact_id and row.observed == "missing"
+            _consumer_current() and row.artifact_id == consent.artifact_id and row.observed == "missing"
             and row.action == "upload_candidate" and row.executable is False
         )
+
+    def revalidate(live_consent, live_rights):
+        return (_consumer_current() and source.revalidate(live_consent, live_rights)
+                and _consumer_current())
 
     directory = mountpoint / PurePosixPath(consent.target_relative_path).parent
     try:
@@ -65,7 +97,7 @@ def execute_usb_library_copy(
             journal=journal, lock_root=lock_root, mount=source.mount, directory_fd=fd,
             consent=consent, rights=rights, payload=source.payload,
             plugin_manager=plugin_manager, plugin_id=plugin_id, registry_generation=registry_generation,
-            revalidate=source.revalidate, check_cancelled=check_cancelled, review_target=review_target,
+            revalidate=revalidate, check_cancelled=check_cancelled, review_target=review_target,
         )
     finally:
         os.close(fd)
