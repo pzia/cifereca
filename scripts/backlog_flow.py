@@ -349,7 +349,10 @@ FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS = 360
 def flow_policy(env, engine):
     engine.require(FLOW_COMPACTION_ENABLED and env.get("BACKLOG_FLOW_COMPACTION_ENABLED") == "true",
                    "flow compaction not activated")
-    raw = env.get("BACKLOG_FLOW_APPROVALS", "")
+    return parse_flow_policy(env.get("BACKLOG_FLOW_APPROVALS", ""), engine)
+
+
+def parse_flow_policy(raw, engine):
     engine.require(type(raw) is str and 0 < len(raw.encode()) <= 65536, "invalid flow policy size")
     policy = engine.strict_json(raw)
     engine.require(type(policy["version"]) is int and policy["version"] in (1, 2)
@@ -533,3 +536,94 @@ def run_flow(env, current, now, *, engine, api, stage, accept):
     return {"status": proposal["status"], "cursor_sha": commit,
             "cursor_bytes": proposal.get("cursor_bytes", 0), "results": proposal["results"],
             "compaction_enabled": writing, "destruction_enabled": False}
+
+
+# Temporary named V1 receipt only. This is not permission for the general
+# FLUX cursor, closure/schedule triggers, a second generation or any purge.
+NAMED_V1_NUMBER = 8542
+NAMED_V1_GENERATION = "2026-12-01T14:19:15Z"
+NAMED_V1_MANIFEST_SHA256 = "1edd11c0ef75de7ea516ee3a54f0c3aa3f481d0a23604ff805e74edf3d7b40ba"
+NAMED_V1_MODE = "flow-v1-8542"
+NAMED_V1_CONFLICTS = (
+    "BACKLOG_FLOW_CURSOR_ENABLED", "BACKLOG_FLOW_COMPACTION_ENABLED",
+    "BACKLOG_FLOW_PURGE_ENABLED", "BACKLOG_STOCK_ENABLED",
+    "BACKLOG_STOCK_PURGE_ENABLED", "BACKLOG_UNIT_ENABLED",
+    "BACKLOG_LEGACY_3205_ENABLED",
+)
+
+
+def named_v1_policy(env, current, engine):
+    """Authenticate the manual owner dispatch before constructing remote ports."""
+    engine.checked_sha(current)
+    engine.require(env.get("BACKLOG_FLOW_V1_8542_ENABLED") == "true",
+                   "named V1 not activated")
+    engine.require(not FLOW_CURSOR_WRITES_ENABLED and not FLOW_COMPACTION_ENABLED
+                   and all(env.get(k) != "true" for k in NAMED_V1_CONFLICTS),
+                   "conflicting named V1 admission")
+    engine.require(all(env.get(k) == v for k, v in {
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": engine.REPO,
+        "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_SHA": current, "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_WORKFLOW_REF": engine.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
+        "GITHUB_ACTOR": "pzia", "GITHUB_TRIGGERING_ACTOR": "pzia",
+        "GITHUB_ACTOR_ID": str(engine.OWNER_ID), "BACKLOG_FLOW_V1_MODE": NAMED_V1_MODE,
+    }.items()), "invalid named V1 workflow context")
+    approvals = parse_flow_policy(env.get("BACKLOG_FLOW_V1_REVIEW", ""), engine)
+    engine.require(set(approvals) == {NAMED_V1_NUMBER}
+                   and len(approvals[NAMED_V1_NUMBER]) == 3,
+                   "named V1 scope refused")
+    generation, approval, review = approvals[NAMED_V1_NUMBER]
+    engine.require(generation == NAMED_V1_GENERATION
+                   and approval["manifest_sha256"] == NAMED_V1_MANIFEST_SHA256,
+                   "named V1 generation or manifest drift")
+    engine.require(review.get("main_sha") == current and review.get("reviewed") is True,
+                   "named V1 review main or authorization drift")
+    return approvals
+
+
+def run_named_v1(env, current, *, engine, api, stage):
+    """Direct visit, without any cursor, through the existing common writer."""
+    approvals = named_v1_policy(env, current, engine)
+    engine.require(isinstance(api, engine.WriteAPI), "named V1 writer port required")
+    grant_reference_review_budget(approvals, engine, api)
+    engine.main_guard(api, current)
+    excluded = engine.stock_exclusions(api, stage)
+    n = NAMED_V1_NUMBER
+    engine.require(n not in PROTECTED and n not in engine.UNIT_EXCLUDED
+                   and n not in excluded, "protected named V1 issue")
+    require_public_repository(api, engine)
+    engine.active_reference_guard(api, n, reserve=9 * (2 + engine.MAX_PAGES),
+                                  review=approvals[n][2], current=current)
+    result = apply_candidate(n, engine=engine, api=api, stage=stage,
+                             excluded=excluded, approvals=approvals)
+    engine.require(result.get("number") == n
+                   and result["status"] in ("UNIT_PARTIAL", "UNIT_DONE"),
+                   "named V1 not received")
+    return {**result, "main_sha": current, "cursor_written": False,
+            "destruction_enabled": False}
+
+
+def named_v1_main():
+    """Workflow host only; the engine remains the sole staging/corpus writer."""
+    import os
+    import tempfile
+    import json
+    from . import backlog_compaction as engine
+    try:
+        current = engine.head()
+        named_v1_policy(os.environ, current, engine)
+        token = os.environ.get("GITHUB_TOKEN", "")
+        with tempfile.TemporaryDirectory(prefix="backlog-flow-named-v1-") as directory:
+            result = run_named_v1(os.environ, current, engine=engine,
+                                  api=engine.WriteAPI(token),
+                                  stage=engine.GitStage(directory, token))
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return 0
+    except engine.Refusal as exc:
+        print(json.dumps({"status": "REFUSED", "reason": str(exc),
+                          "destruction_enabled": False}, sort_keys=True))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(named_v1_main())
