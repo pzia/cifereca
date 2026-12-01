@@ -1,5 +1,6 @@
 """Actual native writer under a separately constituted synthetic Core and UID."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from hashlib import sha256
 import os
 from pathlib import Path
 import select
@@ -74,10 +75,12 @@ def _worker(base, fd, case):
         owner = service.current_identity
         root = base / "library"
         old = root / owner.directory_name / "Acquisitions" / "opaque.epub"
-        body = _book(TYPED).getvalue()
-        assert old.read_bytes() == body
+        # The independently seeded EPUB may embed ZIP timestamps. Preserve
+        # its actual bytes and validate the indexed content identity.
+        body = old.read_bytes()
         row = core.storage.placement_for_path(old)
         assert row is not None
+        assert row["artifact_id"] == "sha256:" + sha256(body).hexdigest()
         lock_path = acquisition_lock_file(create=False)
         manager = PluginManager(
             package_store=PackageStore(base / "organizer-packages"),
@@ -170,6 +173,19 @@ def _argv(mode, case):
     return [sys.executable, "-I", "-B", "-c", code, mode, case]
 
 
+@contextmanager
+def _hold_contending_lock(path):
+    # The privileged test supervisor holds the same kernel lock without
+    # rewriting the persistent lock's bytes, mode or ownership.
+    import fcntl
+    with path.open("rb") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 @pytest.mark.parametrize("case", CASES)
 def test_independent_native_writer(case):
     if sys.platform != "linux" or os.geteuid() != 0:
@@ -203,7 +219,7 @@ def test_independent_native_writer(case):
             replacement.rename(lock_path)
         # A distinct unprivileged UID cannot traverse the allocation; the
         # trusted root supervisor can deliberately hold the canonical lock.
-        lock = InterProcessLock(lock_path) if case == "contention" else nullcontext()
+        lock = _hold_contending_lock(lock_path) if case == "contention" else nullcontext()
         with lock:
             stdout, stderr = worker.communicate(input="execute\n", timeout=60)
         assert worker.returncode == 0, (stdout, stderr)

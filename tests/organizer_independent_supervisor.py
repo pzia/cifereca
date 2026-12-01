@@ -62,7 +62,9 @@ def _fresh_synthetic_allocation():
     uid = _fresh_uid()
     with TemporaryDirectory(prefix="cifereca-independent-", dir="/tmp") as name:
         parent = Path(name)
-        parent.chmod(0o711)
+        # Strict lock opens every ancestor O_RDONLY | O_DIRECTORY.
+        # Root owns this non-writable parent; the corpus stays private 0700.
+        parent.chmod(0o755)
         base = parent / "synthetic"
         base.mkdir(mode=0o700)
         os.chown(base, uid, uid)
