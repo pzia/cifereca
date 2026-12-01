@@ -14,6 +14,9 @@ from .source_convergence import (
     plan_convergence,
 )
 from .canonical_recovery import _exact_borrower_bound_in_db
+from .canonical_presence_timing import (
+    measure_presence, record_placement_counts, timed_presence_plan,
+)
 from .derived_variant_publication import _verified_variant_file
 from .library_inventory import _open_root
 from ..plugin_api.provider_rights_observation import ProviderRightsSnapshot
@@ -91,6 +94,7 @@ def _verified_copy(
         return False
 
 
+@timed_presence_plan
 def plan_existing_verified_presence(
     storage,
     snapshot: ProviderRightsSnapshot,
@@ -121,7 +125,9 @@ def plan_existing_verified_presence(
         for row in snapshot.rights if row.provider_attested
     }
     if not source_keys:
-        return plan_convergence((snapshot,))
+        record_placement_counts(())
+        with measure_presence("decision_ms"):
+            return plan_convergence((snapshot,))
 
     scope = snapshot.scope
 
@@ -214,7 +220,7 @@ def plan_existing_verified_presence(
                 raise ValueError("canonical_presence_evidence_over_budget")
             return owner_dir, bound, origins_raw, placements_raw
 
-    with storage._lock:
+    with measure_presence("sql_read_ms"), storage._lock:
         db = storage._connect()
         if db.in_transaction:
             raise ValueError("canonical_presence_nested_transaction")
@@ -223,49 +229,52 @@ def plan_existing_verified_presence(
     owner_dir, bound, origins_raw, placements_raw = exact
     reserved_dirs = frozenset((owner_dir,)) if owner_dir else frozenset()
 
-    origins = []
-    hashes: set[str] = set()
-    # A stale or disabled connection is not an admitted current right.
-    # Retain its historical SQL rows, but do not report a present entitlement.
-    for link_id, identity_id, evidence_ref, branch, edition, right, kind, artifact_id, sha, size in (
-        origins_raw if bound else ()
-    ):
-        try:
-            key = SourceKey(scope, edition, right, kind, branch)
-            if (key not in source_keys or type(evidence_ref) is not str
-                    or not evidence_ref or type(sha) is not str
-                    or type(size) is not int or size <= 0
-                    or artifact_id != "sha256:" + sha):
+    with measure_presence("origin_projection_ms"):
+        origins = []
+        hashes: set[str] = set()
+        # A stale or disabled connection is not an admitted current right.
+        # Retain its historical SQL rows, but do not report a present entitlement.
+        for link_id, identity_id, evidence_ref, branch, edition, right, kind, artifact_id, sha, size in (
+            origins_raw if bound else ()
+        ):
+            try:
+                key = SourceKey(scope, edition, right, kind, branch)
+                if (key not in source_keys or type(evidence_ref) is not str
+                        or not evidence_ref or type(sha) is not str
+                        or type(size) is not int or size <= 0
+                        or artifact_id != "sha256:" + sha):
+                    continue
+                origin = OriginEvidence(
+                    kind="provider", artifact_sha256=sha, source=key,
+                    attested=True, identity_id=identity_id, origin_ref=link_id,
+                    proof_ref=evidence_ref,
+                )
+                origins.append(origin)
+                hashes.add(sha)
+            except ValueError:
+                # Malformed legacy rows are not elevated to provider evidence.
                 continue
-            origin = OriginEvidence(
-                kind="provider", artifact_sha256=sha, source=key,
-                attested=True, identity_id=identity_id, origin_ref=link_id,
-                proof_ref=evidence_ref,
-            )
-            origins.append(origin)
-            hashes.add(sha)
-        except ValueError:
-            # Malformed legacy rows are not elevated to provider evidence.
-            continue
 
-    placements = []
-    if owner_dir and hashes:
-        for placement_id, path, identity, state, artifact_id, sha, size in placements_raw:
-            if sha not in hashes or artifact_id != "sha256:" + sha:
-                continue
-            valid = _verified_copy(
-                path, root=library_root, owner_directory=owner_dir,
-                registered_directories=reserved_dirs, size=size, sha256=sha,
-            )
-            placements.append(PlacementEvidence(
-                identity_id=identity, placement_id=placement_id, sha256=sha,
-                size=size, verified=valid,
-                verification_ref="sha256:" + sha if valid else "",
-            ))
+    with measure_presence("placement_verification_ms"):
+        placements = []
+        if owner_dir and hashes:
+            for placement_id, path, identity, state, artifact_id, sha, size in placements_raw:
+                if sha not in hashes or artifact_id != "sha256:" + sha:
+                    continue
+                valid = _verified_copy(
+                    path, root=library_root, owner_directory=owner_dir,
+                    registered_directories=reserved_dirs, size=size, sha256=sha,
+                )
+                placements.append(PlacementEvidence(
+                    identity_id=identity, placement_id=placement_id, sha256=sha,
+                    size=size, verified=valid,
+                    verification_ref="sha256:" + sha if valid else "",
+                ))
+    record_placement_counts(placements)
     # Hashing happened outside the SQLite lock. Do not return a stale
     # positive OR a speculative negative plan when the evidence database
     # changed during that interval. Never settle a caller-owned transaction.
-    with storage._lock:
+    with measure_presence("sql_recheck_ms"), storage._lock:
         active = storage._connect()
         if active is not db or active.in_transaction:
             raise ValueError("canonical_presence_snapshot_changed")
@@ -278,6 +287,7 @@ def plan_existing_verified_presence(
                 raise ValueError("canonical_presence_snapshot_changed")
     # Deliberately no completed ProfileScan: this checks possible positive
     # satisfaction only, not exhaustive local absence or download permission.
-    return plan_convergence(
-        (snapshot,), origins=tuple(origins), placements=tuple(placements),
-    )
+    with measure_presence("decision_ms"):
+        return plan_convergence(
+            (snapshot,), origins=tuple(origins), placements=tuple(placements),
+        )

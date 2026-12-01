@@ -85,8 +85,10 @@ def current(service, candidate):
 
 
 def _candidates(service, rows):
-    """Select exactly two distinct, unambiguous private providers or none."""
+    """One pair of distinct providers; their other exact credentials stay serial."""
     selected = {}
+    counts = {}
+    keys = set()
     try:
         epoch = source_context_epoch(service)
         for index, row in enumerate(rows):
@@ -106,11 +108,6 @@ def _candidates(service, rows):
                     or not plugin.descriptor.credential_fields
                     or getattr(plugin.descriptor, "interactive_authentication", False)):
                 continue
-            # Multiple rows for one provider are intentionally left serial.
-            if sum(type(r) is dict
-                   and str(r.get("provider") or "").strip().lower() == provider
-                   for r in rows) != 1:
-                return {}
             token = provider_activation.capture_full_publication(service, provider)
             if (token is None or token[1] is None or token[1][1] is not plugin
                     or token[1][2] != "multiple"):
@@ -118,9 +115,21 @@ def _candidates(service, rows):
             candidate = _Candidate(deepcopy(row), provider, credential, owner,
                                    service._session_key(provider, credential),
                                    plugin, token, epoch)
-            if not current(service, candidate):
+            if candidate.key in keys or not current(service, candidate):
                 return {}
-            selected[index] = candidate
+            keys.add(candidate.key)
+            # Elect the first admitted credential per provider, never two
+            # simultaneous clients of the same provider. The joined pair is
+            # complete before configured_rows advances to any remaining row.
+            if provider not in counts:
+                selected[index] = candidate
+            counts[provider] = counts.get(provider, 0) + 1
+        # Any malformed/legacy/ambiguous sibling still vetoes the pair.
+        for provider, count in counts.items():
+            if count != sum(type(r) is dict
+                            and str(r.get("provider") or "").strip().lower() == provider
+                            for r in rows):
+                return {}
         if (len(selected) != 2 or len({c.provider_id for c in selected.values()}) != 2
                 or len({c.key for c in selected.values()}) != 2):
             return {}
