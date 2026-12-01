@@ -3,7 +3,7 @@
 STOCK owns backlog_compaction.py and backlog-compaction.yml. The caller must
 supply the shared engine, read-only API/stage and freshly verified exclusions.
 The caller persists a proposed cursor only after accepting the completed step
-with an exact-ref lease. Pending IDs survive a partial page. No cursor is written here.
+with an exact-ref lease. Pending IDs survive a partial page. Runtime gate is closed.
 The future workflow must pin trusted code, use the existing concurrency group,
 and keep writer admission closed until separate owner authorization.
 """
@@ -79,7 +79,7 @@ def observe(n, **ports):
     try:
         return inspect(n, **ports)
     except engine.Refusal as exc:
-        if str(exc) not in engine.UNIT_SCAN_REFUSALS:
+        if str(exc) not in engine.UNIT_SCAN_REFUSALS | FLOW_TERMINAL_REFUSALS:
             raise
         return {"number": n, "status": "REFUSED", "reason": str(exc)}
 
@@ -213,8 +213,7 @@ def cursor_step(raw, revision, now, *, engine, api, stage, excluded, read_page):
                    "flow clock regressed")
     # snapshot() permits three complete scans; inspect() invokes it twice.
     # Reserve the actual shared engine worst case, independent of stale list counts.
-    cost = 6 * (2 + engine.MAX_PAGES)
-    engine.require(type(api.remaining) is int and api.remaining >= 0, "invalid flow API budget")
+    cost = snapshot_budget(engine, api)
     if api.remaining < cost + int(not lane["pending"]):
         return {"status": "FLOW_BUDGET_DEFERRED", "expected_revision": revision,
                 "next_cursor": None, "results": [], "destruction_enabled": False}
@@ -230,8 +229,8 @@ def cursor_step(raw, revision, now, *, engine, api, stage, excluded, read_page):
         engine.require(not lane["full"] or lane["page"] < MAX_PAGE, "flow pagination limit")
     results = []
     # Drift is not a terminal success: retry via replay, without blocking neighbors.
-    retryable = {"other generation or ref drift", "flow observation drift", "unit metadata drift",
-                 "unit identity or generation drift", "unit text divergence", "unit journal state conflict",
+    retryable = {"flow observation drift", "unit metadata drift",
+                 "unit identity or generation drift", "unit text divergence",
                  "issue changed during scan", "unstable issue timestamp during scan"}
     while lane["pending"] and api.remaining >= cost:
         n = lane["pending"][0]
@@ -280,6 +279,101 @@ def gain_summary(measurements, *, cursor_bytes, document_delta_bytes):
             "conditional_purge_gain_bytes": before - sum(r["projected_after_authorized_purge_bytes"] for r in data) - overhead,
             "cursor_bytes": cursor_bytes, "document_delta_bytes": document_delta_bytes,
             "global_gain_proven": False}
+
+
+# Raccordement au workflow unique. Aucune activation par simple variable.
+FLOW_CURSOR_WRITES_ENABLED = False
+FLOW_TERMINAL_REFUSALS = frozenset({"not a repository issue", "foreign or unauthenticated journal",
+    "other generation or ref drift", "unit journal state conflict"})
+
+
+def snapshot_budget(engine, api):
+    """Deux snapshots, chacun au plus trois scans complets du moteur commun."""
+    engine.require(type(api.remaining) is int and api.remaining >= 0, "invalid flow API budget")
+    return 6 * (2 + engine.MAX_PAGES)
+
+
+def load_cursor(engine, stage):
+    """Lecture authentifiée du namespace FLUX; jamais du curseur STOCK."""
+    revision = stage.remote_head(CURSOR_KEY)
+    if revision is None:
+        return None, None
+    engine.checked_sha(revision)
+    raw = stage.read_remote(CURSOR_KEY, revision)
+    cursor_decode(raw, engine)
+    engine.require(stage.remote_head(CURSOR_KEY) == revision, "flow cursor ref drift")
+    return raw, revision
+
+
+def receive_cursor(proposal, *, engine, stage, accept):
+    """Contract for synthetic or future host. Accept results before exact-ref CAS.
+    Shared stage.replace_flow_cursor(expected, raw) must atomically replace ONLY
+    flow-cursor-v1 using an exact lease (empty lease on creation), return the
+    new commit SHA and refuse ambiguous push; no retry on ambiguous outcomes.
+    The next invocation always reloads the remote state. No corpus writer here.
+    """
+    if proposal["status"] == "FLOW_BUDGET_DEFERRED":
+        engine.require(proposal["next_cursor"] is None, "invalid deferred flow proposal")
+        return None
+    engine.require(proposal["status"] == "FLOW_CURSOR_PROPOSAL"
+                   and proposal["cursor_key"] == CURSOR_KEY, "invalid flow proposal")
+    previous, raw = proposal["expected_revision"], proposal["next_cursor"]
+    engine.require(type(raw) is bytes and proposal["cursor_bytes"] == len(raw)
+                   and proposal["destruction_enabled"] is False, "invalid flow proposal")
+    cursor_decode(raw, engine)
+    if previous is not None:
+        engine.checked_sha(previous)
+    engine.require(stage.remote_head(CURSOR_KEY) == previous, "flow cursor ref drift")
+    engine.require(accept(proposal["results"]) is True, "flow results not received")
+    # The acceptance callback is not a CAS. The shared writer MUST enforce the lease.
+    commit = engine.checked_sha(stage.replace_flow_cursor(previous, raw))
+    engine.require(stage.read_remote(CURSOR_KEY, commit) == raw
+                   and stage.remote_head(CURSOR_KEY) == commit, "flow cursor verification failed")
+    return commit
+
+
+def workflow_context(env, current, engine):
+    """Future host: same pinned workflow, separate cursor-only admission.
+    Never called by the existing workflow until coordinated integration.
+    """
+    engine.require(FLOW_CURSOR_WRITES_ENABLED and env.get("BACKLOG_FLOW_CURSOR_ENABLED") == "true",
+                   "flow cursor writes not activated")
+    engine.checked_sha(current)
+    engine.require(all(env.get(k) == v for k, v in {
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": engine.REPO,
+        "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": current,
+        "GITHUB_WORKFLOW_REF": engine.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
+    }.items()), "invalid flow workflow context")
+    engine.require(all(env.get(k) != "true" for k in ("BACKLOG_STOCK_ENABLED",
+        "BACKLOG_STOCK_PURGE_ENABLED", "BACKLOG_UNIT_ENABLED", "BACKLOG_LEGACY_3205_ENABLED")),
+        "conflicting flow admission")
+    kind = env.get("GITHUB_EVENT_NAME")
+    engine.require(kind in ("issues", "schedule", "workflow_dispatch"), "invalid flow trigger")
+    if kind == "workflow_dispatch":
+        engine.require(env.get("GITHUB_ACTOR") == env.get("GITHUB_TRIGGERING_ACTOR") == "pzia"
+                       and env.get("GITHUB_ACTOR_ID") == str(engine.OWNER_ID), "unauthorized flow audit")
+    return kind
+
+
+def run_flow(env, current, now, *, engine, api, stage, accept):
+    """Inert future entrypoint. Existing workflow only, contents write/issues read.
+    Caller must serialize it in backlog-compaction; never call unit_apply or purge.
+    """
+    kind = workflow_context(env, current, engine)
+    excluded = engine.stock_exclusions(api, stage)
+    if kind == "issues":
+        n = engine.unit_event_number(env)
+        if api.remaining < snapshot_budget(engine, api):
+            return {"status": "FLOW_BUDGET_DEFERRED", "destruction_enabled": False}
+        return observe(n, engine=engine, api=api, stage=stage, excluded=excluded, measure=measurement)
+    raw, revision = load_cursor(engine, stage)
+    proposal = cursor_step(raw, revision, now, engine=engine, api=api, stage=stage,
+                           excluded=excluded, read_page=lambda s, p, k: flow_page(api, s, p, k))
+    commit = receive_cursor(proposal, engine=engine, stage=stage, accept=accept)
+    # No raw cursor, text, secrets or unbounded logs in the workflow report.
+    return {"status": proposal["status"], "cursor_sha": commit,
+            "cursor_bytes": proposal.get("cursor_bytes", 0), "results": proposal["results"],
+            "destruction_enabled": False}
 
 
 def _selftest():
@@ -505,5 +599,162 @@ def _selftest():
     return unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
 
 
+def _runtime_selftest():
+    """Offline exact-lease qualification with a local bare remote, no credentials."""
+    import datetime as dt, json, os, re, subprocess, tempfile, unittest
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    import sys
+    f = sys.modules[__name__]
+
+    class Refusal(Exception): pass
+
+    def require(ok, reason):
+        if not ok: raise Refusal(reason)
+
+    def sha(s):
+        require(type(s) is str and bool(re.fullmatch(r'[0-9a-f]{40}', s)), 'invalid SHA')
+        return s
+
+    def timestamp(v):
+        require(type(v) is str and bool(re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ',v)), 'invalid UTC time')
+        return dt.datetime.fromisoformat(v.replace('Z','+00:00'))
+
+    def encode(x): return json.dumps(x,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+
+    def keys(x, k): require(type(x) is dict and set(x)==set(k),'invalid keys')
+
+    def number(n):
+        require(type(n) is int and 0<n<2**53,'invalid number');return n
+
+    E=SimpleNamespace(require=require,checked_sha=sha,REPO='pzia/cifereca',OWNER_ID=11092036,
+                      MAX_PAGES=20,timestamp=timestamp,encode=encode,strict_json=json.loads,
+                      UNIT_SCAN_REFUSALS={"no unit gain"},
+                      exact_keys=keys,number=number,UNIT_EXCLUDED={8564},Refusal=Refusal)
+    class LocalStage:
+        """Synthetic port using real local Git; no network, no GitHub credentials."""
+        def __init__(self, base, remote):
+            self.base=Path(base); self.remote=str(remote)
+            self.env=dict(os.environ, GIT_AUTHOR_NAME='test',GIT_AUTHOR_EMAIL='test@invalid',
+                          GIT_COMMITTER_NAME='test',GIT_COMMITTER_EMAIL='test@invalid')
+            self.run('init','--bare','--quiet')
+            self.writes=0
+        def run(self,*args,data=None):
+            try: return subprocess.run(['git','-C',str(self.base),*args],input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=self.env,check=True,timeout=10).stdout
+            except subprocess.CalledProcessError: raise Refusal('local Git refusal') from None
+        @staticmethod
+        def ref(key):
+            require(key in ('flow-cursor-v1','cursor-v2'),'wrong ref')
+            return 'refs/heads/staging/backlog/'+key
+        def remote_head(self,key):
+            ref=self.ref(key); rows=self.run('ls-remote','--refs',self.remote,ref).splitlines()
+            if not rows:return None
+            require(len(rows)==1,'ambiguous'); s,n=rows[0].decode().split('\t');require(n==ref,'wrong ref');return sha(s)
+        def make_commit(self,raw):
+            blob=self.run('hash-object','-w','--stdin',data=raw).strip()
+            tree=self.run('mktree',data=b'100644 blob '+blob+b'\tmanifest.json\n').strip()
+            return sha(self.run('commit-tree',tree.decode(),data=b'Temporary backlog staging\n').decode().strip())
+        def read_remote(self,key,commit):
+            require(self.remote_head(key)==commit,'staging ref drift')
+            self.run('fetch','--no-tags',self.remote,self.ref(key))
+            require(self.run('rev-parse','FETCH_HEAD').decode().strip()==commit,'staging fetch drift')
+            require(self.remote_head(key)==commit,'staging ref drift')
+            require(self.run('rev-list','--count',commit).strip()==b'1','ancestry')
+            require(bool(re.fullmatch(rb'100644 blob [0-9a-f]{40}\tmanifest\.json',self.run('ls-tree',commit).strip())),'unexpected tree')
+            return self.run('show',commit+':manifest.json')
+        def replace_flow_cursor(self,previous,raw):
+            commit=self.make_commit(raw);ref=self.ref(f.CURSOR_KEY)
+            self.run('push','--force-with-lease='+ref+':'+(previous or ''),self.remote,commit+':'+ref)
+            self.writes+=1
+            return commit
+
+    class TestRuntime(unittest.TestCase):
+        def setUp(self):
+            self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+            root=Path(self.tmp.name)
+            for name in ('remote','a','b','reader'):(root/name).mkdir()
+            subprocess.run(['git','-C',str(root/'remote'),'init','--bare','--quiet'],check=True)
+            self.a=LocalStage(root/'a',root/'remote');self.b=LocalStage(root/'b',root/'remote');self.reader=LocalStage(root/'reader',root/'remote')
+            self.stock=self.a.make_commit(b'stock-only'); ref=self.a.ref('cursor-v2')
+            self.a.run('push','--force-with-lease='+ref+':',self.a.remote,self.stock+':'+ref)
+        def payload(self,turn='recent'):
+            c=new_cursor(E); c['turn']=turn;return encode(c)
+        def proposal(self,previous=None,turn='recent'):
+            raw=self.payload(turn)
+            return {'status':'FLOW_CURSOR_PROPOSAL','cursor_key':f.CURSOR_KEY,'expected_revision':previous,
+                    'next_cursor':raw,'cursor_bytes':len(raw),'destruction_enabled':False,'results':[{'number':9000}]}
+        def receive(self,p,stage=None,accept=lambda r:True):
+            return f.receive_cursor(p,engine=E,stage=stage or self.a,accept=accept)
+        def assert_stock(self): self.assertEqual(self.a.remote_head('cursor-v2'),self.stock)
+        def test_create_and_update_fresh_read(self):
+            self.assertEqual(f.load_cursor(E,self.reader),(None,None))
+            x=self.receive(self.proposal()); self.assertEqual(f.load_cursor(E,self.reader),(self.payload(),x))
+            y=self.receive(self.proposal(x,'replay')); self.assertNotEqual(x,y)
+            self.assertEqual(f.load_cursor(E,self.reader),(self.payload('replay'),y)); self.assert_stock()
+        def test_race_after_accept_create(self):
+            def race(results): self.receive(self.proposal(turn='replay'),self.b); return True
+            with self.assertRaises(Refusal):self.receive(self.proposal(),accept=race)
+            self.assertEqual(self.a.writes,0);self.assertEqual(f.load_cursor(E,self.reader)[0],self.payload('replay'));self.assert_stock()
+        def test_race_after_accept_update(self):
+            x=self.receive(self.proposal())
+            def race(results): self.receive(self.proposal(x,'replay'),self.b);return True
+            with self.assertRaises(Refusal):self.receive(self.proposal(x),accept=race)
+            self.assertEqual(self.a.writes,1);self.assertEqual(f.load_cursor(E,self.reader)[0],self.payload('replay'));self.assert_stock()
+        def test_reject_stale_before_accept(self):
+            self.receive(self.proposal()); accept=Mock(return_value=True)
+            with self.assertRaises(Refusal):self.receive(self.proposal(turn='replay'),accept=accept)
+            accept.assert_not_called();self.assertEqual(self.a.writes,1)
+        def test_lost_ack_reload_no_retry(self):
+            original=self.a.replace_flow_cursor
+            def lost(*args):original(*args);raise Refusal('ambiguous push')
+            with patch.object(self.a,'replace_flow_cursor',side_effect=lost) as call:
+                with self.assertRaises(Refusal): self.receive(self.proposal())
+                call.assert_called_once()
+            raw,rev=f.load_cursor(E,self.reader);self.assertEqual(raw,self.payload())
+            self.receive(self.proposal(rev,'replay'));self.assertEqual(self.a.writes,2);self.assert_stock()
+        def test_rejection_and_deferred_zero_writes(self):
+            with self.assertRaises(Refusal):self.receive(self.proposal(),accept=lambda r:False)
+            accept=Mock(); self.assertIsNone(self.receive({'status':'FLOW_BUDGET_DEFERRED','next_cursor':None},accept=accept))
+            accept.assert_not_called();self.assertEqual(self.a.writes,0);self.assert_stock()
+        def test_invalid_key_and_payload_refused(self):
+            for p in (dict(self.proposal(),cursor_key='cursor-v2'),dict(self.proposal(),next_cursor=b'{}',cursor_bytes=2),dict(self.proposal(),destruction_enabled=True)):
+                with self.assertRaises(Refusal):self.receive(p)
+            self.assertEqual(self.a.writes,0);self.assert_stock()
+        def test_readback_drift_refused(self):
+            original=self.a.read_remote
+            def drift(key,commit):
+                raw=original(key,commit);self.b.replace_flow_cursor(commit,self.payload('replay'));return raw
+            with patch.object(self.a,'read_remote',side_effect=drift):
+                with self.assertRaises(Refusal):self.receive(self.proposal())
+            self.assertEqual(f.load_cursor(E,self.reader)[0],self.payload('replay'));self.assert_stock()
+        def test_compiled_gate_and_context(self):
+            current='a'*40
+            env={'BACKLOG_FLOW_CURSOR_ENABLED':'true','GITHUB_ACTIONS':'true','GITHUB_REPOSITORY':E.REPO,'GITHUB_REF':'refs/heads/main','GITHUB_RUN_ATTEMPT':'1','GITHUB_SHA':current,'GITHUB_WORKFLOW_REF':E.REPO+'/.github/workflows/backlog-compaction.yml@refs/heads/main','GITHUB_EVENT_NAME':'schedule'}
+            with self.assertRaises(Refusal):f.workflow_context(env,current,E)
+            with patch.object(f,'FLOW_CURSOR_WRITES_ENABLED',True):
+                self.assertEqual(f.workflow_context(env,current,E),'schedule')
+                for k,v in [('GITHUB_REF','refs/heads/test'),('GITHUB_RUN_ATTEMPT','2'),('BACKLOG_STOCK_ENABLED','true'),('GITHUB_EVENT_NAME','push'),('GITHUB_EVENT_NAME','workflow_dispatch')]:
+                    with self.assertRaises(Refusal):f.workflow_context(dict(env,**{k:v}),current,E)
+        def test_budget(self):
+            self.assertEqual(f.snapshot_budget(E,SimpleNamespace(remaining=300)),132)
+            with self.assertRaises(Refusal): f.snapshot_budget(E,SimpleNamespace(remaining=True))
+        def test_closed_entrypoint_no_ports(self):
+            api,stage,accept=Mock(),Mock(),Mock()
+            with self.assertRaises(Refusal):f.run_flow({},'a'*40,'2026-12-01T01:00:00Z',engine=E,api=api,stage=stage,accept=accept)
+            self.assertEqual(api.mock_calls,[]);self.assertEqual(stage.mock_calls,[]);accept.assert_not_called()
+
+        def test_terminal_refusals_do_not_starve_page(self):
+            for reason in f.FLOW_TERMINAL_REFUSALS | {"no unit gain"}:
+                with patch.object(f, "inspect", side_effect=Refusal(reason)):
+                    self.assertEqual(f.observe(9000, engine=E)["status"], "REFUSED")
+            with patch.object(f, "inspect", side_effect=Refusal("GitHub request failed; do not retry mutations")):
+                with self.assertRaises(Refusal): f.observe(9000, engine=E)
+
+    return unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(TestRuntime)).wasSuccessful()
+
+
 if __name__ == "__main__":
-    raise SystemExit(0 if _selftest() else 1)
+    prior_ok = _selftest()
+    runtime_ok = _runtime_selftest()
+    raise SystemExit(0 if prior_ok and runtime_ok else 1)
