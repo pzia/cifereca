@@ -869,13 +869,22 @@ def unit_authorized(n, approval, excluded):
             and bool(re.fullmatch(r"[0-9a-f]{64}", approval["manifest_sha256"])),
             "unit authorization missing")
 
-def unit_apply(api, stage, n, approval, excluded=(), *, stock=None):
+def unit_apply(api, stage, n, approval, excluded=(), *, stock=None, flow_generation=None):
     """Bounded writer for the exact Backlog-approved public, quiescent snapshot.
     The immutable ref is the durable START. No new control issue or cursor journal.
     Production admission belongs to the workflow; this function is tested offline.
     """
     unit_authorized(n, approval, excluded)
+    flow_cost = 0
+    if flow_generation is not None:
+        require(stock is None and timestamp(flow_generation) > timestamp(STOCK_CUTOFF),
+                "invalid flow writer scope")
+        flow_cost = 3 * (2 + MAX_PAGES)
+        require(api.remaining >= 3 * flow_cost, "flow API budget insufficient for staging")
     live = snapshot(api, n)
+    if flow_generation is not None:
+        require(live["issue"]["closed_at"] == flow_generation, "flow generation drift")
+        require("PU" not in {label["name"] for label in live["issue"]["labels"]}, "suspended issue")
     key = unit_key(live["issue"])
     # Never begin a second generation while any earlier generation exists.
     refs = stage.run("ls-remote", "--refs", stage.remote,
@@ -923,6 +932,8 @@ def unit_apply(api, stage, n, approval, excluded=(), *, stock=None):
         batch = min(25, max(0, (remaining - 2 * scan_cost - 1) // (scan_cost + 1)))
         require(not pending or batch > 0, "stock API budget insufficient for safe batch")
     for cid, target in pending[:batch]:
+        if flow_cost and api.remaining < flow_cost + 1:
+            break  # Leave the verified staging and resume on a later cycle.
         require(pending and pending[0] == (cid, target) and not journals, "unit plan drift")
         require(stage.remote_head(key) == commit, "unit staging drift")
         if cid is None:
@@ -932,11 +943,11 @@ def unit_apply(api, stage, n, approval, excluded=(), *, stock=None):
             api.replace_comment(cid, target)
             change = {"comment": (cid, target)}
         live, pending, applied, journals = guard(live, change)
-    if not pending and not journals:
+    if not pending and not journals and (not flow_cost or api.remaining >= 2 * flow_cost + 1):
         require(stage.remote_head(key) == commit, "unit staging drift")
         live = unit_mark(api, n, live, UNIT_DONE + receipt)
         live, pending, applied, journals = guard(live)
-    return {"status": "UNIT_PARTIAL" if pending else "UNIT_DONE",
+    return {"status": "UNIT_PARTIAL" if pending or (flow_cost and not journals) else "UNIT_DONE",
             "number": n, "stage_sha": commit, "manifest_sha256": sha256(raw),
             "pending": len(pending), "applied": applied, "staging_bytes": len(raw),
             "before": metrics(issue_texts(manifest["snapshot"])),

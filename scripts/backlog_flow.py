@@ -1,4 +1,4 @@
-"""#8564 FLUX: read-only ingress adapter; cursor writes disabled.
+"""#8564 FLUX: ingress adapter; cursor and corpus writes disabled.
 
 The common engine owns backlog_compaction.py and backlog-compaction.yml. The caller must
 supply the shared engine, read-only API/stage and freshly verified exclusions.
@@ -154,7 +154,7 @@ def measurement(engine, manifest, live, raw, commit):
             "receipt_estimate_bytes": 560, "global_gain_proven": False}
 
 
-def cursor_step(raw, revision, now, *, engine, api, stage, excluded, read_page):
+def cursor_step(raw, revision, now, *, engine, api, stage, excluded, read_page, visit=None, reserve=None):
     """Propose one bounded step. The host must accept results before exact-ref CAS.
     raw/revision are from an independently verified read of CURSOR_KEY (or both None).
     Persist only next_cursor under expected_revision, never STOCK's cursor-v2.
@@ -174,7 +174,7 @@ def cursor_step(raw, revision, now, *, engine, api, stage, excluded, read_page):
                    "flow clock regressed")
     # snapshot() permits three complete scans; inspect() invokes it twice.
     # Reserve the actual shared engine worst case, independent of stale list counts.
-    cost = snapshot_budget(engine, api)
+    cost = snapshot_budget(engine, api) if reserve is None else reserve
     if api.remaining < (cost if lane["pending"] else 1):
         return {"status": "FLOW_BUDGET_DEFERRED", "expected_revision": revision,
                 "next_cursor": None, "results": [], "destruction_enabled": False}
@@ -196,8 +196,8 @@ def cursor_step(raw, revision, now, *, engine, api, stage, excluded, read_page):
     while lane["pending"] and api.remaining >= cost:
         n = lane["pending"][0]
         try:
-            result = observe(n, engine=engine, api=api, stage=stage, excluded=excluded,
-                             measure=measurement)
+            result = (observe(n, engine=engine, api=api, stage=stage, excluded=excluded,
+                              measure=measurement) if visit is None else visit(n))
         except engine.Refusal as exc:
             if str(exc) not in retryable:
                 raise
@@ -326,23 +326,82 @@ def workflow_context(env, current, engine):
     return kind
 
 
+# Permanent admission is separate from cursor permission. Never infer consent
+# from a closure, a public URL, a label, or a successful preview.
+FLOW_COMPACTION_ENABLED = False
+
+
+def flow_policy(env, engine):
+    engine.require(FLOW_COMPACTION_ENABLED and env.get("BACKLOG_FLOW_COMPACTION_ENABLED") == "true",
+                   "flow compaction not activated")
+    raw = env.get("BACKLOG_FLOW_APPROVALS", "")
+    engine.require(type(raw) is str and 0 < len(raw.encode()) <= 65536, "invalid flow policy size")
+    policy = engine.strict_json(raw)
+    engine.exact_keys(policy, ("version", "repository", "cutoff", "approvals"))
+    engine.require(type(policy["version"]) is int and policy["version"] == 1
+                   and policy["repository"] == engine.REPO and policy["cutoff"] == CUTOFF,
+                   "invalid flow policy identity")
+    rows = policy["approvals"]
+    engine.require(type(rows) is list and 0 < len(rows) <= 100, "invalid flow policy scope")
+    result = {}
+    for row in rows:
+        engine.exact_keys(row, ("number", "generation", "manifest_sha256", "public_and_inactive"))
+        n = engine.number(row["number"])
+        engine.require(n not in result and engine.timestamp(row["generation"]) > engine.timestamp(CUTOFF),
+                       "invalid flow generation or duplicate admission")
+        approval = {k: row[k] for k in ("number", "manifest_sha256", "public_and_inactive")}
+        engine.unit_authorized(n, approval, PROTECTED)
+        result[n] = (row["generation"], approval)
+    return result
+
+
+def apply_candidate(n, *, engine, api, stage, excluded, approvals):
+    """Only the common writer may publish staging or change issue text."""
+    if n in PROTECTED or n in engine.UNIT_EXCLUDED or n in excluded:
+        return {"number": n, "status": "EXCLUDED"}
+    if n not in approvals:
+        return {"number": n, "status": "FLOW_NOT_AUTHORIZED"}
+    generation, approval = approvals[n]
+    try:
+        result = engine.unit_apply(api, stage, n, approval, PROTECTED | set(excluded),
+                                   flow_generation=generation)
+    except engine.Refusal as exc:
+        if str(exc) not in engine.UNIT_SCAN_REFUSALS | FLOW_TERMINAL_REFUSALS | {
+                "unit approval drift", "flow generation drift", "unit identity or generation drift",
+                "unit metadata drift", "unit text divergence"}:
+            raise
+        return {"number": n, "status": "REFUSED", "reason": str(exc)}
+    engine.require(result["status"] in ("UNIT_PARTIAL", "UNIT_DONE")
+                   and result["number"] == n and result["manifest_sha256"] == approval["manifest_sha256"]
+                   and (result["status"] != "UNIT_DONE" or result["pending"] == 0),
+                   "unexpected flow writer receipt")
+    return result
+
+
 def run_flow(env, current, now, *, engine, api, stage, accept):
-    """Inert future entrypoint. Existing workflow only, contents write/issues read.
-    Caller must serialize it in backlog-compaction; never call unit_apply or purge.
+    """Existing workflow only; default read-only, separate guarded writer delegation.
+    Caller must serialize it in backlog-compaction. No purge.
     """
     kind = workflow_context(env, current, engine)
+    writing = env.get("BACKLOG_FLOW_COMPACTION_ENABLED") == "true"
+    approvals = flow_policy(env, engine) if writing else None
+    if writing:
+        engine.require(isinstance(api, engine.WriteAPI), "flow writer port required")
     if kind == "issues":
         n = engine.unit_event_number(env)
         if n in PROTECTED or n in engine.UNIT_EXCLUDED:
             return {"number": n, "status": "EXCLUDED", "destruction_enabled": False}
     excluded = engine.stock_exclusions(api, stage)
+    reserve = 9 * (2 + engine.MAX_PAGES) if writing else snapshot_budget(engine, api)
+    visit = (lambda n: apply_candidate(n, engine=engine, api=api, stage=stage, excluded=excluded, approvals=approvals)) if writing else None
     if kind == "issues":
-        if api.remaining < snapshot_budget(engine, api):
+        if api.remaining < reserve:
             return {"status": "FLOW_BUDGET_DEFERRED", "destruction_enabled": False}
-        return observe(n, engine=engine, api=api, stage=stage, excluded=excluded, measure=measurement)
+        return (visit(n) if writing else observe(n, engine=engine, api=api, stage=stage, excluded=excluded, measure=measurement))
     raw, revision = load_cursor(engine, stage)
     proposal = cursor_step(raw, revision, now, engine=engine, api=api, stage=stage,
-                           excluded=excluded, read_page=lambda s, p, k: flow_page(api, s, p, k))
+                           excluded=excluded, read_page=lambda s, p, k: flow_page(api, s, p, k),
+                           visit=visit, reserve=reserve)
     commit = receive_cursor(proposal, engine=engine, stage=stage, accept=accept)
     # No raw cursor, text, secrets or unbounded logs in the workflow report.
     return {"status": proposal["status"], "cursor_sha": commit,

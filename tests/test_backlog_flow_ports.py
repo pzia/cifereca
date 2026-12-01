@@ -425,3 +425,136 @@ class TestCycle(unittest.TestCase):
         with self.assertRaises(ValueError):
             gain_summary([{"number": 9000, "generation": self.now, "measurement": m}],
                          cursor_bytes=1, document_delta_bytes=0)
+
+class TestFlowAdmission(unittest.TestCase):
+    n = 9000
+    generation = "2026-12-01T01:00:00Z"
+
+    def row(self, **changes):
+        return dict({"number": self.n, "generation": self.generation,
+                     "manifest_sha256": "a" * 64, "public_and_inactive": True}, **changes)
+
+    def env(self, rows):
+        return {"BACKLOG_FLOW_COMPACTION_ENABLED": "true", "BACKLOG_FLOW_APPROVALS": c.encode({
+            "version": 1, "repository": c.REPO, "cutoff": f.CUTOFF, "approvals": rows}).decode()}
+
+    def test_compaction_gate_before_ports(self):
+        api, stage, accept = Mock(), Mock(), Mock()
+        with patch.object(f, "workflow_context", return_value="schedule"):
+            with self.assertRaises(c.Refusal):
+                f.run_flow(self.env([self.row()]), "a" * 40, self.generation,
+                           engine=c, api=api, stage=stage, accept=accept)
+        self.assertEqual(api.mock_calls, [])
+        self.assertEqual(stage.mock_calls, [])
+        accept.assert_not_called()
+
+    def test_policy_exact_generation_and_provenance(self):
+        with patch.object(f, "FLOW_COMPACTION_ENABLED", True):
+            admitted = f.flow_policy(self.env([self.row()]), c)
+            self.assertEqual(admitted[self.n], (self.generation, {"number": self.n,
+                "manifest_sha256": "a" * 64, "public_and_inactive": True}))
+            for rows in ([], [self.row(), self.row()], [self.row(number=874)],
+                         [self.row(number=3205)], [self.row(number=8418)],
+                         [self.row(generation=f.CUTOFF)], [self.row(public_and_inactive=False)],
+                         [self.row(manifest_sha256="bad")], [self.row(extra=True)]):
+                with self.subTest(rows=rows), self.assertRaises(c.Refusal):
+                    f.flow_policy(self.env(rows), c)
+
+    def test_no_implicit_authorization_or_protected_write(self):
+        api, stage = Mock(), Mock()
+        with patch.object(c, "unit_apply") as writer:
+            for n, status in ((self.n, "FLOW_NOT_AUTHORIZED"), (874, "EXCLUDED"),
+                              (3205, "EXCLUDED"), (8418, "EXCLUDED")):
+                self.assertEqual(f.apply_candidate(n, engine=c, api=api, stage=stage,
+                    excluded=set(), approvals={})["status"], status)
+            writer.assert_not_called()
+        self.assertEqual(api.mock_calls, [])
+        self.assertEqual(stage.mock_calls, [])
+
+    def test_delegate_only_exact_receipt(self):
+        api, stage = Mock(), Mock()
+        with patch.object(f, "FLOW_COMPACTION_ENABLED", True):
+            approvals = f.flow_policy(self.env([self.row()]), c)
+        kwargs = dict(engine=c, api=api, stage=stage, excluded={9001}, approvals=approvals)
+        receipt = {"status": "UNIT_DONE", "number": self.n, "manifest_sha256": "a" * 64, "pending": 0}
+        with patch.object(c, "unit_apply", return_value=receipt) as writer:
+            self.assertEqual(f.apply_candidate(self.n, **kwargs), receipt)
+            writer.assert_called_once_with(api, stage, self.n, approvals[self.n][1],
+                                           f.PROTECTED | {9001}, flow_generation=self.generation)
+            writer.return_value = dict(receipt, pending=1)
+            with self.assertRaises(c.Refusal):
+                f.apply_candidate(self.n, **kwargs)
+            writer.side_effect = c.Refusal("unit approval drift")
+            self.assertEqual(f.apply_candidate(self.n, **kwargs)["status"], "REFUSED")
+            writer.side_effect = c.Refusal("GitHub request failed; do not retry mutations")
+            with self.assertRaises(c.Refusal):
+                f.apply_candidate(self.n, **kwargs)
+
+    def test_wrong_generation_refuses_before_staging(self):
+        api, stage = Mock(remaining=300), Mock()
+        approval = {"number": self.n, "manifest_sha256": "a" * 64, "public_and_inactive": True}
+        with patch.object(c, "snapshot", return_value={"issue": {"closed_at": f.CUTOFF}}):
+            with self.assertRaises(c.Refusal):
+                c.unit_apply(api, stage, self.n, approval, flow_generation=self.generation)
+        stage.assert_not_called()
+
+    def test_writer_reserves_budget_before_remote(self):
+        api, stage = Mock(remaining=197), Mock()
+        approval = {"number": self.n, "manifest_sha256": "a" * 64, "public_and_inactive": True}
+        with patch.object(c, "snapshot") as snap:
+            with self.assertRaises(c.Refusal):
+                c.unit_apply(api, stage, self.n, approval, flow_generation=self.generation)
+            snap.assert_not_called()
+        self.assertEqual(stage.mock_calls, [])
+
+    def test_writer_done_only_after_verified_journal_and_no_repeat(self):
+        # Exercise the actual common writer orchestration with deterministic in-memory ports.
+        from copy import deepcopy
+        live = {"issue": {"number": self.n, "closed_at": self.generation, "labels": [], "body": "original"}, "comments": []}
+        original = deepcopy(live)
+        manifest = {"snapshot": original}
+        raw = c.encode(manifest)
+        digest = c.sha256(raw)
+        approval = {"number": self.n, "manifest_sha256": digest, "public_and_inactive": True}
+        api, stage = Mock(remaining=300), Mock(remote="local")
+        commit = "b" * 40
+        journal = []
+        def snapshot(*args):
+            api.remaining -= 66
+            self.assertGreaterEqual(api.remaining, 0)
+            return deepcopy(live)
+        def reconcile(m, clean):
+            return ([(None, "target")], 0) if clean["issue"]["body"] == "original" else ([], 1)
+        def replace_body(n, target):
+            api.remaining -= 1
+            live["issue"]["body"] = target
+        def mark(api_arg, n, before, marker):
+            api.remaining -= 1
+            journal.append(marker)
+            return snapshot(api_arg, n)
+        def publish(key, payload):
+            self.assertEqual(payload, raw)
+            stage.remote_head.return_value = commit
+            stage.run.return_value = b"ref\n"
+            return commit
+        stage.run.return_value = b""
+        stage.remote_head.return_value = None
+        stage.read_remote.return_value = raw
+        stage.publish.side_effect = publish
+        api.replace_body.side_effect = replace_body
+        with patch.multiple(c, snapshot=snapshot, unit_key=lambda _: "key", unit_plan=lambda *_: manifest,
+                            unit_bound_stage=lambda *_: (raw, manifest), unit_split=lambda s: (s, journal[:]),
+                            unit_reconcile=reconcile, expected_change=lambda *a, **k: None,
+                            same_after_write=lambda *_: True, unit_mark=mark):
+            first = c.unit_apply(api, stage, self.n, approval, flow_generation=self.generation)
+            self.assertEqual((first["status"], first["pending"]), ("UNIT_PARTIAL", 0))
+            self.assertEqual(journal, [])
+            api.remaining = 300
+            second = c.unit_apply(api, stage, self.n, approval, flow_generation=self.generation)
+            self.assertEqual(second["status"], "UNIT_DONE")
+            self.assertEqual(journal, [c.UNIT_DONE + digest + " " + commit])
+            api.remaining = 300
+            third = c.unit_apply(api, stage, self.n, approval, flow_generation=self.generation)
+            self.assertEqual(third["status"], "UNIT_DONE")
+        api.replace_body.assert_called_once_with(self.n, "target")
+        stage.publish.assert_called_once()
