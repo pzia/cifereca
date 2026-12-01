@@ -201,8 +201,8 @@ def read_account_rights_snapshot(service, account: Account, *,
             return unavailable("cancelled")
         if not still_bound():
             return unavailable()
-        # An opening source Sync may supply its *just-read* exact typed
-        # inventory for this same account and session. This is a one-phase
+        # An opening or explicitly opted-in source Sync may supply its
+        # just-read exact typed inventory for this same account and session. This is a one-phase
         # ContextVar lease, never a TTL cache or a general rights shortcut.
         # Only providers with an explicit pure projection method can use it.
         from .same_cycle_loan_inventory import current_scoped_loan_inventory

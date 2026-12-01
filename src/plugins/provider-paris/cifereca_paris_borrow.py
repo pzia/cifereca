@@ -126,9 +126,10 @@ def borrow_with_claim(session, item, account, *, admission, claimed_receipt,
             "TRACE paris pnb-loan phase=borrow_submitted")
         acsm_url = None
         try:
-            acsm_url = client._resolve_pnb_loan_to_acsm(
-                href, admission_current=current,
-            )
+            with session._loan_mutation():
+                acsm_url = client._resolve_pnb_loan_to_acsm(
+                    href, admission_current=current,
+                )
         except Cancelled:
             raise
         except Exception:

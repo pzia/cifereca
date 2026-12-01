@@ -9,7 +9,7 @@ import pytest
 
 from cifereca.plugin_api import (
     Account, SearchResult, LendingActionAdmission, ProviderCapabilityError,
-    ProviderConfigurationError, BorrowRequestNotSubmitted,
+    ProviderConfigurationError, BorrowRequestNotSubmitted, read_loan_inventory,
 )
 from cifereca_paris import ParisProviderSession
 
@@ -254,5 +254,29 @@ def test_revocation_between_redirect_hops_prevents_next_private_get(monkeypatch)
             run()
         assert calls == ["loans", "holdings", "mutating-get"]
         assert session._borrow_claim_attempts == {CLAIM["operation_id"]}
+    finally:
+        session.close()
+
+def test_claimed_borrow_invalidates_same_cycle_before_uncertain_mutation(monkeypatch):
+    session, account, _, state, calls, run = setup(monkeypatch, result="timeout")
+    try:
+        with session.source_sync_inventory(account):
+            snapshot = read_loan_inventory(session, account)
+            assert snapshot.status == "success"
+            assert session._last_typed_loan_marker is not None
+            token = session._loan_inventory_mutation_token
+            original = session.client._get_pnb_response
+            def dispatch(*args, **kwargs):
+                assert session._loan_inventory_mutation_token is not token
+                assert session._last_typed_loan_marker is None
+                assert session._current_source_sync_offer_lease(account) is None
+                return original(*args, **kwargs)
+            monkeypatch.setattr(session.client, "_get_pnb_response", dispatch)
+            calls.clear()
+            assert run().id == "loan"
+            assert calls == ["loans", "holdings", "mutating-get", "loans"]
+            with pytest.raises(ProviderCapabilityError, match="same_cycle_inventory_stale"):
+                session.downloadable_resource_snapshot_from_loan_inventory(account, loan_inventory=snapshot)
+            assert len(calls) == 4
     finally:
         session.close()

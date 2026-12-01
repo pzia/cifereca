@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from cifereca.plugin_api import ProviderCapabilityError
+from cifereca.plugin_api import ProviderCapabilityError, read_loan_inventory
 from tests.test_p0_3252_paris_download_scope import SIGNED, prepare
 from tests.test_p1_3252_paris_selected_right_freshness import raw_loan
 
@@ -147,5 +147,156 @@ def test_partial_cycle_never_mints_reusable_delivery_proof(tmp_path, monkeypatch
             # SYRACUSE fails before it can append a call.
             assert len(client.calls) == before + 1
             assert gets == []
+    finally:
+        session.close()
+
+def test_shared_A_never_seeds_selected_offer_lease(tmp_path, monkeypatch):
+    session, account, _loan, client, gets = prepare(tmp_path, monkeypatch)
+    client.digital = [raw_loan()]
+    try:
+        with session.source_sync_inventory(account):
+            inventory = read_loan_inventory(session, account)
+            report = session.downloadable_resource_snapshot_from_loan_inventory(
+                account, loan_inventory=inventory,
+            )
+            assert report.status == "success" and len(client.calls) == 2
+            lease = session._current_source_sync_offer_lease(account)
+            assert lease["inventory"] is lease["rights"] is None
+            client.digital = [raw_loan(SIGNED.replace("synthetic=1", "synthetic=2"))]
+            selected = session.rights_selected_delivery_offer_snapshot(
+                account, edition_id="edition-1", right_id="loan-1",
+                kind="loan", branch="dilicom", explicit_user_action=True,
+            )
+            assert selected.rights[0].delivery_attested and len(client.calls) == 4
+            assert lease["rights"] is not None
+            assert gets == []
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_renew_revokes_prior_inventory_and_offer_before_post(tmp_path, monkeypatch, failure):
+    session, account, loan, client, gets = prepare(tmp_path, monkeypatch)
+    client.digital = [raw_loan()]
+    physical = replace(loan, provider="SYRACUSE", medium="physical", renewable=True,
+                       raw={"Id": loan.id, "CanRenew": True})
+    try:
+        with session.source_sync_inventory(account):
+            snapshot = read_loan_inventory(session, account)
+            token = session._loan_inventory_mutation_token
+            assert session._last_typed_loan_marker is not None
+            def post(*args):
+                assert session._loan_inventory_mutation_token is not token
+                assert session._last_typed_loan_marker is None
+                assert session._current_source_sync_offer_lease(account) is None
+                if failure:
+                    raise TimeoutError("synthetic uncertain POST")
+                return {"Renewed": True}
+            client.renew_loan = post
+            if failure:
+                with pytest.raises(TimeoutError):
+                    session.renew(physical, account)
+            else:
+                assert session.renew(physical, account)["Renewed"]
+            with pytest.raises(ProviderCapabilityError, match="same_cycle_inventory_stale"):
+                session.downloadable_resource_snapshot_from_loan_inventory(account, loan_inventory=snapshot)
+            assert len(client.calls) == 2 and gets == []
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("route", ["fallback", "redirect", "nonmutating"])
+def test_historical_delivery_only_revokes_when_route_can_mutate(tmp_path, monkeypatch, route):
+    session, account, loan, client, gets = prepare(tmp_path, monkeypatch)
+    client.digital = [raw_loan()]
+    try:
+        snapshot = read_loan_inventory(session, account)
+        token = session._loan_inventory_mutation_token
+        if route == "fallback":
+            loan.ebook_url = None
+            client.pnb_preferences = lambda: {"ReaderId": "synthetic"}
+            def post(*args):
+                assert session._loan_inventory_mutation_token is not token
+                assert session._last_typed_loan_marker is None
+                return SIGNED
+            client.download_digital_document = post
+        elif route == "redirect":
+            loan.ebook_url = "https://bibliotheques.paris.fr/numerique/ASSARedirect.ashx"
+        original = client._get_pnb_response
+        def get(url):
+            assert (session._loan_inventory_mutation_token is token) is (route == "nonmutating")
+            return original(url)
+        client._get_pnb_response = get
+        session.download_digital(loan, account, tmp_path)
+        assert len(gets) == 1
+        if route == "nonmutating":
+            assert session.downloadable_resource_snapshot_from_loan_inventory(
+                account, loan_inventory=snapshot).status == "success"
+        else:
+            with pytest.raises(ProviderCapabilityError, match="same_cycle_inventory_stale"):
+                session.downloadable_resource_snapshot_from_loan_inventory(account, loan_inventory=snapshot)
+        assert len(client.calls) == 2
+    finally:
+        session.close()
+
+def test_overlapping_mutations_never_publish_intermediate_generation(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    session, account, _loan, client, gets = prepare(tmp_path, monkeypatch)
+    client.digital = [raw_loan()]
+    entered, leave = Event(), Event()
+    def worker():
+        with session._loan_mutation():
+            entered.set()
+            assert leave.wait(5)
+    try:
+        snapshot = read_loan_inventory(session, account)
+        token = session._loan_inventory_mutation_token
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(worker)
+            try:
+                assert entered.wait(5)
+                assert session._loan_inventory_mutation_token is None
+                with session._loan_mutation():
+                    assert session._loan_inventory_mutation_token is None
+                    session._invalidate_loan_observation()
+                    assert session._loan_inventory_mutation_token is None
+                assert session._loan_inventory_mutation_token is None
+                # The inventory lock is not held by the outstanding mutation.
+                during = read_loan_inventory(session, account)
+                assert during.status == "success"
+                assert session._last_typed_loan_marker is None
+                with pytest.raises(ProviderCapabilityError, match="same_cycle_inventory_stale"):
+                    session.downloadable_resource_snapshot_from_loan_inventory(account, loan_inventory=snapshot)
+            finally:
+                leave.set()
+                future.result(timeout=5)
+        assert type(session._loan_inventory_mutation_token) is object
+        assert session._loan_inventory_mutation_token is not token
+        assert session._last_typed_loan_marker is None
+        assert gets == []
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("operation", ["close", "reconnect"])
+def test_session_transition_revokes_generation_and_marker(tmp_path, monkeypatch, operation):
+    session, account, _loan, client, gets = prepare(tmp_path, monkeypatch)
+    client.digital = [raw_loan()]
+    try:
+        read_loan_inventory(session, account)
+        token = session._loan_inventory_mutation_token
+        assert session._last_typed_loan_marker is not None
+        if operation == "close":
+            session.close()
+        else:
+            from cifereca.plugin_api import ProviderConfigurationError
+            # Fixture has no credentials; refuse without any real login.
+            with pytest.raises(ProviderConfigurationError):
+                session.connect()
+        assert session._loan_inventory_mutation_token is not token
+        assert session._last_typed_loan_marker is None
+        assert gets == []
     finally:
         session.close()
