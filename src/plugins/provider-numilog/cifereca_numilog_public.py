@@ -38,7 +38,8 @@ def requested_public_formats(content_types):
 
 def filter_public_formats(rows, requested, complete):
     """Pure loaded-page filter; no selected offer is a file receipt."""
-    partial = bool(requested - {"ebook", "epub", "pdf"})
+    partial = (bool(requested - {"ebook", "epub", "pdf"})
+               or any(row.metadata.get('public_search_partial') is True for row in rows))
     if requested and "ebook" not in requested:
         formats = requested & {"epub", "pdf"}
         if formats and any(row.format is None for row in rows):
@@ -194,7 +195,7 @@ def _query(url, *, allow_advanced=False):
         _fail('invalid_search_url')
 
 
-def _search_link(href, source_url, *, allow_advanced=False):
+def _search_link(href, source_url, *, allow_advanced=False, expected_query=None):
     if not _safe_text(href, 4096) or '\\' in href or any(c.isspace() for c in href):
         _fail('invalid_search_url')
     # Relative links are accepted only in the form observed in the fixture.
@@ -202,7 +203,28 @@ def _search_link(href, source_url, *, allow_advanced=False):
             or href.startswith(SEARCH_PATH + '?')):
         _fail('invalid_search_url')
     value = urljoin(source_url, href)
-    return value, _query(value, allow_advanced=allow_advanced)
+    target = _query(value, allow_advanced=allow_advanced)
+    # #8549: only the observed brSimple query representation for U+00C9.
+    # Never decode arbitrary %u escapes, filter values, or a request URL.
+    if (expected_query is not None and target.get('mode') == 'brSimple'
+            and target.get('query') != expected_query
+            and 'É' in expected_query and '%u' not in expected_query.casefold()
+            and target.get('query') == expected_query.replace('É', '%u00c9')):
+        parts = urlsplit(value)
+        fields = parts.query.split('&')
+        indices = [i for i, field in enumerate(fields) if field.startswith('query=')]
+        if len(indices) == 1:
+            index = indices[0]
+            raw = fields[index][len('query='):]
+            if len(re.findall(r'%25u00c9|%u00c9', raw)) == expected_query.count('É'):
+                # Preserve all observed navigation coordinates. Only the exact
+                # query value is serialized in the normal public GET encoding.
+                fields[index] = urlencode({'query': expected_query})
+                normalized = parts._replace(query='&'.join(fields)).geturl()
+                expected = {**target, 'query': expected_query}
+                if _query(normalized) == expected:
+                    return normalized, expected
+    return value, target
 
 
 def _product_link(href, source_url):
@@ -228,6 +250,19 @@ def _price(card):
                                ('LblPrice', 'LblDecimal', 'LblSeparatorPrice'))
     if major is None and fraction is None and symbol is None:
         return None
+    if major == 'Gratuit':
+        # The observed native shape contains an explicit empty decimal
+        # node, no currency/separator node, and no competing price fields.
+        # Hidden/duplicate selectors cannot attest free availability.
+        visible = {id(node) for node in _visible_walk(columns[0])}
+        evidence = [node for node in card.walk()
+                    if classes(node) & {'ColPrice', 'LblPrice', 'LblDecimal', 'LblSeparatorPrice'}]
+        if (fraction is not None or symbol is not None
+                or len(_nodes(columns[0], 'LblDecimal')) != 1
+                or _nodes(columns[0], 'LblSeparatorPrice')
+                or any(id(node) not in visible for node in evidence)):
+            _fail('unqualified_price')
+        return {'free': True}
     if (not re.fullmatch(r'[0-9]{1,8}', major or '')
             or not re.fullmatch(r'[0-9]{2}', fraction or '') or symbol != '€'):
         _fail('unqualified_price')
@@ -312,8 +347,18 @@ def _card(card, source_url, rank, page_index):
         options.append({'label': label,
                         'formatid_raw': raw_id if raw_id in {'3', '14'} else None,
                         'availablelcp_raw': raw_lcp if raw_lcp in {'0', '1'} else None})
-    price = _price(card)
-    if price is None:
+    # A secondary commercial field must not erase a qualified exact card.
+    # Keep a closed diagnostic; never copy the rejected price text.
+    try:
+        price = _price(card)
+    except PublicSearchParseError as exc:
+        price = None
+        warnings.append(exc.code)
+    free = bool(price and price.get('free') is True)
+    if free:
+        price = None  # No currency or monetary offer is observed.
+    elif price is None and not any(code in warnings for code in (
+            'ambiguous_price', 'unqualified_price', 'ambiguous_field', 'invalid_field', 'hidden_field')):
         warnings.append('price_not_published')
     metadata = {
         'source_url': source_url, 'source_item_id': product_id, 'rank_on_page': rank,
@@ -351,6 +396,11 @@ def _card(card, source_url, rank, page_index):
             'source': '.BuySelectedFormat' if explicit_selected else '.FormatLivre',
             'kind': 'observed_public_html',
         }
+    if free:
+        metadata['free_offer_observed'] = True
+        metadata['field_evidence']['free_offer_observed'] = {
+            'source_url': source_url, 'source': '.ColPrice .LblPrice', 'kind': 'observed_public_html',
+        }
     if price:
         metadata['field_evidence']['price'] = {
             'source_url': source_url, 'source': '.ColPrice', 'kind': 'observed_public_html',
@@ -380,6 +430,7 @@ class PublicSearchPage:
     facets: tuple[dict, ...]
     sort_options: tuple[dict, ...]
     complete: bool
+    diagnostics: tuple[str, ...] = ()
 
 
 def parse_public_search(text, source_url):
@@ -480,6 +531,11 @@ def parse_public_search(text, source_url):
     items = tuple(_card(card, source_url, rank, page_index) for rank, card in enumerate(cards, 1))
     if len({item.record_id for item in items}) != len(items):
         _fail('duplicate_product')
+    diagnostics = set()
+    if any(set(item.metadata['warnings']) & {
+            'ambiguous_price', 'unqualified_price', 'ambiguous_field', 'invalid_field', 'hidden_field'}
+           for item in items):
+        diagnostics.add('price_unqualified')
     pagers = _nodes(root, 'pagination')
     if advanced and pagers:
         _fail('invalid_pagination')
@@ -492,17 +548,25 @@ def parse_public_search(text, source_url):
         current = _optional(pagers[0], 'PagerCurrentPage', 8)
         if current != str(page_index + 1):
             _fail('inconsistent_page')
-        for link in (n for n in _visible_walk(pagers[0]) if n.tag == 'a'):
-            if len(pages) >= 100:
+        for index, link in enumerate(n for n in _visible_walk(pagers[0]) if n.tag == 'a'):
+            if index >= 100:
                 _fail('excessive_pagination')
-            url, target = _search_link(link.attrs.get('href'), source_url)
-            # Numilog's first-page links omit GRID_PAGE. _query already
-            # validates explicit page values and all other query parameters.
-            if {k: v for k, v in target.items() if k != 'GRID_PAGE'} != {k: v for k, v in query.items() if k != 'GRID_PAGE'}:
-                _fail('pagination_query_changed')
-            label = _selected_text(link)
-            if not _safe_text(label, 32):
-                _fail('invalid_pagination')
+            try:
+                url, target = _search_link(link.attrs.get('href'), source_url,
+                                           expected_query=query['query'])
+                # First-page links omit GRID_PAGE; all other coordinates are exact.
+                if {k: v for k, v in target.items() if k != 'GRID_PAGE'} != {k: v for k, v in query.items() if k != 'GRID_PAGE'}:
+                    _fail('pagination_query_changed')
+                label = _selected_text(link)
+                if not _safe_text(label, 32):
+                    _fail('invalid_pagination')
+            except PublicSearchParseError as exc:
+                # The grid/count/card evidence is already qualified. Deny
+                # only this transition, not the current positive results.
+                if not items:
+                    raise
+                diagnostics.add(exc.code)
+                continue
             pages.append({'label': label, 'url': url, 'GRID_PAGE': target.get('GRID_PAGE', '0')})
             if int(target.get('GRID_PAGE', '0')) == page_index + 1:
                 next_urls.add(url)
@@ -517,30 +581,34 @@ def parse_public_search(text, source_url):
             and any(int(link['GRID_PAGE']) > 0 for link in pages)):
         _fail('inconsistent_pagination')
     facets = []
-    for link in _nodes(root, 'panel-sous-filtre'):
-        if len(facets) >= 200 or link.tag != 'a':
+    for index, link in enumerate(_nodes(root, 'panel-sous-filtre')):
+        if index >= 200 or link.tag != 'a':
             _fail('invalid_facets')
-        url, target = _search_link(link.attrs.get('href'), source_url, allow_advanced=advanced)
-        # Facet navigation must preserve every *other* active filter.
-        # Looking only at keys in the target silently accepts links which
-        # remove an existing filter (e.g. dropping selected language when
-        # following a price facet). That would misrepresent a narrowed
-        # search as remaining narrowed, so deny the entire transition.
-        changed = [key for key in _FILTERS if target.get(key) != query.get(key)]
-        if (len(changed) != 1
-                or changed[0] not in target
-                or target.get('mode') != query['mode']
-                or (advanced and {k: v for k, v in target.items() if k in _ADVANCED_CRITERIA}
-                    != {k: v for k, v in query.items() if k in _ADVANCED_CRITERIA})
-                or (not advanced and target.get('query') != query['query'])
-                # The observed facet URL resets pagination; a facet link
-                # that also jumps to an arbitrary result page is unproven.
-                or target.get('GRID_PAGE', '0') != '0'):
-            _fail('invalid_facets')
-        key = changed[0]
-        label = _selected_text(link)
-        if not _safe_text(label, 2000):
-            _fail('invalid_facets')
+        try:
+            url, target = _search_link(link.attrs.get('href'), source_url,
+                                       allow_advanced=advanced,
+                                       expected_query=None if advanced else query['query'])
+            # Preserve every other active filter; reset to page zero.
+            changed = [key for key in _FILTERS if target.get(key) != query.get(key)]
+            if (len(changed) != 1
+                    or changed[0] not in target
+                    or target.get('mode') != query['mode']
+                    or (advanced and {k: v for k, v in target.items() if k in _ADVANCED_CRITERIA}
+                        != {k: v for k, v in query.items() if k in _ADVANCED_CRITERIA})
+                    or (not advanced and target.get('query') != query['query'])
+                    or target.get('GRID_PAGE', '0') != '0'):
+                _fail('invalid_facets')
+            key = changed[0]
+            label = _selected_text(link)
+            if not _safe_text(label, 2000):
+                _fail('invalid_facets')
+        except PublicSearchParseError as exc:
+            # Advanced navigation is not a live attested brSimple route;
+            # zero/unknown layouts keep the previous fail-closed behavior.
+            if advanced or not items:
+                raise
+            diagnostics.add(exc.code)
+            continue
         facets.append({'label': label, 'parameter': key, 'value': target[key], 'url': url})
     sorts = [n for n in _visible_walk(root) if n.tag == 'select' and n.attrs.get('id') == 'ListeTrier']
     if len(sorts) > 1:
@@ -552,6 +620,12 @@ def parse_public_search(text, source_url):
             if len(sort_options) >= 20 or not _safe_text(value, 80) or not _safe_text(label, 200):
                 _fail('invalid_sort')
             sort_options.append({'value': value, 'label': label})
+    reasons = tuple(sorted(diagnostics))
+    if reasons:
+        for item in items:
+            item.metadata['public_search_partial'] = True
+            item.metadata['public_search_diagnostics'] = reasons
     return PublicSearchPage(items, total, page_index, sorted(next_urls)[0] if next_urls else None,
                             tuple(pages), tuple(facets), tuple(sort_options),
-                            page_index == 0 and total == len(items) and not next_urls)
+                            page_index == 0 and total == len(items) and not next_urls and not reasons,
+                            reasons)
