@@ -341,6 +341,9 @@ def workflow_context(env, current, engine):
 # Permanent admission is separate from cursor permission. Never infer consent
 # from a closure, a public URL, a label, or a successful preview.
 FLOW_COMPACTION_ENABLED = False
+# Separate, bounded headroom for one exact V1 reference review. No change to
+# snapshot/writer reserves, ordinary FLUX, STOCK, purge or read-only budgets.
+FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS = 360
 
 
 def flow_policy(env, engine):
@@ -461,6 +464,21 @@ def apply_candidate(n, *, engine, api, stage, excluded, approvals, now=None):
     return result
 
 
+def grant_reference_review_budget(approvals, engine, api):
+    """Grant once per fresh port, only for one named V1 reference review."""
+    if "standing" in approvals or not any(len(entry) == 3 for entry in approvals.values()):
+        return
+    engine.require(len(approvals) == 1, "reference review requires one named generation")
+    if getattr(api, "_flow_reference_budget_granted", False) is True:
+        return
+    engine.require(api.remaining == engine.MAX_API_REQUESTS,
+                   "reference review requires fresh API budget")
+    engine.require(FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS >= engine.MAX_API_REQUESTS,
+                   "invalid reference review budget")
+    api.remaining = FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS
+    api._flow_reference_budget_granted = True
+
+
 def run_flow(env, current, now, *, engine, api, stage, accept):
     """Existing workflow only; default read-only, separate guarded writer delegation.
     Caller must serialize it in backlog-compaction. No purge.
@@ -470,6 +488,7 @@ def run_flow(env, current, now, *, engine, api, stage, accept):
     approvals = flow_policy(env, engine) if writing else None
     if writing:
         engine.require(isinstance(api, engine.WriteAPI), "flow writer port required")
+        grant_reference_review_budget(approvals, engine, api)
     if kind == "issues":
         n = engine.unit_event_number(env)
         if n in PROTECTED or n in engine.UNIT_EXCLUDED:

@@ -155,6 +155,33 @@ Pour le pilote, variable `BACKLOG_UNIT_APPROVALS` : tableau JSON d'entrées
 Une preuve de prévisualisation seule ne vaut pas approbation. Pas de secret
 nouveau ni de contenu historique dans les variables ou entrées de workflow.
 
+## FLUX V1 — références textuelles actives, proposition gardée
+
+Une admission nominative unique peut comporter une `reference_review` :
+main exact, revue explicite, inventaire exhaustif et stable des sources
+(numéro, ID commentaire ou null pour le corps, SHA-256 du texte), chemins
+de preuves canoniques et leurs SHA-256 associés à chaque source. Le contenu
+des preuves doit être suffisant après revue Backlog ; une empreinte seule ne
+prouve pas la suffisance sémantique. Toute référence non recensée, modifiée,
+disparue, relation native ou divergence de main/preuve entraîne un refus.
+Le parcours ordinaire, V2, les exclusions héritées et la purge restent
+inchangés ; aucune dérogation à la purge en présence d'une référence active.
+La revue ne vaut pas autorisation opérationnelle.
+
+Budget exceptionnel borné : 360 requêtes REST par exécution du writer FLUX
+pour une seule génération V1 avec revue, accordé une fois sur un port neuf.
+Les 198 requêtes de réserve du writer et le double inventaire intégral
+sont conservés ; les autres parcours restent à 300. À épuisement, refus ou
+reprise gardée, jamais de réduction des contrôles. La limite agent de 13
+appels GitHub par passage est indépendante. Exemple observé : 79 objets
+ouverts, 48 commentés, aucune relation native déclarée, soit au moins
+98 lectures pour deux inventaires ; la marge de 300 était insuffisante
+après ajout de la réserve et des vérifications préalables.
+
+Pilote pressenti #8542 : [contrat et preuves locales](COREUI-P1-8542-LOCAL-FIRST-STARTUP.md).
+Aucune admission réelle sans inventaire complet, preuve reçue et manifeste
+exact de la génération.
+
 ## Capitalisation différée
 
 Arbitrage commun STOCK/FLUX du 01/12/2026 ([#8564, décision propriétaire](https://github.com/pzia/cifereca/issues/8564#issuecomment-7303365403)) :
