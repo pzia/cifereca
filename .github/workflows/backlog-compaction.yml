@@ -9,7 +9,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [audit, unit-preview, unit-scan, stock-preview, stock-cycle, stock-purge, unit-cycle, legacy-3205-purge]
+        options: [flow-cycle, audit, unit-preview, unit-scan, stock-preview, stock-cycle, stock-purge, unit-cycle, legacy-3205-purge]
         default: audit
       issues:
         description: Issue numbers for audit, one number for preview, or scan page
@@ -128,3 +128,77 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/backlog_compaction.py "$MODE"
+
+  flow:
+    if: >-
+      false &&
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
+      vars.BACKLOG_FLOW_COMPACTION_ENABLED != 'true' &&
+      vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
+      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
+      (github.event_name == 'issues' || github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-cycle' &&
+        github.actor == 'pzia' && github.triggering_actor == 'pzia'))
+    concurrency:
+      group: backlog-compaction
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Observe future information flow (cursor only)
+        env:
+          BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
+          BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
+          BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
+          BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/backlog_compaction.py flow-cycle
+
+  flow-compact:
+    if: >-
+      false &&
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
+      vars.BACKLOG_FLOW_COMPACTION_ENABLED == 'true' &&
+      vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
+      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
+      (github.event_name == 'issues' || github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-cycle' &&
+        github.actor == 'pzia' && github.triggering_actor == 'pzia'))
+    concurrency:
+      group: backlog-compaction
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Compact admitted future flow (shared writer only)
+        env:
+          BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
+          BACKLOG_FLOW_COMPACTION_ENABLED: ${{ vars.BACKLOG_FLOW_COMPACTION_ENABLED }}
+          BACKLOG_FLOW_APPROVALS: ${{ vars.BACKLOG_FLOW_APPROVALS }}
+          BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
+          BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
+          BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/backlog_compaction.py flow-cycle
