@@ -86,9 +86,10 @@ class Stage:
         c.require(self.remote_head(key) == commit, "staging changed")
         del self.refs[key]
 
-    def advance_cursor(self, previous, page):
+    def advance_cursor(self, previous, page, *, campaign=None):
         c.require(self.remote_head("cursor-v2") == previous, "cursor ref drift")
-        self.refs["cursor-v2"] = (STAGE, c.encode({"version": 2, "repository": c.REPO, "next_page": page}))
+        self.refs["cursor-v2"] = (STAGE, c.encode({"version": 2, "repository": c.REPO,
+            "next_page": page, **({"campaign": campaign} if campaign is not None else {})}))
 
 
 class Tests(unittest.TestCase):
@@ -197,6 +198,81 @@ class Tests(unittest.TestCase):
                 c.unit_apply(self.api, stage, 123, approval)
         self.assertEqual(self.api.writes, [("body", 123)])
         self.assertIsNotNone(stage.remote_head(c.unit_key(self.api.issue)))
+
+    def test_stock_admission_requires_distinct_manual_authorization(self):
+        _, approval, _ = self.unit_fixture()
+        policy = {"cutoff": c.STOCK_CUTOFF, "category": "diffuse", "approvals": [approval]}
+        env = self.pilot_env()
+        env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_ENABLED="true",
+                   BACKLOG_STOCK_POLICY=c.encode(policy).decode())
+        with self.assertRaisesRegex(c.Refusal, "stock writes not activated"):
+            c.stock_admission(env, HEAD)
+        with patch.object(c, "STOCK_WRITES_ENABLED", True):
+            self.assertEqual(c.stock_admission(env, HEAD), (policy, {123: approval}))
+            for changes in ({"GITHUB_EVENT_NAME": "schedule"},
+                            {"BACKLOG_UNIT_ENABLED": "true"},
+                            {"BACKLOG_LEGACY_3205_ENABLED": "true"},
+                            {"GITHUB_ACTOR": "other"}):
+                with self.assertRaises(c.Refusal):
+                    c.stock_admission(dict(env, **changes), HEAD)
+            bad = dict(policy, approvals=[dict(approval, number=874)])
+            with self.assertRaisesRegex(c.Refusal, "invalid stock admissions"):
+                c.stock_admission(dict(env, BACKLOG_STOCK_POLICY=c.encode(bad).decode()), HEAD)
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_cycle_finite_resume_and_campaign_binding(self):
+        stage = Stage()
+        approvals = {n: {"number": n, "manifest_sha256": "a"*64,
+                         "public_and_inactive": True} for n in (123, 124)}
+        stock = (c.STOCK_CUTOFF, "diffuse")
+        with patch.object(c, "unit_apply", side_effect=[
+                {"status": "UNIT_PARTIAL"}, {"status": "UNIT_DONE"},
+                {"status": "UNIT_DONE"}]) as apply:
+            partial = c.unit_cycle(self.api, stage, approvals, (), stock=stock)
+            self.assertEqual((partial["status"], partial["next_page"]), ("STOCK_PROGRESS", 1))
+            self.assertIsNone(stage.remote_head("cursor-v2"))
+            progress = c.unit_cycle(self.api, stage, approvals, (), stock=stock)
+            self.assertEqual(progress["next_page"], 2)
+            with self.assertRaisesRegex(c.Refusal, "campaign drift"):
+                c.unit_cycle(self.api, stage, approvals, (), stock=(c.STOCK_CUTOFF, "dense"))
+            done = c.unit_cycle(self.api, stage, approvals, (), stock=stock)
+            self.assertEqual((done["status"], done["next_page"]), ("STOCK_DONE", 3))
+            self.assertEqual(c.unit_cycle(self.api, stage, approvals, (), stock=stock)["status"],
+                             "STOCK_DONE")
+            self.assertEqual([call.args[2] for call in apply.call_args_list], [123, 123, 124])
+        with self.assertRaisesRegex(c.Refusal, "manual bounded"):
+            c.unit_cycle(self.api, stage, approvals, (), closure=123, stock=stock)
+        with self.assertRaisesRegex(c.Refusal, "protected stock admission"):
+            c.unit_cycle(self.api, stage, approvals, {124}, stock=stock)
+        self.assertEqual(self.api.writes, [])
+
+    def test_stock_cycle_cli_closed_even_with_environment_switch(self):
+        env = self.pilot_env()
+        env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_ENABLED="true")
+        with patch.object(c, "head", return_value=HEAD), patch.dict(c.os.environ, env), \
+                patch.object(c, "WriteAPI") as writer, patch.object(c, "GitStage") as stage, \
+                patch.object(c, "unit_cycle") as cycle, patch("builtins.print"):
+            self.assertEqual(c.main(["stock-cycle"]), 2)
+            stage.assert_not_called()
+            cycle.assert_not_called()
+            writer.return_value.replace_body.assert_not_called()
+
+    def test_stock_apply_adaptive_batch_and_exact_resume(self):
+        self.staging_issue()
+        self.api.comments = [dict(self.api.comments[0], id=i+1000) for i in range(12)]
+        self.api.issue["comments"] = len(self.api.comments)
+        approval = {"number": 123, "manifest_sha256": c.sha256(c.encode(c.unit_plan(c.snapshot(self.api, 123)))),
+                    "public_and_inactive": True}
+        stage = Stage()
+        self.api.remaining = 90
+        stock = (c.STOCK_CUTOFF, "diffuse")
+        result = c.unit_apply(self.api, stage, 123, approval, stock=stock)
+        self.assertEqual((result["status"], result["applied"]), ("UNIT_PARTIAL", 7))
+        self.api.remaining = 300
+        result = c.unit_apply(self.api, stage, 123, approval, stock=stock)
+        self.assertEqual((result["status"], result["applied"]), ("UNIT_DONE", 13))
+        self.assertEqual(stage.published, 1)
+        self.assertEqual(len(self.api.writes), 14)
 
     def test_unit_plan_any_priority_and_reason(self):
         self.staging_issue()
