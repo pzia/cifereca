@@ -261,6 +261,25 @@ Arbitrage propriétaire du 01/12/2026 : les agents opérant sous `pzia` sont hab
 
 Le connecteur agent permet de créer un commentaire, pas de lancer directement un dispatch Actions. Canal retenu : commentaire **créé** sur #8564 clos, première ligne `BACKLOG-DELEGATED v1`, suivie d'un objet JSON exact `{"mode":"flow-purge","main_sha":"<main>","request":{...}}` ; `request` contient la revue exacte ou la politique STOCK bornée selon le mode. Le workflow vérifie le contexte GitHub, login/ID/sender et ref main, relit le commentaire par ID sur #8564 et refuse modification, absence ou divergence. Aucun texte historique ni secret dans la demande. Le ticket de contrôle #8564 est exclu de façon permanente par UNIT_EXCLUDED, propagé à STOCK et FLUX. Le dispatch manuel reste compatible. Un commentaire de sonde avec mode `probe` et request vide, SHA main exact, peut qualifier le canal en lecture seule, sans activer les gardes. Les événements sans préfixe et ceux d'autres tickets n'allouent pas de job de délégation. La sérialisation des mutations reste commune. Une demande interrompue ou non reçue doit être réconciliée par l'agent, pas automatiquement considérée comme DONE ; GitHub concurrency ne garantit pas une file FIFO.
 
+Prévisualisation nominative #8542 par le même job en lecture seule (aucun
+nouveau workflow ni droit d'écriture) : commentaire créé sur #8564 clos,
+avec deux lignes et JSON compact ; remplacer `<main>` par le SHA exact reçu.
+
+```text
+BACKLOG-DELEGATED v1
+{"mode":"unit-preview","main_sha":"<main>","request":{"number":8542}}
+```
+
+Le parseur refuse tout autre numéro, champ supplémentaire ou contexte divergent.
+Le job réutilise `unit_legacy_exclusions` et `unit_preview`, puis relit le
+commentaire et main avant d'émettre `UNIT_READ_ONLY_PREVIEW` avec `comment_id`,
+`main_sha`, empreinte et métriques natives, `destruction_enabled=false` et
+`authorization_verified=false`. Comparer l'empreinte au manifeste V1 fixé dans
+`backlog_flow.py` ; une divergence interdit la suite, sans réécriture automatique
+de l'approbation. Vérifier le run exact et les jobs mutateurs ignorés. Aucun
+compactage, staging distant, purge ou droit d'activation ne résulte de ce reçu ;
+la revue des dépendances actives et l'autorisation V1 restent distinctes.
+
 Recette bornée, dans l'ordre :
 1. Réception CI du HEAD exact ; gardes fermées. Vérifier les refus synthétiques de principal, contexte, mode, limites, exclusions et dérive, et les ports communs.
 2. Recevoir la sonde réelle du canal agent sur main ; exclusion globale de #8564 déjà vérifiée. Faire recevoir la politique permanente FLUX (classe, labels, quiescence et exclusions) et les limites STOCK.
