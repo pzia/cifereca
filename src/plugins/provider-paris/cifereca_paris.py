@@ -387,6 +387,8 @@ from cifereca_paris_selected_delivery import ParisSelectedDeliveryOperations
 
 
 class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResourceAdapter, ProviderSession):
+    # Fresh native client, login/summary/pairings only; no Core registration.
+    startup_parallel_connect_v1 = True
     # Static, opt-in negative-loan evidence contract. Only one exhaustive
     # digital branch can authorize source-scoped realization in Core.
     loan_absence_digital_branch = "dilicom"
@@ -2021,6 +2023,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
 
 
 class ParisProviderPlugin(ProviderPlugin):
+    startup_parallel_connect_v1 = True
     descriptor = DESCRIPTOR
 
     def activate(self, context):

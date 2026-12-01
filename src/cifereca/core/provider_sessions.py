@@ -1219,6 +1219,9 @@ def _connect_configured(self, *, logger, caller_category: str,
     catalogue-only providers will be included once their plugin is ready.
     """
     from .diagnostic_provider_connection_attempt import new_attempt
+    from . import startup_parallel_connect
+    parallel_startup = (caller_category == "startup/connect_configured"
+                        and source_scope is None and not self._sessions)
     started_all = time.monotonic()
     logger.info("TRACE connect-configured begin")
     # Validate a targeted request BEFORE disconnecting any live sessions.
@@ -1386,124 +1389,144 @@ def _connect_configured(self, *, logger, caller_category: str,
             )
 
     logger.info("TRACE connect-configured enabled-rows=%s", len(rows))
-    for row in rows:
-        provider_id = str(row.get("provider") or "").strip().lower()
-        credential_id = str(row.get("id") or "").strip()
-        identity_id = _configured_connection_identity(row, None)
-        if not provider_id or not credential_id:
-            continue
-        item_started = time.monotonic()
-        attempt = new_attempt(
-            self.registry, provider_id, diagnostics=self.diagnostics,
-            identity_id=identity_id, credential_id=credential_id,
-            source_kind="configured",
-            caller_category=caller_category,
-        )
-        logger.info("TRACE provider prepare kind=configured")
-        # All enabled configured sources share the same session-error key,
-        # including unavailable providers that never create a session.
-        key = self._session_key(provider_id, credential_id)
-        plugin = self.registry.maybe_get(provider_id)
-        if plugin is None:
-            attempt.emit(self.diagnostics, "terminal", "skipped", "plugin_missing")
-            errors[key] = "Plugin inconnu"
-            missing = public_connection_failure(
-                self.registry, provider_id, code=MISSING_PROVIDER_CODE,
+    for row, parallel in startup_parallel_connect.configured_rows(
+            self, rows, enabled=parallel_startup, logger=logger,
+            record_phase=_record_configured_connect_phase):
+        if parallel is None:
+            provider_id = str(row.get("provider") or "").strip().lower()
+            credential_id = str(row.get("id") or "").strip()
+            identity_id = _configured_connection_identity(row, None)
+            if not provider_id or not credential_id:
+                continue
+            item_started = time.monotonic()
+            attempt = new_attempt(
+                self.registry, provider_id, diagnostics=self.diagnostics,
+                identity_id=identity_id, credential_id=credential_id,
+                source_kind="configured",
+                caller_category=caller_category,
             )
-            failures.append(missing)
-            failures_by_key[key] = missing
-            _publish_connection_failure(
-                self.diagnostics, missing,
-                duration_ms=int((time.monotonic() - item_started) * 1000),
-            )
-            continue
-        if plugin.descriptor.state != "ready":
-            # Skeletons must never perform I/O, but an enabled configured
-            # connection is still unavailable to the opening-sync summary.
-            attempt.emit(self.diagnostics, "terminal", "skipped", "plugin_not_ready")
-            errors[key] = "Connexion à la source indisponible"
-            failure = public_connection_failure(self.registry, provider_id)
-            failures.append(failure)
-            failures_by_key[key] = failure
-            _publish_connection_failure(
-                self.diagnostics, failure,
-                duration_ms=int((time.monotonic() - item_started) * 1000),
-            )
-            continue
-        identity_id = _configured_connection_identity(row, plugin.descriptor)
-        if activation is not None and (
-                not provider_activation.current(self, activation, provider_id, plugin)
-                or not provider_activation.configured_row_current(self, row, plugin)):
-            attempt.emit(self.diagnostics, "terminal", "skipped", "source_identity_unproven")
-            errors[key] = "Connexion à la source indisponible"
-            failure = public_connection_failure(self.registry, provider_id)
-            failures.append(failure)
-            failures_by_key[key] = failure
-            continue
-        if identity_id is None:
-            # Fail closed before create_session/connect, account upserts and
-            # source credentials are ever used for an unproven private owner.
-            attempt.emit(self.diagnostics, "terminal", "skipped", "source_identity_unproven")
-            errors[key] = "Connexion à la source indisponible"
-            failure = public_connection_failure(self.registry, provider_id)
-            failures.append(failure)
-            failures_by_key[key] = failure
-            _publish_connection_failure(
-                self.diagnostics, failure,
-                duration_ms=int((time.monotonic() - item_started) * 1000),
-            )
-            continue
-        if (getattr(plugin.descriptor, "interactive_authentication", False)
-                and not _interactive_background_opted_in(plugin.descriptor, row)):
-            # Legacy interactive sources MUST stay out of startup connection.
-            # Only an exact, declared, persisted per-account opt-in admits
-            # the provider's direct HTTP connect; never synthesize a browser.
-            attempt.emit(self.diagnostics, "terminal", "skipped", "interactive_auth_required")
-            continue
-        full_token = (provider_activation.capture_full_publication(self, provider_id)
-                      if activation is None else None)
-        session = None
-        invoked = False
-        try:
-            if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
-                raise ProviderConfigurationError("provider_publication_changed")
-            create_started = time.monotonic()
-            create_returned = False
-            try:
-                session = plugin.create_session(
-                    credential_id=credential_id,
-                    label=str(row.get("label") or plugin.descriptor.display_name),
-                    credentials=dict(row.get("credentials") or {}),
-                    options=dict(row.get("options") or {}),
-                    config=self.config, storage=self.storage,
-                    diagnostics=self.diagnostics,
+            logger.info("TRACE provider prepare kind=configured")
+            # All enabled configured sources share the same session-error key,
+            # including unavailable providers that never create a session.
+            key = self._session_key(provider_id, credential_id)
+            plugin = self.registry.maybe_get(provider_id)
+            if plugin is None:
+                attempt.emit(self.diagnostics, "terminal", "skipped", "plugin_missing")
+                errors[key] = "Plugin inconnu"
+                missing = public_connection_failure(
+                    self.registry, provider_id, code=MISSING_PROVIDER_CODE,
                 )
-                create_returned = True
-            finally:
-                _record_configured_connect_phase(
-                    logger, attempt, "create_session", create_started,
-                    "returned" if create_returned else "raised",
+                failures.append(missing)
+                failures_by_key[key] = missing
+                _publish_connection_failure(
+                    self.diagnostics, missing,
+                    duration_ms=int((time.monotonic() - item_started) * 1000),
                 )
+                continue
+            if plugin.descriptor.state != "ready":
+                # Skeletons must never perform I/O, but an enabled configured
+                # connection is still unavailable to the opening-sync summary.
+                attempt.emit(self.diagnostics, "terminal", "skipped", "plugin_not_ready")
+                errors[key] = "Connexion à la source indisponible"
+                failure = public_connection_failure(self.registry, provider_id)
+                failures.append(failure)
+                failures_by_key[key] = failure
+                _publish_connection_failure(
+                    self.diagnostics, failure,
+                    duration_ms=int((time.monotonic() - item_started) * 1000),
+                )
+                continue
+            identity_id = _configured_connection_identity(row, plugin.descriptor)
             if activation is not None and (
                     not provider_activation.current(self, activation, provider_id, plugin)
-                    or not provider_activation.configured_row_current(self, row, plugin)
-                    or session.provider_id != provider_id or session.credential_id != credential_id):
-                raise ProviderConfigurationError("activation_source_changed")
-            if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
-                raise ProviderConfigurationError("provider_publication_changed")
-            logger.info("TRACE provider connect begin kind=configured")
-            invoked = True
-            attempt.emit(self.diagnostics, "connect_invoked", "unknown", "connect_invoked")
-            connect_started = time.monotonic()
-            connect_returned = False
-            try:
-                accounts = session.connect()
-                connect_returned = True
-            finally:
-                _record_configured_connect_phase(
-                    logger, attempt, "session_connect", connect_started,
-                    "returned" if connect_returned else "raised",
+                    or not provider_activation.configured_row_current(self, row, plugin)):
+                attempt.emit(self.diagnostics, "terminal", "skipped", "source_identity_unproven")
+                errors[key] = "Connexion à la source indisponible"
+                failure = public_connection_failure(self.registry, provider_id)
+                failures.append(failure)
+                failures_by_key[key] = failure
+                continue
+            if identity_id is None:
+                # Fail closed before create_session/connect, account upserts and
+                # source credentials are ever used for an unproven private owner.
+                attempt.emit(self.diagnostics, "terminal", "skipped", "source_identity_unproven")
+                errors[key] = "Connexion à la source indisponible"
+                failure = public_connection_failure(self.registry, provider_id)
+                failures.append(failure)
+                failures_by_key[key] = failure
+                _publish_connection_failure(
+                    self.diagnostics, failure,
+                    duration_ms=int((time.monotonic() - item_started) * 1000),
                 )
+                continue
+            if (getattr(plugin.descriptor, "interactive_authentication", False)
+                    and not _interactive_background_opted_in(plugin.descriptor, row)):
+                # Legacy interactive sources MUST stay out of startup connection.
+                # Only an exact, declared, persisted per-account opt-in admits
+                # the provider's direct HTTP connect; never synthesize a browser.
+                attempt.emit(self.diagnostics, "terminal", "skipped", "interactive_auth_required")
+                continue
+            full_token = (provider_activation.capture_full_publication(self, provider_id)
+                          if activation is None else None)
+            session = None
+            invoked = False
+        else:
+            candidate = parallel.candidate
+            provider_id = candidate.provider_id
+            credential_id = candidate.credential_id
+            identity_id = candidate.identity_id
+            key = candidate.key
+            plugin = candidate.plugin
+            full_token = candidate.token
+            attempt = parallel.attempt
+            item_started = parallel.started
+            session = parallel.session
+            invoked = parallel.invoked
+        try:
+            if parallel is None:
+                if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
+                    raise ProviderConfigurationError("provider_publication_changed")
+                create_started = time.monotonic()
+                create_returned = False
+                try:
+                    session = plugin.create_session(
+                        credential_id=credential_id,
+                        label=str(row.get("label") or plugin.descriptor.display_name),
+                        credentials=dict(row.get("credentials") or {}),
+                        options=dict(row.get("options") or {}),
+                        config=self.config, storage=self.storage,
+                        diagnostics=self.diagnostics,
+                    )
+                    create_returned = True
+                finally:
+                    _record_configured_connect_phase(
+                        logger, attempt, "create_session", create_started,
+                        "returned" if create_returned else "raised",
+                    )
+                if activation is not None and (
+                        not provider_activation.current(self, activation, provider_id, plugin)
+                        or not provider_activation.configured_row_current(self, row, plugin)
+                        or session.provider_id != provider_id or session.credential_id != credential_id):
+                    raise ProviderConfigurationError("activation_source_changed")
+                if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
+                    raise ProviderConfigurationError("provider_publication_changed")
+                logger.info("TRACE provider connect begin kind=configured")
+                invoked = True
+                attempt.emit(self.diagnostics, "connect_invoked", "unknown", "connect_invoked")
+                connect_started = time.monotonic()
+                connect_returned = False
+                try:
+                    accounts = session.connect()
+                    connect_returned = True
+                finally:
+                    _record_configured_connect_phase(
+                        logger, attempt, "session_connect", connect_started,
+                        "returned" if connect_returned else "raised",
+                    )
+            else:
+                if parallel.error is not None:
+                    raise parallel.error
+                accounts = parallel.accounts
             if getattr(session, "connected", None) is not True:
                 raise ProviderConfigurationError("provider_not_connected")
             if activation is not None and (
@@ -1517,6 +1540,10 @@ def _connect_configured(self, *, logger, caller_category: str,
                 raise ProviderConfigurationError("activation_source_changed")
             if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
                 raise ProviderConfigurationError("provider_publication_changed")
+            if parallel is not None and (
+                    not startup_parallel_connect.current(self, parallel.candidate)
+                    or not startup_parallel_connect.roster_valid(parallel)):
+                raise ProviderConfigurationError("startup_parallel_scope_changed")
             logger.info("TRACE provider connect end account_count=%s dt=%.3fs", len(accounts), time.monotonic()-item_started)
             registration_started = time.monotonic()
             registration_returned = False
@@ -1556,7 +1583,13 @@ def _connect_configured(self, *, logger, caller_category: str,
                         raise ProviderConfigurationError("activation_source_changed")
                     staged_sessions[key] = session
                 else:
+                    if parallel is not None and not startup_parallel_connect.current(
+                            self, parallel.candidate):
+                        raise ProviderConfigurationError("startup_parallel_scope_changed")
                     with source_context_mutation(self):
+                        if (parallel is not None and not startup_parallel_connect.publication_current(
+                                self, parallel.candidate)):
+                            raise ProviderConfigurationError("startup_parallel_scope_changed")
                         if not provider_activation.full_publication_current(self, full_token, provider_id, plugin):
                             raise ProviderConfigurationError("provider_publication_changed")
                         self._sessions[key] = session

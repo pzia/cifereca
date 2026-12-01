@@ -148,6 +148,8 @@ from cifereca.plugin_api import LegacyRightsResourceAdapter
 
 
 class BnfProviderSession(LegacyRightsResourceAdapter, ProviderSession):
+    # Fresh native client, login/activity/principal only; no Core registration.
+    startup_parallel_connect_v1 = True
     # BnF has a single digital loan branch; no implicit primary borrower.
     loan_absence_digital_branch = "bnf_html"
 
@@ -1551,6 +1553,7 @@ class BnfProviderSession(LegacyRightsResourceAdapter, ProviderSession):
 
 
 class BnfProviderPlugin(ProviderPlugin):
+    startup_parallel_connect_v1 = True
     descriptor = DESCRIPTOR
 
     def activate(self, context):
