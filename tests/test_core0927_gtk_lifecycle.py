@@ -73,8 +73,8 @@ def test_detached_control_is_never_reenabled():
 
 
 def test_gtk_warning_recipe_remains_outside_simulated_contract():
-    backlog = (ROOT / "BACKLOG.md").read_text()
+    contract = (ROOT / "docs" / "TEST-ORGANIZATION.md").read_text(encoding="utf-8")
 
-    assert "GTK-C08 recette" in backlog
-    assert "Origine exacte non reproduite sans GTK" in backlog
-    assert "Ne pas déclarer résolu sur les seuls tests simulés" in backlog
+    assert "GTK-C08 recette" in contract
+    assert "Origine exacte non reproduite sans GTK" in contract
+    assert "Ne pas déclarer résolu sur les seuls tests simulés" in contract
