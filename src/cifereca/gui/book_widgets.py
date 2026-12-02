@@ -768,6 +768,16 @@ class BookListCell(Gtk.Box):
             return False
 
     def _search_cover_guard(self, item: BookListItem) -> dict:
+        history = getattr(item, "_cover_history_evidence", None)
+        if history is not None:
+            from .history_document_cover_bridge import history_document_is_current
+            bind_epoch = self._bind_epoch
+            return {"is_current": lambda: (
+                self._bind_epoch == bind_epoch
+                and self._bound_key == item.key
+                and self._thumbnail_item is item
+                and history_document_is_current(self.window, history)
+            )}
         plugin_source = getattr(item, "_cover_plugin_c_source", None)
         if plugin_source is not None:
             from .plugin_public_c_guard import plugin_public_c_cell_current
@@ -848,6 +858,7 @@ class BookListCell(Gtk.Box):
                 on_texture_applied=getattr(item, "_cover_paint_observer", None),
                 **(self._search_cover_guard(item)
                    if (getattr(item, "_cover_search_evidence", None) is not None
+                       or getattr(item, "_cover_history_evidence", None) is not None
                        or getattr(item, "_cover_borrower_public_c_receipt", None)
                        is not None
                        or getattr(item, "_cover_public_c_link", None)
@@ -970,6 +981,7 @@ class BookListCell(Gtk.Box):
                     on_texture_applied=getattr(item, "_cover_paint_observer", None),
                     **(self._search_cover_guard(item)
                        if (getattr(item, "_cover_search_evidence", None) is not None
+                       or getattr(item, "_cover_history_evidence", None) is not None
                        or getattr(item, "_cover_borrower_public_c_receipt", None)
                        is not None
                        or getattr(item, "_cover_public_c_link", None)

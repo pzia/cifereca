@@ -44,7 +44,8 @@ def _context(window: Any, item: HistoryItem):
     source_epoch = getattr(service, "_source_context_epoch", None)
     revision = getattr(window, "_history_cover_revision", None)
     live = getattr(window, "history_objects", None)
-    if (type(item) is not HistoryItem
+    if (getattr(window, "_closed", False)
+            or type(item) is not HistoryItem
             or type(identity) is not str or not identity
             or type(account_epoch) is not int or account_epoch < 0
             or type(source_epoch) is not int or source_epoch < 0
@@ -182,6 +183,15 @@ def register_exact_history_document(
     except (ValueError, TypeError, RuntimeError):
         return False
     return True
+
+
+def history_document_is_current(window, evidence):
+    if type(evidence) is not VerifiedHistoryCoverEvidence:
+        return False
+    current = exact_history_document_evidence(window, evidence.source_item)
+    return (current is not None
+            and current.source_item is evidence.source_item
+            and current == evidence)
 
 
 __all__ = [

@@ -176,6 +176,7 @@ class DetailPanel(Gtk.Box):
             return
 
         if type(cover_evidence) is VerifiedHistoryCoverEvidence:
+            from .history_document_cover_bridge import history_document_is_current
             service = getattr(self.window, "document_covers", None)
             document = cover_evidence.document
             if (type(service) is DocumentCoverService
@@ -185,6 +186,7 @@ class DetailPanel(Gtk.Box):
                     )):
                 cover.bind_document(
                     service, document, variant="detail", priority=0,
+                    is_current=lambda: history_document_is_current(self.window, cover_evidence),
                 )
             else:
                 # Never paint a cached URL for a stale/foreign occurrence.
