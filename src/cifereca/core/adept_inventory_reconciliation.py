@@ -7,6 +7,18 @@ imports the path matcher at call time and injects exception/clock seams.
 """
 
 
+def _same_inventory_producer(previous, current):
+    """Registry identity is not a native inventory generation or fresh read."""
+    return (
+        type(previous) is tuple and len(previous) == 5
+        and type(current) is tuple and len(current) == 5
+        and type(previous[1]) is int and type(current[1]) is int
+        and previous[0] is current[0] and previous[1] == current[1]
+        and previous[2] == current[2] and previous[3] is current[3]
+        and previous[4] == current[4]
+    )
+
+
 def reconcile_adept_acquisition(
     self, row, *, profile_references=None, cache=None,
     match_local_book, AttentionRequired, time,
@@ -43,10 +55,31 @@ def reconcile_adept_acquisition(
         "identity_id", "provider_id", "credential_id", "account_id",
     ))
     inventory_key = ("adept_inventory", scope, names)
-    if inventory_key not in cache:
+    witness = getattr(inventory_fn, "_inventory_cache_witness", None)
+    if witness is not None:
+        # Cached candidate rows cannot cross a same-name rebind.
+        from .adept_profiles import profile_reference
+        coordinates = tuple((profile_reference(p), self._adept_profile_name(p))
+                            for p in candidates)
+        if coordinates != witness[4]:
+            raise AttentionRequired(
+                "Inventaire ADEPT indisponible.", code="adept_inventory_unavailable",
+            )
+    witness_key = ("adept_inventory_producer", scope, names)
+    previous = cache.get(witness_key)
+    reusable = inventory_key in cache and (
+        (witness is None and previous is None) or
+        _same_inventory_producer(previous, witness)
+    )
+    if not reusable:
+        # Never leave an old payload available after a failed replacement.
+        cache.pop(inventory_key, None)
+        cache.pop(witness_key, None)
         try:
             with adept_read_caller("reconciliation_inventory"):
                 cache[inventory_key] = inventory_fn(list(names))
+            if witness is not None:
+                cache[witness_key] = witness
         except Exception:
             binding.update(inventory_status="inventory_error", return_available=False, return_verification="verification_failed")
             metadata["adept_binding"] = binding
