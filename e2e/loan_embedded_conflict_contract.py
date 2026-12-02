@@ -6,6 +6,7 @@ boundary. This is not a new SQLite association or a supplier terrain claim.
 from copy import deepcopy
 
 from cifereca.core.book_cover_source_projection import exact_loan_cover_scope
+from cifereca.core.loan_cover_fallback import canonical_loan_document_proof
 from cifereca.core.loan_source_identity import loan_source_key
 from cifereca.gui.book_widgets import BookListCell, CoverView
 from cifereca.gui.loans_controller import _library_loan_covers_updated
@@ -108,6 +109,33 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
         assert window.loan_objects[key] is loan and loan.thumbnail_url == supplier
         capture("10c-bnf-embedded-conflict-recovered")
         report["checks"]["P0_4980_embedded_ambiguous_placeholder_real_gtk"] = True
-        complete()
+        # #8154: same mapped pair, new decision revision, no transaction
+        # proof. This is an admitted synthetic Core snapshot, not terrain.
+        canonical = deepcopy(first)
+        canonical.setdefault("key", "synthetic-canonical-document")
+        proof = canonical_loan_document_proof((
+            loan.identity_id, loan.source_provider, loan.source_credential,
+            loan.source_account_id, loan.record_id, "loan",
+        ), canonical)
+        assert proof is not None
+        canonical["_exact_loan_cover_proofs"] = [proof]
+        checkpoint("canonical_loan_document_publish")
+        _library_loan_covers_updated(
+            window, [canonical if row is first else row for row in rows],
+        )
+        await_condition("canonical_loan_document_painted",
+                        lambda: painted(embedded), canonical_painted)
+
+    def canonical_painted():
+        decision = cache.peek(scope, revision=window._loan_cover_decision_revision)
+        assert decision.status == "selected" and decision.uri == embedded
+        assert tuple(image_gets) == before_gets
+        assert window.loan_objects[key] is loan and loan.thumbnail_url == supplier
+        assert window.service._account_context_epoch == epoch
+        assert window.service.current_identity.identity_id == owner
+        report["checks"]["P1_8154_canonical_loan_document_real_gtk_warm"] = True
+        _library_loan_covers_updated(window, list(rows))
+        await_condition("canonical_loan_document_restored",
+                        lambda: painted(embedded), complete)
 
     await_condition("embedded_conflict_initial_paint", lambda: painted(embedded), begin_conflict)
