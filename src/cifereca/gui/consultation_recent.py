@@ -21,6 +21,8 @@ def _timestamp(row):
 
 
 def read_consultation_recent(service, *, identity_id, witness, limit=100):
+    if witness is not None and witness[5] is None:
+        return []
     if not _aggregate(witness):
         return service.recent_acquisitions(identity_id=identity_id)
     if witness[0] is not service or witness[2] != identity_id:
@@ -92,3 +94,6 @@ def invalidate_consultation_recent(window):
     window._recent_objects = {}
     window.recent_page.detail.empty("Récupérations récentes", "Actualisez cette vue.")
     window._render_recent([])
+    visible = getattr(getattr(window, "view_stack", None), "get_visible_child_name", None)
+    if callable(visible) and visible() == "recent":
+        window.refresh_recent()

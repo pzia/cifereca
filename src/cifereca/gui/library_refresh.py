@@ -56,11 +56,13 @@ def _library_scope(window):
     if getattr(window, "_library_all_profiles", False) is True:
         from .library_page_controller import configured_consultation_groups
         group_key = getattr(window, "_library_consultation_group", None)
-        consultation = (
-            ConsultationScope(ConsultationKind.GROUP, group_key)
-            if type(group_key) is str and group_key and group_key.isprintable()
-            else ConsultationScope(ConsultationKind.ALL)
-        )
+        # A malformed group must never widen to Ensemble.
+        if group_key is None:
+            consultation = ConsultationScope(ConsultationKind.ALL)
+        elif type(group_key) is str and group_key and group_key.isprintable():
+            consultation = ConsultationScope(ConsultationKind.GROUP, group_key)
+        else:
+            consultation = None
         groups = configured_consultation_groups(window)
         # Read the real roster, never infer members from the projection rows.
         # Capture membership in the publication witness as well as the
@@ -70,7 +72,7 @@ def _library_scope(window):
         )
         members = resolve_consultation_members(
             consultation, real_profile_ids=roster, groups=groups,
-        )
+        ) if consultation is not None else frozenset()
     else:
         consultation = (
             ConsultationScope(ConsultationKind.PROFILE, identity_id)
