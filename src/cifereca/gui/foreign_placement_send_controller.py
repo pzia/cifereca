@@ -163,7 +163,8 @@ def add_foreign_present_placement_send(
     def clicked(_button):
         if state["phase"] != "idle" or not live(mapped=True):
             return
-        if getattr(window, "_foreign_placement_send_pending", None) is not None:
+        if (getattr(window, "_foreign_placement_send_pending", None) is not None
+                or getattr(window, "_consultation_batch_pending", None) is not None):
             return
         window._foreign_placement_send_pending = token
         state["phase"] = "confirm"
