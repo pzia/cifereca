@@ -261,20 +261,28 @@ def test_claimed_borrow_invalidates_same_cycle_before_uncertain_mutation(monkeyp
     session, account, _, state, calls, run = setup(monkeypatch, result="timeout")
     try:
         with session.source_sync_inventory(account):
-            snapshot = read_loan_inventory(session, account)
+            # The primary alias is descriptor-attested, not inferred from rows.
+            snapshot = read_loan_inventory(session, account, descriptor=session.descriptor)
             assert snapshot.status == "success"
+            assert snapshot.scope.primary_account_alias == "primary"
+            assert snapshot.scope.primary_alias_policy_checked is True
             assert session._last_typed_loan_marker is not None
             token = session._loan_inventory_mutation_token
             original = session.client._get_pnb_response
+            witnessed = []
             def dispatch(*args, **kwargs):
-                assert session._loan_inventory_mutation_token is not token
-                assert session._last_typed_loan_marker is None
-                assert session._current_source_sync_offer_lease(account) is None
+                # Record facts, assert outside the provider's exception handler.
+                witnessed.append((session._loan_inventory_mutation_token,
+                                  session._last_typed_loan_marker,
+                                  session._current_source_sync_offer_lease(account)))
                 return original(*args, **kwargs)
             monkeypatch.setattr(session.client, "_get_pnb_response", dispatch)
             calls.clear()
             assert run().id == "loan"
             assert calls == ["loans", "holdings", "mutating-get", "loans"]
+            assert witnessed == [(None, None, None)]
+            assert type(session._loan_inventory_mutation_token) is object
+            assert session._loan_inventory_mutation_token is not token
             with pytest.raises(ProviderCapabilityError, match="same_cycle_inventory_stale"):
                 session.downloadable_resource_snapshot_from_loan_inventory(account, loan_inventory=snapshot)
             assert len(calls) == 4
