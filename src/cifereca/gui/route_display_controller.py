@@ -145,8 +145,11 @@ def show_route(window, route: str, *, Gtk, idle_add=None) -> None:
                 != getattr(window, "_identity_context_generation", 0)
         ):
             window.refresh_recent()
-    elif route == "history" and not window.service.last_history:
-        if is_current():
+    elif route in ("loans", "history"):
+        from .consultation_inventory import aggregate_inventory_active, refresh_inventory
+        if is_current() and aggregate_inventory_active(window):
+            refresh_inventory(window, route, reuse=True)
+        elif route == "history" and not window.service.last_history and is_current():
             window.refresh_history(False)
     elif route == "sync":
         window._refresh_sync_page()

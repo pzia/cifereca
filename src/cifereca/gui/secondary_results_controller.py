@@ -13,6 +13,9 @@ from .history_occurrence_guard import unambiguous_history_occurrences
 def populate_history(window, rows, preserve_all: bool = False) -> None:
     if getattr(window, "_closed", False):
         return
+    from cifereca.gui.consultation_inventory import aggregate_inventory_active
+    if aggregate_inventory_active(window):
+        return
     if not preserve_all:
         window._history_all_rows = list(rows)
         # A committed History source read advances documentary cover revision;
@@ -81,7 +84,8 @@ def history_scroll_changed(window, adjustment, *, GLib) -> None:
 def append_history_chunk(window) -> bool:
     window._history_append_scheduled = False
     # A queued GTK idle may outlive the window and its History widgets.
-    if getattr(window, "_closed", False):
+    from cifereca.gui.consultation_inventory import aggregate_inventory_active
+    if getattr(window, "_closed", False) or aggregate_inventory_active(window):
         return False
     if window._history_loaded_count >= len(window._history_rows):
         return False
