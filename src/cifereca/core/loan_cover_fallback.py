@@ -35,6 +35,48 @@ def materialized_loan_cover_rows(
     return tuple(rows)
 
 
+def canonical_loan_document_proof(
+    coordinates: tuple[str, ...], row: Mapping[str, object],
+) -> dict[str, str] | None:
+    """Private packet from a unique, owner-scoped typed OriginLink.
+
+    Called only by the Core projection after its verified canonical lookup.
+    No transaction identifier or image URI forms part of this relation.
+    """
+    if (type(coordinates) is not tuple or len(coordinates) != 6
+            or any(type(value) is not str for value in coordinates)):
+        return None
+    owner, provider, credential, account, edition, kind = coordinates
+    if (kind != "loan" or not all((owner, provider, credential, edition))
+            or type(row) is not dict or row.get("local") is not True
+            or row.get("identity_id") != owner
+            or row.get("_library_view_owner") not in (None, owner)
+            or any(type(row.get(key)) is not str or not row[key]
+                   for key in ("key", "artifact_id", "placement_id"))):
+        return None
+    return {
+        "kind": "canonical-loan-document",
+        "identity_id": owner, "source_provider": provider,
+        "source_credential": credential, "source_account_id": account,
+        "record_id": edition, "source_key": row["key"],
+        "artifact_id": row["artifact_id"], "placement_id": row["placement_id"],
+    }
+
+
+def canonical_loan_document_matches(loan: Loan, row: Mapping[str, object]) -> bool:
+    """Match the current borrower and exact edition, never a loan ID or URL."""
+    if type(loan) is not Loan or type(row) is not dict:
+        return False
+    expected = canonical_loan_document_proof((
+        loan.identity_id, loan.source_provider, loan.source_credential,
+        loan.source_account_id, loan.record_id, "loan",
+    ), row)
+    proofs = row.get("_exact_loan_cover_proofs")
+    return (expected is not None and type(proofs) in (tuple, list)
+            and len(proofs) <= 128
+            and any(type(proof) is dict and proof == expected for proof in proofs))
+
+
 def attested_local_loan_cover_proof(
     loan: Loan | None, entitlement: Mapping[str, object],
     library_row: Mapping[str, object], *,
@@ -219,6 +261,18 @@ def loan_local_cover(
             proofs = row.get("_exact_loan_cover_proofs", ())
             if type(proofs) not in (tuple, list) or len(proofs) > 128:
                 continue
+            # A canonical edition link only authorizes the embedded image,
+            # whose provenance is the local Artifact. A merged origin/catalog
+            # URL may belong to a different entitlement; keep its old gate.
+            if (local and resolution["tier"] == "embedded"
+                    and canonical_loan_document_matches(loan, row)):
+                cover = candidate(
+                    resolution["url"], tier="embedded",
+                    source="verified-local-placement",
+                    evidence_id=row["placement_id"], evidence_strength=100,
+                )
+                if cover is not None:
+                    candidates.append(cover)
             for proof in proofs:
                 if (type(proof) is not dict
                         or proof.get("loan_source_key") != scope

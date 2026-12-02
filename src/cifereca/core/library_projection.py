@@ -1552,6 +1552,19 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         scope: next(iter(keys))
         for scope, keys in exact_aliases.items() if len(keys) == 1
     }
+    # #8154: independent documentary admission from a unique typed OriginLink.
+    # Retain this packet only inside the existing private proof envelope, which
+    # is already excluded from foreign Library views. No loan transaction,
+    # selected thumbnail or cache hit is needed to attest the edition.
+    from .loan_cover_fallback import canonical_loan_document_proof
+    for coordinates, local_key in exact_source_alias.items():
+        row = merged[local_key]
+        if identity_id != coordinates[0]:
+            continue
+        document_proof = canonical_loan_document_proof(coordinates, row)
+        if document_proof is not None:
+            row.setdefault("_exact_loan_cover_proofs", []).append(document_proof)
+
     # The old ACSM/Core 0.8 receipt path predates OriginLink v14. Retain
     # a narrow verified legacy display bridge until receipt migration, never
     # the former global (provider_id,item_id) catalogue alias.
