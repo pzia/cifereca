@@ -40,6 +40,14 @@ def read_local_search(service, query, scope, *, field, identity_id, witness):
         service, query, scope, field=field, members=witness[6], viewer=identity_id,
     )
     keys = {row.get("key") for row in own}
+    # Search has a support facet in addition to the Library fields. Only
+    # retain the closed, already-attested support value, never arbitrary
+    # metadata from a foreign source.
+    support_by_owner_key = {
+        (wrapper["identity_id"], wrapper["entry"].get("key")): wrapper["entry"].get("medium")
+        for wrapper in foreign
+        if type(wrapper["entry"].get("key")) is str
+    }
     rows = list(own)
     for row in global_library_display_rows(foreign, viewing_identity_id=identity_id):
         key = row["_library_ui_key"]
@@ -47,6 +55,9 @@ def read_local_search(service, query, scope, *, field, identity_id, witness):
             continue
         keys.add(key)
         row["_consultation_source_key"] = row["key"]
+        medium = support_by_owner_key.get((row["identity_id"], row["key"]))
+        if type(medium) is str and medium in ("digital", "physical", "unknown"):
+            row["medium"] = medium
         row["key"] = key
         row["_consultation_foreign"] = True
         # No implicit image/holdings I/O for a foreign owner.
