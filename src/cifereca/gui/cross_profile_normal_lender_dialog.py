@@ -51,6 +51,15 @@ def present_normal_lender_choice(panel, *, item, rows, current, service,
             or not roster_current()
             or getattr(window, "_cross_profile_borrow_pending", None) is not None):
         return False
+    from .consultation_lenders import (
+        capture_lender_consultation, lender_consultation_current, displayed_lenders,
+    )
+    consultation = capture_lender_consultation(window)
+    if not lender_consultation_current(window, consultation):
+        return False
+    options = displayed_lenders(rows, consultation)
+    if not options:
+        return False
     token = object()
     window._cross_profile_borrow_pending = token
     stage = "choose"
@@ -60,11 +69,11 @@ def present_normal_lender_choice(panel, *, item, rows, current, service,
     ui_identity = getattr(window, "_identity_context_generation", None)
     ui_account = getattr(window, "_account_context_generation", None)
     from collections import Counter
-    counts = Counter(row.label for row in rows)
+    counts = Counter(row.label for row in options)
     labels = {
-        id(row): (f"{row.label} · choix {index + 1}/{len(rows)}"
+        id(row): (f"{row.label} · choix {index + 1}/{len(options)}"
                   if counts[row.label] > 1 else row.label)
-        for index, row in enumerate(rows)
+        for index, row in enumerate(options)
     }
 
     def route_generation_current():
@@ -72,7 +81,8 @@ def present_normal_lender_choice(panel, *, item, rows, current, service,
                 and window.service is service
                 and getattr(window, "_route_display_token", None) is route
                 and getattr(window, "_identity_context_generation", None) == ui_identity
-                and getattr(window, "_account_context_generation", None) == ui_account)
+                and getattr(window, "_account_context_generation", None) == ui_account
+                and lender_consultation_current(window, consultation))
 
     def route_current():
         # This generation is plain owner state; no GTK read on the worker.
@@ -220,10 +230,10 @@ def present_normal_lender_choice(panel, *, item, rows, current, service,
             release()
             return False
 
-    if len(rows) == 1:
-        return present_confirmation(rows[0])
+    if len(options) == 1:
+        return present_confirmation(options[0])
 
-    choices = {f"choice-{i}": row for i, row in enumerate(rows)}
+    choices = {f"choice-{i}": row for i, row in enumerate(options)}
 
     def selected(_dialog, response):
         # The displayed N-way inventory is a single exact choice receipt.
@@ -317,11 +327,19 @@ def append_normal_lender_action(panel, *, item, rows, visible, service,
                     and service._account_context_epoch == account_epoch
                     and service._source_context_epoch == source_epoch
                     and window._identity_context_generation == ui_identity
-                    and window._account_context_generation == ui_account)
+                    and window._account_context_generation == ui_account
+                    and lender_consultation_current(window, consultation))
         except Exception:
             return False
 
-    label = f"Emprunter avec {rows[0].label}…" if len(rows) == 1 else "Emprunter sur et avec…"
+    from .consultation_lenders import (
+        capture_lender_consultation, lender_consultation_current, displayed_lenders,
+    )
+    consultation = capture_lender_consultation(window)
+    options = displayed_lenders(rows, consultation)
+    if not options or not lender_consultation_current(window, consultation):
+        return False
+    label = f"Emprunter avec {options[0].label}…" if len(options) == 1 else "Emprunter sur et avec…"
     button = action_button(label, "system-users-symbolic")
     button._cifereca_action_id = "choose-normal-lender"
     pending = False

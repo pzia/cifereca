@@ -169,7 +169,16 @@ def present_library_batch_send(window, *, Adw):
                 advance()
                 return
 
+            from threading import Lock
+            lock = Lock()
+            dispatched = False
+
             def work():
+                nonlocal dispatched
+                with lock:
+                    if dispatched:
+                        return None
+                    dispatched = True
                 # No GTK state in the worker. Core checks live source epoch,
                 # exact owner/Artifact/Placement and recipient under its lock.
                 return action(
@@ -183,9 +192,12 @@ def present_library_batch_send(window, *, Adw):
                     confirmed=True,
                 )
 
+            completed = False
             def complete(result):
-                if state["phase"] != "working":
+                nonlocal completed
+                if completed or state["phase"] != "working":
                     return
+                completed = True
                 state["phase"] = "between"
                 status = {"created": "Copie créée", "already_present": "Déjà présente",
                           "unverified": "Non confirmée"}[copy_status(result)]
@@ -228,5 +240,15 @@ def present_library_batch_send(window, *, Adw):
         state["phase"] = "between"
         advance()
     preview.connect("response", start)
-    preview.present()
+    try:
+        preview.present()
+    except Exception:
+        state["phase"] = "done"
+        window._consultation_batch_pending = None
+        return False
     return True
+
+
+def open_library_batch_send(window):
+    from gi.repository import Adw
+    return present_library_batch_send(window, Adw=Adw)

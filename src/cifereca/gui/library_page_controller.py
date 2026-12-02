@@ -193,9 +193,8 @@ def build_library_page(window, *, Gtk, MasterDetailPage):
     batch.set_tooltip_text("Préparer un lot de fichiers visibles. Confirmer chaque copie séparément.")
     def prepare_batch(_button):
         advanced_popover.popdown()
-        from gi.repository import Adw
-        from .consultation_batch_send import present_library_batch_send
-        present_library_batch_send(window, Adw=Adw)
+        from .consultation_batch_send import open_library_batch_send
+        open_library_batch_send(window)
     batch.connect("clicked", prepare_batch)
     advanced_box.append(batch)
     window._consultation_batch_button = batch
