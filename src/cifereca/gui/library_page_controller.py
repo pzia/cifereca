@@ -21,7 +21,7 @@ def build_library_page(window, *, Gtk, MasterDetailPage):
     window._library_scope_generation = 0
     scope = Gtk.Button(label="Tous les profils")
     scope.set_tooltip_text(
-        "Consulter les livres des profils locaux sans fusionner les droits "
+        "Ensemble : consulter les livres des profils locaux sans fusionner les droits "
         "ni lancer de téléchargement ou synchronisation."
     )
 

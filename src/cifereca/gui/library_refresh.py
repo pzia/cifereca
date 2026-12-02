@@ -10,6 +10,10 @@ from __future__ import annotations
 import logging
 from typing import Any, TYPE_CHECKING
 
+from ..core.consultation_scope import (
+    ConsultationKind, ConsultationScope, resolve_consultation_members,
+    scoped_library_wrappers,
+)
 from ..core.source_context import source_context_epoch
 from ..task_queue import TaskPriority
 from ..plugin_api import UserFacingError
@@ -48,10 +52,29 @@ def _library_scope(window):
         epoch = source_context_epoch(service)
     except ValueError:
         return None
-    return (service, epoch, getattr(identity, "identity_id", None),
+    identity_id = getattr(identity, "identity_id", None)
+    if getattr(window, "_library_all_profiles", False) is True:
+        consultation = ConsultationScope(ConsultationKind.ALL)
+        # Read the real roster, never infer members from the projection rows.
+        # Capture membership in the publication witness as well as the
+        # selector generation: a removed profile cannot survive a queued read.
+        roster = tuple(
+            profile.identity_id for profile in getattr(service, "identities", ())
+        )
+        members = resolve_consultation_members(
+            consultation, real_profile_ids=roster, groups={},
+        )
+    else:
+        consultation = (
+            ConsultationScope(ConsultationKind.PROFILE, identity_id)
+            if type(identity_id) is str and identity_id and identity_id.isprintable()
+            else None
+        )
+        members = frozenset((identity_id,)) if consultation is not None else frozenset()
+    return (service, epoch, identity_id,
             getattr(window, "_identity_context_generation", 0),
             getattr(window, "_library_scope_generation", 0),
-            getattr(window, "_library_all_profiles", False) is True)
+            consultation, members)
 
 
 def _same_library_scope(left, right):
@@ -246,6 +269,8 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     selected = service.current_identity
     identity_id = selected.identity_id if selected is not None else None
     generation = self._identity_context_generation
+    consultation = scope[5] if scope is not None else None
+    members = scope[6] if scope is not None else frozenset()
     all_profiles = getattr(self, "_library_all_profiles", False) is True
     local_only = getattr(self, "_startup_local_only", False) is True
     unconfirmed = not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed", "stale"}
@@ -267,10 +292,24 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             # Read every per-profile Core projection as independent owner
             # rows; never scan or call a supplier in this browse mode.
             from .library_global_projection import global_library_display_rows
+            if (consultation is None
+                    or consultation.kind is not ConsultationKind.ALL
+                    or not members):
+                return []
+            wrappers = (
+                service.library_entries_all_profiles(local_only=True, include_unconfirmed=True)
+                if unconfirmed else service.library_entries_all_profiles(local_only=True)
+                if local_only else service.library_entries_all_profiles()
+            )
+            # Preserve the existing adapter's bounded input contract before
+            # applying the Core consultation filter. No second row authority.
+            if type(wrappers) not in (list, tuple) or len(wrappers) > 20000:
+                return []
             return global_library_display_rows(
-                (service.library_entries_all_profiles(local_only=True, include_unconfirmed=True)
-                 if unconfirmed else service.library_entries_all_profiles(local_only=True)
-                 if local_only else service.library_entries_all_profiles()),
+                scoped_library_wrappers(
+                    wrappers, consultation,
+                    real_profile_ids=members, groups={},
+                ),
                 viewing_identity_id=identity_id,
             )
         if refresh_covers:
