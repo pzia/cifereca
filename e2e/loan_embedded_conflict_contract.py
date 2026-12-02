@@ -157,10 +157,22 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
         expected_pixel = (37, 173, 91, 255)
         encoded = BytesIO()
         Image.new("RGBA", (32, 48), expected_pixel).save(encoded, format="PNG")
-        temporary = TemporaryDirectory(prefix="cifereca-8154-")
-        epub = Path(temporary.name) / "owned.epub"
-        with patch.object(fixture, "PNG", encoded.getvalue()):
-            data = fixture._write_epub(epub, epub3=True)
+        import os
+        import json
+        import shutil
+        phase = os.environ.get("CIFERECA_8154_PHASE", "cold")
+        shared = os.environ.get("CIFERECA_8154_RESTART_DIR")
+        temporary = TemporaryDirectory(prefix="cifereca-8154-") if not shared else None
+        root = Path(shared or temporary.name)
+        epub = root / "owned.epub"
+        if phase == "restart":
+            data = epub.read_bytes()
+            persisted = json.loads((root / "packet.json").read_text(encoding="utf-8"))
+            assert persisted["pid"] != os.getpid()
+            assert persisted["sha256"] == hashlib.sha256(data).hexdigest()
+        else:
+            with patch.object(fixture, "PNG", encoded.getvalue()):
+                data = fixture._write_epub(epub, epub3=True)
         sha = hashlib.sha256(data).hexdigest()
         facts = project_verified_local_cover_evidence(
             identity_id=owner, book_key="artifact:sha256:" + sha,
@@ -170,7 +182,15 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
         )
         assert facts is not None and facts.embedded is not None
         image = epub_metadata.cover_cache_dir() / facts.embedded.resource.cache_name
-        image.unlink(missing_ok=True)
+        if phase == "restart":
+            assert persisted["scope"] == [loan.identity_id, loan.source_provider,
+                                           loan.source_credential, loan.source_account_id,
+                                           loan.record_id]
+            shutil.copy2(root / "embedded.png", image)
+            assert hashlib.sha256(image.read_bytes()).hexdigest() == persisted["image_sha256"]
+            cache_mtime = image.stat().st_mtime_ns
+        else:
+            image.unlink(missing_ok=True)
         cold = {
             **first, "key": facts.scope.source_key,
             "artifact_id": facts.scope.artifact_id,
@@ -219,6 +239,17 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
             # Keep the closed 224-capture visual inventory unchanged.
             # Exact native pixels are attested by the boolean witness above.
             report["checks"]["P1_8154_canonical_epub_cold_real_gtk"] = True
+            if phase == "restart":
+                assert image.stat().st_mtime_ns == cache_mtime
+                assert hashlib.sha256(image.read_bytes()).hexdigest() == persisted["image_sha256"]
+            elif shared:
+                shutil.copy2(image, root / "embedded.png")
+                (root / "packet.json").write_text(json.dumps({
+                    "pid": os.getpid(), "sha256": sha,
+                    "scope": [loan.identity_id, loan.source_provider,
+                              loan.source_credential, loan.source_account_id, loan.record_id],
+                    "image_sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
+                }), encoding="utf-8")
             _library_loan_covers_updated(window, [
                 {**cold, "_exact_loan_cover_proofs": []},
             ])
@@ -229,12 +260,15 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
             from cifereca.gui.loan_cover_n2_bridge import loan_embedded_cover_for_host
             assert loan_embedded_cover_for_host(window, loan) is None
             report["checks"]["P1_8154_canonical_epub_revocation_real_gtk"] = True
-            temporary.cleanup()
+            if phase == "restart":
+                report["checks"]["P1_8154_canonical_epub_restart_real_gtk"] = True
+            if temporary is not None:
+                temporary.cleanup()
             _library_loan_covers_updated(window, list(rows))
             await_condition("canonical_loan_document_restored",
                             lambda: painted(embedded), complete)
 
-        assert not image.exists()
+        assert image.exists() == (phase == "restart")
         checkpoint("canonical_epub_publish_cold")
         _library_loan_covers_updated(window, [cold])
         await_condition("canonical_epub_cold_painted", cold_painted, revoke)

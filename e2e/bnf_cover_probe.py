@@ -1123,5 +1123,48 @@ def main() -> int:
     return result[0]
 
 
+def interprocess_main():
+    from tempfile import TemporaryDirectory
+    if os.environ.get("CIFERECA_8154_PHASE"):
+        return main()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--out", required=True, type=Path)
+    args, _ = parser.parse_known_args()
+    with TemporaryDirectory(prefix="cifereca-8154-restart-") as directory:
+        root = Path(directory)
+        env = dict(os.environ, CIFERECA_8154_RESTART_DIR=directory)
+        first = subprocess.run([sys.executable, __file__, *sys.argv[1:]],
+                               env=dict(env, CIFERECA_8154_PHASE="cold"),
+                               check=False, timeout=70)
+        if first.returncode:
+            return first.returncode
+        receipt = args.out / "screen.json"
+        report = json.loads(receipt.read_text(encoding="utf-8"))
+        # Reuse the same native harness, but isolate its other runtime caches
+        # and captures. Only the canonical EPUB/cache packet crosses phases.
+        second_out = root / "second"
+        argv = list(sys.argv[1:])
+        if "--out" in argv:
+            argv[argv.index("--out") + 1] = str(second_out)
+        else:
+            argv = [("--out=" + str(second_out)) if a.startswith("--out=") else a
+                    for a in argv]
+        second_env = dict(env, CIFERECA_8154_PHASE="restart",
+                          XDG_CACHE_HOME=str(root / "second-cache"))
+        second = subprocess.run([sys.executable, __file__, *argv],
+                                env=second_env, check=False, timeout=70)
+        if second.returncode:
+            report["status"] = "FAIL"
+            report["last_stage"] = "canonical_epub_interprocess_restart"
+        else:
+            restarted = json.loads((second_out / "screen.json").read_text(encoding="utf-8"))
+            assert restarted["git_sha"] == report["git_sha"]
+            assert restarted["status"] == "PASS"
+            assert restarted["checks"]["P1_8154_canonical_epub_restart_real_gtk"] is True
+            report["checks"]["P1_8154_canonical_epub_restart_real_gtk"] = True
+        receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        return second.returncode
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(interprocess_main())
