@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 from . import backlog_compaction as core
 
@@ -20,6 +21,10 @@ PREVIEW_NUMBER = 8542
 POLICY_KEY = "BACKLOG_DELEGATED_AUTHORITY"
 CONTROL_ISSUE = 8564
 COMMAND_PREFIX = "BACKLOG-DELEGATED v1\n"
+# Each lot retains the common 300-request safety envelope. At most three
+# independently revalidated lots may run in a single delegated job.
+STOCK_JOB_MAX_LOTS = 3
+STOCK_JOB_CONTINUE_SECONDS = 12 * 60
 
 
 def owner(user):
@@ -294,6 +299,53 @@ def run_stock(env, current, mode, *, api, stage):
     return {**result, "delegated_authority": authority}
 
 
+def run_stock_campaign(env, current, *, token, stage, comment=None):
+    """Continue the exact authenticated campaign within one bounded job.
+
+    A fresh bounded API port per lot preserves the shared writer's reserve.
+    No retry on refusal, no new authority, no automatic purge. The cursor
+    remains the only durable continuation state; each lot repeats every guard.
+    """
+    stock_request(env, current, "stock-cycle")
+    deadline = time.monotonic() + STOCK_JOB_CONTINUE_SECONDS
+    previous = None
+    for _ in range(STOCK_JOB_MAX_LOTS):
+        api = core.WriteAPI(token)
+        if comment is not None:
+            core.main_guard(api, current)
+            verify_comment(api, comment)
+        result = run_stock(env, current, "stock-cycle", api=api, stage=stage)
+        status = result["status"]
+        core.require(status in ("STOCK_PROGRESS", "STOCK_DONE"),
+                     "unexpected stock campaign receipt")
+        if previous is not None:
+            core.require(result["campaign"] == previous["campaign"],
+                         "stock campaign receipt drift")
+        if status == "STOCK_DONE":
+            return result
+        rows = result["results"]
+        core.require(type(rows) is list and len(rows) == 1, "invalid stock lot receipt")
+        row = rows[0]
+        core.require(type(row["applied"]) is int and type(row["pending"]) is int
+                     and row["applied"] >= 0 and row["pending"] >= 0
+                     and row["status"] in ("UNIT_PARTIAL", "UNIT_DONE"),
+                     "invalid stock lot receipt")
+        if previous is not None:
+            prior = previous["results"][0]
+            core.require(result["page"] == previous["next_page"]
+                         and (result["page"] != previous["page"] or
+                              (row["number"] == prior["number"]
+                               and row["stage_sha"] == prior["stage_sha"]
+                               and row["manifest_sha256"] == prior["manifest_sha256"]
+                               and (row["applied"] > prior["applied"] or
+                                    (prior["status"] == "UNIT_PARTIAL" and row["status"] == "UNIT_DONE")))),
+                         "stock continuation made no verified progress")
+        if _ + 1 == STOCK_JOB_MAX_LOTS or time.monotonic() >= deadline:
+            return result
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
+        previous = result
+
+
 def main():
     try:
         core.require(len(sys.argv) == 2, "invalid delegated mode")
@@ -328,13 +380,17 @@ def main():
                 stock_request(env, current, mode)
             token = env.get("GITHUB_TOKEN", "")
             with tempfile.TemporaryDirectory(prefix="backlog-delegated-") as directory:
-                api = core.WriteAPI(token)
-                if comment is not None:
-                    core.main_guard(api, current)
-                    verify_comment(api, comment)
-                stage = core.GitStage(directory, token)
-                result = (run_flow_purge(env, current, api=api, stage=stage)
-                          if mode == "flow-purge" else run_stock(env, current, mode, api=api, stage=stage))
+                if mode == "stock-cycle":
+                    stage = core.GitStage(directory, token)
+                    result = run_stock_campaign(env, current, token=token, stage=stage, comment=comment)
+                else:
+                    api = core.WriteAPI(token)
+                    if comment is not None:
+                        core.main_guard(api, current)
+                        verify_comment(api, comment)
+                    stage = core.GitStage(directory, token)
+                    result = (run_flow_purge(env, current, api=api, stage=stage)
+                              if mode == "flow-purge" else run_stock(env, current, mode, api=api, stage=stage))
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
     except core.Refusal as exc:

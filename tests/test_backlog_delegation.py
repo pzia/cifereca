@@ -472,3 +472,64 @@ def test_prior_main_reference_review_revalidates_current_without_rebinding_journ
                                   review={**refs, "main_sha": SHA}, current=SHA)
     purge.assert_called_once_with(api, stage, review, SHA, core.STOCK_PROTECTED | {8564},
                                   reference_review=refs)
+
+
+def stock_lot(applied, pending, page=1, done=False):
+    return {"status": "STOCK_PROGRESS", "campaign": "a" * 64, "page": page,
+            "next_page": page + int(done), "results": [{
+                "number": 1010, "stage_sha": "b" * 40, "manifest_sha256": "e" * 64,
+                "applied": applied, "pending": pending,
+                "status": "UNIT_DONE" if done else "UNIT_PARTIAL"}]}
+
+
+def test_stock_job_revalidates_exact_command_and_stops_at_terminal(activated, monkeypatch):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    env, stage, comment = stock_context(), Mock(), comment_event()["comment"]
+    ports = [Mock(spec=core.WriteAPI) for _ in range(3)]
+    receipts = [stock_lot(16, 20), stock_lot(36, 0, done=True),
+                {"status": "STOCK_DONE", "campaign": "a" * 64, "next_page": 2}]
+    with patch.object(core, "WriteAPI", side_effect=ports) as writer, \
+         patch.object(core, "main_guard") as guard, \
+         patch.object(delegation, "verify_comment") as verify, \
+         patch.object(delegation, "run_stock", side_effect=receipts) as run:
+        result = delegation.run_stock_campaign(env, SHA, token="synthetic", stage=stage, comment=comment)
+    assert result == receipts[-1] and writer.call_count == 3
+    for i, port in enumerate(ports):
+        assert guard.call_args_list[i].args == (port, SHA)
+        assert verify.call_args_list[i].args == (port, comment)
+        assert run.call_args_list[i].args == (env, SHA, "stock-cycle")
+        assert run.call_args_list[i].kwargs == {"api": port, "stage": stage}
+
+
+@pytest.mark.parametrize("reason", ["active incoming reference", "main changed", "GitHub request failed; do not retry mutations"])
+def test_stock_job_never_retries_refusal(activated, monkeypatch, reason):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    with patch.object(core, "WriteAPI", return_value=Mock()), \
+         patch.object(delegation, "run_stock", side_effect=[stock_lot(16, 20), core.Refusal(reason)]) as run:
+        with pytest.raises(core.Refusal, match=reason):
+            delegation.run_stock_campaign(stock_context(), SHA, token="synthetic", stage=Mock())
+    assert run.call_count == 2
+
+
+def test_stock_job_lot_limit_and_deadline(activated, monkeypatch):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    receipts = [stock_lot(16, 33), stock_lot(32, 17), stock_lot(48, 1)]
+    with patch.object(core, "WriteAPI", return_value=Mock()), \
+         patch.object(delegation, "run_stock", side_effect=receipts) as run:
+        assert delegation.run_stock_campaign(stock_context(), SHA, token="synthetic", stage=Mock()) == receipts[-1]
+    assert run.call_count == delegation.STOCK_JOB_MAX_LOTS == 3
+    with patch.object(core, "WriteAPI", return_value=Mock()), \
+         patch.object(delegation.time, "monotonic", side_effect=[0, 721]), \
+         patch.object(delegation, "run_stock", return_value=receipts[0]) as run:
+        assert delegation.run_stock_campaign(stock_context(), SHA, token="synthetic", stage=Mock()) == receipts[0]
+    run.assert_called_once()
+
+
+def test_stock_job_refuses_stagnation(activated, monkeypatch):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", True)
+    receipt = stock_lot(16, 20)
+    with patch.object(core, "WriteAPI", return_value=Mock()), \
+         patch.object(delegation, "run_stock", return_value=receipt) as run:
+        with pytest.raises(core.Refusal, match="no verified progress"):
+            delegation.run_stock_campaign(stock_context(), SHA, token="synthetic", stage=Mock())
+    assert run.call_count == 2
