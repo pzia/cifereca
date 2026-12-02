@@ -27,12 +27,16 @@ def _real_callback():
     bind = _bind_ast()
     resolved = next(node for node in ast.walk(bind)
                     if isinstance(node, ast.FunctionDef) and node.name == "resolved")
+    generation = next(node for node in ast.walk(bind)
+                      if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == "cover_generation"
+                              for target in node.targets))
     factory = ast.FunctionDef(
         name="callback_for", args=ast.arguments(
             posonlyargs=[], args=[ast.arg(arg=name)
                                    for name in ("self", "bound_key", "binding_epoch", "item")],
             vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[],
-        ), body=[resolved, ast.Return(value=ast.Name(id="resolved", ctx=ast.Load()))],
+        ), body=[generation, resolved, ast.Return(value=ast.Name(id="resolved", ctx=ast.Load()))],
         decorator_list=[],
     )
     # The production closure captures an optional verified history context.
@@ -49,6 +53,7 @@ def test_rebound_same_key_cannot_accept_prior_cover_result():
         window=SimpleNamespace(),
         _bound_key="edition-1", _bind_epoch=2, cover_loader=object(),
         cover=SimpleNamespace(
+            _generation=4,
             bind_url=lambda *args, **kwargs: calls.append((args, kwargs))
         ),
     )
@@ -63,6 +68,11 @@ def test_rebound_same_key_cannot_accept_prior_cover_result():
     assert len(calls) == 1
     assert calls[0][0][1] == "https://public.example/cover.png"
 
+    # A reset of the same bound row also revokes the captured CoverView.
+    host.cover._generation += 1
+    fresh("https://public.example/retired-generation.png")
+    assert len(calls) == 1
+    fresh = callback(host, "edition-1", 2, item)
     host._bind_epoch += 1
     fresh("https://public.example/late.png")
     assert len(calls) == 1
