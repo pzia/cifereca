@@ -221,8 +221,16 @@ def filter_loaded_with_documentary_proofs(
         value.casefold() for raw in (content_types or ())
         if type(raw) is str and (value := raw.strip()) and value.casefold() != "all"
     }
+    # With no support/type constraint, the second pass cannot reject an
+    # ordinary legacy row. Avoid re-copying it through the generic filter.
+    # Typed classifications and expanded C sources keep their usual path.
+    unconstrained = wanted == "all" and not content_types
     out = []
     for row in base:
+        if (unconstrained and row.get("document_classification") is None
+                and not is_expanded_source(row)):
+            out.append(row)
+            continue
         classification = classification_from_row(row)
         if classification is None:
             # Historical providers keep precisely the existing filter rules.
