@@ -558,6 +558,37 @@ class BookListItem(GObject.Object):
         return True
 
 
+
+def bind_private_plugin_cover(window, cover, receipt, facts, current, *, variant):
+    """CoreUI-only N2 binding; never stamp a private ref on the public DTO."""
+    from .canonical_occurrence_cover import canonical_cover_for_plugin
+    from .local_cover_adapter import LocalCoverEvidenceAdapter
+    from .document_cover_service import DocumentCoverService
+    service = getattr(window, "document_covers", None)
+    adapter = getattr(window, "local_cover_adapter", None)
+    if (type(service) is not DocumentCoverService
+            or type(adapter) is not LocalCoverEvidenceAdapter
+            or facts is None):
+        cover.reset()
+        return
+    try:
+        # The GTK bind-time caller already checked the exact public receipt.
+        # The cell's thumbnail identity is installed at the end of bind;
+        # defer that particular check to CoverView's async paint guard.
+        if canonical_cover_for_plugin(window, receipt) != facts:
+            cover.reset()
+            return
+        document = adapter.register(service, facts)
+        cover.bind_document(
+            service, document, variant=variant, priority=10 if variant == "list" else 0,
+            is_current=lambda: (
+                current() and canonical_cover_for_plugin(window, receipt) == facts
+            ),
+        )
+    except (TypeError, ValueError, RuntimeError):
+        cover.reset()
+
+
 class BookListCell(Gtk.Box):
     """Cellule recyclée par Gtk.ListView.
 
@@ -850,9 +881,44 @@ class BookListCell(Gtk.Box):
             options["minimum_revision"] = revision
         return options
 
+    def _plugin_native_facts(self, item):
+        from .canonical_occurrence_cover import canonical_cover_for_plugin
+        from .plugin_public_c_guard import plugin_public_c_cell_current
+        receipt = getattr(item, "_cover_plugin_c_receipt", None)
+        if not plugin_public_c_cell_current(item, receipt):
+            return None
+        return canonical_cover_for_plugin(self.window, receipt)
+
+    def _bind_plugin_native_cover(self, item, facts):
+        receipt = item._cover_plugin_c_receipt
+        bind_epoch = self._bind_epoch
+        from .plugin_public_c_guard import plugin_public_c_cell_current
+        bind_private_plugin_cover(
+            self.window, self.cover, receipt, facts,
+            lambda: (
+                self._bind_epoch == bind_epoch and self._bound_key == item.key
+                and self._thumbnail_item is item
+                and plugin_public_c_cell_current(item, receipt)
+            ),
+            variant="list",
+        )
+
     def _rebind_canonical_cover(self):
         item = self._thumbnail_item
         if item is None:
+            return
+        if getattr(item, "_cover_plugin_c_source", None) is not None:
+            current = self._plugin_native_facts(item)
+            previous = self._canonical_bound_evidence
+            if current == previous:
+                return
+            self._canonical_bound_evidence = current
+            if current is None:
+                # A retired private lease must not repaint on equal ABA.
+                # Keep the original public C receipt untouched.
+                self.cover.reset()
+            else:
+                self._bind_plugin_native_cover(item, current)
             return
         from .search_document_cover_bridge import exact_remote_search_document
         from .history_document_cover_bridge import exact_history_document_evidence
@@ -902,7 +968,13 @@ class BookListCell(Gtk.Box):
             return
         document = getattr(item, "_cover_document_ref", None)
         service = getattr(self.window, "document_covers", None)
-        if document is not None and service is not None:
+        native = (self._plugin_native_facts(item)
+                  if getattr(item, "_cover_plugin_c_source", None) is not None else None)
+        if native is not None:
+            self._canonical_bound_evidence = native
+            self._bind_plugin_native_cover(item, native)
+            return
+        elif document is not None and service is not None:
             if not self._admit_core_local_cover(item, service, document):
                 self.cover.bind_url(self.cover_loader, None, priority=10)
                 return
@@ -1029,7 +1101,12 @@ class BookListCell(Gtk.Box):
             self._meta_request = None
         document = getattr(item, "_cover_document_ref", None)
         service = getattr(self.window, "document_covers", None)
-        if document is not None and service is not None:
+        native = (self._plugin_native_facts(item)
+                  if getattr(item, "_cover_plugin_c_source", None) is not None else None)
+        if native is not None:
+            self._canonical_bound_evidence = native
+            self._bind_plugin_native_cover(item, native)
+        elif document is not None and service is not None:
             # An exact Core packet is registered only for a mapped cell.
             # A physical N3 hit never creates a book/cover association.
             if not self._admit_core_local_cover(item, service, document):

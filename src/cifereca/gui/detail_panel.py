@@ -255,7 +255,51 @@ class DetailPanel(Gtk.Box):
         self._last_header_cover = ref(cover)
         evidence = getattr(self, "_next_cover_evidence", None)
         document = getattr(self, "_next_cover_document_ref", None)
-        if evidence is not None:
+        plugin_receipt = getattr(self, "_next_plugin_cover_receipt", None)
+        if plugin_receipt is not None and document == plugin_receipt.document:
+            from .canonical_occurrence_cover import (
+                canonical_cover_for_plugin, watch_canonical_cover,
+            )
+            from .book_widgets import bind_private_plugin_cover
+            from .declared_document_cover import bind_declared_document_cover
+            selection_current = getattr(self, "_next_local_public_c_check", None)
+            panel_ref = ref(self)
+            previous = None
+
+            def current():
+                panel = panel_ref()
+                return (panel is not None and panel._last_header_cover() is cover
+                        and callable(selection_current) and selection_current())
+
+            def refresh(widget, *, initial=False):
+                nonlocal previous
+                if not current():
+                    widget.reset()
+                    previous = None
+                    return
+                facts = canonical_cover_for_plugin(self.window, plugin_receipt)
+                if not initial and facts == previous:
+                    return
+                previous = facts
+                if facts is not None:
+                    bind_private_plugin_cover(
+                        self.window, widget, plugin_receipt, facts, current,
+                        variant="detail",
+                    )
+                elif initial:
+                    # No private admission: preserve the existing public C path.
+                    bind_declared_document_cover(
+                        widget, self.window.covers, self.window.document_covers,
+                        document, variant="detail", priority=0, is_current=current,
+                        **({"minimum_revision": plugin_receipt.minimum_revision}
+                           if plugin_receipt.minimum_revision is not None else {}),
+                    )
+                else:
+                    widget.reset()
+
+            watch_canonical_cover(self.window, cover, refresh)
+            refresh(cover, initial=True)
+        elif evidence is not None:
             # An independently attested local/search N1 source takes priority.
             self._bind_cover(cover, thumbnail, cover_evidence=evidence)
         elif document is not None:
