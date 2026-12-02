@@ -6,6 +6,7 @@ STOCK cycle and reviewed purges require explicit permanent authority and their r
 """
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -21,6 +22,8 @@ PREVIEW_NUMBER = 8542
 POLICY_KEY = "BACKLOG_DELEGATED_AUTHORITY"
 CONTROL_ISSUE = 8564
 COMMAND_PREFIX = "BACKLOG-DELEGATED v1\n"
+# Stored authorization only: the issue_comment job does not match this prefix.
+ROOT_PREFIX = "BACKLOG-DELEGATED-ROOT v1\n"
 # Each lot retains the common 300-request safety envelope. At most three
 # independently revalidated lots may run in a single delegated job.
 STOCK_JOB_MAX_LOTS = 3
@@ -105,10 +108,14 @@ def comment_request(env, current):
     core.require(comment["issue_url"] == core.API + "/issues/" + str(CONTROL_ISSUE)
                  and core.timestamp(comment["created_at"]) == core.timestamp(comment["updated_at"]),
                  "invalid delegated comment identity")
-    body = comment["body"]
+    mode, normalized = normalize_command(env, current, comment["body"], COMMAND_PREFIX)
+    return mode, normalized, comment
+
+
+def normalize_command(env, current, body, prefix):
     core.require(type(body) is str and len(body.encode("utf-8")) <= 65536
-                 and body.startswith(COMMAND_PREFIX), "invalid delegated comment body")
-    command = core.strict_json(body[len(COMMAND_PREFIX):])
+                 and body.startswith(prefix), "invalid delegated comment body")
+    command = core.strict_json(body[len(prefix):])
     core.exact_keys(command, ("mode", "main_sha", "request"))
     mode = command["mode"]
     core.require(type(mode) is str and mode in MODES | READ_ONLY_MODES
@@ -125,7 +132,45 @@ def comment_request(env, current):
         key = {"flow-purge": "BACKLOG_FLOW_REVIEW", "stock-cycle": "BACKLOG_STOCK_POLICY",
                "stock-purge": "BACKLOG_STOCK_REVIEW"}[mode]
         normalized[key] = core.encode(command["request"]).decode("utf-8")
-    return mode, normalized, comment
+    return mode, normalized
+
+
+def dispatch_root_request(env, current, mode, api):
+    """Owner dispatch bound to a non-triggering, immutable control comment."""
+    trusted_context(env, current)
+    core.require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                 and mode in ("stock-cycle", "stock-purge"), "invalid stock root dispatch")
+    root_id = env.get("STOCK_ROOT_COMMENT_ID", "")
+    digest = env.get("STOCK_ROOT_SHA256", "")
+    core.require(type(root_id) is str and re.fullmatch(r"[1-9][0-9]{0,18}", root_id)
+                 and type(digest) is str and re.fullmatch(r"[0-9a-f]{64}", digest)
+                 and not env.get("BACKLOG_STOCK_POLICY") and not env.get("BACKLOG_STOCK_REVIEW"),
+                 "invalid stock root selector")
+    root_id = core.number(int(root_id))
+    core.main_guard(api, current)
+    issue = api.get("/issues/" + str(CONTROL_ISSUE))
+    core.require(issue.get("number") == CONTROL_ISSUE and issue.get("state") == "closed"
+                 and "pull_request" not in issue, "invalid stock root control issue")
+    for page in range(1, core.MAX_PAGES + 1):
+        rows = api.get("/issues/%d/comments?per_page=100&page=%d" % (CONTROL_ISSUE, page))
+        core.require(type(rows) is list and len(rows) <= 100, "invalid stock root comment page")
+        found = [row for row in rows if row.get("id") == root_id]
+        if found:
+            core.require(len(found) == 1, "duplicate stock root comment")
+            comment = found[0]
+            core.require(owner(comment.get("user"))
+                         and comment.get("issue_url") == core.API + "/issues/" + str(CONTROL_ISSUE)
+                         and core.timestamp(comment["created_at"]) == core.timestamp(comment["updated_at"])
+                         and type(comment.get("body")) is str
+                         and core.sha256(comment["body"].encode("utf-8")) == digest,
+                         "stock root provenance or digest drift")
+            selected, normalized = normalize_command(env, current, comment["body"], ROOT_PREFIX)
+            core.require(selected == mode, "stock root mode mismatch")
+            core.main_guard(api, current)
+            return normalized, comment
+        if len(rows) < 100:
+            break
+    raise core.Refusal("stock root comment missing")
 
 
 def verify_comment(api, expected):
@@ -300,14 +345,28 @@ def run_stock(env, current, mode, *, api, stage):
     return {**result, "delegated_authority": authority}
 
 
-def run_stock_campaign(env, current, *, token, stage, comment=None):
+def quota_deferral(api, authority):
+    """A read-only receipt permits waiting for the real GitHub reset, not retrying writes."""
+    available = api.rate_remaining
+    core.require(type(available) is int and available >= 0, "stock rate budget unknown")
+    if available >= api.remaining + STOCK_RATE_RESERVE:
+        return None
+    reset = api.rate_reset_at
+    now = int(time.time())
+    core.require(type(reset) is int and now - 60 <= reset <= now + 3660,
+                 "stock rate reset unknown or implausible")
+    return {"status": "STOCK_RATE_DEFERRED", "rate_reset_at": reset,
+            "delegated_authority": authority}
+
+
+def run_stock_campaign(env, current, *, token, stage, comment=None, rooted=False):
     """Continue the exact authenticated campaign within one bounded job.
 
     A fresh bounded API port per lot preserves the shared writer's reserve.
     No retry on refusal, no new authority, no automatic purge. The cursor
     remains the only durable continuation state; each lot repeats every guard.
     """
-    stock_request(env, current, "stock-cycle")
+    authority, _ = stock_request(env, current, "stock-cycle")
     deadline = time.monotonic() + STOCK_JOB_CONTINUE_SECONDS
     previous = None
     for _ in range(STOCK_JOB_MAX_LOTS):
@@ -318,7 +377,14 @@ def run_stock_campaign(env, current, *, token, stage, comment=None):
         # GITHUB_TOKEN's rate limit is repository-wide, not per API object.
         # Never begin another mutation lot on an unknown/insufficient quota.
         available = api.rate_remaining
-        if type(available) is not int or available < api.remaining + STOCK_RATE_RESERVE:
+        if rooted:
+            deferred = quota_deferral(api, authority)
+            if deferred is not None:
+                if previous is None:
+                    return deferred
+                return {**previous, "continuation_deferred": "stock rate budget insufficient",
+                        "rate_reset_at": deferred["rate_reset_at"]}
+        elif type(available) is not int or available < api.remaining + STOCK_RATE_RESERVE:
             core.require(previous is not None, "stock rate budget insufficient or unknown")
             return {**previous, "continuation_deferred": "stock rate budget insufficient or unknown"}
         result = run_stock(env, current, "stock-cycle", api=api, stage=stage)
@@ -365,6 +431,7 @@ def main():
         current = core.head()
         env = os.environ
         comment = None
+        rooted = False
         if env.get("GITHUB_EVENT_NAME") == "issue_comment":
             mode, env, comment = comment_request(env, current)
             selector = sys.argv[1]
@@ -372,6 +439,11 @@ def main():
                           (selector == "read-only" or selector == mode == "probe"))
                          or (mode in MODES and selector not in READ_ONLY_MODES | {"read-only"}),
                          "delegated job mode mismatch")
+        elif env.get("STOCK_ROOT_COMMENT_ID") or env.get("STOCK_ROOT_SHA256"):
+            core.require(mode in ("stock-cycle", "stock-purge"), "invalid stock root mode")
+            env, comment = dispatch_root_request(
+                env, current, mode, core.ReadOnlyAPI(env.get("GITHUB_TOKEN", "")))
+            rooted = True
         if mode == "probe":
             core.require(comment is not None, "probe requires comment event")
             result = probe(core.ReadOnlyAPI(env.get("GITHUB_TOKEN", "")), current, comment)
@@ -394,15 +466,24 @@ def main():
             with tempfile.TemporaryDirectory(prefix="backlog-delegated-") as directory:
                 if mode == "stock-cycle":
                     stage = core.GitStage(directory, token)
-                    result = run_stock_campaign(env, current, token=token, stage=stage, comment=comment)
+                    result = run_stock_campaign(env, current, token=token, stage=stage,
+                                                comment=comment, rooted=rooted)
                 else:
                     api = core.WriteAPI(token)
                     if comment is not None:
                         core.main_guard(api, current)
                         verify_comment(api, comment)
                     stage = core.GitStage(directory, token)
-                    result = (run_flow_purge(env, current, api=api, stage=stage)
+                    deferred = None
+                    if rooted:
+                        authority, _ = stock_request(env, current, mode)
+                        deferred = quota_deferral(api, authority)
+                    result = (deferred if deferred is not None else
+                              run_flow_purge(env, current, api=api, stage=stage)
                               if mode == "flow-purge" else run_stock(env, current, mode, api=api, stage=stage))
+        if rooted:
+            result = {**result, "root_comment_id": comment["id"],
+                      "root_sha256": env["STOCK_ROOT_SHA256"], "main_sha": current}
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
     except core.Refusal as exc:
