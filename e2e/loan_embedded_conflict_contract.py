@@ -134,8 +134,72 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
         assert window.service._account_context_epoch == epoch
         assert window.service.current_identity.identity_id == owner
         report["checks"]["P1_8154_canonical_loan_document_real_gtk_warm"] = True
-        _library_loan_covers_updated(window, list(rows))
-        await_condition("canonical_loan_document_restored",
-                        lambda: painted(embedded), complete)
+        # Reuse the production EPUB evidence builder and the Core fixture.
+        import hashlib
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from cifereca import epub_metadata
+        from cifereca.core.local_cover_evidence import project_verified_local_cover_evidence
+        from tests.test_epub_cover_contract import _write_epub
+
+        temporary = TemporaryDirectory(prefix="cifereca-8154-")
+        epub = Path(temporary.name) / "owned.epub"
+        data = _write_epub(epub, epub3=True)
+        sha = hashlib.sha256(data).hexdigest()
+        facts = project_verified_local_cover_evidence(
+            identity_id=owner, book_key="artifact:sha256:" + sha,
+            artifact_id="sha256:" + sha, placement_id="placement:8154:cold",
+            artifact_sha256=sha, verified_path=epub,
+            artifact_metadata=epub_metadata.inspect_epub(epub),
+        )
+        assert facts is not None and facts.embedded is not None
+        image = epub_metadata.cover_cache_dir() / facts.embedded.resource.cache_name
+        image.unlink(missing_ok=True)
+        cold = {
+            **first, "key": facts.scope.source_key,
+            "artifact_id": facts.scope.artifact_id,
+            "placement_id": facts.scope.placement_id,
+            "thumbnail_url": None, "metadata": {},
+            "_exact_local_cover_evidence": facts,
+        }
+        cold_proof = canonical_loan_document_proof((
+            loan.identity_id, loan.source_provider, loan.source_credential,
+            loan.source_account_id, loan.record_id, "loan",
+        ), cold)
+        assert cold_proof is not None
+        cold["_exact_loan_cover_proofs"] = [cold_proof]
+
+        def cold_painted():
+            covers = visible_pair()
+            return image.is_file() and len(covers) == 2 and all(
+                cover.picture.get_paintable() is not None
+                and not cover.placeholder.get_visible()
+                and not cover.spinner.get_visible()
+                for cover in covers
+            )
+
+        def revoke():
+            assert tuple(image_gets) == before_gets
+            capture("10d-bnf-canonical-epub-cold")
+            report["checks"]["P1_8154_canonical_epub_cold_real_gtk"] = True
+            _library_loan_covers_updated(window, [
+                {**cold, "_exact_loan_cover_proofs": []},
+            ])
+            await_condition("canonical_epub_revoked",
+                            lambda: painted(supplier), revoked)
+
+        def revoked():
+            from cifereca.gui.loan_cover_n2_bridge import loan_embedded_cover_for_host
+            assert loan_embedded_cover_for_host(window, loan) is None
+            report["checks"]["P1_8154_canonical_epub_revocation_real_gtk"] = True
+            temporary.cleanup()
+            _library_loan_covers_updated(window, list(rows))
+            await_condition("canonical_loan_document_restored",
+                            lambda: painted(embedded), complete)
+
+        assert not image.exists()
+        _library_loan_covers_updated(window, [cold])
+        await_condition("canonical_epub_cold_painted", cold_painted, revoke)
+
 
     await_condition("embedded_conflict_initial_paint", lambda: painted(embedded), begin_conflict)
