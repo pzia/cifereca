@@ -45,6 +45,14 @@ def _public_same_tenant_cover(src: object) -> str | None:
     try:
         uri = urljoin(MY_LOANS_URL, src)
         parsed = urlsplit(uri)
+        # #8154: observed MyLoans Book anchors use this public Numilog CDN.
+        # Admit only the documented image family, not arbitrary CDN paths.
+        if parsed.netloc == "couverture.numilog.com":
+            if (src.startswith("https://") and parsed.scheme == "https"
+                    and not parsed.query and not parsed.fragment
+                    and re.fullmatch(r"/[A-Za-z0-9_-]{1,128}_GRANDE\.jpg", parsed.path)):
+                return uri
+            return None
         if (len(uri) > 1024 or parsed.scheme != "https"
                 or parsed.hostname != "www.biblioaccess.com"
                 or parsed.username is not None or parsed.password is not None

@@ -175,3 +175,23 @@ def test_observation_is_not_an_entitlement_or_delivery_token():
     assert loan.delivery_kind is None
     assert loan.thumbnail_url == COVER
     assert "PRIVATE" not in repr(loan)
+
+
+# #8154: synthetic replay of the documented La Rochelle MyLoans URL family.
+def test_observed_numilog_public_cover_family():
+    url = "https://couverture.numilog.com/9781234567890_GRANDE.jpg"
+    assert single(images=[f'<img src="{url}">']).thumbnail_url == url
+
+
+@pytest.mark.parametrize("url", [
+    "https://couverture.numilog.com/123_GRANDE.jpg?token=private",
+    "https://couverture.numilog.com/123_GRANDE.jpg#fragment",
+    "https://couverture.numilog.com:444/123_GRANDE.jpg",
+    "https://user@couverture.numilog.com/123_GRANDE.jpg",
+    "https://couverture.numilog.com/download/123_GRANDE.jpg",
+    "https://couverture.numilog.com/123.jpg",
+    "http://couverture.numilog.com/123_GRANDE.jpg",
+    "//couverture.numilog.com/123_GRANDE.jpg",
+])
+def test_numilog_cover_family_rejects_unqualified_urls(url):
+    assert single(images=[f'<img src="{url}">']).thumbnail_url is None
