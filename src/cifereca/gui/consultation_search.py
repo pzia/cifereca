@@ -1,0 +1,81 @@
+"""Local Search scope witness and read-only cross-profile presentation."""
+from __future__ import annotations
+
+from ..core.consultation_scope import ConsultationKind
+from ..core.consultation_search import search_consultation_known
+from .library_refresh import _library_scope, _same_library_scope
+from .library_global_projection import global_library_display_rows
+
+
+def capture_consultation_search(window):
+    if not hasattr(window, "_library_scope_generation"):
+        return None
+    return _library_scope(window)
+
+
+def aggregate_scope(witness):
+    return (
+        witness is not None and witness[5] is not None
+        and witness[5].kind in (ConsultationKind.ALL, ConsultationKind.GROUP)
+    )
+
+
+def consultation_search_current(window, witness):
+    if witness is None:
+        return True
+    live = getattr(window, "consultation_search_scope", None)
+    if live is None:
+        live = capture_consultation_search(window)
+    return _same_library_scope(witness, live)
+
+
+def read_local_search(service, query, scope, *, field, identity_id, witness):
+    if not aggregate_scope(witness):
+        return service.search_known_catalog(
+            query, scope, field=field, identity_id=identity_id,
+        )
+    if witness[0] is not service or witness[2] != identity_id:
+        return []
+    own, foreign = search_consultation_known(
+        service, query, scope, field=field, members=witness[6], viewer=identity_id,
+    )
+    keys = {row.get("key") for row in own}
+    rows = list(own)
+    for row in global_library_display_rows(foreign, viewing_identity_id=identity_id):
+        key = row["_library_ui_key"]
+        if key in keys:
+            continue
+        keys.add(key)
+        row["_consultation_source_key"] = row["key"]
+        row["key"] = key
+        row["_consultation_foreign"] = True
+        # No implicit image/holdings I/O for a foreign owner.
+        row["thumbnail_url"] = None
+        rows.append(row)
+    return rows
+
+
+def invalidate_consultation_search(window):
+    """Retire loaded and queued local Search results without starting a query."""
+    if getattr(window, "_search_mode", None) != "local":
+        return
+    if (getattr(window, "_online_pending_key", None) is not None
+            and getattr(window, "_online_pending_generation", None)
+                == getattr(window, "_search_generation", -1)):
+        return
+    window._search_generation += 1
+    window._search_consultation_witness = None
+    window._loaded_search_context = None
+    window._search_local_objects = {}
+    cancel = getattr(window, "_cancel_cached_book_details", None)
+    if callable(cancel):
+        cancel()
+    reset = getattr(window, "_reset_search_enter", None)
+    if callable(reset):
+        reset()
+    populate = getattr(window, "_populate_local_search", None)
+    if callable(populate):
+        populate([])
+    select = getattr(window, "_search_selected", None)
+    if callable(select):
+        select(None)

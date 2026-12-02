@@ -77,6 +77,11 @@ def invalidate_search_snapshot(window):
     # The work owner is the admitted Core service, never a later GTK-selected
     # identity/service. Delivery remains scoped to the visible Search view.
     service = window.service
+    from .consultation_search import (
+        capture_consultation_search, consultation_search_current, read_local_search,
+    )
+    witness = capture_consultation_search(window)
+    window._search_consultation_witness = witness
     identity_generation = getattr(window, '_identity_context_generation', None)
     window._search_generation = getattr(window, '_search_generation', 0) + 1
     search_generation = window._search_generation
@@ -94,6 +99,7 @@ def invalidate_search_snapshot(window):
             return False
         live = window.search_controls.state()
         return (search_generation == window._search_generation
+                and consultation_search_current(window, witness)
                 and query == (live.text, live.field, live.scope))
 
     def work():
@@ -101,8 +107,10 @@ def invalidate_search_snapshot(window):
         # even if navigation changes A→B→A before this worker starts. No GTK
         # window, visible account, search generation or widget is a worker
         # input. Core's known catalogue does not perform a provider GET.
-        return service.search_known_catalog(
-            query[0], query[2], field=query[1], identity_id=owner)
+        return read_local_search(
+            service, query[0], query[2], field=query[1],
+            identity_id=owner, witness=witness,
+        )
 
     def finish():
         if getattr(window, '_search_snapshot_pending', None) is not token:

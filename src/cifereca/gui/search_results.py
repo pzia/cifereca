@@ -207,7 +207,7 @@ def _render_search_results(self) -> int:
             # Reuse N2 only after Core requalifies the exact same source under
             # the captured reading identity; no title/ISBN/legacy-row join.
             bridge = getattr(self, "_search_cover_bridge", None)
-            if bridge is not None:
+            if bridge is not None and item.get("_consultation_foreign") is not True:
                 from cifereca.gui.search_cover_bridge import SearchCoverBridge
                 from cifereca.core.known_catalog_provenance import (
                     known_catalog_search_result,
@@ -260,6 +260,8 @@ def _render_search_results(self) -> int:
             else:
                 summary = " · ".join(x for x in [
                     self._library_state_label(item),
+                    ("Profil : " + item["identity_id"]
+                     if item.get("_consultation_foreign") is True else ""),
                     local_match_explanation(item, state.text, field=state.field),
                 ] if x)
             view_row = BookListItem(

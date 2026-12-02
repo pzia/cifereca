@@ -38,6 +38,8 @@ def invalidate_library_consultation(window, *, control=None):
             or getattr(window, "_library_scope_button", None) is None):
         return
     window._library_scope_generation += 1
+    from .consultation_search import invalidate_consultation_search
+    invalidate_consultation_search(window)
     window._library_entries_cache = []
     render = getattr(window, "_render_library", None)
     if callable(render):

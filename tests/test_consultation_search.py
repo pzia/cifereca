@@ -1,0 +1,82 @@
+"""#4325 aggregate known search: exact owner rows, no network or new rights."""
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+from cifereca.core.consultation_scope import ConsultationKind, ConsultationScope
+from cifereca.core.consultation_search import search_consultation_known
+from cifereca.gui.consultation_search import (
+    read_local_search, invalidate_consultation_search,
+)
+
+
+def _service():
+    def library(*, identity_id, scan):
+        assert scan is False
+        return [{
+            "key": "same", "identity_id": identity_id,
+            "title": "Le livre", "state": "local", "local": True,
+            "provider_id": "local", "placement_id": "p-" + identity_id,
+            "metadata": {"secret": "not for foreign UI", "publisher": "Éditeur"},
+        }]
+    return NS(
+        identities=[NS(identity_id="a"), NS(identity_id="b"), NS(identity_id="c")],
+        library_entries=Mock(side_effect=library),
+        catalog_entries=Mock(return_value=[]),
+        search_known_catalog=Mock(side_effect=AssertionError("not aggregate")),
+        search=Mock(side_effect=AssertionError("provider")),
+    )
+
+
+def test_known_aggregate_preserves_exact_owner_and_placement():
+    svc = _service()
+    witness = (svc, 0, "a", 0, 0, ConsultationScope(ConsultationKind.ALL),
+               frozenset({"a", "b"}))
+    rows = read_local_search(svc, "livre", "all", field="title",
+                             identity_id="a", witness=witness)
+    assert [row["identity_id"] for row in rows] == ["a", "b"]
+    assert rows[0]["key"] == "same"
+    assert rows[1]["key"] != rows[0]["key"]
+    assert rows[1]["_consultation_source_key"] == "same"
+    assert rows[1]["_consultation_foreign"] is True
+    assert rows[1]["placement_id"] == "p-b"
+    assert rows[1]["metadata"] == {"publisher": "Éditeur"}
+    assert rows[1]["thumbnail_url"] is None
+    svc.catalog_entries.assert_called_once_with()
+    assert [call.kwargs["identity_id"] for call in svc.library_entries.call_args_list] == ["a", "b"]
+    svc.search.assert_not_called()
+
+
+def test_group_excluding_viewer_never_reads_its_private_catalogue_or_library():
+    svc = _service()
+    svc.catalog_entries.return_value = [{
+        "identity_id": "a", "title": "Le livre privé", "catalog_entry_id": "private",
+    }]
+    own, foreign = search_consultation_known(
+        svc, "livre", "all", field="title",
+        members=frozenset({"b", "deleted"}), viewer="a",
+    )
+    assert own == []
+    assert [row["identity_id"] for row in foreign] == ["b"]
+    svc.library_entries.assert_called_once_with(identity_id="b", scan=False)
+
+
+def test_empty_group_does_not_read_member_catalogue_or_library():
+    svc = _service()
+    assert search_consultation_known(
+        svc, "livre", "all", field="title", members=frozenset(), viewer="a",
+    ) == ([], [])
+    svc.catalog_entries.assert_not_called()
+    svc.library_entries.assert_not_called()
+
+
+def test_scope_transition_retires_loaded_search_and_pending_generation():
+    window = NS(_search_mode="local", _search_generation=7,
+                _search_local_objects={"old": {}}, _loaded_search_context=object(),
+                _populate_local_search=Mock(), _search_selected=Mock(),
+                _cancel_cached_book_details=Mock(), _reset_search_enter=Mock())
+    invalidate_consultation_search(window)
+    assert window._search_generation == 8
+    assert window._search_local_objects == {}
+    assert window._loaded_search_context is None
+    window._populate_local_search.assert_called_once_with([])
+    window._search_selected.assert_called_once_with(None)
