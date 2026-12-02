@@ -157,6 +157,35 @@ class DetailPanel(Gtk.Box):
             search_document_is_current,
         )
 
+        if type(cover_evidence) in (VerifiedSearchDocumentCover, VerifiedHistoryCoverEvidence):
+            from .canonical_occurrence_cover import watch_canonical_cover
+            from weakref import ref
+            panel_ref = ref(self)
+            revoked = False
+
+            def refresh(widget):
+                nonlocal revoked
+                panel = panel_ref()
+                if (panel is None
+                        or getattr(panel, "_last_header_cover", lambda: None)() is not widget):
+                    return
+                from .search_document_cover_bridge import exact_remote_search_document
+                from .history_document_cover_bridge import exact_history_document_evidence
+                if type(cover_evidence) is VerifiedSearchDocumentCover:
+                    current = exact_remote_search_document(
+                        panel.window, cover_evidence.source_item, cover_evidence.row_key)
+                else:
+                    current = exact_history_document_evidence(panel.window, cover_evidence.source_item)
+                if current is None:
+                    if not revoked:
+                        revoked = True
+                        widget.reset()
+                elif revoked or current != cover_evidence:
+                    # Equal evidence after retirement needs a fresh generation.
+                    panel._cancel_meta_request()
+                    panel._bind_cover(widget, None, cover_evidence=current)
+            watch_canonical_cover(self.window, cover, refresh)
+
         if type(cover_evidence) is VerifiedSearchDocumentCover:
             service = getattr(self.window, "document_covers", None)
             document = cover_evidence.document
@@ -176,6 +205,7 @@ class DetailPanel(Gtk.Box):
             return
 
         if type(cover_evidence) is VerifiedHistoryCoverEvidence:
+            from .history_document_cover_bridge import history_document_is_current
             service = getattr(self.window, "document_covers", None)
             document = cover_evidence.document
             if (type(service) is DocumentCoverService
@@ -185,6 +215,7 @@ class DetailPanel(Gtk.Box):
                     )):
                 cover.bind_document(
                     service, document, variant="detail", priority=0,
+                    is_current=lambda: history_document_is_current(self.window, cover_evidence),
                 )
             else:
                 # Never paint a cached URL for a stale/foreign occurrence.
@@ -220,8 +251,11 @@ class DetailPanel(Gtk.Box):
         cover.set_halign(Gtk.Align.START)
         cover.set_valign(Gtk.Align.START)
         header.append(cover)
+        from weakref import ref
+        self._last_header_cover = ref(cover)
         evidence = getattr(self, "_next_cover_evidence", None)
         document = getattr(self, "_next_cover_document_ref", None)
+        plugin_receipt = getattr(self, "_next_plugin_cover_receipt", None)
         if evidence is not None:
             # An independently attested local/search N1 source takes priority.
             self._bind_cover(cover, thumbnail, cover_evidence=evidence)
@@ -239,6 +273,49 @@ class DetailPanel(Gtk.Box):
                 bind_borrower_public_c_detail(
                     self.window, cover, document, borrower,
                 )
+            elif plugin_receipt is not None and document == plugin_receipt.document:
+                from .canonical_occurrence_cover import (
+                    canonical_cover_for_plugin, watch_canonical_cover,
+                )
+                from .book_widgets import bind_private_plugin_cover
+                from .declared_document_cover import bind_declared_document_cover
+                selection_current = getattr(self, "_next_local_public_c_check", None)
+                panel_ref = ref(self)
+                previous = None
+
+                def current():
+                    panel = panel_ref()
+                    return (panel is not None and panel._last_header_cover() is cover
+                            and callable(selection_current) and selection_current())
+
+                def refresh(widget, *, initial=False):
+                    nonlocal previous
+                    if not current():
+                        widget.reset()
+                        previous = None
+                        return
+                    facts = canonical_cover_for_plugin(self.window, plugin_receipt)
+                    if not initial and facts == previous:
+                        return
+                    previous = facts
+                    if facts is not None:
+                        bind_private_plugin_cover(
+                            self.window, widget, plugin_receipt, facts, current,
+                            variant="detail",
+                        )
+                    elif initial:
+                        # No private admission: preserve the existing public C path.
+                        bind_declared_document_cover(
+                            widget, self.window.covers, self.window.document_covers,
+                            document, variant="detail", priority=0, is_current=current,
+                            **({"minimum_revision": plugin_receipt.minimum_revision}
+                               if plugin_receipt.minimum_revision is not None else {}),
+                        )
+                    else:
+                        widget.reset()
+
+                watch_canonical_cover(self.window, cover, refresh)
+                refresh(cover, initial=True)
             else:
                 from .declared_document_cover import bind_declared_document_cover
                 bind_declared_document_cover(
@@ -1250,13 +1327,37 @@ class DetailPanel(Gtk.Box):
             item.thumbnail_url or present_cover or item.default_thumbnail_url,
             [medium, item.year or ""],
         )
-        if (not item.thumbnail_url and not present_cover
+        if self._next_cover_evidence is None and self._next_cover_document_ref is None:
+            from .canonical_occurrence_cover import watch_canonical_cover
+            from .history_document_cover_bridge import exact_history_document_evidence
+            from weakref import ref
+            panel_ref = ref(self)
+            def refresh(widget):
+                panel = panel_ref()
+                if (panel is None
+                        or getattr(panel, "_last_header_cover", lambda: None)() is not widget):
+                    return
+                proof = exact_history_document_evidence(panel.window, item)
+                if proof is not None:
+                    panel._cancel_meta_request()
+                    panel._bind_cover(widget, None, cover_evidence=proof)
+            watch_canonical_cover(self.window, cover, refresh)
+        if self._next_cover_evidence is not None:
+            pass  # N2 owns the cover; do not overwrite it with metadata fallback.
+        elif (not item.thumbnail_url and not present_cover
                 and self._next_cover_document_ref is None
                 and self.window.service.current_account.is_primary):
             context = history_cover_context(self.window)
             cover.show_loading()
+            cover_generation = cover._generation
 
             def resolved(url: str | None) -> None:
+                if (getattr(self, "_last_header_cover", lambda: None)() is not cover
+                        or cover._generation != cover_generation):
+                    return
+                from .canonical_occurrence_cover import canonical_cover_for_occurrence
+                if canonical_cover_for_occurrence(self.window, item) is not None:
+                    return
                 if (context is not None
                         and history_cover_context(self.window) != context):
                     return  # A prior account/identity epoch is no longer UI.
@@ -1295,6 +1396,27 @@ class DetailPanel(Gtk.Box):
             ("Fournisseur", item.provider),
         ])
         self._decorate(item)
+
+    def watch_search_occurrence(self, item, row_key):
+        """Watch an exact image-less occurrence without rerendering its detail."""
+        from .search_document_cover_bridge import _current, exact_remote_search_document
+        from .canonical_occurrence_cover import watch_canonical_cover
+        from weakref import ref
+        if _current(self.window, item, row_key) is None:
+            return
+        cover = getattr(self, "_last_header_cover", lambda: None)()
+        if cover is None:
+            return
+        panel_ref = ref(self)
+        def refresh(widget):
+            panel = panel_ref()
+            if panel is None or panel._last_header_cover() is not widget:
+                return
+            proof = exact_remote_search_document(panel.window, item, row_key)
+            if proof is not None:
+                panel._cancel_meta_request()
+                panel._bind_cover(widget, None, cover_evidence=proof)
+        watch_canonical_cover(self.window, cover, refresh)
 
     def show_search_document(
         self, item: SearchResult, *, cover_evidence,

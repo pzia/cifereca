@@ -159,6 +159,9 @@ class Reception:
         widget._search_cover_guard = (
             lambda item: _cell_method("_search_cover_guard")(widget, item)
         )
+        widget._plugin_native_facts = (
+            lambda item: _cell_method("_plugin_native_facts")(widget, item)
+        )
         _cell_method("_thumbnail_changed")(widget, row)
         assert self.bindings[-1][:2] == (name, "list")
 

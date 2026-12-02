@@ -32,6 +32,7 @@ class VerifiedSearchDocumentCover:
     candidates: tuple[CoverCandidate, ...]
     # Captured at publication; a new persisted epoch revokes old receipts.
     minimum_revision: int | None = None
+    local_evidence: Any = None
 
     @property
     def row_signature(self) -> tuple[int, VerifiedSearchDocumentCover]:
@@ -117,6 +118,13 @@ def exact_remote_search_document(
     if admitted is None:
         return None
     scope, context = admitted
+    from .canonical_occurrence_cover import canonical_cover_for_occurrence
+    local = canonical_cover_for_occurrence(window, item, row_key)
+    if local is not None and local.embedded is not None:
+        return VerifiedSearchDocumentCover(
+            item, row_key, local.scope, context, local.candidates,
+            local_evidence=local,
+        )
     candidates: list[CoverCandidate] = []
     bridge = getattr(window, "_search_cover_bridge", None)
     if type(bridge) is SearchCoverBridge:
@@ -349,6 +357,15 @@ def register_exact_search_document(
         return False
     if not search_document_is_current(window, evidence):
         return False
+    if evidence.local_evidence is not None:
+        from .local_cover_adapter import LocalCoverEvidenceAdapter
+        adapter = getattr(window, "local_cover_adapter", None)
+        if type(adapter) is not LocalCoverEvidenceAdapter:
+            return False
+        try:
+            return adapter.register(service, evidence.local_evidence) == document
+        except (TypeError, ValueError, RuntimeError):
+            return False
     if is_notice_cover_document(document):
         # A producer-stamped exact source belongs to persisted Notice C.
         # Do not also publish a competing N2 source: the widget calls the

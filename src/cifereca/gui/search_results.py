@@ -580,6 +580,7 @@ def _render_search_results(self) -> int:
             action_callback=callback,
             action_icon_name="document-open-symbolic" if placement else ("document-save-symbolic" if direct else None),
         )
+        row._canonical_search_source = item
         proof = exact_remote_search_document(self, item, key)
         if proof is not None:
             attach_search_document(row, proof)

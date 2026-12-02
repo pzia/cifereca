@@ -1480,6 +1480,7 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
     # Never use a title, mere SHA equality, or an unscoped provider/item ID to
     # attribute a purchase to a credential. Unresolved sources stay distinct.
     exact_aliases: dict[tuple[str, str, str, str, str, str], set[str]] = {}
+    cover_aliases: dict[tuple[str, str, str, str, str], set[tuple[str, str]]] = {}
     for artifact_id, owner, provider, credential, account, edition, kind in (
         _verified_provider_origin_coordinates(
             self.storage, identity_id=identity_id, with_kind=True,
@@ -1545,6 +1546,14 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         exact_aliases.setdefault(
             (owner, provider, credential, account, edition, kind), set(),
         ).add(local_key)
+        # Keep Artifact identity as well as row identity, including ambiguity
+        # between purchase and loan OriginLinks for the same source.
+        cover_aliases.setdefault(
+            (owner, provider, credential, account, edition), set(),
+        ).add((local_key, artifact_id))
+
+    from .local_cover_evidence import bind_canonical_local_cover_sources
+    bind_canonical_local_cover_sources(merged, cover_aliases, identity_id=identity_id)
 
     # Multiple Artifacts for the same exact source cannot be disambiguated by
     # metadata alone. Only a *unique* canonical link can fold the remote card.

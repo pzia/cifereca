@@ -74,11 +74,17 @@ def _host():
             registered = self.service.current_identity
             self.service.identity_by_id = lambda key: registered if key == "alice" else None
             self.search_controls = object()
-            self.search_page = NS(detail=NS(
-                show_item_detail=lambda *_: self.events.append("render"),
-                show_search=lambda *_, **__: self.events.append("error-render"),
-                empty=lambda *_: self.events.append("empty"),
-            ))
+            self.search_page = NS(
+                selection=NS(get_selected_item=lambda: (
+                    NS(key=self._selected_search_id)
+                    if self._selected_search_id is not None else None
+                )),
+                detail=NS(
+                    show_item_detail=lambda *_: self.events.append("render"),
+                    show_search=lambda *_, **__: self.events.append("error-render"),
+                    empty=lambda *_: self.events.append("empty"),
+                ),
+            )
             self.runner = Runner()
 
         def _add_facets(self, *_):

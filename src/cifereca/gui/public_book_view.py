@@ -196,8 +196,13 @@ class PublicBookMasterDetailView:
                     ),
                     minimum_revision=receipt.minimum_revision,
                 )
-        with stage:
-            panel.show_presentation(detail)
+        # Render-scoped private receipt; never modify the public presentation.
+        panel._next_plugin_cover_receipt = pinned[1] if pinned is not None else None
+        try:
+            with stage:
+                panel.show_presentation(detail)
+        finally:
+            panel._next_plugin_cover_receipt = None
         buttons = []
         window = self._window
         service = getattr(window, "service", None)

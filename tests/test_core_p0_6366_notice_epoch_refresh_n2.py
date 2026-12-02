@@ -376,10 +376,19 @@ def test_live_search_receipt_pins_the_exact_persisted_epoch(tmp_path):
         assert proof is not None
         assert proof.minimum_revision == item._core_notice_cover_document_epoch
         assert search_document_is_current(window, proof)
-        row = NS(_cover_search_evidence=proof)
-        cell = NS(window=window)
+        row = NS(key=key, _cover_search_evidence=proof)
+        cell = NS(window=window, _bind_epoch=1, _bound_key=key, _thumbnail_item=row)
         options = _cell_method("_search_cover_guard")(cell, row)
         assert options["minimum_revision"] == proof.minimum_revision
+        assert options["is_current"]()
+
+        # An equal-key replacement cannot reuse the prior cell's lease.
+        cell._thumbnail_item = NS(key=key, _cover_search_evidence=proof)
+        assert not options["is_current"]()
+        cell._thumbnail_item = row
+        cell._bind_epoch += 1
+        assert not options["is_current"]()
+        options = _cell_method("_search_cover_guard")(cell, row)
         assert options["is_current"]()
 
         # Same SearchResult and DocumentRef, but a changed producer stamp
