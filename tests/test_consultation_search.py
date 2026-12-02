@@ -84,31 +84,57 @@ def test_scope_transition_retires_loaded_search_and_pending_generation():
     window._search_selected.assert_called_once_with(None)
 
 
-def test_public_cursor_read_once_and_public_rows_never_relabelled_as_foreign(monkeypatch):
+def test_public_cursor_read_and_projection_once_never_relabelled_as_foreign(monkeypatch):
     from cifereca.core import consultation_search as module
 
     svc = _service()
     page = object()
     cursor = Mock(return_value=page)
 
-    def merge(rows, current_page, *, identity_id):
+    def merge(rows, current_page, *, identity_id, mirror_identity_ids):
         assert current_page is page
+        assert identity_id == "a"
+        assert mirror_identity_ids == frozenset({"a", "b", "c"})
+        assert {row["identity_id"] for row in rows} == mirror_identity_ids
         return [{
             "key": "public", "source": "notice_c_public",
             "identity_id": identity_id,
         }, *rows]
 
+    project = Mock(side_effect=merge)
     monkeypatch.setattr(module, "_known_public_c_page", cursor)
-    monkeypatch.setattr(module, "merge_public_notice_c_known_rows", merge)
+    monkeypatch.setattr(module, "merge_public_notice_c_known_rows", project)
     own, foreign = module.search_consultation_known(
         svc, "livre", "all", field="title",
-        members=frozenset({"a", "b", "c"}), viewer="a",
+        members=frozenset({"a", "b", "c", "removed"}), viewer="a",
     )
     cursor.assert_called_once_with(svc, "livre", "all", field="title")
+    project.assert_called_once()
     public = [row for row in own if row.get("source") == "notice_c_public"]
     assert len(public) == 1 and public[0]["identity_id"] == "a"
     assert len(foreign) == 2
     assert all(w["entry"].get("source") != "notice_c_public" for w in foreign)
+
+
+def test_empty_group_still_reads_independent_public_c_once(monkeypatch):
+    from cifereca.core import consultation_search as module
+
+    svc = _service()
+    page = object()
+    cursor = Mock(return_value=page)
+    public = {"key": "public", "source": "notice_c_public", "identity_id": "a"}
+    project = Mock(return_value=[public])
+    monkeypatch.setattr(module, "_known_public_c_page", cursor)
+    monkeypatch.setattr(module, "merge_public_notice_c_known_rows", project)
+    own, foreign = module.search_consultation_known(
+        svc, "livre", "all", field="title",
+        members=frozenset(), viewer="a",
+    )
+    assert own == [public] and foreign == []
+    cursor.assert_called_once_with(svc, "livre", "all", field="title")
+    project.assert_called_once_with([], page, identity_id="a", mirror_identity_ids=frozenset())
+    svc.catalog_entries.assert_not_called()
+    svc.library_entries.assert_not_called()
 
 
 def test_online_request_is_not_cancelled_by_local_consultation_transition():

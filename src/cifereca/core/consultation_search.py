@@ -39,7 +39,7 @@ def search_consultation_known(service, query, scope, *, field, members, viewer):
                 buckets[owner].append(row)
             elif owner in (None, "") and viewer in members:
                 shared.append(row)
-    own, foreign = [], []
+    known = []
     for owner in sorted(members):
         catalog = buckets[owner] + (shared if owner == viewer else [])
         def entries(*, identity_id, scan):
@@ -52,18 +52,26 @@ def search_consultation_known(service, query, scope, *, field, members, viewer):
         rows = KnownCatalogSearch(lambda: catalog, entries).search(
             query, identity_id=owner, scope=scope, field=field,
         )
-        if page is not None:
-            # Suppress only public mirrors proven to match this C page, using
-            # the existing exact-source projection. Retain the C rows once.
-            rows = merge_public_notice_c_known_rows(rows, page, identity_id=owner)
-        if owner == viewer:
-            own = rows
-        else:
-            foreign.extend(
-                {"identity_id": owner, "entry": row} for row in rows
-                if row.get("source") != "notice_c_public"
-                and row.get("identity_id") == owner
-            )
-    if viewer not in members and page is not None:
-        own = merge_public_notice_c_known_rows([], page, identity_id=viewer)
+        # The canonical per-owner search can keep unowned historical
+        # rows only in the viewer's legacy read. Do not assign an owner.
+        known.extend(
+            row for row in rows
+            if row.get("identity_id") == owner
+            or (owner == viewer and row.get("identity_id") in (None, ""))
+        )
+    if page is not None:
+        # Project the public C page ONCE for the real viewer; suppress only
+        # exact anonymous mirrors for members of this admitted read scope.
+        known = merge_public_notice_c_known_rows(
+            known, page, identity_id=viewer, mirror_identity_ids=members,
+        )
+    own, foreign = [], []
+    for row in known:
+        owner = row.get("identity_id")
+        if row.get("source") == "notice_c_public" or owner == viewer:
+            own.append(row)
+        elif owner in (None, "") and viewer in members:
+            own.append(row)
+        elif type(owner) is str and owner in members:
+            foreign.append({"identity_id": owner, "entry": row})
     return own, foreign
