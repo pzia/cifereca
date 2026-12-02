@@ -154,3 +154,23 @@ def test_signed_actions_from_same_page_are_not_added_to_metadata_event():
         assert events[0]['loans'][0]['loan_id'] == 'loan-future'
     finally:
         s.close()
+
+
+@pytest.mark.parametrize("extra,expected", [
+    ("", True),
+    ('<img style="display: none" src="/covers/other.jpg">', True),
+    ('<span style="visibility: hidden"><img src="/covers/other.jpg"></span>', True),
+    ('<img src="/covers/other.jpg">', False),
+])
+def test_8154_feedbooks_cover_uses_visible_exact_resource(extra, expected):
+    url = "https://covers.feedbooks.net/item/synthetic.jpg?size=large&t=123456"
+    html = ACTIVITY.replace('<img src="/covers/future.jpg">',
+                            '<img src="' + url.replace("&", "&amp;") + '">' + extra)
+    s, account, calls = connected(html)
+    try:
+        before = len(calls)
+        loans = s.loans(account)
+        assert loans[0].thumbnail_url == (url if expected else None)
+        assert len(calls) == before + 1
+    finally:
+        s.close()

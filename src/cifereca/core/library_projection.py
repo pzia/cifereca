@@ -1552,6 +1552,19 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
         scope: next(iter(keys))
         for scope, keys in exact_aliases.items() if len(keys) == 1
     }
+    # #8154: independent documentary admission from a unique typed OriginLink.
+    # Retain this packet only inside the existing private proof envelope, which
+    # is already excluded from foreign Library views. No loan transaction,
+    # selected thumbnail or cache hit is needed to attest the edition.
+    from .loan_cover_fallback import canonical_loan_document_proof
+    for coordinates, local_key in exact_source_alias.items():
+        row = merged[local_key]
+        if identity_id != coordinates[0]:
+            continue
+        document_proof = canonical_loan_document_proof(coordinates, row)
+        if document_proof is not None:
+            row.setdefault("_exact_loan_cover_proofs", []).append(document_proof)
+
     # The old ACSM/Core 0.8 receipt path predates OriginLink v14. Retain
     # a narrow verified legacy display bridge until receipt migration, never
     # the former global (provider_id,item_id) catalogue alias.
@@ -1699,19 +1712,6 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
                     combined_meta["catalog_cover"] = dict(raw_catalog)
                     break
         combined_meta["cover_resolution"] = cover.metadata()
-        from .loan_cover_fallback import attested_local_loan_cover_proof
-        proof = (
-            attested_local_loan_cover_proof(
-                loan, entitlement, existing,
-                identity_id=entitlement_identity,
-                provider_id=provider_id, item_id=item_id,
-            )
-            if entitlement_type == "loan" else None
-        )
-        if proof is not None:
-            proofs = existing.setdefault("_exact_loan_cover_proofs", [])
-            if proof not in proofs:
-                proofs.append(proof)
         remote_state = ("remote_archived" if status == "archived" else
                         "remote_owned" if entitlement_type == "owned" else
                         "remote_loan_active" if entitlement_type == "loan" else "remote_entitled")
@@ -1737,6 +1737,36 @@ def library_entries(self, *, identity_id: str, scan: bool=False, logger,
             existing.update({"title":title,"author":author,"state":"local" if existing.get("local") else remote_state,"media_format":str(media_format or "").lower() or None,"entitlement_type":entitlement_type,"entitlement_id":entitlement.get("entitlement_id"),"due_at":entitlement.get("expires_at"),"loan_id":entitlement.get("loan_id"),"thumbnail_url":thumbnail,"metadata":combined_meta})
         else:
             merged[canonical_key]={"key":canonical_key,"book_id":item_id,"title":title,"author":author,"provider_id":provider_id,"providers":[provider_id],"identity_id":entitlement_identity,"identity_ids":[entitlement_identity] if entitlement_identity else [],"item_id":item_id,"source_refs":[{"provider_id":provider_id,"item_id":item_id,"identity_id":entitlement_identity}],"state":remote_state,"local":False,"local_path":None,"media_format":str(media_format or "").lower() or None,"artifact_kind":None,"bundle_members":[],"playlist":None,"entitlement_type":entitlement_type,"entitlement_id":entitlement.get("entitlement_id"),"due_at":entitlement.get("expires_at"),"source":"entitlement","loan_id":entitlement.get("loan_id"),"thumbnail_url":thumbnail,"artifact_id":None,"sha256":None,"placement_id":None,"placements":[],"possessions":[possession],"metadata":combined_meta}
+        # #8154: attest the selected image, not the pre-merge thumbnail.
+        # A shared local row may carry another entitlement's remote metadata.
+        # Only the current scoped loan/entitlement or its own catalog packet
+        # can authorize a newly selected remote URL.
+        selected_row = merged[canonical_key]
+        scoped_urls = (
+            (loan.thumbnail_url if loan else None),
+            meta.get("cover_url") or meta.get("thumbnail_url"),
+        )
+        scoped_catalog = meta.get("catalog_cover")
+        scoped_selection = (
+            cover.tier == "embedded"
+            or (cover.tier == "origin" and cover.url in scoped_urls)
+            or (cover.tier == "catalog" and type(scoped_catalog) is dict
+                and cover.url == scoped_catalog.get("url")
+                and cover.source == scoped_catalog.get("source"))
+        )
+        from .loan_cover_fallback import attested_local_loan_cover_proof
+        proof = (
+            attested_local_loan_cover_proof(
+                loan, entitlement, selected_row,
+                identity_id=entitlement_identity,
+                provider_id=provider_id, item_id=item_id,
+            )
+            if entitlement_type == "loan" else None
+        ) if scoped_selection else None
+        if proof is not None:
+            proofs = selected_row.setdefault("_exact_loan_cover_proofs", [])
+            if proof not in proofs:
+                proofs.append(proof)
         # The same remote entitlement may retain a provider/canonical
         # catalogue thumbnail even without an on-disk Placement. Record a
         # borrower-scoped display proof only when the fresh Loan matches the

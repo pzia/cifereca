@@ -507,3 +507,31 @@ def test_offline_resolution_has_no_provider_or_filesystem_side_effect(monkeypatc
         result = loan_local_cover(current, rows)
     assert result.status == "selected"
     assert result.tier == "embedded"
+
+
+def test_8154_reselected_cover_requires_fresh_exact_proof():
+    current = loan()
+    row, entitlement, scope = projection_args(current)
+    url = "https://public.example/current.jpg"
+    row["thumbnail_url"] = url
+    row["metadata"]["cover_resolution"] = {
+        "status": "selected", "tier": "origin", "url": url,
+    }
+    assert loan_local_cover(current, [row]).status == "missing"
+    proof = attested_local_loan_cover_proof(current, entitlement, row, **scope)
+    assert proof["url"] == url
+    row["_exact_loan_cover_proofs"].append(proof)
+    assert loan_local_cover(current, [row]).url == url
+    assert loan_local_cover(loan(account="other"), [row]).status == "missing"
+    row["metadata"]["cover_resolution"]["status"] = "ambiguous"
+    assert loan_local_cover(current, [row]).status == "missing"
+
+
+def test_8154_projection_attests_after_update_with_scoped_selection():
+    source = (Path(__file__).resolve().parents[1] /
+              "src/cifereca/core/library_projection.py").read_text(encoding="utf-8")
+    marker = source.index("# #8154: attest the selected image")
+    proof = source.index("attested_local_loan_cover_proof(", marker)
+    assert source.rindex("existing.update(", 0, marker) < marker < proof
+    assert 'cover.url in scoped_urls' in source[marker:proof]
+    assert 'cover.url == scoped_catalog.get("url")' in source[marker:proof]

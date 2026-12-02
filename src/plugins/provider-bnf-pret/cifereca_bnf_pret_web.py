@@ -513,13 +513,25 @@ def _cover_candidates_diagnosis(
     return "observed", images[0]
 
 
+def _visible_nodes(node):
+    style = "".join(node.attrs.get("style", "").lower().split())
+    if (node.tag in _HIDDEN or "hidden" in node.attrs
+            or node.attrs.get("aria-hidden", "").strip().lower() == "true"
+            or "display:none" in style or "visibility:hidden" in style):
+        return
+    yield node
+    for child in node.children:
+        if isinstance(child, _Node):
+            yield from _visible_nodes(child)
+
+
 def _loan_cover_candidates(card: _Node, resource_id: str) -> list[str]:
     """Only attributes nested in the *exact* linked resource of this loan."""
     sources: list[str] = []
-    for anchor in card.walk():
+    for anchor in _visible_nodes(card):
         if anchor.tag != 'a' or _id(anchor.attrs.get('href', ''), 'resources') != resource_id:
             continue
-        for node in anchor.walk():
+        for node in _visible_nodes(anchor):
             if node.tag == 'img':
                 sources.append(node.attrs.get('data-src') or node.attrs.get('src') or '')
     return sources
@@ -686,19 +698,8 @@ def parse_loans(html: str, *, page_url: str, expected: ProfileScope,
         raise WebParseError("unrecognized_loans")
     # Inline CSS-hidden cards are not positive observations. Keep the
     # structural section so a hidden widget stays partial, not complete zero.
-    def visible_nodes(node):
-        style = "".join(node.attrs.get("style", "").lower().split())
-        if (node.tag in _HIDDEN or "hidden" in node.attrs
-                or node.attrs.get("aria-hidden", "").strip().lower() == "true"
-                or "display:none" in style or "visibility:hidden" in style):
-            return
-        yield node
-        for child in node.children:
-            if isinstance(child, _Node):
-                yield from visible_nodes(child)
-
-    widget_visible = any(n is sections[0] for n in visible_nodes(root))
-    cards = ([n for n in visible_nodes(sections[0]) if n.has_class("js-loan")]
+    widget_visible = any(n is sections[0] for n in _visible_nodes(root))
+    cards = ([n for n in _visible_nodes(sections[0]) if n.has_class("js-loan")]
              if widget_visible else [])
     if len(cards) > MAX_ITEMS:
         raise WebParseError("item_limit")
@@ -712,7 +713,7 @@ def parse_loans(html: str, *, page_url: str, expected: ProfileScope,
             continue
         # A visible card can still contain hidden template action links.
         # Only its visible anchors can establish an observed loan identity.
-        anchors = tuple(n for n in visible_nodes(card) if n.tag == "a")
+        anchors = tuple(n for n in _visible_nodes(card) if n.tag == "a")
         lids = {value for n in anchors
                 if (value := _id(n.attrs.get("href", ""), "loans"))}
         rids = {value for n in anchors

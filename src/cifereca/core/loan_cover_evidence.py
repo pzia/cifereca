@@ -1,7 +1,7 @@
 """Loan -> local EPUB cover handoff using an attested Core entitlement link.
 
 The borrower-scoped loan SourceKey and the owner's Artifact+Placement MUST be
-joined by Core's already materialized `_exact_loan_cover_proofs`; a matching
+joined by Core's canonical OriginLink or legacy transaction proof; a matching
 title, record_id, ISBN, content digest or cached N3 image is never a join key.
 This is a pure, bounded projection. It performs no provider/disk/EPUB I/O.
 """
@@ -13,6 +13,7 @@ from ..models import Loan
 from .book_cover_source_projection import exact_loan_cover_scope
 from .covers import candidate
 from .local_cover_evidence import VerifiedLocalCoverEvidence
+from .loan_cover_fallback import canonical_loan_document_matches
 
 
 def exact_attested_loan_epub_cover(
@@ -71,7 +72,7 @@ def exact_attested_loan_epub_cover(
             ) is not None
             for proof in proofs
         )
-        if not admitted:
+        if not admitted and not canonical_loan_document_matches(loan, row):
             continue
         if selected is not None and selected != facts:
             # Two different local Placements claimed by this same loan:
