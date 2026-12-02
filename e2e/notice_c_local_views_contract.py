@@ -1565,10 +1565,168 @@ epub_metadata._publish_cover(data, "png")
                             assert window.service._source_context_epoch == source_epoch
                             report["checks"]["P0_6168_postcommit_rebind_real_gtk"] = True
                             def finish_matrix():
-                                report["local_c_stage"] = "complete"
-                                cleanup()
-                                window.present()
-                                complete()
+                                verify_native_local_epub()
+
+                            def verify_native_local_epub():
+                                # Exercise the actual row and detail adapters, not
+                                # a direct CoverView.bind_document test.
+                                from cifereca import epub_metadata
+                                from cifereca.core.local_cover_evidence import project_verified_local_cover_evidence
+                                import hashlib
+                                before = (tuple(reads), tuple(gets), tuple(fallback_gets))
+                                base = loader.stats()
+                                epub = root / "priority-fixture.epub"
+
+                                def prepare_native():
+                                    digest = hashlib.sha256(epub.read_bytes()).hexdigest()
+                                    metadata = epub_metadata.inspect_epub(epub)
+                                    facts = project_verified_local_cover_evidence(
+                                        identity_id=owner, book_key="artifact:sha256:" + digest,
+                                        artifact_id="sha256:" + digest,
+                                        placement_id="fixture:native-epub",
+                                        artifact_sha256=digest, artifact_metadata=metadata,
+                                        verified_path=epub,
+                                    )
+                                    assert facts is not None and facts.embedded is not None
+                                    physical = epub_metadata.cover_cache_dir() / facts.embedded.resource.cache_name
+                                    physical.unlink(missing_ok=True)
+                                    return facts, physical
+
+                                def start_native(prepared):
+                                    facts, physical = prepared
+                                    local = dict(state["projected_rows"][0])
+                                    local.pop("_public_canonical_cover_link", None)
+                                    local.update(key=facts.scope.source_key,
+                                                 artifact_id=facts.scope.artifact_id,
+                                                 placement_id=facts.scope.placement_id,
+                                                 path=str(epub), media_format="epub",
+                                                 thumbnail_url=None,
+                                                 _exact_local_cover_evidence=facts)
+                                    recent = dict(local, key=facts.scope.placement_id,
+                                                  acquired_at=stamp_value, updated_at=stamp_value)
+                                    signatures = {}
+                                    cold_stats = loader.stats()
+                                    warm_stats = None
+                                    steps = [(phase, route) for phase in ("cold", "warm")
+                                             for route in ("library", "recent", "search")]
+
+                                    def advance(index):
+                                        nonlocal warm_stats
+                                        if index == 3:
+                                            warm_stats = loader.stats()
+                                            assert warm_stats["n3_epub_miss"] == cold_stats["n3_epub_miss"] + 1
+                                            assert warm_stats["n3_epub_ok_recent_count"] == cold_stats["n3_epub_ok_recent_count"] + 1
+                                        if index == len(steps):
+                                            final_stats = loader.stats()
+                                            assert warm_stats is not None
+                                            assert final_stats["n3_epub_miss"] == warm_stats["n3_epub_miss"]
+                                            assert final_stats["n3_epub_hit"] >= warm_stats["n3_epub_hit"] + 6
+                                            assert final_stats["n3_epub_failed"] == cold_stats["n3_epub_failed"]
+                                            verify_foreign()
+                                            return
+                                        run_step(index)
+
+                                    def verify_foreign():
+                                        foreign = replace(facts, scope=replace(facts.scope, identity_id=owner + "-foreign"))
+                                        rejected = dict(local, _exact_local_cover_evidence=foreign)
+                                        window.navigate("library")
+                                        window._render_library([rejected])
+                                        page = window.library_page
+                                        if page._narrow_master_detail and page._narrow_detail_visible:
+                                            page.detail_back.emit("clicked")
+                                        page.selection.set_selected(0xFFFFFFFF)
+                                        assert page.store.get_n_items() == 1
+                                        row = page.store.get_item(0)
+                                        assert getattr(row, "_cover_local_evidence", None) is None
+                                        assert getattr(row, "_cover_document_ref", None) is None
+                                        assert row.thumbnail_url is None
+
+                                        def rejected_painted(deadline):
+                                            cells = [cell.cover for cell in walk(page) if isinstance(cell, BookListCell)
+                                                     and cell.get_mapped() and cell._bound_key == row.key]
+                                            if not (len(cells) == 1 and cells[0].placeholder.get_visible()
+                                                    and not cells[0].spinner.get_visible()
+                                                    and cells[0].picture.get_paintable() is None):
+                                                assert monotonic() < deadline, "foreign EPUB native rejection timeout"
+                                                later(40, guard(lambda: rejected_painted(deadline)))
+                                                return
+                                            report["checks"]["P1_8154_native_local_epub_foreign_rejected"] = True
+                                            finish_native()
+
+                                        later(80, guard(lambda: rejected_painted(monotonic() + 8)))
+
+                                    def finish_native():
+                                            assert (tuple(reads), tuple(gets), tuple(fallback_gets)) == before
+                                            assert physical.is_file()
+                                            assert loader.stats()["download_ok"] == base["download_ok"]
+                                            assert window.service._account_context_epoch == account_epoch
+                                            assert window.service._source_context_epoch == source_epoch
+                                            report["checks"]["P1_8154_native_local_epub_three_views"] = True
+                                            report["local_c_stage"] = "complete"
+                                            cleanup()
+                                            window.present()
+                                            complete()
+
+                                    def run_step(index):
+                                        phase, route = steps[index]
+                                        report["local_c_stage"] = "native_epub_" + phase + "_" + route
+                                        window._library_entries_cache = [local]
+                                        window._recent_entries_cache = [recent]
+                                        window.library_controls.set_state(QueryState(), notify=False)
+                                        window.search_controls.set_state(QueryState(), notify=False)
+                                        window.navigate(route)
+                                        if route == "library":
+                                            window._render_library([local])
+                                        elif route == "search":
+                                            window._populate_local_search([local])
+                                        page = getattr(window, route + "_page")
+                                        if page._narrow_master_detail and page._narrow_detail_visible:
+                                            page.detail_back.emit("clicked")
+                                        page.selection.set_selected(0xFFFFFFFF)
+
+                                        def painted(variant, deadline):
+                                            if variant == "list":
+                                                if page.store.get_n_items() != 1:
+                                                    assert monotonic() < deadline
+                                                    later(40, guard(lambda: painted(variant, deadline)))
+                                                    return
+                                                row = page.store.get_item(0)
+                                                assert row._cover_local_evidence == facts
+                                                assert row._cover_document_ref == facts.scope
+                                                widgets = [cell.cover for cell in walk(page)
+                                                           if isinstance(cell, BookListCell)
+                                                           and cell.get_mapped() and cell._bound_key == row.key]
+                                            else:
+                                                widgets = [cover for cover in walk(page.detail)
+                                                           if isinstance(cover, CoverView) and cover.get_mapped()]
+                                            if not (len(widgets) == 1 and widgets[0]._request is not None
+                                                    and widgets[0]._request.still_current
+                                                    and widgets[0]._request.source_uri == facts.embedded.candidate.url
+                                                    and isinstance(widgets[0].picture.get_paintable(), Gdk.Texture)
+                                                    and not widgets[0].placeholder.get_visible()
+                                                    and not widgets[0].spinner.get_visible()):
+                                                assert monotonic() < deadline, report["local_c_stage"] + "/" + variant
+                                                later(40, guard(lambda: painted(variant, deadline)))
+                                                return
+                                            texture = widgets[0].picture.get_paintable()
+                                            with Image.open(BytesIO(texture.save_to_png_bytes().get_data())) as image:
+                                                rgb = image.convert("RGB")
+                                                assert rgb.tobytes() == bytes((39, 154, 74)) * (rgb.width * rgb.height)
+                                                signature = (rgb.size, hashlib.sha256(rgb.tobytes()).hexdigest())
+                                            assert signatures.setdefault(variant, signature) == signature
+                                            assert physical.is_file()
+                                            assert (tuple(reads), tuple(gets), tuple(fallback_gets)) == before
+                                            if variant == "list":
+                                                page.selection.set_selected(0)
+                                                later(80, guard(lambda: painted("detail", monotonic() + 8)))
+                                            else:
+                                                advance(index + 1)
+
+                                        later(80, guard(lambda: painted("list", monotonic() + 8)))
+
+                                    advance(0)
+
+                                await_job(pool.submit(prepare_native), start_native, monotonic() + 8)
 
                             from notice_c_preview_repair_contract import verify_preview_repair
                             report["local_c_stage"] = "preview_decode_repair"
