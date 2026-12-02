@@ -1235,7 +1235,15 @@ def unit_review(review, current, excluded, action, evidence_at, *, allow_prior_m
         paths.add(path)
     return n, commit
 
-def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_evidence):
+def purge_review_digest(review, reference_review=None):
+    """Bind the complete reviewed FLUX request; preserve legacy journal bytes."""
+    if reference_review is not None:
+        review = {**review, "reference_review": reference_review}
+    return sha256(encode(review))
+
+
+def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_evidence,
+               *, reference_review=None):
     """Purge only after exact Backlog review, even without new documents."""
     n, commit = unit_review(review, current, excluded, "purge", evidence_at, allow_prior_main=True)
     main_guard(api, current)
@@ -1245,7 +1253,7 @@ def unit_purge(api, stage, review, current, excluded=(), evidence_at=canonical_e
     clean, journals = unit_split(live)
     receipt = review["manifest_sha256"] + " " + commit
     admitted, journals = unit_admission_tail(journals, receipt)
-    start = UNIT_PURGE_START + receipt + " " + sha256(encode(review)) + " " + unit_compacted_digest(clean)
+    start = UNIT_PURGE_START + receipt + " " + purge_review_digest(review, reference_review) + " " + unit_compacted_digest(clean)
     done = UNIT_DONE + receipt
     purged = UNIT_PURGED + receipt
     observed = stage.remote_head(key)
