@@ -53,12 +53,16 @@ def reconcile_adept_acquisition(
             self.storage.acquisition_put({**row, "metadata": metadata})
             raise
     inventory = cache[inventory_key]
-    matches = match_local_book(path, inventory)
+    # The recorded ID already takes precedence over path matches. Avoid
+    # resolving every inventory path when that exact evidence exists, even
+    # when multiple profiles attest the ID (which remains ambiguous).
+    # No path cache, no changed lease or inventory freshness contract.
+    matches = []
     if binding.get("adept_loan_id"):
-        exact = [{"profile": group["profile"], "loan": loan} for group in inventory.get("profiles", [])
-                 for loan in group.get("loans", []) if loan["id"] == binding["adept_loan_id"]]
-        if exact:
-            matches = exact
+        matches = [{"profile": group["profile"], "loan": loan} for group in inventory.get("profiles", [])
+                   for loan in group.get("loans", []) if loan["id"] == binding["adept_loan_id"]]
+    if not matches:
+        matches = match_local_book(path, inventory)
     # A partial inventory cannot establish a globally unique binding.
     status = "inventory_error" if not inventory.get("complete") else ("unresolved" if not matches else ("ambiguous" if len(matches) != 1 else "resolved"))
     if status == "resolved":

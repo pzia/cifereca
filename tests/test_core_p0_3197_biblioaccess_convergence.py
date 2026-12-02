@@ -181,8 +181,9 @@ def test_biblioaccess_core_canonical_convergence(
         first = sync(first_opening)
         if scenario == "off":
             # Same real Core A/B wiring and persisted source binding, no
-            # acquisition. Opening shares one GET; explicit Sync stays fresh.
-            assert myloans_calls.count("live_loans") == (1 if first_opening else 2)
+            # acquisition. #2433: opening and shallow explicit Sync share
+            # one freshly admitted MyLoans GET within their own cycle.
+            assert myloans_calls.count("live_loans") == 1
             assert myloans_calls.count("post") == 1
         assert first.get("canonical_execution", {}).get("downloaded", 0) == int(expected_download)
         if scenario == "receipt_failed":
