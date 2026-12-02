@@ -264,6 +264,10 @@ def _render_search_results(self) -> int:
                      if item.get("_consultation_foreign") is True else ""),
                     local_match_explanation(item, state.text, field=state.field),
                 ] if x)
+            from cifereca.gui.consultation_document_groups import documentary_group_label
+            document_label = documentary_group_label(item)
+            if document_label:
+                summary = " · ".join(part for part in (summary, document_label) if part)
             view_row = BookListItem(
                 key, str(item.get("title") or "Sans titre"), str(item.get("author") or ""),
                 summary,

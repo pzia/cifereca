@@ -140,6 +140,10 @@ def project_library_rows(
         owner = item.get("_library_view_owner")
         if type(owner) is str and 0 < len(owner) <= 160:
             meta_parts.append("Profil : " + owner)
+        from .consultation_document_groups import documentary_group_label
+        document_label = documentary_group_label(item)
+        if document_label:
+            meta_parts.append(document_label)
         received = _received_local_file_label(item)
         if received:
             meta_parts.append(received)

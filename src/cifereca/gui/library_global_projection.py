@@ -89,9 +89,11 @@ def global_library_display_rows(
     """Return bounded independent UI rows with collision-safe display keys."""
     if type(rows) not in (list, tuple) or len(rows) > 20000:
         return []
+    from .consultation_document_groups import documentary_group_key, group_occurrences
+
     seen: set[tuple[str, str]] = set()
     duplicated: set[tuple[str, str]] = set()
-    staged: list[tuple[tuple[str, str], dict]] = []
+    staged: list[tuple[tuple[str, str], dict, object]] = []
     for wrapper in rows:
         if type(wrapper) is not dict or set(wrapper) != {
             "identity_id", "entry",
@@ -144,10 +146,13 @@ def global_library_display_rows(
             f"global:{len(owner)}:{owner}:{len(key)}:{key}"
         )
         row["_library_view_owner"] = owner
-        staged.append((identity, row))
+        staged.append((identity, row, documentary_group_key(book, owner=owner)))
     # Ambiguous book keys for the same owner are neither selectable nor
     # sufficient to resolve an action. Foreign profiles may share a key.
-    return [row for identity, row in staged if identity not in duplicated]
+    return group_occurrences([
+        (row, document) for identity, row, document in staged
+        if identity not in duplicated
+    ])
 
 
 __all__ = ["global_library_display_rows"]

@@ -5,6 +5,7 @@ from ..core.consultation_scope import ConsultationKind
 from ..core.consultation_search import search_consultation_known
 from .library_refresh import _library_scope, _same_library_scope
 from .library_global_projection import global_library_display_rows
+from .consultation_document_groups import documentary_group_key, group_occurrences
 
 
 def capture_consultation_search(window):
@@ -48,7 +49,14 @@ def read_local_search(service, query, scope, *, field, identity_id, witness):
         for wrapper in foreign
         if type(wrapper["entry"].get("key")) is str
     }
-    rows = list(own)
+    # Only the original Core occurrence may attest a documentary group.
+    # Foreign UI copies intentionally do not retain the origin proof.
+    documents = {
+        (wrapper["identity_id"], wrapper["entry"].get("key")):
+            documentary_group_key(wrapper["entry"], owner=wrapper["identity_id"])
+        for wrapper in foreign if type(wrapper["entry"].get("key")) is str
+    }
+    rows = [(row, documentary_group_key(row, owner=identity_id)) for row in own]
     for row in global_library_display_rows(foreign, viewing_identity_id=identity_id):
         key = row["_library_ui_key"]
         if key in keys:
@@ -62,8 +70,8 @@ def read_local_search(service, query, scope, *, field, identity_id, witness):
         row["_consultation_foreign"] = True
         # No implicit image/holdings I/O for a foreign owner.
         row["thumbnail_url"] = None
-        rows.append(row)
-    return rows
+        rows.append((row, documents.get((row["identity_id"], row["_consultation_source_key"]))))
+    return group_occurrences(rows)
 
 
 def invalidate_consultation_search(window):
