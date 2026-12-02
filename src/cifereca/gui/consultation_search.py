@@ -31,6 +31,8 @@ def consultation_search_current(window, witness):
 
 
 def read_local_search(service, query, scope, *, field, identity_id, witness):
+    if witness is not None and witness[5] is None:
+        return []
     if not aggregate_scope(witness):
         return service.search_known_catalog(
             query, scope, field=field, identity_id=identity_id,
