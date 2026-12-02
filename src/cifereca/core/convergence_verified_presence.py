@@ -94,12 +94,55 @@ def _verified_copy(
         return False
 
 
+def _verify_presence_placements(
+    placements_raw, *, hashes, owner_dir, library_root,
+    first_verified_per_sha: bool,
+):
+    """Only a private existential query may stop after one fresh positive.
+
+    This is not a cache: the witnesses live only in this invocation, and
+    every actual witness is freshly hashed with the existing path guards.
+    Unexamined rows are not reported as checked, verified, or missing.
+    """
+    placements = []
+    unexamined = 0
+    witnessed = set()
+    if owner_dir and hashes:
+        reserved_dirs = frozenset((owner_dir,))
+        for placement_id, path, identity, state, artifact_id, sha, size in placements_raw:
+            if sha not in hashes or artifact_id != "sha256:" + sha:
+                continue
+            witness_key = (identity, sha, size)
+            if first_verified_per_sha and witness_key in witnessed:
+                # Preserve validation of evidence coordinates. This object
+                # is not returned, nor counted as a negative verification.
+                PlacementEvidence(
+                    identity_id=identity, placement_id=placement_id, sha256=sha,
+                    size=size, verified=False,
+                )
+                unexamined += 1
+                continue
+            valid = _verified_copy(
+                path, root=library_root, owner_directory=owner_dir,
+                registered_directories=reserved_dirs, size=size, sha256=sha,
+            )
+            placements.append(PlacementEvidence(
+                identity_id=identity, placement_id=placement_id, sha256=sha,
+                size=size, verified=valid,
+                verification_ref="sha256:" + sha if valid else "",
+            ))
+            if first_verified_per_sha and valid:
+                witnessed.add(witness_key)
+    return placements, unexamined
+
+
 @timed_presence_plan
-def plan_existing_verified_presence(
+def _plan_existing_verified_presence(
     storage,
     snapshot: ProviderRightsSnapshot,
     *,
     library_root: Path,
+    first_verified_per_sha: bool = False,
 ) -> ConvergencePlan:
     """Build a conservative decision for one exact remote account/branch.
 
@@ -227,7 +270,6 @@ def plan_existing_verified_presence(
         stamp = database_stamp(db)
         exact = read_evidence(db)
     owner_dir, bound, origins_raw, placements_raw = exact
-    reserved_dirs = frozenset((owner_dir,)) if owner_dir else frozenset()
 
     with measure_presence("origin_projection_ms"):
         origins = []
@@ -256,21 +298,12 @@ def plan_existing_verified_presence(
                 continue
 
     with measure_presence("placement_verification_ms"):
-        placements = []
-        if owner_dir and hashes:
-            for placement_id, path, identity, state, artifact_id, sha, size in placements_raw:
-                if sha not in hashes or artifact_id != "sha256:" + sha:
-                    continue
-                valid = _verified_copy(
-                    path, root=library_root, owner_directory=owner_dir,
-                    registered_directories=reserved_dirs, size=size, sha256=sha,
-                )
-                placements.append(PlacementEvidence(
-                    identity_id=identity, placement_id=placement_id, sha256=sha,
-                    size=size, verified=valid,
-                    verification_ref="sha256:" + sha if valid else "",
-                ))
-    record_placement_counts(placements)
+        placements, unexamined = _verify_presence_placements(
+            placements_raw, hashes=hashes, owner_dir=owner_dir,
+            library_root=library_root,
+            first_verified_per_sha=first_verified_per_sha,
+        )
+    record_placement_counts(placements, unexamined=unexamined)
     # Hashing happened outside the SQLite lock. Do not return a stale
     # positive OR a speculative negative plan when the evidence database
     # changed during that interval. Never settle a caller-owned transaction.
@@ -291,3 +324,24 @@ def plan_existing_verified_presence(
         return plan_convergence(
             (snapshot,), origins=tuple(origins), placements=tuple(placements),
         )
+
+
+
+def plan_existing_verified_presence(
+    storage, snapshot: ProviderRightsSnapshot, *, library_root: Path,
+) -> ConvergencePlan:
+    """Exhaustive evidence plan: observation, execution and stock recovery."""
+    return _plan_existing_verified_presence(
+        storage, snapshot, library_root=library_root,
+    )
+
+
+def _verified_sources_for_offer_preflight(
+    storage, snapshot: ProviderRightsSnapshot, *, library_root: Path,
+) -> frozenset[SourceKey]:
+    """Existential result only; never export a reduced placement plan to B."""
+    plan = _plan_existing_verified_presence(
+        storage, snapshot, library_root=library_root,
+        first_verified_per_sha=True,
+    )
+    return frozenset(d.source for d in plan.decisions if d.provider_satisfied)
