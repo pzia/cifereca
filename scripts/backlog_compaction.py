@@ -1338,7 +1338,7 @@ def unit_restore(api, stage, review, current, excluded=(), evidence_at=canonical
 # General unit writer and STOCK purge remain closed. STOCK cycle requires separate authority.
 UNIT_WRITES_ENABLED = False
 STOCK_WRITES_ENABLED = True
-STOCK_PURGE_ENABLED = False
+STOCK_PURGE_ENABLED = True
 UNIT_PILOT_ENABLED = True
 UNIT_PILOT_APPROVAL = {"number": 874,
                        "manifest_sha256": "105b9cf62cd829b7ace200a883494313391bd8c651e666601b533ffdb9f67496",

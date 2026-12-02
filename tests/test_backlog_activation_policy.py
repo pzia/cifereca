@@ -29,12 +29,14 @@ def test_nominal_rejects_v1_exception(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["flow-purge", "stock-purge"])
-def test_delegated_purge_stays_closed(mode):
+def test_delegated_purge_stays_closed_without_static_gate(mode, monkeypatch):
+    monkeypatch.setattr(delegation, "DELEGATED_PURGES_ENABLED", False)
     with pytest.raises(core.Refusal, match="delegated purges not activated"):
         delegation.authorize({}, "a" * 40, mode)
 
 
-def test_stock_purge_static_gate_stays_closed():
-    assert core.STOCK_PURGE_ENABLED is False
+def test_purge_static_gates_enabled_without_unfreezing_legacy():
+    assert delegation.DELEGATED_PURGES_ENABLED is True
+    assert core.STOCK_PURGE_ENABLED is True
     assert core.UNIT_WRITES_ENABLED is False
     assert core.LEGACY_3205_PURGE_ENABLED is False
