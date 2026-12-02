@@ -69,3 +69,15 @@ def test_scope_change_retires_pending_recent_and_detail():
     assert host._recent_objects == {}
     host.recent_page.detail.empty.assert_called_once()
     host._render_recent.assert_called_once_with([])
+
+
+def test_malformed_group_witness_never_falls_back_to_profile_or_ensemble():
+    from cifereca.gui.consultation_search import read_local_search
+    svc = _service()
+    svc.search_known_catalog = Mock()
+    witness = (svc, 0, "a", 0, 3, None, frozenset())
+    assert read_consultation_recent(svc, identity_id="a", witness=witness) == []
+    assert read_local_search(svc, "livre", "all", field="title",
+                             identity_id="a", witness=witness) == []
+    svc.recent_acquisitions.assert_not_called()
+    svc.search_known_catalog.assert_not_called()
