@@ -31,6 +31,14 @@ on:
         description: Exact Backlog review or frozen stock policy JSON
         required: false
         type: string
+      stock_root_comment_id:
+        description: Immutable owner-authored STOCK root comment ID (dispatch only)
+        required: false
+        type: string
+      stock_root_sha256:
+        description: SHA256 of exact STOCK root comment body
+        required: false
+        type: string
 
 permissions: {}
 
@@ -312,6 +320,8 @@ jobs:
           BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
           BACKLOG_STOCK_REVIEW: ${{ inputs.review }}
           BACKLOG_STOCK_POLICY: ${{ inputs.review }}
+          STOCK_ROOT_COMMENT_ID: ${{ inputs.stock_root_comment_id }}
+          STOCK_ROOT_SHA256: ${{ inputs.stock_root_sha256 }}
           BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
           BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
           GITHUB_TOKEN: ${{ github.token }}
