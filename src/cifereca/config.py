@@ -372,6 +372,63 @@ class Config:
             rows.append(value)
         self.set("identities", rows)
 
+    def consultation_groups(self):
+        """Read named consultation groups from the canonical local config.
+
+        Invalid records and ambiguous group keys are not selectable. Deleted
+        identities are excluded against the current real roster. No group
+        becomes an identity, account, filesystem directory or permission.
+        """
+        from .core.consultation_scope import ConsultationGroup
+
+        rows = self.get("consultation_groups", [])
+        if type(rows) is not list:
+            return {}
+        roster = {row["id"] for row in self.identities()}
+        groups = {}
+        seen = set()
+        for row in rows:
+            if type(row) is not dict:
+                continue
+            key = row.get("id")
+            if type(key) is not str or not key or not key.isprintable():
+                continue
+            if key in seen:
+                groups.pop(key, None)
+                continue
+            seen.add(key)
+            if set(row) != {"id", "name", "members"}:
+                continue
+            members = row["members"]
+            if type(members) is not list or any(type(m) is not str for m in members):
+                continue
+            try:
+                group = ConsultationGroup(row["name"], frozenset(members))
+            except ValueError:
+                continue
+            groups[key] = ConsultationGroup(group.name, group.members & roster)
+        return groups
+
+    def set_consultation_groups(self, groups) -> None:
+        """Stage a complete group configuration; caller uses normal Config.save().
+
+        Validate the entire replacement before mutating config. Do not accept
+        a group as a member or silently substitute another real profile.
+        """
+        from .core.consultation_scope import ConsultationGroup
+
+        if type(groups) is not dict:
+            raise ValueError("invalid consultation groups")
+        roster = {row["id"] for row in self.identities()}
+        rows = []
+        for key, group in groups.items():
+            if (type(key) is not str or not key or not key.isprintable()
+                    or type(group) is not ConsultationGroup
+                    or not group.members <= roster):
+                raise ValueError("invalid consultation group")
+            rows.append({"id": key, "name": group.name, "members": sorted(group.members)})
+        self.set("consultation_groups", rows)
+
     def provider_accounts(self, provider_id: str | None = None, *, enabled_only: bool = False) -> list[dict[str, Any]]:
         rows = self.get("providers.accounts", [])
         if not isinstance(rows, list):
