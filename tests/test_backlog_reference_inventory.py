@@ -188,7 +188,7 @@ def test_inventory_wrong_selector_refused(tmp_path, selector):
         read.assert_not_called(); writer.assert_not_called()
 
 
-def test_workflow_same_jobs_closed_nominal_and_read_only_inventory():
+def test_workflow_same_jobs_guarded_nominal_and_read_only_inventory():
     workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/backlog-compaction.yml').read_text()
     chunks = re.split(r'^  ([a-z][a-z-]+):\n', workflow.split('jobs:\n', 1)[1], flags=re.M)
     jobs = dict(zip(chunks[1::2], chunks[2::2]))
@@ -197,17 +197,30 @@ def test_workflow_same_jobs_closed_nominal_and_read_only_inventory():
     probe = jobs['delegation-probe']
     assert 'permissions:\n      contents: read\n      issues: read' in probe
     assert '"mode":"reference-inventory"' in probe
-    assert '!contains(github.event.comment.body, \'"mode":"reference-inventory"\')' in jobs['delegated']
-    assert 'if: >-\n      false &&' in jobs['flow'] and 'if: >-\n      false &&' in jobs['delegated']
+    delegated = jobs['delegated']
+    assert 'if: >-\n      false &&' in jobs['flow']
+    assert 'if: >-\n      false &&' not in delegated
+    assert "inputs.mode == 'stock-cycle'" in delegated
+    assert 'contains(github.event.comment.body, \'"mode":"stock-cycle"\')' in delegated
+    for mode in ('reference-inventory', 'unit-preview', 'probe', 'flow-purge', 'stock-purge'):
+        assert f'"mode":"{mode}"' not in delegated
+        assert f"inputs.mode == '{mode}'" not in delegated
+    assert "vars.BACKLOG_STOCK_ENABLED == 'true'" in delegated
+    assert "vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true'" in delegated
+    assert 'group: backlog-compaction\n      cancel-in-progress: false' in delegated
     nominal = jobs['flow-compact']
-    assert '(false && vars.BACKLOG_FLOW_V1_8542_ENABLED' in nominal
+    assert "(vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&" in nominal
+    assert "vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true'" in nominal
+    assert "vars.BACKLOG_FLOW_COMPACTION_ENABLED == 'true'" in nominal
     assert 'group: backlog-compaction\n      cancel-in-progress: false' in nominal
     assert "if: github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-v1-8542'" in nominal
     assert "inputs.mode == 'flow-cycle'" in nominal
     assert 'BACKLOG_FLOW_APPROVALS: ${{ vars.BACKLOG_FLOW_APPROVALS }}' in nominal
     assert 'python3 scripts/backlog_compaction.py flow-cycle' in nominal
-    assert not flow.FLOW_CURSOR_WRITES_ENABLED and not flow.FLOW_COMPACTION_ENABLED
-    assert not delegation.DELEGATED_REQUESTS_ENABLED
+    assert flow.FLOW_CURSOR_WRITES_ENABLED and flow.FLOW_COMPACTION_ENABLED
+    assert delegation.DELEGATED_REQUESTS_ENABLED
+    assert not delegation.DELEGATED_PURGES_ENABLED
+    assert not core.STOCK_PURGE_ENABLED
 
 
 def test_successful_multi_page_inventory(inventory):

@@ -152,9 +152,12 @@ def stock_context():
     return env
 
 
-def test_stock_delegation_retains_static_guard(activated):
+@pytest.mark.parametrize("static_gate,runtime_gate", [(False, "true"), (True, "false")])
+def test_stock_delegation_retains_static_guard(activated, monkeypatch, static_gate, runtime_gate):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", static_gate)
+    env = dict(stock_context(), BACKLOG_STOCK_ENABLED=runtime_gate)
     with pytest.raises(core.Refusal, match="stock switch"):
-        delegation.stock_request(stock_context(), SHA, "stock-cycle")
+        delegation.stock_request(env, SHA, "stock-cycle")
 
 
 def test_stock_delegation_calls_common_campaign(activated, monkeypatch):
