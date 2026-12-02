@@ -469,9 +469,11 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
                 or (scope is not None and not _same_library_scope(scope, _recent_scope(self)))):
             self.refresh_recent()
             return
-        self._show_recent_entries(items)
+        # Install the admitted witness before GTK selection callbacks render
+        # a foreign occurrence. No row may mint a fresh scope at click time.
         self._recent_loaded_generation = generation
         self._recent_loaded_scope = scope
+        self._show_recent_entries(items)
     def err(exc: BaseException) -> None:
         if (getattr(self, "_closed", False) or self.service is not service or
                 request_generation != self._recent_refresh_generation):
