@@ -45,8 +45,25 @@ def recent_selected(window, row, *, Path, format_recent_timestamp) -> None:
     owner = item.get("identity_id")
     if (type(owner) is str and owner
             and type(active) is str and active and owner != active):
-        # A stale mapped A row must not expose its title/path to B.
-        detail.empty("Profil modifié", "Rouvrez les livres récents pour ce profil.")
+        # A foreign row is descriptive unless the current aggregate receipt
+        # and exact occurrence are still admitted. Never expose a raw path.
+        from .consultation_recent import foreign_recent_current
+        if not foreign_recent_current(window, item):
+            detail.empty("Profil modifié", "Rouvrez les livres récents pour ce profil.")
+            return
+        detail.show_presentation(book_detail_presentation(
+            title=str(item.get("title") or "Sans titre"),
+            subtitle=str(item.get("author") or ""),
+            thumbnail=None, badges=("Consultation interprofils",),
+            section_rows=(("Récupération", (
+                ("Profil", owner),
+                ("Récupéré", format_recent_timestamp(item.get("acquired_at"), detailed=True)),
+                ("Source", recent_provider_label(str(item.get("provider_id") or "local"),
+                                               window.service.provider_display_name)),
+            )),),
+            metadata=item.get("metadata"),
+        ))
+        window._add_local_book_actions(detail, item)
         return
     if (item.get("_exact_local_cover_evidence") is not None
             and (type(active) is not str or not active or owner != active)):

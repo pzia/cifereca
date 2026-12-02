@@ -46,6 +46,16 @@ def invalidate_library_consultation(window, *, control=None):
         render()
     update_library_consultation_controls(window)
     window.refresh_library(False, control)
+    if hasattr(window, "recent_page"):
+        # Invalidate the previous publication before a new asynchronous read.
+        window._recent_loaded_scope = None
+        window._recent_loaded_generation = -1
+        window._recent_entries_cache = []
+        window._render_recent([])
+        window.recent_page.detail.empty(
+            "Consultation modifiée", "Actualisation des récupérations locales.",
+        )
+        window.refresh_recent()
 
 
 def toggle_library_consultation(window, control):
@@ -191,7 +201,7 @@ def build_library_page(window, *, Gtk, MasterDetailPage):
 def build_recent_page(window, *, Gtk, MasterDetailPage):
     page = MasterDetailPage(
         window, "Récupérations récentes",
-        "Dernières matérialisations locales de l’identité courante",
+        "Dernières matérialisations locales de la consultation sélectionnée",
         "Aucune récupération récente",
         "Les acquisitions locales apparaîtront ici.",
     )
