@@ -10,7 +10,7 @@ read-only adapter must never carry it across identities.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 from typing import Mapping
@@ -39,6 +39,8 @@ class VerifiedLocalCoverEvidence:
     verified_path: Path
     candidates: tuple[CoverCandidate, ...]
     embedded: AttestedEmbeddedCover | None
+    # Private, Core-owned OriginLink coordinates, never supplied by a provider DTO.
+    canonical_sources: tuple[tuple[str, str, str, str, str], ...] = ()
 
 
 def project_verified_local_cover_evidence(
@@ -112,6 +114,86 @@ def project_verified_local_cover_evidence(
     )
 
 
+def _source_coordinates(value):
+    """Exact owner/provider/credential/account/edition; no display aliases."""
+    return (
+        type(value) is tuple and len(value) == 5
+        and all(type(part) is str and len(part) <= 512 for part in value)
+        and all(value[index] for index in (0, 1, 2, 4))
+        and all(not part or part.isprintable() for part in value)
+    )
+
+
+def _row_facts(row, owner):
+    if (type(row) is not dict or row.get("local") is not True
+            or row.get("identity_id") != owner
+            or row.get("_library_view_owner") not in (None, owner)):
+        return None
+    facts = row.get("_exact_local_cover_evidence")
+    if type(facts) is not VerifiedLocalCoverEvidence:
+        return None
+    scope = facts.scope
+    if (scope.kind != "placement" or scope.identity_id != owner
+            or scope.source_key != row.get("key")
+            or scope.artifact_id != row.get("artifact_id")
+            or scope.placement_id != row.get("placement_id")):
+        return None
+    return facts
+
+
+def bind_canonical_local_cover_sources(rows, aliases, *, identity_id):
+    """Enrich only the existing private, admitted Placement packet.
+
+    aliases comes exclusively from the verified OriginLink query. Each
+    five-coordinate source is mapped to ALL (row key, Artifact) pairs,
+    across reference kinds. Ambiguity is a denial, not first-wins.
+    """
+    if type(identity_id) is not str or not identity_id:
+        return
+    by_row = {}
+    for coordinates, targets in aliases.items():
+        if (not _source_coordinates(coordinates)
+                or coordinates[0] != identity_id or len(targets) != 1):
+            continue
+        key, artifact_id = next(iter(targets))
+        row = rows.get(key)
+        facts = _row_facts(row, identity_id)
+        if facts is None or facts.scope.artifact_id != artifact_id:
+            continue
+        by_row.setdefault(key, []).append(coordinates)
+    for key, sources in by_row.items():
+        # Fail closed for excessive aliases. The existing private packet is
+        # retained for local views; no extra right is created by this step.
+        if len(sources) <= 128:
+            facts = _row_facts(rows[key], identity_id)
+            rows[key]["_exact_local_cover_evidence"] = replace(
+                facts, canonical_sources=tuple(sorted(sources)),
+            )
+
+
+def exact_canonical_local_cover(coordinates, rows):
+    """Resolve only a current owner-scoped projection supplied by a caller.
+
+    This is not a rights check or a cache read. A GUI caller must separately
+    verify its live occurrence and projection epochs before each bind.
+    """
+    if (not _source_coordinates(coordinates)
+            or type(rows) not in (tuple, list) or len(rows) > 10000):
+        return None
+    selected = None
+    for row in rows:
+        facts = _row_facts(row, coordinates[0])
+        if (facts is None or type(facts.canonical_sources) is not tuple
+                or len(facts.canonical_sources) > 128
+                or coordinates not in facts.canonical_sources):
+            continue
+        if selected is not None:
+            return None
+        selected = facts
+    return selected
+
+
 __all__ = [
     "VerifiedLocalCoverEvidence", "project_verified_local_cover_evidence",
+    "bind_canonical_local_cover_sources", "exact_canonical_local_cover",
 ]
