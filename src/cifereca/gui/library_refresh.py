@@ -106,7 +106,7 @@ def retire_outdated_library_snapshot(window):
 
 def _recent_scope(window):
     scope = _library_scope(window)
-    return scope[:4] if scope is not None else None
+    return scope
 
 
 def retire_outdated_recent_snapshot(window):
@@ -450,6 +450,10 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
         # Core instance and identity. UI navigation or window teardown is
         # not source revocation; only GTK delivery belongs to those guards.
         # The Core read accepts an explicit identity and no supplier GET.
+        from .consultation_search import aggregate_scope
+        if aggregate_scope(scope):
+            from .consultation_recent import read_consultation_recent
+            return read_consultation_recent(service, scope[6], viewer=identity_id)
         return service.recent_acquisitions(identity_id=identity_id)
     def ok(items: list[dict[str, Any]]) -> None:
         if (getattr(self, "_closed", False) or self.service is not service or

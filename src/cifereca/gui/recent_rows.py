@@ -52,7 +52,7 @@ def project_recent_rows(
     # This consumes any input iterable exactly once; it does not mutate DTOs.
     source_items = list(items)
     keys = [
-        str(item.get("placement_id") or f"recent:{index}")
+        str(item.get("_consultation_recent_key") or item.get("placement_id") or f"recent:{index}")
         for index, item in enumerate(source_items)
     ]
     occurrences = Counter(keys)
@@ -63,6 +63,8 @@ def project_recent_rows(
         provider = str(item.get("provider_id") or "local")
         temporal = format_recent_timestamp(item.get("acquired_at"))
         label = recent_provider_label(provider, provider_display_name)
+        if item.get("_consultation_recent_key"):
+            temporal = f"{temporal} · Profil : {item.get('identity_id')}"
         packet = item.get("_exact_local_cover_evidence")
         link = item.get("_public_canonical_cover_link")
         safe_link = (
@@ -115,7 +117,7 @@ def project_recent_rows(
                     )
                     and facts.scope.artifact_id == item.get("artifact_id")
                     and facts.scope.placement_id == item.get("placement_id")
-                    and item.get("key") == key):
+                    and item.get("key") == item.get("placement_id")):
                 row._cover_local_evidence = facts
                 row._cover_document_ref = facts.scope
                 row._public_row_content = (
