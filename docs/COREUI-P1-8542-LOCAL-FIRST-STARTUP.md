@@ -71,3 +71,13 @@ Cette capitalisation ne rouvre aucun ticket, ne transforme aucun résultat
 synthétique en preuve terrain, ne modifie aucun contrat de droit ou writer.
 Les commentaires historiques détaillés restent en place avant admission
 FLUX exacte ; aucune purge autorisée par ce document.
+
+## Signal terrain complémentaire du 02/12/2026
+
+[Revue comparative #8481](https://github.com/pzia/cifereca/issues/8481#issuecomment-7336680173) :
+en dev.14, le modèle Bibliothèque initial termine à T+16,622 s (export PERF,
+capture 3), avant la fin de Sync. Les marqueurs diffèrent des premiers rendus
+historiques T+98,68/106,08 s du 30/11 ; ce n'est pas une comparaison appariée
+ni une mesure photon/clic. L'ouverture dev.14 (n=3, médiane 88,830 s) reste
+partial ; aucun gain universel de Sync ni PASS terrain ne s'en déduit.
+Les critères actifs #8481/#2433/#8543 restent indépendants et inchangés.

@@ -594,6 +594,40 @@ class Tests(unittest.TestCase):
                 c.unit_purge(self.api, stage, review, HEAD)
         self.assertEqual(c.unit_purge(self.api, stage, review, HEAD)["status"], "UNIT_PURGED")
 
+    def test_reviewed_flow_purge_resume_on_changed_main(self):
+        _, approval, stage = self.unit_fixture()
+        c.unit_apply(self.api, stage, 123, approval)
+        review = self.review(approval)
+        refs = {"main_sha": HEAD, "reviewed": True, "evidence": [],
+                "references": [{"number": 42, "comment_id": None,
+                                "body_sha256": "f" * 64, "evidence_paths": ["AGENTS.md"]}]}
+        key = c.unit_key(self.api.issue)
+        next_main = "d" * 40
+        self.api.main_sha = next_main
+        before = list(self.api.writes)
+        with self.assertRaisesRegex(c.Refusal, "prior-main review"):
+            c.unit_purge(self.api, stage, review, next_main, reference_review=refs)
+        self.assertEqual(self.api.writes, before)
+        self.assertEqual(stage.remote_head(key), STAGE)
+        self.api.main_sha = HEAD
+        with patch.object(stage, "purge", side_effect=c.Refusal("interrupted")):
+            with self.assertRaisesRegex(c.Refusal, "interrupted"):
+                c.unit_purge(self.api, stage, review, HEAD, reference_review=refs)
+        self.api.main_sha = next_main
+        before = list(self.api.writes)
+        with self.assertRaisesRegex(c.Refusal, "prior-main review"):
+            c.unit_purge(self.api, stage, review, next_main,
+                         reference_review=dict(refs, reviewed=False))
+        self.assertEqual(self.api.writes, before)
+        self.assertEqual(stage.remote_head(key), STAGE)
+        self.assertEqual(c.unit_purge(self.api, stage, review, next_main,
+                                     reference_review=refs)["status"], "UNIT_PURGED")
+        self.assertIsNone(stage.remote_head(key))
+        before = list(self.api.writes)
+        self.assertEqual(c.unit_purge(self.api, stage, review, next_main,
+                                     reference_review=refs)["status"], "UNIT_PURGED")
+        self.assertEqual(self.api.writes, before)
+
     def test_unit_purge_refuses_forged_journal(self):
         _, approval, stage = self.unit_fixture()
         c.unit_apply(self.api, stage, 123, approval)

@@ -368,3 +368,107 @@ def test_stock_purge_uses_exact_review_and_common_writer(activated, monkeypatch)
         purge.assert_called_once_with(api, stage, review, SHA, {777, 8564})
     assert result["status"] == "UNIT_PURGED"
     assert result["delegated_authority"]["mode"] == "stock-purge"
+
+
+
+def reviewed_flow_context():
+    env = context()
+    review = json.loads(env["BACKLOG_FLOW_REVIEW"])
+    evidence = [{"path": "docs/STARTUP.md", "sha256": "e" * 64}]
+    review["evidence"] = evidence
+    review["reference_review"] = {
+        "main_sha": SHA, "reviewed": True, "evidence": evidence,
+        "references": [{"number": 1234, "comment_id": 4321, "body_sha256": "f" * 64,
+                        "evidence_paths": ["docs/STARTUP.md"]}],
+    }
+    env["BACKLOG_FLOW_REVIEW"] = json.dumps(review)
+    return env
+
+
+def test_reviewed_flow_routes_exact_guard_then_bound_writer(activated):
+    env = reviewed_flow_context()
+    review = json.loads(env["BACKLOG_FLOW_REVIEW"])
+    refs = review.pop("reference_review")
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    calls = Mock()
+    with patch.object(core, "main_guard"), \
+         patch.object(core, "stock_exclusions", return_value={777}), \
+         patch.object(core, "active_reference_guard", calls.incoming), \
+         patch.object(core, "unit_purge", calls.purge):
+        calls.purge.return_value = {"status": "UNIT_PURGED", "number": 9000}
+        delegation.run_flow_purge(env, SHA, api=api, stage=stage)
+    assert [call[0] for call in calls.mock_calls] == ["incoming", "purge"]
+    calls.incoming.assert_called_once_with(api, 9000, reserve=6 * (2 + core.MAX_PAGES),
+                                          review=refs, current=SHA)
+    calls.purge.assert_called_once_with(api, stage, review, SHA, core.STOCK_PROTECTED | {777, 8564},
+                                       reference_review=refs)
+
+
+@pytest.mark.parametrize("change", ["main", "reviewed", "evidence", "empty", "unknown", "null"])
+def test_invalid_reference_binding_refused_before_ports(activated, change):
+    env = reviewed_flow_context()
+    review = json.loads(env["BACKLOG_FLOW_REVIEW"])
+    refs = review["reference_review"]
+    if change == "main":
+        refs["main_sha"] = "d" * 40
+    elif change == "reviewed":
+        refs["reviewed"] = False
+    elif change == "evidence":
+        refs["evidence"] = []
+    elif change == "empty":
+        refs["references"] = []
+    elif change == "unknown":
+        refs["extra"] = True
+    else:
+        review["reference_review"] = None
+    env["BACKLOG_FLOW_REVIEW"] = json.dumps(review)
+    api, stage = Mock(), Mock()
+    with pytest.raises(core.Refusal):
+        delegation.run_flow_purge(env, SHA, api=api, stage=stage)
+    assert not api.mock_calls and not stage.mock_calls
+
+
+@pytest.mark.parametrize("reason", ["active reference evidence drift", "active reference review source drift",
+                                    "active reference observation drift", "active incoming reference",
+                                    "active reference budget insufficient"])
+def test_reviewed_flow_guard_refusal_prevents_writer(activated, reason):
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    with patch.object(core, "main_guard"), \
+         patch.object(core, "stock_exclusions", return_value=set()), \
+         patch.object(core, "active_reference_guard", side_effect=core.Refusal(reason)), \
+         patch.object(core, "unit_purge") as purge:
+        with pytest.raises(core.Refusal, match=reason):
+            delegation.run_flow_purge(reviewed_flow_context(), SHA, api=api, stage=stage)
+        purge.assert_not_called()
+
+
+def test_reference_review_digest_preserves_legacy_and_binds_full_request():
+    request = json.loads(reviewed_flow_context()["BACKLOG_FLOW_REVIEW"])
+    refs = request["reference_review"]
+    base = {k: v for k, v in request.items() if k != "reference_review"}
+    assert core.purge_review_digest(base) == core.sha256(core.encode(base))
+    digest = core.purge_review_digest(base, refs)
+    assert digest == core.sha256(core.encode(request))
+    refs["references"][0]["body_sha256"] = "1" * 64
+    assert core.purge_review_digest(base, refs) != digest
+
+
+def test_prior_main_reference_review_revalidates_current_without_rebinding_journal(activated):
+    env = reviewed_flow_context()
+    review = json.loads(env["BACKLOG_FLOW_REVIEW"])
+    review["main_sha"] = review["reference_review"]["main_sha"] = "d" * 40
+    env["BACKLOG_FLOW_REVIEW"] = json.dumps(review)
+    refs = review.pop("reference_review")
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    with patch.object(core, "main_guard"), \
+         patch.object(core, "stock_exclusions", return_value=set()), \
+         patch.object(core, "active_reference_guard") as guard, \
+         patch.object(core, "unit_purge", return_value={"status": "UNIT_PURGED", "number": 9000}) as purge:
+        delegation.run_flow_purge(env, SHA, api=api, stage=stage)
+    guard.assert_called_once_with(api, 9000, reserve=6 * (2 + core.MAX_PAGES),
+                                  review={**refs, "main_sha": SHA}, current=SHA)
+    purge.assert_called_once_with(api, stage, review, SHA, core.STOCK_PROTECTED | {8564},
+                                  reference_review=refs)
