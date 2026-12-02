@@ -179,6 +179,19 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
             )
 
         def revoke():
+            from io import BytesIO
+            from PIL import Image
+            from gi.repository import Gdk
+            with Image.open(image) as cached:
+                expected = cached.convert("RGBA")
+            for cover in visible_pair():
+                texture = cover.picture.get_paintable()
+                assert isinstance(texture, Gdk.Texture)
+                with Image.open(BytesIO(texture.save_to_png_bytes().get_data())) as painted_image:
+                    actual = painted_image.convert("RGBA")
+                    assert actual.size == expected.size
+                    assert actual.tobytes() == expected.tobytes()
+            report["checks"]["P1_8154_canonical_epub_exact_pixels_real_gtk"] = True
             assert tuple(image_gets) == before_gets
             capture("10d-bnf-canonical-epub-cold")
             report["checks"]["P1_8154_canonical_epub_cold_real_gtk"] = True
