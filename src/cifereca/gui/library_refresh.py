@@ -54,7 +54,14 @@ def _library_scope(window):
         return None
     identity_id = getattr(identity, "identity_id", None)
     if getattr(window, "_library_all_profiles", False) is True:
-        consultation = ConsultationScope(ConsultationKind.ALL)
+        from .library_page_controller import configured_consultation_groups
+        group_key = getattr(window, "_library_consultation_group", None)
+        consultation = (
+            ConsultationScope(ConsultationKind.GROUP, group_key)
+            if type(group_key) is str and group_key and group_key.isprintable()
+            else ConsultationScope(ConsultationKind.ALL)
+        )
+        groups = configured_consultation_groups(window)
         # Read the real roster, never infer members from the projection rows.
         # Capture membership in the publication witness as well as the
         # selector generation: a removed profile cannot survive a queued read.
@@ -62,7 +69,7 @@ def _library_scope(window):
             profile.identity_id for profile in getattr(service, "identities", ())
         )
         members = resolve_consultation_members(
-            consultation, real_profile_ids=roster, groups={},
+            consultation, real_profile_ids=roster, groups=groups,
         )
     else:
         consultation = (
@@ -293,7 +300,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             # rows; never scan or call a supplier in this browse mode.
             from .library_global_projection import global_library_display_rows
             if (consultation is None
-                    or consultation.kind is not ConsultationKind.ALL
+                    or consultation.kind not in (ConsultationKind.ALL, ConsultationKind.GROUP)
                     or not members):
                 return []
             wrappers = (
@@ -307,7 +314,9 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
                 return []
             return global_library_display_rows(
                 scoped_library_wrappers(
-                    wrappers, consultation,
+                    # The exact members were resolved at request admission.
+                    # Never re-read mutable group configuration in the worker.
+                    wrappers, ConsultationScope(ConsultationKind.ALL),
                     real_profile_ids=members, groups={},
                 ),
                 viewing_identity_id=identity_id,

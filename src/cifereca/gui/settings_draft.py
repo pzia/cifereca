@@ -55,6 +55,34 @@ def _merge_download_config(previous, *, directory, ebook, audiobook, command, po
     return merged
 
 
+def _stage_consultation_groups(draft, values, removed_identity_ids):
+    """Stage only in the canonical settings draft; never save from GTK."""
+    if "consultation_groups" in values:
+        try:
+            draft.set_consultation_groups(values["consultation_groups"])
+        except ValueError as exc:
+            raise SettingsValidationError("Groupes de consultation invalides.") from exc
+        return
+    if not removed_identity_ids:
+        return
+    # Older editors omit group values. Preserve their configuration except
+    # references to real profiles explicitly removed in this same save.
+    rows = draft.get("consultation_groups", [])
+    if type(rows) is not list:
+        return
+    cleaned = []
+    for row in rows:
+        if type(row) is dict and type(row.get("members")) is list:
+            row = {
+                **row, "members": [
+                    member for member in row["members"]
+                    if type(member) is not str or member not in removed_identity_ids
+                ],
+            }
+        cleaned.append(row)
+    draft.set("consultation_groups", cleaned)
+
+
 def build_settings_draft(config, values, *, descriptors, public_ids,
                          current_dirs, has_active_tasks=False, ai_dirty=False):
     """Validate a GTK-thread snapshot without changing the current config.
@@ -214,7 +242,9 @@ def build_settings_draft(config, values, *, descriptors, public_ids,
         })
     if not saved_identities:
         raise SettingsValidationError('cifereca doit conserver au moins une identité.')
+    previous_identity_ids = {row["id"] for row in draft.identities()}
     draft.set('identities', saved_identities)
+    _stage_consultation_groups(draft, values, previous_identity_ids - identity_ids)
     preserved = []
     for row in draft.provider_accounts():
         descriptor = descriptors.get(str(row.get('provider') or '').lower())
