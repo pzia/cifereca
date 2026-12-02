@@ -50,6 +50,8 @@ def _populate_local_search(self, rows: list[dict[str, Any]]) -> None:
     self._search_mode = "local"
     self._loaded_search_context = None
     self.search_objects = {}
+    from cifereca.gui.consultation_search_batch import publish_search_batch
+    publish_search_batch(self)
     shown = self._render_search_results()
     self._sync_search_detail_after_results()
     self.search_global_button.set_sensitive(True)
@@ -57,6 +59,8 @@ def _populate_local_search(self, rows: list[dict[str, Any]]) -> None:
 
 def _populate_search(self, rows: list[SearchResult], *, announce: bool = True) -> None:
     self._search_mode = "global"
+    from cifereca.gui.consultation_search_batch import retire_search_batch
+    retire_search_batch(self)
     # Only Search batches for the current request may later be opened as
     # *exact* notices from a plugin. Cached rows from an old identity/query
     # never acquire a fresh stamp by being re-rendered.
@@ -338,6 +342,8 @@ def _render_search_results(self) -> int:
                     proof if proof is not None else document_ref,
                     signature[-1],
                 )
+        from cifereca.gui.consultation_search_batch import render_search_batch
+        render_search_batch(self, local_rows)
         self.search_page.show_rows(local_rows)
         self._search_local_snapshot_dirty = False
         shown = len(local_rows)

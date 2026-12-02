@@ -26,7 +26,7 @@ def _coordinate(value):
 
 
 def visible_copy_candidates(objects, *, viewer, members, ambiguous=(), view="library"):
-    if view not in ("library", "recent") or type(members) is not frozenset:
+    if view not in ("library", "recent", "search") or type(members) is not frozenset:
         return ()
     if type(objects) is not dict or len(objects) > 20000 or not _coordinate(viewer):
         return ()
@@ -36,9 +36,15 @@ def visible_copy_candidates(objects, *, viewer, members, ambiguous=(), view="lib
         if key in ambiguous or type(row) is not dict or row.get("local") is not True:
             continue
         owner, artifact, placement = (row.get(k) for k in ("identity_id", "artifact_id", "placement_id"))
-        marked = (row.get("_library_view_owner") == owner if view == "library"
-                  else row.get("_consultation_recent_foreign") is True
-                  and row.get("_consultation_recent_key") == key)
+        if view == "recent":
+            marked = (row.get("_consultation_recent_foreign") is True
+                      and row.get("_consultation_recent_key") == key)
+        elif view == "search":
+            marked = (row.get("_consultation_foreign") is True
+                      and row.get("_library_view_owner") == owner
+                      and row.get("key") == key)
+        else:
+            marked = row.get("_library_view_owner") == owner
         if (not all(_coordinate(value) for value in (owner, artifact, placement))
                 or owner == viewer or owner not in members or not marked):
             continue
@@ -64,7 +70,7 @@ def copy_status(result):
 
 
 def present_library_batch_send(window, *, Adw, view="library"):
-    if view not in ("library", "recent"):
+    if view not in ("library", "recent", "search"):
         return False
     scope_attr = "_library_loaded_scope" if view == "library" else "_recent_loaded_scope"
     objects_attr = "_library_objects" if view == "library" else "_recent_objects"
@@ -76,8 +82,11 @@ def present_library_batch_send(window, *, Adw, view="library"):
             or getattr(window, "_foreign_placement_send_pending", None) is not None):
         return False
     scope = _library_scope(window)
+    from .consultation_search_batch import current_search_batch
+    search_receipt = current_search_batch(window, scope) if view == "search" else None
     if (scope is None or scope[5] is None
-            or not _same_library_scope(scope, getattr(window, scope_attr, None))):
+            or (search_receipt is None if view == "search"
+                else not _same_library_scope(scope, getattr(window, scope_attr, None)))):
         return False
     service = window.service
     requester = service.current_identity
@@ -90,9 +99,17 @@ def present_library_batch_send(window, *, Adw, view="library"):
         return False
 
     def candidates():
+        if view == "search":
+            receipt = current_search_batch(window, scope)
+            if receipt is not search_receipt:
+                return ()
+            objects = receipt.visible
+            ambiguous = ()
+        else:
+            objects = getattr(window, objects_attr, {})
+            ambiguous = getattr(window, ambiguous_attr, ())
         return visible_copy_candidates(
-            getattr(window, objects_attr, {}), viewer=viewer, members=members,
-            ambiguous=getattr(window, ambiguous_attr, ()), view=view,
+            objects, viewer=viewer, members=members, ambiguous=ambiguous, view=view,
         )
 
     cohort = candidates()
@@ -117,7 +134,9 @@ def present_library_batch_send(window, *, Adw, view="library"):
                     and getattr(window, "_library_all_profiles", False) is True
                     and service._account_context_epoch == account_epoch
                     and _same_library_scope(scope, _library_scope(window))
-                    and _same_library_scope(scope, getattr(window, scope_attr, None)))
+                    and (current_search_batch(window, scope) is search_receipt
+                         if view == "search" else
+                         _same_library_scope(scope, getattr(window, scope_attr, None))))
         except Exception:
             return False
 

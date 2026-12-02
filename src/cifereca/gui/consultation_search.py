@@ -90,6 +90,8 @@ def invalidate_consultation_search(window):
     window._search_snapshot_pending = None
     window._search_snapshot_again = False
     window._search_consultation_witness = None
+    from .consultation_search_batch import retire_search_batch
+    retire_search_batch(window)
     window._loaded_search_context = None
     window._search_local_objects = {}
     cancel = getattr(window, "_cancel_cached_book_details", None)

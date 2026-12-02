@@ -89,6 +89,15 @@ def _build_search_page(self: SearchControllerHost) -> MasterDetailPage:
     self.search_global_button = Gtk.Button(label="Étendre en ligne")
     self.search_global_button.set_tooltip_text("Interroger les catalogues distants avec la requête et les filtres actuels")
     self.search_global_button.connect("clicked", lambda _b: self.run_search(True)); self.search_controls.primary.append(self.search_global_button)
+    batch = Gtk.Button.new_from_icon_name("document-send-symbolic")
+    batch.set_tooltip_text("Préparer les copies étrangères des résultats locaux visibles ; confirmer chaque copie.")
+    def prepare_batch(_button):
+        from .consultation_batch_send import open_library_batch_send
+        open_library_batch_send(self, view="search")
+    batch.connect("clicked", prepare_batch)
+    page.header_actions.append(batch)
+    self._consultation_search_batch_button = batch
+    batch.set_sensitive(False)
     self._search_response_facets = SearchResponseFacets()
     page.page_header.insert_child_after(self._search_response_facets, page.count_label)
     page.connect_selected(self._search_selected)
