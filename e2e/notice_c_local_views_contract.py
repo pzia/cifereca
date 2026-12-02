@@ -296,6 +296,9 @@ def verify_local_notice_c_views(window, later, capture, report, complete, *, lat
                 if isinstance(child, CoverView):
                     child.reset()
             window.view_stack.remove(matrix)
+        callback_patch = state.pop("canonical_native_callback_patch", None)
+        if callback_patch is not None:
+            callback_patch.stop()
         saved_native = state.pop("canonical_native_saved", {})
         for name, value in saved_native.items():
             setattr(window, name, value)
@@ -1677,7 +1680,8 @@ epub_metadata._publish_cover(data, "png")
                                         )
                                         from cifereca.gui.search_document_cover_bridge import search_cover_context
                                         saved_names = ("_canonical_cover_projection",
-                                                       "_online_source_context", "_online_cover_context")
+                                                       "_online_source_context", "_online_cover_context",
+                                                       "_remote_search_results")
                                         state["canonical_native_saved"] = {
                                             name: getattr(window, name, None) for name in saved_names
                                         }
@@ -1712,7 +1716,38 @@ epub_metadata._publish_cover(data, "png")
                                             source_credential=source[2], source_account_id=source[3],
                                             owned=False, downloadable=False, download_url=None, metadata={},
                                         )
+                                        # The public plugin port must not return the private
+                                        # EPUB proof or a private DocumentRef to Recommendations.
+                                        host = _UiHost(window)
+                                        assert host.public_notice_cover_ref(remote, identity_id=owner) is None
+                                        assert host.public_notice_cover_binding(remote, identity_id=owner) is None
+                                        known_item = state["projected_rows"][5].item
+                                        public_binding = host.public_notice_cover_binding(
+                                            known_item, identity_id=owner)
+                                        assert public_binding is not None
+                                        assert public_binding[0] == doc and public_binding[0] != evidence.scope
+                                        assert public_binding[0].identity_id is None
+                                        assert host.public_notice_cover_binding(
+                                            known_item, identity_id=owner + "-foreign") is None
+                                        report["checks"]["P1_8154_recommendation_public_boundary"] = True
+
+                                        # Capture the actual callbacks handed to N2 by CoverView.
+                                        # Keep the original N2/N3 path and deliberately replay only
+                                        # retired callbacks on GTK; no fabricated documentary proof.
+                                        callbacks = {}
+                                        get_cover = n2.get_cover
+
+                                        def capture_callback(document, variant, callback, **kwargs):
+                                            request = get_cover(document, variant, callback, **kwargs)
+                                            if document == evidence.scope:
+                                                callbacks[request] = (callback, kwargs.get("on_source_changed"))
+                                            return request
+
+                                        callback_patch = patch.object(n2, "get_cover", side_effect=capture_callback)
+                                        callback_patch.start()
+                                        state["canonical_native_callback_patch"] = callback_patch
                                         initial = loader.stats()
+                                        late_count = 0
 
                                         def check_no_io():
                                             assert (tuple(reads), tuple(gets), tuple(fallback_gets)) == before
@@ -1728,6 +1763,8 @@ epub_metadata._publish_cover(data, "png")
                                             assert projection_context(window) == context
                                             report["checks"]["P1_8154_native_epub_exact_occurrences"] = True
                                             report["checks"]["P1_8154_native_epub_occurrence_revoke_aba"] = True
+                                            assert late_count == 8
+                                            report["checks"]["P1_8154_native_epub_late_callbacks"] = True
                                             report["local_c_stage"] = "complete"
                                             cleanup()
                                             window.present()
@@ -1747,6 +1784,7 @@ epub_metadata._publish_cover(data, "png")
                                                 window._online_source_context = (query.text, query.field,
                                                                                  query.scope, owner)
                                                 window._online_cover_context = search_cover_context(window)
+                                                window._remote_search_results = [remote]
                                                 window._populate_search([remote], announce=False)
                                             else:
                                                 window.service.last_history = [history]
@@ -1775,6 +1813,7 @@ epub_metadata._publish_cover(data, "png")
                                                 return covers[0] if len(covers) == 1 else None
 
                                             def painted(variant, deadline, retired=None):
+                                                nonlocal late_count
                                                 cover = current_cover(variant)
                                                 if not (cover is not None and cover._request is not None
                                                         and cover._request.still_current
@@ -1801,21 +1840,51 @@ epub_metadata._publish_cover(data, "png")
                                                     assert not request.still_current
                                                     assert cover.picture.get_paintable() is None
                                                     assert cover.placeholder.get_visible()
-                                                    # Same exact source and snapshot A -> absent -> A:
-                                                    # no new selection, route, or row reconstruction.
-                                                    window._canonical_cover_projection = projection
-                                                    rebind_canonical_covers(window)
-                                                    later(40, guard(lambda: painted(
-                                                        variant, monotonic() + 8, request)))
+                                                    callback, source_changed = callbacks[request]
+                                                    assert callable(source_changed)
+                                                    callback(physical)
+                                                    source_changed()
+                                                    late_count += 1
+
+                                                    def republish():
+                                                        assert cover.picture.get_paintable() is None
+                                                        assert cover.placeholder.get_visible()
+                                                        assert not request.still_current
+                                                        # Same snapshot A -> absent -> A, with no new
+                                                        # selection, route, or row reconstruction.
+                                                        window._canonical_cover_projection = projection
+                                                        rebind_canonical_covers(window)
+                                                        later(40, guard(lambda: painted(
+                                                            variant, monotonic() + 8, request)))
+
+                                                    later(80, guard(republish))
                                                     return
                                                 assert cover._request is not retired
                                                 assert not retired.still_current
                                                 assert page.store.get_item(0) is row
-                                                if variant == "list":
-                                                    page.selection.set_selected(0)
-                                                    later(80, guard(lambda: painted("detail", monotonic() + 8)))
-                                                else:
-                                                    show_occurrence(index + 1)
+                                                restored = cover._request
+                                                callback, source_changed = callbacks.pop(retired)
+                                                # A late missing result must not clear the NEW pixels,
+                                                # and an old source event must not rebind the new lease.
+                                                callback(None)
+                                                source_changed()
+                                                late_count += 1
+
+                                                def after_late():
+                                                    assert current_cover(variant) is cover
+                                                    assert cover._request is restored and restored.still_current
+                                                    assert not retired.still_current
+                                                    assert cover.picture.get_paintable() is texture
+                                                    assert not cover.placeholder.get_visible()
+                                                    assert not cover.spinner.get_visible()
+                                                    check_no_io()
+                                                    if variant == "list":
+                                                        page.selection.set_selected(0)
+                                                        later(80, guard(lambda: painted("detail", monotonic() + 8)))
+                                                    else:
+                                                        show_occurrence(index + 1)
+
+                                                later(80, guard(after_late))
 
                                             later(80, guard(lambda: painted("list", monotonic() + 8)))
 
