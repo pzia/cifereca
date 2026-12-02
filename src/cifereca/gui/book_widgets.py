@@ -838,7 +838,13 @@ class BookListCell(Gtk.Box):
             ), "minimum_revision": getattr(borrower, "epoch", None)}
         proof = getattr(item, "_cover_search_evidence", None)
         from .search_document_cover_bridge import search_document_is_current
-        options = {"is_current": lambda: search_document_is_current(self.window, proof)}
+        bind_epoch = self._bind_epoch
+        options = {"is_current": lambda: (
+            self._bind_epoch == bind_epoch
+            and self._bound_key == item.key
+            and self._thumbnail_item is item
+            and search_document_is_current(self.window, proof)
+        )}
         revision = getattr(proof, "minimum_revision", None)
         if revision is not None:
             options["minimum_revision"] = revision
@@ -867,9 +873,24 @@ class BookListCell(Gtk.Box):
             field = "_cover_history_evidence"
         else:
             return
-        if current == old:
+        # Multiple cells can share a row; retirement belongs to each binding.
+        previous = getattr(self, "_canonical_bound_evidence", None)
+        if current == previous:
             return
+        self._canonical_bound_evidence = current
+        if self._meta_request is not None:
+            try:
+                self._meta_request.cancel()
+            except Exception:
+                pass
+            self._meta_request = None
         if current is None:
+            # Retire both the proof and the request. Equal republication
+            # must issue a new CoverView generation, never revive the old one.
+            if getattr(item, field, None) == previous:
+                setattr(item, field, None)
+                if getattr(item, "_cover_document_ref", None) == previous.document:
+                    item._cover_document_ref = None
             self.cover.reset()
             return
         setattr(item, field, current)
@@ -921,6 +942,10 @@ class BookListCell(Gtk.Box):
         self._bound_key = item.key
         from .canonical_occurrence_cover import watch_canonical_cover
         watch_canonical_cover(self.window, self, type(self)._rebind_canonical_cover)
+        self._canonical_bound_evidence = (
+            getattr(item, "_cover_search_evidence", None)
+            or getattr(item, "_cover_history_evidence", None)
+        )
         row_key = item.key
 
         def guard_link(callback):
@@ -1046,9 +1071,11 @@ class BookListCell(Gtk.Box):
             )
             context = history_cover_context(self.window)
             source_item = getattr(item, "_history_source_item", None)
+            cover_generation = self.cover._generation
 
             def resolved(url: str | None) -> None:
-                if self._bound_key != bound_key or self._bind_epoch != binding_epoch:
+                if (self._bound_key != bound_key or self._bind_epoch != binding_epoch
+                        or self.cover._generation != cover_generation):
                     return
                 if (context is not None
                         and history_cover_context(self.window) != context):
@@ -1097,6 +1124,7 @@ class BookListCell(Gtk.Box):
 
     def unbind(self) -> None:
         self._unbind_thumbnail_signal()
+        self._canonical_bound_evidence = None
         self._bind_epoch += 1
         self._bound_key = None
         if self._meta_request is not None:
