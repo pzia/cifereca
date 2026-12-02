@@ -91,7 +91,8 @@ def invalidate_search_snapshot(window):
     window._search_snapshot_again = False
 
     def identity_current():
-        return (not getattr(window, '_closed', False) and owner == _identity(window)
+        return (not getattr(window, '_closed', False)
+                and window.service is service and owner == _identity(window)
                 and identity_generation == getattr(window, '_identity_context_generation', None))
 
     def current():
@@ -118,7 +119,7 @@ def invalidate_search_snapshot(window):
         window._search_snapshot_pending = None
         again = window._search_snapshot_again
         window._search_snapshot_again = False
-        if again and identity_current():
+        if again and current():
             invalidate_search_snapshot(window)
             return False
         return current()

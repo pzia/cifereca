@@ -54,6 +54,18 @@ def _search_selected(self: SearchDetailHost, row: BookListItem | None) -> None:
                 )),),
                 metadata=item.get("metadata"),
             ))
+            # Reuse the canonical foreign-placement consent path only.
+            # The local action facade rejects provider operations for foreign
+            # owners; the Core executor rechecks the exact placement.
+            active = getattr(getattr(self.service, "current_identity", None),
+                             "identity_id", None)
+            owner = item.get("identity_id")
+            if (type(active) is str and active and type(owner) is str and owner
+                    and owner != active and item.get("local") is True
+                    and item.get("_library_view_owner") == owner
+                    and all(type(item.get(k)) is str and item[k]
+                            for k in ("artifact_id", "placement_id"))):
+                self._add_local_book_actions(panel, item)
             return
         if item.get("source") == "notice_c_public":
             # Search C is a descriptive, potentially stale source observation.

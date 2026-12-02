@@ -83,6 +83,10 @@ def invalidate_consultation_search(window):
                 == getattr(window, "_search_generation", -1)):
         return
     window._search_generation += 1
+    # Retire coalesced work as well as the visible snapshot. Its late
+    # completion must not schedule an automatic read of the new scope.
+    window._search_snapshot_pending = None
+    window._search_snapshot_again = False
     window._search_consultation_witness = None
     window._loaded_search_context = None
     window._search_local_objects = {}
