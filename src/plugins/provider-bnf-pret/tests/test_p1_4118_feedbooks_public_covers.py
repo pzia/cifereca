@@ -57,7 +57,88 @@ def activity(cover=FEED):
     )
 
 
+def decorative_cover(cover=FEED, rid="book-a", *, anchor_extra="", image_extra="",
+                     outer_extra="", inner_extra=""):
+    return (
+        f'<div class="view-details__cover" {outer_extra}>'
+        f'<div class="display-cover-img" {inner_extra}>'
+        f'<a href="/resources/{rid}" aria-hidden="true" tabindex="-1" {anchor_extra}>'
+        f'<img class="cover" src="{cover}" {image_extra}></a></div></div>'
+    )
+
+
+def native_card(image=None, *, extra="", visible=True):
+    image = decorative_cover(CDN) if image is None else image
+    title = ('<a href="/resources/book-a"><h3 class="details-content__title">'
+             'Livre synthétique</h3></a>') if visible else ""
+    return ('<li class="list-details__item"><article class="view-details" '
+            'itemscope itemtype="https://schema.org/Book">' + image +
+            '<div class="view-details__content"><div class="details-content">'
+            '<header class="details-content__header">' + title +
+            '</header></div></div>' + extra + '</article></li>')
+
+
+def native_activity(image=None, *, extra="", visible=True):
+    image = decorative_cover() if image is None else image
+    title = ('<a href="/resources/book-a"><h4 class="details-content__title">'
+             'Livre synthétique</h4></a>') if visible else ""
+    return ('<ul class="active-loans"><li class="list-details__item js-loan">'
+            '<article class="view-details js-loan__content">' + image +
+            '<div class="view-details__content"><div class="details-content">'
+            '<header class="details-content__header">' + title +
+            '</header><a href="/loans/loan-a">Prêt</a></div></div>' +
+            extra + '</article></li></ul>')
+
+
 class FeedbooksCoverTests(unittest.TestCase):
+    def test_native_decorative_link_is_not_a_hidden_image(self):
+        scope = ProfileScope("alice", "account-a", "epoch-a")
+        row, = parse_search_page(search(native_card())).records
+        self.assertEqual(row.thumbnail_url, CDN)
+        self.assertTrue(row.web_reference_evidence)
+        snapshot = parse_loans(native_activity(), page_url=ORIGIN + "/my_profile/activity",
+                               expected=scope, observed=scope)
+        loan, = snapshot.loans
+        self.assertEqual(loan.thumbnail_url, FEED)
+        self.assertEqual(loan.resource_id, "book-a")
+        self.assertTrue(snapshot.exhaustive)
+
+    def test_native_decorative_link_does_not_relax_hidden_scope_or_url_guards(self):
+        scope = ProfileScope("alice", "account-a", "epoch-a")
+        for image in (
+            decorative_cover(rid="other-book"),
+            decorative_cover(anchor_extra="hidden"),
+            decorative_cover(anchor_extra='style="display: none !important"'),
+            decorative_cover(outer_extra='aria-hidden="true"'),
+            decorative_cover(inner_extra='style="visibility:hidden"'),
+            decorative_cover(inner_extra='itemscope'),
+            decorative_cover(image_extra="hidden"),
+            decorative_cover(image_extra='aria-hidden="true"'),
+            decorative_cover(cover=FEED + "&token=synthetic-secret"),
+            decorative_cover().replace('tabindex="-1"', 'tabindex="0"'),
+            decorative_cover().replace('display-cover-img', 'unrelated-zone'),
+            decorative_cover() + decorative_cover(FEED_B),
+        ):
+            with self.subTest(image=image):
+                row, = parse_search_page(search(native_card(image))).records
+                self.assertIsNone(row.thumbnail_url)
+                loan, = parse_loans(native_activity(image),
+                    page_url=ORIGIN + "/my_profile/activity",
+                    expected=scope, observed=scope).loans
+                self.assertIsNone(loan.thumbnail_url)
+        self.assertFalse(parse_loans(native_activity(visible=False),
+            page_url=ORIGIN + "/my_profile/activity",
+            expected=scope, observed=scope).loans)
+
+    def test_visible_and_decorative_candidates_conflict_fail_closed(self):
+        visible = f'<a href="/resources/book-a"><img class="cover" src="{FEED_B}"></a>'
+        scope = ProfileScope("alice", "account-a", "epoch-a")
+        self.assertIsNone(parse_search_page(search(native_card(extra=visible)))
+                          .records[0].thumbnail_url)
+        self.assertIsNone(parse_loans(native_activity(extra=visible),
+            page_url=ORIGIN + "/my_profile/activity",
+            expected=scope, observed=scope).loans[0].thumbnail_url)
+
     def test_public_url_family_is_allowed_with_exact_query_only(self):
         for allowed in (
             FEED,
@@ -150,7 +231,7 @@ class FeedbooksCoverTests(unittest.TestCase):
         from cifereca.plugin_api import Loan
         import test_http_provider as fixture
 
-        session, calls, _state = fixture.HTTPProviderTests().make(activity())
+        session, calls, _state = fixture.HTTPProviderTests().make(native_activity())
         try:
             account, = session.connect()
             account.identity_id = "profile-synthetic"
@@ -177,7 +258,7 @@ class FeedbooksCoverTests(unittest.TestCase):
                 if method != "GET":
                     raise AssertionError("unexpected write")
                 if "/resources?" in url:
-                    return url, search(card())
+                    return url, search(native_card(decorative_cover()))
                 if url == ORIGIN + "/resources/book-a":
                     return url, detail()
                 raise AssertionError("unexpected GET")
