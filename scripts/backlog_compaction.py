@@ -82,6 +82,7 @@ class ReadOnlyAPI:
         require(bool(token), "missing read token")
         self.token = token
         self.remaining = MAX_API_REQUESTS
+        self.rate_remaining = None  # Reported by GitHub; separate from the local safety budget.
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def get(self, path):
@@ -108,6 +109,10 @@ class ReadOnlyAPI:
         try:
             with self.opener.open(req, timeout=30) as response:
                 require(response.status == status, "unexpected API status")
+                headers = getattr(response, "headers", {})
+                available = headers.get("X-RateLimit-Remaining")
+                self.rate_remaining = int(available) if (
+                    isinstance(available, str) and re.fullmatch(r"[0-9]{1,9}", available)) else None
                 raw = response.read(16 * 1024 * 1024 + 1)
             require(len(raw) <= 16 * 1024 * 1024, "API response too large")
             if status == 204:
