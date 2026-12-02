@@ -1614,7 +1614,10 @@ def test_2433_myloans_shared_projection_uses_original_observation_and_fresh_offe
     try:
         account, = session.connect()
         account.identity_id = "identity-a"
+        assert type(session).__dict__["explicit_loan_inventory_projection_v1"] is True
+        generation = session._loan_inventory_mutation_token
         inventory = read_loan_inventory(session, account)
+        assert session._loan_inventory_mutation_token is generation
         assert inventory.status == "success" and inventory.observed_at
         shared = session.downloadable_resource_snapshot_from_loan_inventory(
             account, loan_inventory=inventory,
@@ -1638,11 +1641,13 @@ def test_2433_myloans_shared_projection_uses_original_observation_and_fresh_offe
         assert fresh.resources[0].source == resource.source
         assert fresh.resources[0].capability == resource.capability
         assert calls.count("live_loans") == 2 and calls.count("post") == 1
+        assert session._loan_inventory_mutation_token is generation
     finally:
         session.close()
+    assert session._loan_inventory_mutation_token is not generation
 
 
-@pytest.mark.parametrize("attack", ["row", "offer", "timestamp", "new_read", "same_clock", "client", "ttl", "partial"])
+@pytest.mark.parametrize("attack", ["row", "offer", "timestamp", "new_read", "same_clock", "client", "ttl", "partial", "generation"])
 def test_2433_myloans_shared_projection_rejects_stale_or_altered_proof(monkeypatch, attack):
     from dataclasses import replace
     from cifereca.plugin_api import read_loan_inventory
@@ -1676,6 +1681,8 @@ def test_2433_myloans_shared_projection_rejects_stale_or_altered_proof(monkeypat
         elif attack == "client":
             from types import SimpleNamespace
             session._http = SimpleNamespace(close=lambda: None)
+        elif attack == "generation":
+            session._loan_inventory_mutation_token = object()
         elif attack == "ttl":
             expired_at = session._last_typed_loan_marker[5] + 61
             monkeypatch.setattr(mod, "monotonic", lambda: expired_at)

@@ -191,6 +191,8 @@ class LaRochelleSession(ProviderSession):
     # #2433: the existing #4281 projection may consume a readmitted detached
     # inventory. This opt-in never covers selected offers or actual delivery.
     opening_detached_loan_inventory_projection = True
+    # #2433: the same positive-only projection may serve shallow explicit A.
+    explicit_loan_inventory_projection_v1 = True
 
     def __init__(self, *, diagnostics=None, client_factory=None, **kwargs: Any) -> None:
         super().__init__(descriptor=DESCRIPTOR, **kwargs)
@@ -203,6 +205,9 @@ class LaRochelleSession(ProviderSession):
         self._http = None
         self._sync_auth_live = False
         self._last_typed_loan_marker = None
+        # Inert session witness for the Core commit fence. Never rotate it
+        # during an ordinary inventory read; revoke before authority changes.
+        self._loan_inventory_mutation_token = object()
         self._myloans_last_observed_at = None
         # A closed, provider-owned signal consumed only by an opt-in Core
         # source Sync after its *existing* session loses CAS authority.
@@ -307,6 +312,7 @@ class LaRochelleSession(ProviderSession):
     def connect(self):
         with self._lock:
             self._last_typed_loan_marker = None
+            self._loan_inventory_mutation_token = object()
             self.sync_reconnect_reason = None
             self.connected = False
             self._accounts = []
@@ -597,6 +603,7 @@ class LaRochelleSession(ProviderSession):
                     self._last_typed_loan_marker = (
                         client, account, accounts, epoch,
                         self._myloans_projection_key(snapshot), read_done,
+                        self._loan_inventory_mutation_token,
                     )
                 self._last_probe_phase = "loan_inventory_observed"
                 self.sync_reconnect_reason = None
@@ -647,6 +654,7 @@ class LaRochelleSession(ProviderSession):
                 # An exception or expiry voids the account and cookie jar.
                 # Never silently reuse stale loans or fall back to another
                 # identity's source. The next reconnect makes a new client.
+                self._loan_inventory_mutation_token = object()
                 self.connected = False
                 self._sync_auth_live = False
                 self._accounts = []
@@ -732,6 +740,7 @@ class LaRochelleSession(ProviderSession):
                     or marker[0] is not self._http or marker[1] is not account
                     or marker[2] is not self._accounts
                     or marker[3] != getattr(self, "_epoch", None)
+                    or marker[6] is not self._loan_inventory_mutation_token
                     or not 0 <= monotonic() - marker[5] <= 60
                     or marker[4] != self._myloans_projection_key(loan_inventory)):
                 raise ProviderCapabilityError("biblioaccess_same_cycle_inventory_unverified")
@@ -856,6 +865,9 @@ class LaRochelleSession(ProviderSession):
         """
         with self._lock:
             self._last_typed_loan_marker = None
+            # Delivery may consume an offer. Revoke A evidence before I/O,
+            # including failed or uncertain delivery, without changing its gates.
+            self._loan_inventory_mutation_token = object()
             self._validate_local_account(account)
             if (type(loan) is not Loan
                     or loan.source_provider != PROVIDER_ID
@@ -1025,6 +1037,7 @@ class LaRochelleSession(ProviderSession):
     def close(self) -> None:
         with self._lock:
             self._last_typed_loan_marker = None
+            self._loan_inventory_mutation_token = object()
             self._closed = True
             self.connected = False
             self._accounts = []
