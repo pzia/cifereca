@@ -67,7 +67,7 @@ def measure_presence(field):
             pass
 
 
-def record_placement_counts(placements):
+def record_placement_counts(placements, *, unexamined=0):
     samples = _SAMPLES.get()
     if samples is None:
         return
@@ -76,10 +76,12 @@ def record_placement_counts(placements):
         verified = sum(p.verified for p in placements)
         expected = sum(p.size for p in placements)
         verified_bytes = sum(p.size for p in placements if p.verified)
-        if (0 <= verified <= checked <= 100_000
+        if (type(unexamined) is int and unexamined >= 0
+                and 0 <= verified <= checked <= checked + unexamined <= 100_000
                 and 0 <= verified_bytes <= expected <= 2**63 - 1):
             samples.update(checked_placements=checked, verified_placements=verified,
-                           expected_bytes=expected, verified_bytes=verified_bytes)
+                           expected_bytes=expected, verified_bytes=verified_bytes,
+                           unexamined_placements=unexamined)
     except Exception:
         pass
 

@@ -26,7 +26,7 @@ from ..plugin_api.downloadable_resources import (
     DOWNLOADABLE_RESOURCE_CONTRACT, DownloadCapability, OptionalRightMetadata,
     ResourceObservation, ResourceSnapshot, SourceReference,
 )
-from .convergence_verified_presence import plan_existing_verified_presence
+from .convergence_verified_presence import _verified_sources_for_offer_preflight
 from .source_convergence import SourceKey
 from .canonical_loan_retry_guard import historical_adept_retry_blocked
 
@@ -252,11 +252,9 @@ def qualify_selected_offers(
 
     # A verified provider OriginLink + correctly hashed Placement is already
     # satisfied. Even a selected preflight must not issue another private GET.
-    plan = plan_existing_verified_presence(
+    satisfied = _verified_sources_for_offer_preflight(
         initial_storage, _selected_presence_snapshot(snapshot, candidates),
         library_root=library_root)
-    satisfied = {decision.source for decision in plan.decisions
-                 if decision.provider_satisfied}
 
     rights = list(snapshot.rights)
     for i, row, key in candidates:
