@@ -18,6 +18,11 @@ from inspect import getattr_static
 from pathlib import Path
 from .source_sync_timing import measure, timing_scope
 from .canonical_presence_timing import presence_phase
+from .explicit_loan_inventory_capture import (
+    begin_explicit_loan_read, stage_explicit_loan_read,
+    complete_explicit_loan_read, capture_explicit_loan_inventory,
+    offer_explicit_loan_read,
+)
 from datetime import datetime, timezone
 from typing import Any, Callable
 from ..locking import InterProcessLock, LockBusyError
@@ -200,10 +205,12 @@ def _synchronize_account_source_impl(self, account: Account, *, deep: bool=False
 
         # Both installed v1 and typed producers pass through the ABI adapter.
         # The lease is checked before and after the provider's single read.
+        begin_explicit_loan_read(self, account, session, scope_current=still_bound)
         with measure("loan_refresh_ms"):
             snapshot, loans = _read_sync_loan_inventory(
                 account, session, scope_current=still_bound, health_service=self,
             )
+        stage_explicit_loan_read(self, account, session, snapshot)
         if not _opening_loans_scoped(account, source_scope[0], loans, session=session):
             raise ProviderConfigurationError("loan_source_scope_mismatch")
         if not still_bound():
@@ -226,6 +233,7 @@ def _synchronize_account_source_impl(self, account: Account, *, deep: bool=False
         # If the source was revoked during persistence, discard the cache.
         if still_bound():
             _cache_validated_typed_loan_observation(self, account, loans)
+            complete_explicit_loan_read(self, account, session)
         result["loans"] = len(loans)
         # A v1 loans() list never proves full branch coverage, even when
         # last_loan_errors is empty or absent. That mutable side channel is
@@ -515,6 +523,10 @@ def synchronize_account_source(self, account: Account, *, deep: bool=False, cont
                         if not callable(source_batch):
                             raise ProviderConfigurationError("source_inventory_batch_invalid")
                         locks.enter_context(source_batch(account))
+                locks.enter_context(capture_explicit_loan_inventory(
+                    self, account, source_session,
+                    enabled=not deep and not inventory_only,
+                ))
                 # Only Core's dedicated scheduled entry point can select the
                 # inventory implementation; public LibraryService signatures
                 # remain unchanged. No mutable ambient "inventory mode".
@@ -560,12 +572,11 @@ def synchronize_account_source(self, account: Account, *, deep: bool=False, cont
 
                     admitted_epoch = source_context_epoch(self)
                     admitted_snapshots = []
-                    # #4281: the first typed loan inventory and the second
-                    # canonical rights/resources observation have distinct
-                    # costs. Keep both reads fresh; measure their wall time
-                    # independently without treating elapsed time as an HTTP
-                    # request count, and without altering their admission.
-                    with (measure("canonical_resources_ms"),
+                    # #2433: only the opted-in, post-persistence typed read
+                    # can supply A. No scheduled/deep or offer/content reuse.
+                    # Retain separate wall times, not inferred HTTP counts.
+                    with (offer_explicit_loan_read(self, account),
+                          measure("canonical_resources_ms"),
                           presence_phase(self, account, "observation")):
                         canonical = observe_canonical_rights_in_sync(
                             self, account, cancelled=cancelled_for_rights,

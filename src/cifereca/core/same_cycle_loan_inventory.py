@@ -1,6 +1,7 @@
 """P1 #4281 — ephemeral Core-only lease for one already validated loan read.
 
-The lease exists solely inside ONE opening-sync account's canonical observation.
+The lease exists solely inside ONE source Sync account's canonical observation.
+Explicit Sync may offer it only through the separate post-persistence capture.
 It is not an inventory cache, authority over loan rights, or a permission to
 reuse data after an account/session switch. It never persists or crosses tasks.
 """

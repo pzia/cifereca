@@ -9,6 +9,7 @@ Absent legacy support is a no-op, not a second reconciliation subsystem.
 from __future__ import annotations
 
 from .source_context import source_context_epoch
+from .explicit_loan_inventory_capture import explicit_loan_memory_current
 
 from inspect import getattr_static
 import logging
@@ -250,7 +251,8 @@ def observe_canonical_rights_in_sync(
                     and getattr(session, "credential_id", None) == scope.credential_id
                 )
             return (
-                source_context_epoch(service) == before_epoch
+                explicit_loan_memory_current(service, account, session)
+                and source_context_epoch(service) == before_epoch
                 and service.accounts is registered_accounts
                 and service._sessions is registered_sessions
                 and service.storage is original_storage

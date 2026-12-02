@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from threading import Lock
 from types import SimpleNamespace
 
 import httpx
@@ -135,7 +136,14 @@ def test_provider_download_trace_omits_loan_account_and_filename(
         title="title-SUPERPRIVATE", provider="DILICOM",
     )
     account = SimpleNamespace(is_primary=False, unique_id="user-SUPERPRIVATE")
-    session = SimpleNamespace(client=FakeClient())
+    generation = object()
+    marker = object()
+    session = SimpleNamespace(
+        client=FakeClient(), _loan_mutation_guard=Lock(),
+        _loan_mutation_depth=0, _loan_inventory_mutation_token=generation,
+        _last_typed_loan_marker=marker,
+    )
+    session._loan_mutation = cifereca_paris.ParisProviderSession._loan_mutation.__get__(session)
     with caplog.at_level(logging.INFO, logger="cifereca"):
         # Isolate the existing transport logging contract with a fake
         # transport. The public download_digital entrypoint now enforces the
@@ -145,6 +153,14 @@ def test_provider_download_trace_omits_loan_account_and_filename(
         )
     assert path.exists()
     assert returned_url == target_url
+    assert session._loan_mutation_depth == 0
+    if direct:
+        assert session._loan_inventory_mutation_token is generation
+        assert session._last_typed_loan_marker is marker
+    else:
+        assert type(session._loan_inventory_mutation_token) is object
+        assert session._loan_inventory_mutation_token is not generation
+        assert session._last_typed_loan_marker is None
     logs = "\n".join(record.getMessage() for record in caplog.records)
     assert "book_id=9782000000000" in logs
     assert "site=acs4.cantook.net" in logs

@@ -7,10 +7,10 @@ import hashlib
 import os
 import httpx
 from contextvars import ContextVar
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
-from threading import RLock
+from threading import Lock, RLock
 import re
 import time
 import unicodedata
@@ -389,6 +389,8 @@ from cifereca_paris_selected_delivery import ParisSelectedDeliveryOperations
 class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResourceAdapter, ProviderSession):
     # Fresh native client, login/summary/pairings only; no Core registration.
     startup_parallel_connect_v1 = True
+    # #2433: a validated shallow explicit Sync read may supply A only.
+    explicit_loan_inventory_projection_v1 = True
     # Static, opt-in negative-loan evidence contract. Only one exhaustive
     # digital branch can authorize source-scoped realization in Core.
     loan_absence_digital_branch = "dilicom"
@@ -443,11 +445,38 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
             "paris_selected_acsm_route", default=None,
         )
         self._last_typed_loan_marker = None
+        self._loan_inventory_mutation_token = object()
+        self._loan_mutation_guard = Lock()
+        self._loan_mutation_depth = 0
         self.account_status: dict[str, Any] = {"usable": None, "reason": None}
         self.pairing_status: dict[str, Any] = {"complete": None, "error": None}
         self._loan_catalog_metadata_cache: dict[str, dict[str, Any]] = {}
         # Core owns the persistent claim; never reuse one in this session.
         self._borrow_claim_attempts: set[str] = set()
+
+    def _invalidate_loan_observation(self) -> None:
+        """Revoke without holding a network or Storage lock."""
+        with self._loan_mutation_guard:
+            self._loan_inventory_mutation_token = (
+                None if self._loan_mutation_depth else object()
+            )
+            self._last_typed_loan_marker = None
+
+    @contextmanager
+    def _loan_mutation(self):
+        """No reusable generation during any possible remote loan mutation."""
+        with self._loan_mutation_guard:
+            self._loan_mutation_depth += 1
+            self._loan_inventory_mutation_token = None
+            self._last_typed_loan_marker = None
+        try:
+            yield
+        finally:
+            with self._loan_mutation_guard:
+                self._loan_mutation_depth -= 1
+                self._last_typed_loan_marker = None
+                if self._loan_mutation_depth == 0:
+                    self._loan_inventory_mutation_token = object()
 
     def _current_source_sync_offer_lease(self, account: Account) -> dict | None:
         """Fail closed on rebind, reconnect, linked account or task migration."""
@@ -460,6 +489,9 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                 if (self.connected is not True
                         or lease["scope"] != scope
                         or lease["epoch"] != getattr(self, "_epoch", None)
+                        or type(lease["mutation_token"]) is not object
+                        or lease["mutation_token"] is not self._loan_inventory_mutation_token
+                        or lease["client"] is not self.client
                         or lease["accounts_id"] != id(self._accounts)):
                     return None
                 owners = [
@@ -496,6 +528,8 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                 raise ProviderCapabilityError("paris_source_sync_lease_unavailable")
             lease = {
                 "scope": scope, "epoch": getattr(self, "_epoch", None),
+                "mutation_token": self._loan_inventory_mutation_token,
+                "client": self.client,
                 "accounts_id": id(self._accounts),
                 "account_object_id": id(owners[0]),
                 "inventory": None, "rights": None, "acsm_routes": {},
@@ -549,6 +583,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
         # authority even if login, summary or credential validation fails.
         # Never leave stale accounts usable after a refused reconnect.
         # Successful connection publishes its fresh accounts at the end.
+        self._invalidate_loan_observation()
         self.connected = False
         self._accounts = []
         username = str(self.credentials.get("username") or "").strip()
@@ -669,6 +704,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
 
     def close(self) -> None:
         with self._loan_inventory_lock:
+            self._invalidate_loan_observation()
             self.client.close()
             self.connected = False
 
@@ -979,6 +1015,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
     def loan_inventory_snapshot(self, account: Account) -> LoanInventorySnapshot:
         with self._loan_inventory_lock:
             token = self._loan_read_consumer.set("loan_inventory")
+            mutation_token = self._loan_inventory_mutation_token
             try:
                 snapshot = self._snapshot_for_account(account)
                 # The Core adapter makes defensive copies. Keep only a
@@ -988,7 +1025,9 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                     live for live in self._accounts if type(live) is Account
                     and LoanInventoryScope.for_account(live, descriptor=self.descriptor) == snapshot.scope
                 ]
-                if (snapshot.status == "success"
+                if (type(mutation_token) is object
+                        and self._loan_inventory_mutation_token is mutation_token
+                        and snapshot.status == "success"
                         and snapshot.observed_at
                         and snapshot.branch_claims_complete("dilicom", "digital")
                         and snapshot.branch_claims_complete("syracuse", "physical")
@@ -996,6 +1035,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                     self._last_typed_loan_marker = (
                         snapshot.observed_at, snapshot.scope, id(matches[0]),
                         id(self._accounts), getattr(self, "_epoch", None),
+                        mutation_token, self.client,
                     )
                 return snapshot
             finally:
@@ -1309,7 +1349,9 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
             if type(_capture_routes) is dict:
                 _capture_routes.update(routes)
             lease = self._current_source_sync_offer_lease(account)
-            if (lease is not None and complete
+            # A reused pre-persistence inventory is admissible for A only;
+            # never extend the selected-offer lease's freshness to that read.
+            if (same_cycle is None and lease is not None and complete
                     and inventory.status == "success"
                     and inventory.branch_claims_complete("syracuse", "physical")
                     and report.status == "success"):
@@ -1486,7 +1528,8 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                 or loan.source_account_id != (account.unique_id or "primary")
                 or loan.identity_id != account.identity_id):
             raise ProviderCapabilityError("paris_renew_physical_only")
-        return self.client.renew_loan(loan, "" if account.is_primary else account.unique_id)
+        with self._loan_mutation():
+            return self.client.renew_loan(loan, "" if account.is_primary else account.unique_id)
 
     def digital_preferences(self, account: Account) -> dict[str, Any]:
         return self.client.pnb_preferences()
@@ -1509,7 +1552,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
     def downloadable_resource_snapshot_from_loan_inventory(
         self, account, *, loan_inventory,
     ):
-        """#4281: project the *same* exact completed loan read in opening Sync.
+        """#4281/#2433: project the same exact completed loan read for A.
 
         Called only by the Core scoped lease. Never a durable cache: the
         ContextVar is restored even when validation/rights projection fails.
@@ -1527,6 +1570,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
         from cifereca.plugin_api import from_legacy_rights_snapshot
         with self._loan_inventory_lock:
             marker = self._last_typed_loan_marker
+            mutation_token = self._loan_inventory_mutation_token
             # Consume before rights projection, including on rejection. A
             # replay can never use this token, and independent rights reads
             # still perform two fresh ListLoans calls.
@@ -1535,19 +1579,24 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                 live for live in self._accounts if type(live) is Account
                 and LoanInventoryScope.for_account(live, descriptor=self.descriptor) == loan_inventory.scope
             ]
-            if (marker is None or len(matching) != 1
+            if (type(mutation_token) is not object
+                    or marker is None or len(matching) != 1
                     or marker != (
                         loan_inventory.observed_at, loan_inventory.scope,
                         id(matching[0]), id(self._accounts),
                         getattr(self, "_epoch", None),
+                        mutation_token, self.client,
                     )
                     or self.connected is not True):
                 raise ProviderCapabilityError("paris_same_cycle_inventory_stale")
             token = self._same_cycle_rights_inventory.set(loan_inventory)
             try:
-                return from_legacy_rights_snapshot(
+                result = from_legacy_rights_snapshot(
                     self.rights_observation_snapshot(account)
                 )
+                if self._loan_inventory_mutation_token is not mutation_token:
+                    raise ProviderCapabilityError("paris_same_cycle_inventory_stale")
+                return result
             finally:
                 self._same_cycle_rights_inventory.reset(token)
 
@@ -1555,6 +1604,7 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
         return (
             self._downloadable_scope(account), id(account), id(self._accounts),
             id(self.client), id(self.identity_broker), getattr(self, "_epoch", None),
+            self._loan_inventory_mutation_token,
             id(self._source_sync_offer_lease.get()),
         )
 
@@ -1905,12 +1955,13 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                 book_id, public_site(self.client.base_url), bool(account.unique_id),
             )
             ensure_scope()
-            url = self.client.download_digital_document(
-                loan,
-                borrower_uid if borrower_uid is not None else
-                ("" if account.is_primary else account.unique_id),
-                prefs,
-            )
+            with self._loan_mutation():
+                url = self.client.download_digital_document(
+                    loan,
+                    borrower_uid if borrower_uid is not None else
+                    ("" if account.is_primary else account.unique_id),
+                    prefs,
+                )
             ensure_scope()
             _TRACE_LOG.info(
                 "TRACE download paris acquisition-url end book_id=%s url_returned=%s duration_ms=%s",
@@ -1949,11 +2000,12 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
             visited_urls.add(current)
             hop_started = time.monotonic()
             try:
-                response = self.client._get_pnb_response(
-                    current,
-                    **({"admission_current": stream_admission_current}
-                       if stream_admission_current is not None else {}),
-                )
+                with self._loan_mutation() if mutating_endpoint else nullcontext():
+                    response = self.client._get_pnb_response(
+                        current,
+                        **({"admission_current": stream_admission_current}
+                           if stream_admission_current is not None else {}),
+                    )
             except ParisContentTransferUnavailable as error:
                 if retryable is not None and selected_offer_only and callable(stream_admission_current):
                     ensure_scope()

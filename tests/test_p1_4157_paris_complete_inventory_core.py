@@ -98,11 +98,15 @@ def test_real_empty_reader_ends_only_exact_loan_and_preserves_all_file_provenanc
         service.close()
 
 
-@pytest.mark.parametrize("present,unavailable,expected", [
-    (True, False, "ok"), (False, False, "partial"), (True, True, "partial"),
+@pytest.mark.parametrize("present,unavailable,mode,expected", [
+    (True, False, "normal", "ok"), (False, False, "normal", "partial"),
+    (True, True, "normal", "partial"), (True, False, "scheduled", "ok"),
+    (True, False, "revoke_before_A", "ok"),
+    (False, False, "revoke_after_projection", "refused"),
+    (False, False, "revoke_during_commit", "refused"),
 ])
 def test_complete_remote_read_cannot_hide_missing_file_or_branch_failure(
-    tmp_path, monkeypatch, present, unavailable, expected,
+    tmp_path, monkeypatch, present, unavailable, mode, expected,
 ):
     service = _service(tmp_path)
     account = Account(identity_id="default", provider_id="paris",
@@ -145,12 +149,60 @@ def test_complete_remote_read_cannot_hide_missing_file_or_branch_failure(
             path = target(tmp_path, "default")
             publish(service.storage, service.library_dir(), path, key, snapshot)
         before = service.storage.placements()
-        result = synchronize_account_source(service, account)
+        def invalidate():
+            with session._loan_inventory_lock:
+                session._invalidate_loan_observation()
+
+        if mode == "revoke_before_A":
+            from cifereca.core import library_mutation
+            original = library_mutation._persist_active_loans
+
+            def persist(*args, **kwargs):
+                result = original(*args, **kwargs)
+                invalidate()
+                return result
+
+            monkeypatch.setattr(library_mutation, "_persist_active_loans", persist)
+        elif mode == "revoke_after_projection":
+            original = session.downloadable_resource_snapshot_from_loan_inventory
+
+            def project(*args, **kwargs):
+                result = original(*args, **kwargs)
+                invalidate()
+                return result
+
+            monkeypatch.setattr(session, "downloadable_resource_snapshot_from_loan_inventory", project)
+
+        if expected == "refused":
+            db = service.storage._connect()
+            inserts = []
+            def during_insert(sql):
+                if sql.startswith("INSERT INTO source_references("):
+                    inserts.append(sql)
+                    # This callback is in the SQLite transaction. Model only
+                    # the inert token change, never acquire a provider lock.
+                    session._loan_inventory_mutation_token = object()
+
+            if mode == "revoke_during_commit":
+                db.set_trace_callback(during_insert)
+            try:
+                with pytest.raises(ValueError, match="canonical_rights_source_rebound"):
+                    synchronize_account_source(service, account)
+            finally:
+                db.set_trace_callback(None)
+            assert bool(inserts) is (mode == "revoke_during_commit")
+            assert db.execute("SELECT COUNT(*) FROM source_references").fetchone()[0] == 0
+            assert not db.in_transaction and service.storage.placements() == before
+            assert calls == ["DILICOM", "SYRACUSE"]
+            return
+
+        result = synchronize_account_source(service, account, inventory_only=mode == "scheduled")
         assert result.get("status", "ok") == expected
         assert result["canonical_rights"]["observed"] == 1
         assert result["canonical_rights"]["present_attested"] == int(present)
         assert result["canonical_rights"]["pending"] == int(not present)
         assert service.storage.placements() == before
-        assert calls == ["DILICOM", "SYRACUSE", "DILICOM", "SYRACUSE"]
+        assert calls == ["DILICOM", "SYRACUSE"] * (
+            2 if unavailable or mode in ("scheduled", "revoke_before_A") else 1)
     finally:
         service.close()

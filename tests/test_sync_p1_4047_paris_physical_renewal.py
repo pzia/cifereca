@@ -6,8 +6,10 @@ authoritative fresh CanRenew/borrower/at-most-once check.
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace as NS
 
 import pytest
@@ -21,23 +23,28 @@ from tests.test_core_p1_3121_paris_renewal_one_post import account, loan
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _provider_renew():
+def _provider_method(name):
     path = ROOT / "src/plugins/provider-paris/cifereca_paris.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     owner = next(node for node in tree.body
                  if isinstance(node, ast.ClassDef) and
                  node.name == "ParisProviderSession")
     fn = next(node for node in owner.body
-              if isinstance(node, ast.FunctionDef) and node.name == "renew")
+              if isinstance(node, ast.FunctionDef) and node.name == name)
     module = ast.fix_missing_locations(ast.Module(
         body=[ast.ImportFrom(module="__future__", names=[
             ast.alias(name="annotations")
         ], level=0), fn], type_ignores=[],
     ))
     env = {"Loan": Loan, "Account": Account,
-           "ProviderCapabilityError": ProviderCapabilityError}
+           "ProviderCapabilityError": ProviderCapabilityError,
+           "contextmanager": contextmanager}
     exec(compile(module, str(path), "exec"), env)
-    return env["renew"]
+    return env[name]
+
+
+def _provider_renew():
+    return _provider_method("renew")
 
 
 @pytest.mark.parametrize("variant", [
@@ -67,18 +74,41 @@ def test_paris_provider_renewal_rejects_unsupported_scope_before_post(variant):
     assert posted == []
 
 
-def test_paris_provider_physical_scope_can_reach_authorized_core_dispatch():
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_paris_provider_physical_scope_can_reach_authorized_core_dispatch(uncertain):
     a = account()
     selected = loan(a, raw=True)
     posted = []
+    generation = object()
     session = NS(
         provider_id="paris", credential_id="card",
-        client=NS(renew_loan=lambda *args: (
-            posted.append(args) or {"Renewed": True}
-        )),
+        _loan_mutation_guard=Lock(), _loan_mutation_depth=0,
+        _loan_inventory_mutation_token=generation,
+        _last_typed_loan_marker=object(),
     )
-    assert _provider_renew()(session, selected, a) == {"Renewed": True}
+    # Exercise the actual provider context manager, not a no-op stand-in.
+    session._loan_mutation = _provider_method("_loan_mutation").__get__(session)
+
+    def dispatch(*args):
+        posted.append(args)
+        assert session._loan_inventory_mutation_token is None
+        assert session._last_typed_loan_marker is None
+        assert session._loan_mutation_depth == 1
+        if uncertain:
+            raise TimeoutError("synthetic uncertain POST")
+        return {"Renewed": True}
+
+    session.client = NS(renew_loan=dispatch)
+    if uncertain:
+        with pytest.raises(TimeoutError, match="synthetic uncertain POST"):
+            _provider_renew()(session, selected, a)
+    else:
+        assert _provider_renew()(session, selected, a) == {"Renewed": True}
     assert len(posted) == 1
+    assert session._loan_mutation_depth == 0
+    assert session._last_typed_loan_marker is None
+    assert type(session._loan_inventory_mutation_token) is object
+    assert session._loan_inventory_mutation_token is not generation
 
 
 @pytest.mark.parametrize("variant", [
