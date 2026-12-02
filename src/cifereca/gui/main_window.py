@@ -1640,10 +1640,10 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def _attach_row_facets(self, rows, objects, controls):
-        from .book_facets import facets_for_book, project_list_facets
+        from .book_facets import list_facets_for_book, project_list_facets
         return list_facet_controller.attach_row_facets(
             self, rows, objects, controls,
-            facets_for_book=facets_for_book,
+            facets_for_book=list_facets_for_book,
             project_list_facets=project_list_facets,
         )
 

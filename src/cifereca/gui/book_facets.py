@@ -67,32 +67,68 @@ def compact_row_meta(meta,visible_labels):
         seen.add(key);out.append(value)
     return ' · '.join(out)
 
-def facets_for_book(row,provider_name=lambda value:value):
-    metadata=row.get('metadata') or {};out=[];seen=set()
-    for field,value in [('author',(metadata.get('epub_metadata') or {}).get('authors') or row.get('author')),('series',metadata.get('series')),('collection',metadata.get('collection')),('subject',metadata.get('subjects')),('publisher',metadata.get('publisher') or row.get('publisher'))]:
-        values=value if isinstance(value,(list,tuple)) else [value]
+def facets_for_book(row, provider_name=lambda value: value, *, list_only=False):
+    """Project detail facets, or only the five fields displayed in lists.
+
+    The list policy excludes series, subjects, publishers, ISBN and support
+    before creating their facet objects. Details retain the complete vocabulary.
+    No metadata, proof, provider descriptor or callback is cached.
+    """
+    metadata = row.get('metadata') or {}
+    out = []
+    seen = set()
+    epub = metadata.get('epub_metadata') or {}
+    author = ('author', epub.get('authors') or row.get('author'))
+    collection = ('collection', metadata.get('collection'))
+    fields = (author, collection) if list_only else (
+        author, ('series', metadata.get('series')), collection,
+        ('subject', metadata.get('subjects')),
+        ('publisher', metadata.get('publisher') or row.get('publisher')),
+    )
+    for field, value in fields:
+        values = value if isinstance(value, (list, tuple)) else [value]
         for value in values:
-            if not isinstance(value,str) or not value.strip():continue
-            key=(field,value.strip())
-            if key not in seen:seen.add(key);out.append(BookFacet(field,value.strip(),value.strip()))
-    identifiers=(metadata.get('epub_metadata') or {}).get('identifiers') or metadata.get('identifiers') or []
-    isbn_values=[row.get('isbn'),metadata.get('isbn')]
-    if isinstance(identifiers,list):
-        isbn_values.extend(r.get('value') for r in identifiers if isinstance(r,dict) and str(r.get('scheme') or '').casefold()=='isbn')
-    for value in isbn_values:
-        if isinstance(value,str) and value.strip() and ('isbn',value.strip()) not in seen:
-            seen.add(('isbn',value.strip()));out.append(BookFacet('isbn',value.strip(),value.strip()))
-    for raw_language in (metadata.get('languages') or metadata.get('language') or [] if isinstance(metadata.get('languages') or metadata.get('language') or [], (list, tuple)) else [metadata.get('languages') or metadata.get('language')]):
-        code=normalize_language_tag(raw_language)
-        if code and ('language',code) not in seen:
-            seen.add(('language',code));out.append(BookFacet('language',language_label(code),code))
-    support=support_kind(row)
-    support_labels={'physical':'Physique','digital':'Numérique','unknown':'Support indéterminé'}
-    out.append(BookFacet('support',support_labels[support],support))
-    for fmt in available_formats(row):out.append(BookFacet('format',fmt.upper(),fmt))
-    providers=row.get('providers') or [row.get('provider_id') or row.get('source_provider')]
-    if not isinstance(providers,(list,tuple,set)): providers=[providers]
+            if not isinstance(value, str):
+                continue
+            label = value.strip()
+            key = (field, label)
+            if label and key not in seen:
+                seen.add(key)
+                out.append(BookFacet(field, label, label))
+    if not list_only:
+        identifiers = epub.get('identifiers') or metadata.get('identifiers') or []
+        isbn_values = [row.get('isbn'), metadata.get('isbn')]
+        if isinstance(identifiers, list):
+            isbn_values.extend(r.get('value') for r in identifiers
+                               if isinstance(r, dict) and str(r.get('scheme') or '').casefold() == 'isbn')
+        for value in isbn_values:
+            if isinstance(value, str):
+                label = value.strip()
+                if label and ('isbn', label) not in seen:
+                    seen.add(('isbn', label))
+                    out.append(BookFacet('isbn', label, label))
+    languages = metadata.get('languages') or metadata.get('language') or []
+    for raw_language in languages if isinstance(languages, (list, tuple)) else [languages]:
+        code = normalize_language_tag(raw_language)
+        if code and ('language', code) not in seen:
+            seen.add(('language', code))
+            out.append(BookFacet('language', language_label(code), code))
+    if not list_only:
+        support = support_kind(row)
+        support_labels = {'physical': 'Physique', 'digital': 'Numérique', 'unknown': 'Support indéterminé'}
+        out.append(BookFacet('support', support_labels[support], support))
+    for fmt in available_formats(row):
+        out.append(BookFacet('format', fmt.upper(), fmt))
+    providers = row.get('providers') or [row.get('provider_id') or row.get('source_provider')]
+    if not isinstance(providers, (list, tuple, set)):
+        providers = [providers]
     for provider in providers:
-        if provider and ('source',str(provider)) not in seen:
-            seen.add(('source',str(provider))); out.append(BookFacet('source',provider_name(str(provider)),str(provider)))
+        if provider and ('source', str(provider)) not in seen:
+            seen.add(('source', str(provider)))
+            out.append(BookFacet('source', provider_name(str(provider)), str(provider)))
     return out
+
+
+def list_facets_for_book(row, provider_name=lambda value: value):
+    """Use the same vocabulary and semantics, without discarded detail facets."""
+    return facets_for_book(row, provider_name, list_only=True)

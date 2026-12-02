@@ -45,6 +45,13 @@ def _same_book_row_presentation(old: BookListItem, new: BookListItem) -> bool:
         for field in _BOOK_ROW_VISIBLE_FIELDS
     ):
         return False
+    # Facets are rendered and bound to navigation controls as part of the
+    # cell. Do not retain an old occurrence after a tag-only change, but
+    # allow identical descriptive navigation targets to keep append-fast.
+    if getattr(old, "tags", None) is not None or getattr(new, "tags", None) is not None:
+        from cifereca.gui.list_facet_controller import same_row_facets
+        if not same_row_facets(old, new):
+            return False
     # Action callbacks are live, source/identity-scoped capabilities. A new
     # closure may still show the same label/icon but target another account,
     # Placement or selected offer. The old GTK cell must be rebound instead
@@ -571,6 +578,48 @@ class MasterDetailPage(Gtk.Box):
                 self.window.ui_perf.record("list.append-fast", (time.perf_counter() - started) * 1000.0)
             return
 
+        # For a stable unique local-view key sequence, a localized change
+        # does not require replacing the entire model. Reuse only a prefix
+        # and suffix of *descriptive* rows already admissible by the normal
+        # append-fast predicate. Keep any row carrying cover authority,
+        # acquisition callbacks or legacy links on the existing rebind path.
+        start, stop = 0, existing_count
+        replacement = rows
+        if (existing_count and not dirty_search
+                and (self is getattr(self.window, "library_page", None)
+                     or self is getattr(self.window, "recent_page", None))
+                and existing_keys == new_keys
+                and len(set(new_keys)) == len(new_keys)):
+            from cifereca.gui.list_facet_controller import _FacetNavigation
+
+            def reusable(old, new):
+                if not _same_book_row_presentation(old, new):
+                    return False
+                for row in (old, new):
+                    if (getattr(row, "tags", None) is None
+                            or getattr(row, "action_callback", None) is not None
+                            or getattr(row, "source_action", None) is not None
+                            or getattr(row, "author_actions", ())
+                            or getattr(row, "facet_actions", ())
+                            or any(action is not None and type(action) is not _FacetNavigation
+                                   for _, action in row.tags)
+                            or getattr(row, "thumbnail_url", None)
+                            or getattr(row, "default_thumbnail_url", None)
+                            or getattr(row, "cover_provider", None)
+                            or any(name.startswith("_cover_")
+                                   for name in vars(row))):
+                        return False
+                return True
+
+            while start < stop and reusable(existing_rows[start], rows[start]):
+                start += 1
+            while stop > start and reusable(existing_rows[stop - 1], rows[stop - 1]):
+                stop -= 1
+            # If no safe edge can be retained, use precisely the old full
+            # replacement. A single splice avoids exposing intermediate rows.
+            if start or stop != existing_count:
+                replacement = rows[start:stop]
+
         # Restoring a selection is a data refresh. Keep the current pane
         # until we know whether its selected document is still present.
         replacing_rows = self._replacing_rows
@@ -578,7 +627,18 @@ class MasterDetailPage(Gtk.Box):
         try:
             self.selection.set_selected(0xFFFFFFFF)
             try:
-                self.store.splice(0, self.store.get_n_items(), rows)
+                # Selection notification can synchronously replace the
+                # model. A partial interval is valid only for the snapshot
+                # that was inspected above; otherwise keep full replacement.
+                if ((start or stop != existing_count)
+                        and self.store.get_n_items() == existing_count
+                        and (selected_key is None or all(
+                            self.store.get_item(index) is old
+                            for index, old in enumerate(existing_rows)
+                        ))):
+                    self.store.splice(start, stop - start, replacement)
+                else:
+                    self.store.splice(0, self.store.get_n_items(), rows)
             except Exception:
                 self.clear_rows()
                 for row in rows:
