@@ -18,7 +18,10 @@ def test_gtk_e2e_bootstrap_reuses_preinstalled_runtime_before_apt_refresh():
     assert "dpkg-query" in source
     assert "command -v xvfb-run" in source
     assert "command -v dbus-run-session" in source
-    assert source.index('apt-get "${apt_options[@]}" install') < source.index('apt-get "${alternate_options[@]}" update')
+    assert source.index('apt-get "${apt_options[@]}" install --download-only') < source.index('apt-get "${alternate_options[@]}" update')
+    assert source.count("install --download-only") == 2
+    assert source.count("install --no-download") == 1
+    assert 'apt-get "${selected_options[@]}" install --no-download' in source
     assert "sudo timeout --signal=TERM --kill-after=10s 75s" in source
     assert "sudo timeout --signal=TERM --kill-after=10s 90s" in source
     assert "sudo timeout --signal=TERM --kill-after=10s 150s" in source
@@ -44,11 +47,21 @@ def test_manual_e2e_workflow_keeps_shared_runtime_bootstrap():
 
 
 @pytest.mark.parametrize("mode,distro,expected", [
-    ("success", "ubuntu", 0), ("update_failure", "ubuntu", 100),
-    ("success", "debian", 1),
+    ("preinstalled", "ubuntu", 0),
+    ("primary", "ubuntu", 0),
+    ("fallback", "ubuntu", 0),
+    ("update_failure", "ubuntu", 100),
+    ("download_failure", "ubuntu", 124),
+    ("fallback", "debian", 1),
+    ("local_failure", "ubuntu", 100),
+    ("local_timeout", "ubuntu", 124),
+    ("fallback_local_failure", "ubuntu", 100),
+    ("recovery_failure", "ubuntu", 124),
+    ("audit_failure", "ubuntu", 124),
+    ("audit_dirty", "ubuntu", 124),
 ])
 def test_signed_fallback_executes_bounded_commands_and_propagates_failure(tmp_path, mode, distro, expected):
-    """Shell orchestration only: fake OS/APT/runtime, no package installation."""
+    """Execute real shell control flow with fake OS/APT/runtime boundaries."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "calls.jsonl"
@@ -59,16 +72,33 @@ def test_signed_fallback_executes_bounded_commands_and_propagates_failure(tmp_pa
         path.chmod(0o755)
         return path
 
-    executable("dpkg-query", "#!/bin/sh\nexit 1\n")
+    executable("dpkg-query", "#!/bin/sh\n"
+               "if [ \"$APT_FAKE_MODE\" = preinstalled ]; then "
+               "printf 'install ok installed'; else exit 1; fi\n")
     for name in ("xvfb-run", "dbus-run-session"):
         executable(name, "#!/bin/sh\nexit 0\n")
     executable("sudo", f"#!{sys.executable}\n" + """
 import json,os,sys
 args=sys.argv[1:]
 with open(os.environ['APT_CALL_LOG'],'a') as stream: stream.write(json.dumps(args)+'\\n')
+mode=os.environ['APT_FAKE_MODE']
 alternate=any(arg.startswith('Dir::Etc::sourcelist=') for arg in args)
-if not alternate: sys.exit(100)
-if 'update' in args and os.environ['APT_FAKE_MODE']=='update_failure': sys.exit(100)
+if '--download-only' in args:
+    if not alternate and mode in ('fallback','update_failure','download_failure','fallback_local_failure'):
+        sys.exit(124)
+    if alternate and mode=='download_failure': sys.exit(124)
+elif 'update' in args:
+    if mode=='update_failure': sys.exit(100)
+elif '--no-download' in args:
+    if mode in ('local_failure','fallback_local_failure'): sys.exit(100)
+    if mode in ('local_timeout','recovery_failure','audit_failure','audit_dirty'): sys.exit(124)
+elif '--configure' in args:
+    if mode=='recovery_failure': sys.exit(124)
+elif '--audit' in args:
+    if mode=='audit_failure': sys.exit(100)
+    if mode=='audit_dirty': print('incomplete package')
+else:
+    sys.exit(99)
 """)
     runtime = executable("runtime-validation", f"#!{sys.executable}\n" + """
 import json,os
@@ -79,7 +109,6 @@ with open(os.environ['APT_CALL_LOG'],'a') as stream: stream.write(json.dumps(['r
     source = BOOTSTRAP.read_text()
     assert source.count(". /etc/os-release") == 1
     assert source.count("/usr/bin/python3 - <<'PY'") == 1
-    # Replace environment boundaries only; execute the actual shell logic.
     source = source.replace(". /etc/os-release", ". " + shlex.quote(str(os_release)))
     source = source.replace("/usr/bin/python3 - <<'PY'", shlex.quote(str(runtime)) + " - <<'PY'")
     target = tmp_path / "bootstrap.sh"
@@ -91,20 +120,59 @@ with open(os.environ['APT_CALL_LOG'],'a') as stream: stream.write(json.dumps(['r
     )
     assert result.returncode == expected, result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
+    if mode == "preinstalled":
+        assert calls == [["runtime-validation"]]
+        return
     assert "75s" in calls[0] and "Acquire::Retries=0" in calls[0]
+    assert "--download-only" in calls[0]
     if distro != "ubuntu":
         assert len(calls) == 1 and "unrecognized distro" in result.stderr
         return
-    fallback_update = calls[1]
-    assert "90s" in fallback_update and "update" in fallback_update
-    for option in ("Acquire::Retries=1", "Acquire::Languages=none",
-                   "Acquire::IndexTargets::deb::CNF::DefaultEnabled=false"):
-        assert option in fallback_update
-    sources = (tmp_path / "cifereca-gtk-ubuntu.sources.list").read_text()
-    assert sources.count("signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg") == 3
-    assert sources.count("https://") == 3 and "trusted=yes" not in sources
-    if mode == "update_failure":
-        assert len(calls) == 2  # No install or validation after failed update.
+
+    fallback = mode in ("fallback", "update_failure", "download_failure",
+                        "fallback_local_failure")
+    if fallback:
+        fallback_update = calls[1]
+        assert "90s" in fallback_update and "update" in fallback_update
+        for option in ("Acquire::Retries=1", "Acquire::Languages=none",
+                       "Acquire::IndexTargets::deb::CNF::DefaultEnabled=false"):
+            assert option in fallback_update
+        sources = (tmp_path / "cifereca-gtk-ubuntu.sources.list").read_text()
+        assert sources.count("signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg") == 3
+        assert sources.count("https://") == 3 and "trusted=yes" not in sources
+        if mode == "update_failure":
+            assert len(calls) == 2
+            return
+        assert "150s" in calls[2] and "--download-only" in calls[2]
+        if mode == "download_failure":
+            assert len(calls) == 3
+            return
+        local_index = 3
     else:
-        assert "150s" in calls[2] and "install" in calls[2]
-        assert calls[3] == ["runtime-validation"] and len(calls) == 4
+        local_index = 1
+
+    local = calls[local_index]
+    assert "150s" in local and "--no-download" in local
+    assert "--download-only" not in local
+    assert any(arg.startswith("Dir::Etc::sourcelist=") for arg in local) == fallback
+    if fallback:
+        assert [x for x in calls[2] if x.startswith("Dir::")] == [
+            x for x in local if x.startswith("Dir::")]
+    if expected == 0:
+        assert calls[local_index + 1:] == [["runtime-validation"]]
+    else:
+        recovery = calls[local_index + 1]
+        assert "60s" in recovery and recovery[-3:] == ["dpkg", "--configure", "-a"]
+        if mode == "recovery_failure":
+            assert len(calls) == local_index + 2
+            assert "recovery failed" in result.stderr
+        else:
+            audit = calls[local_index + 2]
+            assert "15s" in audit and audit[-2:] == ["dpkg", "--audit"]
+            assert len(calls) == local_index + 3
+            if mode in ("audit_failure", "audit_dirty"):
+                assert "recovery audit failed" in result.stderr
+            else:
+                assert "original installation failure preserved" in result.stderr
+        assert "transaction failed" in result.stderr
+        assert ["runtime-validation"] not in calls
