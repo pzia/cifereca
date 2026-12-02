@@ -243,6 +243,8 @@ class DetailPanel(Gtk.Box):
         cover.set_halign(Gtk.Align.START)
         cover.set_valign(Gtk.Align.START)
         header.append(cover)
+        from weakref import ref
+        self._last_header_cover = ref(cover)
         evidence = getattr(self, "_next_cover_evidence", None)
         document = getattr(self, "_next_cover_document_ref", None)
         if evidence is not None:
@@ -1336,6 +1338,26 @@ class DetailPanel(Gtk.Box):
             ("Fournisseur", item.provider),
         ])
         self._decorate(item)
+
+    def watch_search_occurrence(self, item, row_key):
+        """Watch an exact image-less occurrence without rerendering its detail."""
+        from .search_document_cover_bridge import _current, exact_remote_search_document
+        from .canonical_occurrence_cover import watch_canonical_cover
+        from weakref import ref
+        if _current(self.window, item, row_key) is None:
+            return
+        cover = getattr(self, "_last_header_cover", lambda: None)()
+        if cover is None:
+            return
+        panel_ref = ref(self)
+        def refresh(widget):
+            panel = panel_ref()
+            if panel is None or panel._last_header_cover() is not widget:
+                return
+            proof = exact_remote_search_document(panel.window, item, row_key)
+            if proof is not None:
+                panel._bind_cover(widget, None, cover_evidence=proof)
+        watch_canonical_cover(self.window, cover, refresh)
 
     def show_search_document(
         self, item: SearchResult, *, cover_evidence,

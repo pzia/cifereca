@@ -269,6 +269,9 @@ def _search_selected(self: SearchDetailHost, row: BookListItem | None) -> None:
         renderer(item, loading=True, cover_evidence=proof)
     else:
         self.search_page.detail.show_search(visual_search_item(self, item), loading=True)
+        watch = getattr(self.search_page.detail, "watch_search_occurrence", None)
+        if callable(watch):
+            watch(item, row.key)
     self._add_facets(self.search_page.detail, result_row(item), self.search_controls)
     self._add_local_book_actions(self.search_page.detail,result_row(item))
     self._request_cached_book_details("search", item.id, result_row(item))
@@ -478,6 +481,10 @@ def _apply_search_detail(
     else:
         presentation = visual_search_detail(self, item, detail)
         self.search_page.detail.show_item_detail(item, presentation)
+        watch = getattr(self.search_page.detail, "watch_search_occurrence", None)
+        row = self.search_page.selection.get_selected_item()
+        if callable(watch) and row is not None:
+            watch(item, row.key)
     self._add_facets(self.search_page.detail, result_row(item), self.search_controls)
     self._add_local_book_actions(self.search_page.detail, result_row(item))
     self._request_cached_book_details("search", item.id, result_row(item))
