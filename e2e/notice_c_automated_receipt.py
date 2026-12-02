@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic-only GTK evidence. Never generates a human review verdict."""
 import argparse
+import ast
 import hashlib
 from io import BytesIO
 import json
@@ -101,10 +102,56 @@ def closed_title_failure(report, sha):
     return {"failed_title_stage": stage, "failed_title_code": code}
 
 
+def closed_local_c_failure(report, sha):
+    """Fixed synthetic phase and AST assertion coordinate; no raw diagnostics."""
+    if (type(report) is not dict or report.get("git_sha") != sha
+            or report.get("status") != "FAIL"):
+        return {}
+    stages = {
+        "setup", "seed", "complete", "warm_n2_cold_n3", "distinct_c_shared_n3",
+        "invalidated_n2_warm_n3", "epub_priority_cold", "epub_priority_warm",
+        "epub_qualified_fallback", "catalogue_http_fallback", "postcommit_rebind",
+        "preview_decode_repair", "native_epub_foreign", "native_epub_exact_setup",
+        "native_epub_exact_search", "native_epub_exact_history",
+        "cold_project", "offline_project",
+    }
+    routes = ("library", "recent", "search", "loans", "history", "recommendations")
+    stages.update(f"{phase}_{route}_{step}"
+                  for phase in ("cold", "offline") for route in routes
+                  for step in ("route", "list", "detail"))
+    stages.update(f"offline_{route}_{variant}_late_aba" for route in routes
+                  for variant in ("list", "detail"))
+    stages.update(f"native_epub_{phase}_{route}" for phase in ("cold", "warm")
+                  for route in ("library", "recent", "search"))
+    stage = report.get("local_c_stage")
+    if type(stage) is not str or stage not in stages:
+        return {}
+    result = {"failed_local_c_stage": stage}
+    code = report.get("local_c_failure_code")
+    if type(code) is not str or code not in {"assertion", "runtime"}:
+        return result
+    result["failed_local_c_code"] = code
+    line = report.get("local_c_assertion_line")
+    if code == "assertion" and type(line) is int:
+        try:
+            tree = ast.parse((ROOT / "e2e/notice_c_local_views_contract.py").read_text(
+                encoding="utf-8"))
+            permitted = {node.lineno for node in ast.walk(tree)
+                         if isinstance(node, ast.Assert)}
+            if line in permitted:
+                result["failed_local_c_assertion_line"] = line
+        except (OSError, ValueError, SyntaxError):
+            pass
+    return result
+
+
 def read_title_failure(target, scenario, sha):
     try:
         report = json.loads(generic.read_regular(target / scenario / "screen.json", 8 * 1024 * 1024))
-        return closed_title_failure(report, sha)
+        result = closed_title_failure(report, sha)
+        if scenario.startswith("book-detail-"):
+            result.update(closed_local_c_failure(report, sha))
+        return result
     except (generic.ReviewError, OSError, ValueError):
         return {}
 
