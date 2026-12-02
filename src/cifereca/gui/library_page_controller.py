@@ -40,6 +40,8 @@ def invalidate_library_consultation(window, *, control=None):
     window._library_scope_generation += 1
     from .consultation_search import invalidate_consultation_search
     invalidate_consultation_search(window)
+    from .consultation_recent import invalidate_consultation_recent
+    invalidate_consultation_recent(window)
     window._library_entries_cache = []
     render = getattr(window, "_render_library", None)
     if callable(render):
@@ -108,7 +110,7 @@ def update_library_consultation_controls(window):
     header = getattr(window, "consultation_button", None)
     if header is not None:
         header.set_tooltip_text(
-            "Consultation Bibliothèque : profil actif, Ensemble ou groupes nommés. "
+            "Consultation Bibliothèque, Recherche locale et Récupérations : profil actif, Ensemble ou groupes nommés. "
             "Cliquez pour changer de vue ; identité et comptes actifs inchangés."
         )
     refresh_button = getattr(window, "_library_refresh_button", None)

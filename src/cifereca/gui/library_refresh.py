@@ -106,7 +106,8 @@ def retire_outdated_library_snapshot(window):
 
 def _recent_scope(window):
     scope = _library_scope(window)
-    return scope[:4] if scope is not None else None
+    # Recent consumes the same explicit read scope as Library and Search.
+    return scope
 
 
 def retire_outdated_recent_snapshot(window):
@@ -450,7 +451,8 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
         # Core instance and identity. UI navigation or window teardown is
         # not source revocation; only GTK delivery belongs to those guards.
         # The Core read accepts an explicit identity and no supplier GET.
-        return service.recent_acquisitions(identity_id=identity_id)
+        from cifereca.gui.consultation_recent import read_consultation_recent
+        return read_consultation_recent(service, identity_id=identity_id, witness=scope)
     def ok(items: list[dict[str, Any]]) -> None:
         if (getattr(self, "_closed", False) or self.service is not service or
                 request_generation != self._recent_refresh_generation):
@@ -465,9 +467,9 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
                 or (scope is not None and not _same_library_scope(scope, _recent_scope(self)))):
             self.refresh_recent()
             return
-        self._show_recent_entries(items)
         self._recent_loaded_generation = generation
         self._recent_loaded_scope = scope
+        self._show_recent_entries(items)
     def err(exc: BaseException) -> None:
         if (getattr(self, "_closed", False) or self.service is not service or
                 request_generation != self._recent_refresh_generation):
