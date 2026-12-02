@@ -352,6 +352,8 @@ def test_plugin_c_missing_n2_service_never_falls_back_to_raw_url():
             ),
         ),
     )
+    cell._plugin_native_facts = lambda item: _method("_plugin_native_facts")(cell, item)
+    assert cell._plugin_native_facts(visible) is None
     _method("_thumbnail_changed")(cell, visible)
     assert calls == [
         ((loader, None), {"priority": 10}),
