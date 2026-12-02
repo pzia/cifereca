@@ -296,6 +296,9 @@ def verify_local_notice_c_views(window, later, capture, report, complete, *, lat
                 if isinstance(child, CoverView):
                     child.reset()
             window.view_stack.remove(matrix)
+        saved_native = state.pop("canonical_native_saved", {})
+        for name, value in saved_native.items():
+            setattr(window, name, value)
         if state.pop("attached", False):
             # Revoke the fixture bindings before restoring the normal loader.
             plugin = state.pop("recommendations_plugin", None)
@@ -1662,10 +1665,161 @@ epub_metadata._publish_cover(data, "png")
                                             assert window.service._account_context_epoch == account_epoch
                                             assert window.service._source_context_epoch == source_epoch
                                             report["checks"]["P1_8154_native_local_epub_three_views"] = True
+                                            verify_occurrences()
+
+                                    def verify_occurrences():
+                                        # Exercise the native consumers of an admitted Library
+                                        # packet, without fabricating a public/plugin receipt.
+                                        from cifereca.core.local_cover_evidence import bind_canonical_local_cover_sources
+                                        from cifereca.gui.canonical_occurrence_cover import (
+                                            CanonicalCoverProjection, projection_context,
+                                            rebind_canonical_covers,
+                                        )
+                                        from cifereca.gui.search_document_cover_bridge import search_cover_context
+                                        saved_names = ("_canonical_cover_projection",
+                                                       "_online_source_context", "_online_cover_context")
+                                        state["canonical_native_saved"] = {
+                                            name: getattr(window, name, None) for name in saved_names
+                                        }
+                                        source = (owner, "fixture-c-a", "fixture-card",
+                                                  "fixture-buyer", "edition-a")
+                                        admitted = dict(local)
+                                        bind_canonical_local_cover_sources(
+                                            {admitted["key"]: admitted},
+                                            {source: {(admitted["key"], admitted["artifact_id"])}},
+                                            identity_id=owner,
+                                        )
+                                        evidence = admitted["_exact_local_cover_evidence"]
+                                        assert evidence.canonical_sources == (source,)
+                                        context = projection_context(window)
+                                        assert context is not None
+                                        projection = CanonicalCoverProjection(context, (admitted,))
+                                        window._canonical_cover_projection = projection
+                                        history = HistoryItem(
+                                            id="fixture-native-history", provider="fixture-branch",
+                                            medium="digital", record_id=source[4], title=title,
+                                            author=author, thumbnail_url=None,
+                                            source_provider=source[1], source_credential=source[2],
+                                            source_account_id=source[3], identity_id=owner,
+                                            borrowed_at="2026-10-01", returned_at="2026-10-15",
+                                        )
+                                        remote = SearchResult(
+                                            id="fixture-native-remote", record_id=source[4],
+                                            docbase="digital-books", medium="digital", title=title,
+                                            author=author, type="book", format="EPUB", publisher=None,
+                                            published_at=None, description=None, thumbnail_url=None,
+                                            friendly_url=None, scenario="search", source_provider=source[1],
+                                            source_credential=source[2], source_account_id=source[3],
+                                            owned=False, downloadable=False, download_url=None, metadata={},
+                                        )
+                                        initial = loader.stats()
+
+                                        def check_no_io():
+                                            assert (tuple(reads), tuple(gets), tuple(fallback_gets)) == before
+                                            assert physical.is_file()
+                                            assert loader.stats()["download_ok"] == base["download_ok"]
+
+                                        def finish_occurrences():
+                                            final = loader.stats()
+                                            assert final["n3_epub_miss"] == initial["n3_epub_miss"]
+                                            assert final["n3_epub_failed"] == initial["n3_epub_failed"]
+                                            assert final["n3_epub_hit"] >= initial["n3_epub_hit"] + 4
+                                            check_no_io()
+                                            assert projection_context(window) == context
+                                            report["checks"]["P1_8154_native_epub_exact_occurrences"] = True
+                                            report["checks"]["P1_8154_native_epub_occurrence_revoke_aba"] = True
                                             report["local_c_stage"] = "complete"
                                             cleanup()
                                             window.present()
                                             complete()
+
+                                        def show_occurrence(index):
+                                            if index == 2:
+                                                finish_occurrences()
+                                                return
+                                            route = ("search", "history")[index]
+                                            report["local_c_stage"] = "native_epub_exact_" + route
+                                            window.navigate(route)
+                                            if route == "search":
+                                                query = QueryState(text=title, field="all", scope="all")
+                                                window.search_controls.set_state(query, notify=False)
+                                                window._populate_local_search([])
+                                                window._online_source_context = (query.text, query.field,
+                                                                                 query.scope, owner)
+                                                window._online_cover_context = search_cover_context(window)
+                                                window._populate_search([remote], announce=False)
+                                            else:
+                                                window.service.last_history = [history]
+                                                window._populate_history([history])
+                                            page = getattr(window, route + "_page")
+                                            if page._narrow_master_detail and page._narrow_detail_visible:
+                                                page.detail_back.emit("clicked")
+                                            page.selection.set_selected(0xFFFFFFFF)
+                                            assert page.store.get_n_items() == 1
+                                            row = page.store.get_item(0)
+                                            assert row._cover_document_ref == evidence.scope
+                                            field = ("_cover_search_evidence" if index == 0
+                                                     else "_cover_history_evidence")
+                                            assert getattr(row, field).local_evidence == evidence
+
+                                            def current_cover(variant):
+                                                if variant == "list":
+                                                    covers = [cell.cover for cell in walk(page)
+                                                              if isinstance(cell, BookListCell)
+                                                              and cell.get_mapped()
+                                                              and cell._bound_key == row.key]
+                                                else:
+                                                    covers = [cover for cover in walk(page.detail)
+                                                              if isinstance(cover, CoverView)
+                                                              and cover.get_mapped()]
+                                                return covers[0] if len(covers) == 1 else None
+
+                                            def painted(variant, deadline, retired=None):
+                                                cover = current_cover(variant)
+                                                if not (cover is not None and cover._request is not None
+                                                        and cover._request.still_current
+                                                        and cover._request.source_uri == evidence.embedded.candidate.url
+                                                        and isinstance(cover.picture.get_paintable(), Gdk.Texture)
+                                                        and not cover.placeholder.get_visible()
+                                                        and not cover.spinner.get_visible()):
+                                                    assert monotonic() < deadline, (
+                                                        report["local_c_stage"] + "/" + variant
+                                                        + ("/ABA" if retired is not None else ""))
+                                                    later(40, guard(lambda: painted(variant, deadline, retired)))
+                                                    return
+                                                texture = cover.picture.get_paintable()
+                                                with Image.open(BytesIO(texture.save_to_png_bytes().get_data())) as image:
+                                                    rgb = image.convert("RGB")
+                                                    assert rgb.tobytes() == bytes((39, 154, 74)) * (rgb.width * rgb.height)
+                                                    assert signatures[variant] == (
+                                                        rgb.size, hashlib.sha256(rgb.tobytes()).hexdigest())
+                                                check_no_io()
+                                                if retired is None:
+                                                    request = cover._request
+                                                    window._canonical_cover_projection = None
+                                                    rebind_canonical_covers(window)
+                                                    assert not request.still_current
+                                                    assert cover.picture.get_paintable() is None
+                                                    assert cover.placeholder.get_visible()
+                                                    # Same exact source and snapshot A -> absent -> A:
+                                                    # no new selection, route, or row reconstruction.
+                                                    window._canonical_cover_projection = projection
+                                                    rebind_canonical_covers(window)
+                                                    later(40, guard(lambda: painted(
+                                                        variant, monotonic() + 8, request)))
+                                                    return
+                                                assert cover._request is not retired
+                                                assert not retired.still_current
+                                                assert page.store.get_item(0) is row
+                                                if variant == "list":
+                                                    page.selection.set_selected(0)
+                                                    later(80, guard(lambda: painted("detail", monotonic() + 8)))
+                                                else:
+                                                    show_occurrence(index + 1)
+
+                                            later(80, guard(lambda: painted("list", monotonic() + 8)))
+
+                                        show_occurrence(0)
 
                                     def run_step(index):
                                         phase, route = steps[index]
