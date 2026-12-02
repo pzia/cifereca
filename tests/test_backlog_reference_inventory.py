@@ -202,10 +202,30 @@ def test_workflow_same_jobs_guarded_nominal_and_read_only_inventory():
     assert 'if: >-\n      false &&' not in delegated
     assert "inputs.mode == 'stock-cycle'" in delegated
     assert 'contains(github.event.comment.body, \'"mode":"stock-cycle"\')' in delegated
-    for mode in ('reference-inventory', 'unit-preview', 'probe', 'flow-purge', 'stock-purge'):
+    for mode in ('reference-inventory', 'unit-preview', 'probe'):
         assert f'"mode":"{mode}"' not in delegated
         assert f"inputs.mode == '{mode}'" not in delegated
-    assert "vars.BACKLOG_STOCK_ENABLED == 'true'" in delegated
+    condition = delegated.split('if: >-\n', 1)[1].split('    concurrency:', 1)[0]
+    normalized = ' '.join(condition.split())
+    for mode, switch in (
+        ('stock-cycle', 'BACKLOG_STOCK_ENABLED'),
+        ('flow-purge', 'BACKLOG_FLOW_PURGE_ENABLED'),
+        ('stock-purge', 'BACKLOG_STOCK_PURGE_ENABLED'),
+    ):
+        route = (
+            f"(vars.{switch} == 'true' && "
+            f"((github.event_name == 'workflow_dispatch' && inputs.mode == '{mode}') || "
+            f"(github.event_name == 'issue_comment' && "
+            f"contains(github.event.comment.body, '\"mode\":\"{mode}\"'))))"
+        )
+        assert route in normalized
+    for guard in ("github.repository == 'pzia/cifereca'", "github.ref == 'refs/heads/main'",
+                  "github.run_attempt == 1", "github.actor == 'pzia'",
+                  "github.actor == github.triggering_actor", "github.event.issue.number == 8564",
+                  "github.event.issue.state == 'closed'", "!github.event.issue.pull_request",
+                  "startsWith(github.event.comment.body, 'BACKLOG-DELEGATED v1')"):
+        assert guard in normalized
+    assert "permissions:\n      contents: write\n      issues: write" in delegated
     assert "vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true'" in delegated
     assert 'group: backlog-compaction\n      cancel-in-progress: false' in delegated
     nominal = jobs['flow-compact']
