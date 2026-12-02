@@ -1834,11 +1834,53 @@ epub_metadata._publish_cover(data, "png")
                                                         and isinstance(cover.picture.get_paintable(), Gdk.Texture)
                                                         and not cover.placeholder.get_visible()
                                                         and not cover.spinner.get_visible()):
-                                                    assert monotonic() < deadline, (
-                                                        report["local_c_stage"] + "/" + variant
-                                                        + ("/ABA" if retired is not None else ""))
-                                                    later(40, guard(lambda: painted(variant, deadline, retired)))
-                                                    return
+                                                    if monotonic() < deadline:
+                                                        later(40, guard(lambda: painted(variant, deadline, retired)))
+                                                        return
+                                                    # Closed AST coordinates discriminate the exact
+                                                    # failing predicate, without publishing any URI,
+                                                    # source object, image, account or exception text.
+                                                    if variant == "list":
+                                                        if retired is None:
+                                                            assert cover is not None
+                                                            assert cover._request is not None
+                                                            assert cover._request.still_current
+                                                            assert cover._request.source_uri == evidence.embedded.candidate.url
+                                                            assert cover._document_check is not None and cover._document_check()
+                                                            assert isinstance(cover.picture.get_paintable(), Gdk.Texture)
+                                                            assert not cover.placeholder.get_visible()
+                                                            assert not cover.spinner.get_visible()
+                                                        else:
+                                                            assert cover is not None
+                                                            assert cover._request is not None
+                                                            assert cover._request is not retired
+                                                            assert cover._request.still_current
+                                                            assert cover._request.source_uri == evidence.embedded.candidate.url
+                                                            assert cover._document_check is not None and cover._document_check()
+                                                            assert isinstance(cover.picture.get_paintable(), Gdk.Texture)
+                                                            assert not cover.placeholder.get_visible()
+                                                            assert not cover.spinner.get_visible()
+                                                    else:
+                                                        if retired is None:
+                                                            assert cover is not None
+                                                            assert cover._request is not None
+                                                            assert cover._request.still_current
+                                                            assert cover._request.source_uri == evidence.embedded.candidate.url
+                                                            assert cover._document_check is not None and cover._document_check()
+                                                            assert isinstance(cover.picture.get_paintable(), Gdk.Texture)
+                                                            assert not cover.placeholder.get_visible()
+                                                            assert not cover.spinner.get_visible()
+                                                        else:
+                                                            assert cover is not None
+                                                            assert cover._request is not None
+                                                            assert cover._request is not retired
+                                                            assert cover._request.still_current
+                                                            assert cover._request.source_uri == evidence.embedded.candidate.url
+                                                            assert cover._document_check is not None and cover._document_check()
+                                                            assert isinstance(cover.picture.get_paintable(), Gdk.Texture)
+                                                            assert not cover.placeholder.get_visible()
+                                                            assert not cover.spinner.get_visible()
+                                                    assert False, "native EPUB occurrence paint deadline"
                                                 texture = cover.picture.get_paintable()
                                                 with Image.open(BytesIO(texture.save_to_png_bytes().get_data())) as image:
                                                     rgb = image.convert("RGB")
