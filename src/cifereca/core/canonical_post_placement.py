@@ -42,9 +42,21 @@ def verified_post_placement_duplicates(
                 or row[2] != "sha256:" + row[4]):
             return ()
         identity, target, artifact_id, _, digest, size = row
+        # #2433: the common single-placement replay has no candidate to
+        # verify. Return only an empty advisory result, not a proof of
+        # absence or permission to expire a checkpoint. The caller still
+        # executes the independently guarded checkpoint expiry path.
+        candidates = db.execute(
+            "SELECT placement_id,path FROM placements "
+            "WHERE identity_id=? AND artifact_id=? AND state='present' "
+            "AND placement_id<>? ORDER BY placement_id LIMIT ?",
+            (identity, artifact_id, placement_id, _MAX_SCAN_ROWS + 1),
+        ).fetchall()
+        if not candidates:
+            return ()
         # This probe runs after EVERY successful B/present-attested replay.
         # Inspect the one owner's directory, not the complete user registry.
-        # Both queries share the Placement/Artifact SQLite snapshot.
+        # For nonempty candidates retain all owner and physical checks.
         owner_row = db.execute(
             "SELECT directory_name FROM identities WHERE identity_id=?",
             (identity,),
@@ -70,12 +82,6 @@ def verified_post_placement_duplicates(
             owner_directory=owner_dir,
         ):
             return ()
-        candidates = db.execute(
-            "SELECT placement_id,path FROM placements "
-            "WHERE identity_id=? AND artifact_id=? AND state='present' "
-            "AND placement_id<>? ORDER BY placement_id LIMIT ?",
-            (identity, artifact_id, placement_id, _MAX_SCAN_ROWS + 1),
-        ).fetchall()
         if len(candidates) > _MAX_SCAN_ROWS:
             # Never silently take a subset of an unbounded SQLite snapshot.
             raise ValueError("canonical_dedup_candidates_over_budget")
