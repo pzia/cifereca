@@ -195,6 +195,8 @@ def invalidate_library(self) -> None:
     from .search_snapshot_refresh import invalidate_search_snapshot
     invalidate_search_snapshot(self)
     self._canonical_cover_projection = None
+    from .canonical_occurrence_cover import rebind_canonical_covers
+    rebind_canonical_covers(self)
     if getattr(self, "_library_refresh_pending", False):
         self._library_refresh_dirty = True
         _trace_library_request(self, "publication", "follow_up")
@@ -229,6 +231,8 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     if control is not None or replaced:
         self._library_refresh_dirty = False
     self._canonical_cover_projection = None
+    from .canonical_occurrence_cover import rebind_canonical_covers
+    rebind_canonical_covers(self)
     self._library_refresh_pending = True
     self._library_pending_scope = scope
     self._library_refresh_explicit_pending = control is not None
@@ -297,6 +301,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             self._canonical_cover_projection = CanonicalCoverProjection(
                 canonical_context, tuple(entries),
             )
+            rebind_canonical_covers(self)
         self._show_library_entries(entries)
         _set_library_startup_status(self, local_only=local_only)
         # The same scoped snapshot drives the Library provider selector:

@@ -844,6 +844,32 @@ class BookListCell(Gtk.Box):
             options["minimum_revision"] = revision
         return options
 
+    def _rebind_canonical_cover(self):
+        item = self._thumbnail_item
+        if item is None:
+            return
+        from .search_document_cover_bridge import exact_remote_search_document
+        from .history_document_cover_bridge import exact_history_document_evidence
+        old = getattr(item, "_cover_search_evidence", None)
+        history = getattr(item, "_cover_history_evidence", None)
+        if old is not None:
+            current = exact_remote_search_document(self.window, old.source_item, old.row_key)
+            field = "_cover_search_evidence"
+        elif history is not None:
+            old = history
+            current = exact_history_document_evidence(self.window, old.source_item)
+            field = "_cover_history_evidence"
+        else:
+            return
+        if current == old:
+            return
+        if current is None:
+            self.cover.reset()
+            return
+        setattr(item, field, current)
+        item._cover_document_ref = current.document
+        self._thumbnail_changed(item)
+
     def _thumbnail_changed(self, item: BookListItem) -> None:
         if self._thumbnail_item is not item or self._bound_key != item.key:
             return
@@ -887,6 +913,8 @@ class BookListCell(Gtk.Box):
         self._bind_epoch += 1
         binding_epoch = self._bind_epoch
         self._bound_key = item.key
+        from .canonical_occurrence_cover import watch_canonical_cover
+        watch_canonical_cover(self.window, self, type(self)._rebind_canonical_cover)
         row_key = item.key
 
         def guard_link(callback):

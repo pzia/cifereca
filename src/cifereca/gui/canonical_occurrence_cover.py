@@ -60,3 +60,19 @@ def canonical_cover_for_occurrence(window, item, row_key=None):
     coordinates = (context[0], item.source_provider, item.source_credential,
                    item.source_account_id, item.record_id)
     return exact_canonical_local_cover(coordinates, projection.rows)
+
+
+def watch_canonical_cover(window, widget, callback):
+    """Weak widget registry; only existing visible cover bindings are refreshed."""
+    from weakref import WeakKeyDictionary
+    registry = getattr(window, "_canonical_cover_widgets", None)
+    if registry is None:
+        registry = WeakKeyDictionary()
+        window._canonical_cover_widgets = registry
+    registry[widget] = callback
+
+
+def rebind_canonical_covers(window):
+    for widget, callback in tuple(getattr(window, "_canonical_cover_widgets", {}).items()):
+        if widget.get_mapped():
+            callback(widget)

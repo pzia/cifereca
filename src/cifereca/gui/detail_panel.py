@@ -157,6 +157,27 @@ class DetailPanel(Gtk.Box):
             search_document_is_current,
         )
 
+        if type(cover_evidence) in (VerifiedSearchDocumentCover, VerifiedHistoryCoverEvidence):
+            from .canonical_occurrence_cover import watch_canonical_cover
+            from weakref import ref
+            panel_ref = ref(self)
+            def refresh(widget):
+                panel = panel_ref()
+                if panel is None:
+                    return
+                from .search_document_cover_bridge import exact_remote_search_document
+                from .history_document_cover_bridge import exact_history_document_evidence
+                if type(cover_evidence) is VerifiedSearchDocumentCover:
+                    current = exact_remote_search_document(
+                        panel.window, cover_evidence.source_item, cover_evidence.row_key)
+                else:
+                    current = exact_history_document_evidence(panel.window, cover_evidence.source_item)
+                if current is None:
+                    widget.reset()
+                elif current != cover_evidence:
+                    panel._bind_cover(widget, None, cover_evidence=current)
+            watch_canonical_cover(self.window, cover, refresh)
+
         if type(cover_evidence) is VerifiedSearchDocumentCover:
             service = getattr(self.window, "document_covers", None)
             document = cover_evidence.document
