@@ -309,8 +309,12 @@ def test_bnf_synthetic_empty_inventory_is_not_negative_rights_evidence():
         assert empty.branch_claims_complete("bnf_html", "digital")
         rights = s.rights_observation_snapshot(a)
         resources = s.downloadable_resource_snapshot(a)
-        assert not rights.rights and rights.coverage == "partial"
-        assert not resources.resources and resources.coverage == "partial"
+        assert not rights.rights and rights.coverage == "complete"
+        assert not resources.resources and resources.coverage == "complete"
+        assert rights.status == resources.status == "success"
+        assert rights.pagination_complete is resources.pagination_complete is True
+        assert not rights.authorizes_negative_reconciliation
+        assert not rights.authorizes_mutation
         assert resources.scope == rights.scope
         assert resources.branch == rights.branch == "bnf_html"
         assert not resources.authorizes_negative_reconciliation
