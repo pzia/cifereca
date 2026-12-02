@@ -41,6 +41,8 @@ def test_passive_navigation_never_adopts_old_scope(change):
     host = _harness()
     host.service.library_entries = Mock(return_value=[{"identity_id": "alice"}])
     host.service.library_entries_all_profiles = Mock(return_value=[])
+    # The mode switch reads the explicit real roster, not the result rows.
+    host.service.identities = [NS(identity_id="alice"), NS(identity_id="bob")]
     host.refresh_library()
     old = host.runner.requests[-1]
     old_result = old.work()

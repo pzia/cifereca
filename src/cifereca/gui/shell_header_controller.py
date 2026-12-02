@@ -79,6 +79,16 @@ def create_shell_header(window, *, Gtk, Adw, Gio, Pango):
     # Consultation is independent of identity and delegation selection.
     from .library_page_controller import toggle_library_consultation
     window.consultation_button = Gtk.Button(label="Vue : profil")
+    # Keep the new global control within the existing narrow-header budget.
+    # Preserve the full label for assistive technology even when ellipsized.
+    shrink_consultation = getattr(window.consultation_button, "set_can_shrink", None)
+    if callable(shrink_consultation):
+        shrink_consultation(True)
+    else:
+        child_getter = getattr(window.consultation_button, "get_child", None)
+        child = child_getter() if callable(child_getter) else None
+        if child is not None:
+            child.set_ellipsize(Pango.EllipsizeMode.END)
     window.consultation_button.set_tooltip_text(
         "Périmètre de consultation de la Bibliothèque : profil actif ou Ensemble. "
         "L’identité et les comptes actifs ne changent pas."
@@ -91,7 +101,7 @@ def create_shell_header(window, *, Gtk, Adw, Gio, Pango):
     window.shell_menu = Gtk.PopoverMenu.new_from_model(Gio.Menu())
     window.pages_menu_button.set_popover(window.shell_menu)
     # One ordered box makes the menu the rightmost application control.
-    controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
     window.statistics_button=Gtk.Button(label="— livres · — prêts")
     # Full semantic text remains the accessible label and opens the same
     # dialog, but must not impose its natural width on the entire window.
