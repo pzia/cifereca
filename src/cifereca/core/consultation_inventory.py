@@ -123,6 +123,9 @@ def read_inventory_observations(service, *, members, viewer, kind):
             if key in observations:
                 conflicts.add(key)
             observations[key] = view
+            if len(observations) > 20000:
+                # A truncated cohort cannot prove key uniqueness.
+                return ()
     if source_context_epoch(service) != epoch:
         return ()
     return tuple(value for key, value in observations.items() if key not in conflicts)

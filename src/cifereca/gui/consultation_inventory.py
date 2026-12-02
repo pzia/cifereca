@@ -116,7 +116,7 @@ def refresh_inventory(window, kind, *, control=None, reuse=False):
     window.runner.submit(
         "Consultation des observations locales…", work, done,
         control=control, priority=TaskPriority.USER_ACTION if control is not None else TaskPriority.NORMAL,
-        kind="consultation-inventory",
+        kind=kind, origin="user" if control is not None else "automatic",
     )
 
 

@@ -44,6 +44,8 @@ def invalidate_library_consultation(window, *, control=None):
     invalidate_consultation_recent(window)
     from .consultation_inventory import invalidate_consultation_inventory
     invalidate_consultation_inventory(window)
+    from .consultation_sources import update_consultation_sources
+    update_consultation_sources(window)
     window._library_entries_cache = []
     render = getattr(window, "_render_library", None)
     if callable(render):
