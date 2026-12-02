@@ -101,7 +101,7 @@ doivent être livrés en PR distinctes avec CI/GTK sur HEAD exact.
 - #7936 : invalidation du diagnostic ponctuel après édition, y compris ABA.
 - #7939 : choix DisplayProfile Android/Desktop et correction explicite des anciennes valeurs hors domaine ; aucune conversion silencieuse.
 - #7940 : options URL Kobo, Paris et Gallica déclarées avec HTTP/HTTPS ; validation syntaxique, sans changement de transport ni réécriture automatique. Les valeurs historiques hors contrat nécessitent une correction explicite avant sauvegarde.
-- #7941 : observation locale du lifecycle en cours de réception ; ne pas confondre connexion observée, diagnostic ponctuel, Sync et autorisation métier.
-- La recette native multi-comptes existe dans `e2e/settings_account_lifecycle_acceptance.py` ; les verdicts effectifs et le HEAD exact restent à consigner avant clôture.
+- #7941 : réception finale consignée le 24/11/2026 dans [#5540/7124900798](https://github.com/pzia/cifereca/issues/5540#issuecomment-7124900798). HEAD `8803db7b36e29f5ecf0115d0cec3b7ebe83aa31a`, squash `5552518195074d598efb9d609f96b53f3a2bff96` ; PR CI 45346201042, AST 45346201023, installation complète 45346201095 et GTK 45346201115 SUCCESS selon la réception historique. Ne pas confondre connexion observée, diagnostic ponctuel, Sync et autorisation métier.
+- Recette native multi-comptes dans `e2e/settings_account_lifecycle_acceptance.py` : baselines GTK 1366/1600 PASS, recette intégrée 960/1366/1600, matrice #7942 intégrée. #5540 clos le 24/11 sur réception technique, sans qualification fournisseur réelle ni mutation fournisseur. Ces verdicts historiques ne sont pas un nouveau test sur main courant.
 
 Les écarts ci-dessus datés du 14 novembre constituent un historique, non une liste de travaux à refaire. Aucune qualification fournisseur réelle ni quota officiel nouveau n'est revendiqué.
