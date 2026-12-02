@@ -507,3 +507,170 @@ def publish_completed_acquisition(
         if transaction_guard is not None and transaction_guard(db) is not True:
             raise ValueError("canonical_publication_policy_changed")
     return PublicationResult(artifact_id, placement_id, source_id, origin_ids, changed)
+
+@dataclass(frozen=True, slots=True)
+class ManualReaderPublication:
+    artifact_id: str
+    placement_id: str
+    origin_link_id: str
+    changed: bool
+
+
+def _commit_reader_manual_placement(
+    storage, *, library_root, path, operation_id, shared_lock,
+    context_current, transaction_guard,
+):
+    """Private B-commit for an already journaled independent reader copy.
+
+    This is not a copy or an admission API. The caller must own the ordinary
+    acquisition lease, a freshly consumed consent, the ready journal and the
+    final-file visibility fence. Never synthesize a provider SourceReference.
+    Context guard is memory/physical-only; transaction guard uses this db.
+    """
+    from ..locking import InterProcessLock
+    from ..paths import acquisition_lock_file
+
+    def current():
+        return (type(shared_lock) is InterProcessLock
+                and shared_lock.path == acquisition_lock_file(create=False)
+                and shared_lock.consumer_current()
+                and callable(context_current) and context_current() is True)
+
+    prefix = "manual-reader:"
+    if (not current() or not callable(transaction_guard)
+            or type(operation_id) is not str or not operation_id.startswith(prefix)
+            or len(operation_id) != len(prefix) + 64
+            or any(c not in "0123456789abcdef" for c in operation_id[len(prefix):])
+            or not isinstance(library_root, Path) or not isinstance(path, Path)):
+        raise ValueError("reader_publication_not_admitted")
+    def ledger(db):
+        row = db.execute(
+            "SELECT provider_id,credential_id,account_id,entitlement_id,identity_id,"
+            "item_id,status,strategy,executor,artifact_id,metadata_json "
+            "FROM acquisition_ledger WHERE acquisition_id=?", (operation_id,),
+        ).fetchone()
+        return tuple(row) if row is not None else None
+
+    with storage._lock, storage._connect() as db:
+        witness = ledger(db)
+    if (witness is None or witness[:4] != ("manual", "manual", None, None)
+            or witness[6] not in ("reader_import_ready", "reader_import_published")
+            or witness[7:9] != ("manual_reader_stage", "core")
+            or (witness[6] == "reader_import_ready" and witness[9] is not None)):
+        raise ValueError("reader_publication_ready_required")
+    owner, digest = witness[4:6]
+    try:
+        data = json.loads(witness[10])
+        source, final = data["source"], data["final"]
+        fmt, size = source["format_hint"], source["size"]
+        if (data.get("schema") != "reader-import-ready.v1"
+                or source["identity_id"] != owner or source["sha256"] != digest
+                or type(size) is not int or not 0 < size <= 16 * 1024 * 1024
+                or fmt not in ("epub", "kepub") or source["observed_format"] != "epub"
+                or source["protection"] != "not_detected"
+                or type(digest) is not str or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)):
+            raise ValueError("reader_publication_source_unverified")
+        coordinates = (owner, source["device_id"], source["fingerprint"],
+                       source["relative_path"], digest, size, fmt)
+        expected_id = prefix + hashlib.sha256(json.dumps(
+            coordinates, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+        if expected_id != operation_id:
+            raise ValueError("reader_publication_scope_changed")
+        profiles = [p for p in storage.identities() if p.get("identity_id") == owner]
+        if len(profiles) != 1:
+            raise ValueError("reader_publication_profile_unknown")
+        directory = profiles[0]["directory_name"]
+        target = _physical_target(path, library_root, directory)
+        # The final file must be at the exact journaled location. No other
+        # existing path, even identical bytes, can supply this receipt.
+        if final["path"] != str(target) or target != path:
+            raise ValueError("reader_publication_target_changed")
+        before = os.stat(target, follow_symlinks=False)
+        pin = [getattr(before, k) for k in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")]
+        if (pin != final["pin"] or before.st_size != size or before.st_nlink != 1
+                or not stat.S_ISREG(before.st_mode)
+                or not isinstance(data.get("pin"), list) or len(data["pin"]) != 5
+                or pin[:2] == data["pin"][:2]
+                or LocalCatalog._media_format(target) != fmt
+                or LocalCatalog.sha256(target) != digest or not _same_file(target, before)):
+            raise ValueError("reader_publication_bytes_changed")
+    except (OSError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("reader_publication_unverified") from exc
+
+    artifact_id = "sha256:" + digest
+    placement_id = _stable("placement", str(target))
+    origin_id = _stable("origin", "manual", owner, artifact_id, operation_id)
+    now = int(time.time())
+    def target_current():
+        return (_physical_target(target, library_root, directory) == target
+                and _same_file(target, before)
+                and target.stat(follow_symlinks=False).st_nlink == 1)
+
+    with _canonical_write_transaction(storage) as db:
+        if (not current() or transaction_guard(db) is not True or ledger(db) != witness
+                or tuple(db.execute("SELECT directory_name FROM identities WHERE identity_id=?",
+                                    (owner,)).fetchone() or ()) != (directory,)
+                or db.execute("SELECT 1 FROM identities WHERE directory_name=? AND identity_id<>?",
+                              (directory, owner)).fetchone() is not None
+                or not target_current()):
+            raise ValueError("reader_publication_scope_changed")
+        if witness[6] == "reader_import_published":
+            recorded_id = data.get("placement_id")
+            placement = db.execute(
+                "SELECT placement_id,artifact_id,identity_id,state FROM placements WHERE path=?",
+                (str(target),)).fetchone()
+            origin = db.execute(
+                "SELECT origin_kind,identity_id,artifact_id,source_reference_id,evidence_ref,metadata_json "
+                "FROM origin_links WHERE origin_link_id=?", (origin_id,)).fetchone()
+            artifact = db.execute("SELECT sha256,size,media_format FROM artifacts WHERE artifact_id=?",
+                                  (artifact_id,)).fetchone()
+            if (not isinstance(recorded_id, str) or not recorded_id
+                    or data.get("origin_link_id") != origin_id or witness[9] != artifact_id
+                    or tuple(placement or ()) != (recorded_id, artifact_id, owner, "present")
+                    or tuple(artifact or ()) != (digest, size, fmt)
+                    or tuple(origin or ()) != ("manual", owner, artifact_id, None, operation_id,
+                       json.dumps({"kind": "reader_import", "source": source}, sort_keys=True))
+                    or not current() or transaction_guard(db) is not True or not target_current()):
+                raise ValueError("reader_publication_receipt_changed")
+            return ManualReaderPublication(artifact_id, recorded_id, origin_id, False)
+        # No adoption, even if the existing path/owner/bytes agree. Duplicate
+        # artifacts across profiles are acceptable; duplicate placements in
+        # the selected profile require reconciliation rather than a new copy.
+        if (db.execute("SELECT 1 FROM placements WHERE path=?", (str(target),)).fetchone()
+                or db.execute("SELECT 1 FROM placements WHERE identity_id=? AND artifact_id=?",
+                              (owner, artifact_id)).fetchone()
+                or db.execute("SELECT 1 FROM origin_links WHERE origin_link_id=?",
+                              (origin_id,)).fetchone()):
+            raise ValueError("reader_publication_conflict")
+        artifact = db.execute("SELECT artifact_id,sha256,size,media_format FROM artifacts WHERE sha256=?",
+                              (digest,)).fetchone()
+        if artifact is None:
+            db.execute("INSERT INTO artifacts(artifact_id,sha256,size,media_format,mime_type,metadata_json,created_at,updated_at) "
+                       "VALUES(?,?,?,?,?,?,?,?)",
+                       (artifact_id, digest, size, fmt, "application/epub+zip", "{}", now, now))
+        elif tuple(artifact) != (artifact_id, digest, size, fmt):
+            raise ValueError("reader_publication_artifact_collision")
+        placement_id = storage._available_placement_id_in_db(db, str(target), placement_id)
+        db.execute("INSERT INTO placements(placement_id,artifact_id,path,identity_id,provider_id,source_item_id,state,last_seen_at,metadata_json,created_at,updated_at) "
+                   "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (placement_id, artifact_id, str(target), owner, None, None, "present", now,
+                    json.dumps({"relative_path": str(target.relative_to(library_root.resolve())),
+                                "file_size": size, "mtime_ns": before.st_mtime_ns,
+                                "artifact_kind": "file"}, sort_keys=True), now, now))
+        # Manual evidence describes where the copy came from, not a right.
+        db.execute("INSERT INTO origin_links(origin_link_id,origin_kind,identity_id,artifact_id,source_reference_id,evidence_ref,metadata_json,created_at,updated_at) "
+                   "VALUES(?,?,?,?,?,?,?,?,?)",
+                   (origin_id, "manual", owner, artifact_id, None, operation_id,
+                    json.dumps({"kind": "reader_import", "source": source}, sort_keys=True), now, now))
+        completed = dict(data, placement_id=placement_id, origin_link_id=origin_id)
+        updated = db.execute("UPDATE acquisition_ledger SET status=?,artifact_id=?,metadata_json=?,updated_at=? "
+                             "WHERE acquisition_id=? AND status=? AND metadata_json=?",
+                             ("reader_import_published", artifact_id, json.dumps(completed, sort_keys=True),
+                              now, operation_id, "reader_import_ready", witness[10]))
+        if (updated.rowcount != 1 or not current() or transaction_guard(db) is not True
+                or not target_current()):
+            raise ValueError("reader_publication_revoked")
+    # Catalog enrichment remains the existing targeted index operation. No
+    # provider acquisition status='complete' is minted by this local commit.
+    return ManualReaderPublication(artifact_id, placement_id, origin_id, True)

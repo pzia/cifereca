@@ -14,13 +14,21 @@ from cifereca.library_files import safe_library_component, sha256_file
 from cifereca.filename_suffixes import split_filename_suffix
 from cifereca.core.derived_variant_region_paths import private_derived_path, PRIVATE_DERIVED_REGION
 
+from cifereca.core.device_usb_import_paths import reserved_reader_import_path
+
 JOURNAL_KEY = 'identity-directory-migration-v1'
 
 class DirectoryMigrationError(RuntimeError):
     pass
 
 
+def _reject_reader_import(path: Path):
+    if reserved_reader_import_path(path):
+        raise DirectoryMigrationError("Reçu d’import liseuse : migration non qualifiée.")
+
+
 def checked_tree(path: Path):
+    _reject_reader_import(path)
     if private_derived_path(path):
         raise DirectoryMigrationError("Zone privée de publication dérivée : migration non qualifiée.")
     if path.is_symlink():
@@ -46,6 +54,7 @@ def checked_tree(path: Path):
                 "Zone privée de publication dérivée : migration non qualifiée.")
         for name in (*directories, *files):
             node = Path(current) / name
+            _reject_reader_import(node)
             if node.is_symlink() or not (node.is_dir() or node.is_file()):
                 raise DirectoryMigrationError(f'Entrée non régulière refusée : {node}')
     if not seen:
@@ -70,6 +79,7 @@ def _migration_descendants(path: Path):
                 "Zone privée de publication dérivée : migration non qualifiée.")
         for name in (*directories, *files):
             node = Path(current) / name
+            _reject_reader_import(node)
             if private_derived_path(node):
                 raise DirectoryMigrationError(
                     "Zone privée de publication dérivée : migration non qualifiée.")

@@ -442,6 +442,22 @@ class TaskRunner:
 
     def _business_outcome(self, value: Any, kind: str) -> str:
         """One exact Core receipt for worker metrics and GTK task feedback."""
+        if kind == "reader-import":
+            from ..core.device_usb_import_staging import ReaderImportResult
+            if type(value) is not ReaderImportResult:
+                return "failed"
+            if value.status in ("published", "already_published", "published_projection_pending"):
+                operation = value.operation_id
+                if (type(operation) is not str or not operation.startswith("manual-reader:")
+                        or len(operation) != len("manual-reader:") + 64
+                        or any(c not in "0123456789abcdef" for c in operation[len("manual-reader:"):])):
+                    return "failed"
+                return "pending" if value.status == "published_projection_pending" else "success"
+            if value.status == "busy":
+                return "busy"
+            if value.status in ("scope_changed", "source_changed", "comparison_changed", "consent_consumed"):
+                return "blocked"
+            return "failed"
         if kind == "reader-sync":
             from ..core.device_usb_sync_engine import UsbSyncResult
             if type(value) is not UsbSyncResult:
@@ -552,7 +568,7 @@ class TaskRunner:
             "history", "bookings", "search-known", "detail-cache", "transfer", "materialize", "acsm-import", "lender-local-send", "lender-placement-check",
             "adept-inventory", "adept-return", "loan-acquisition", "acsm-stage", "borrow", "borrow-verification", "loan-renew",
             "obtain", "index", "provider-connect", "sync-audit", "source-consent",
-            "identity", "maintenance-inspection", "reader-sync",
+            "identity", "maintenance-inspection", "reader-sync", "reader-import",
         } else "other"
         def classify_business(value: Any) -> str:
             """Use the exact TaskRunner classifier; isolated submit adapters
@@ -573,7 +589,7 @@ class TaskRunner:
             if trace_kind in {
                 "borrow", "transfer", "acsm-import", "acsm-stage",
                 "lender-local-send", "lender-placement-check",
-                "borrow-verification", "loan-acquisition", "loan-renew", "materialize", "reader-sync",
+                "borrow-verification", "loan-acquisition", "loan-renew", "materialize", "reader-sync", "reader-import",
             }:
                 return "failed"
             legacy = getattr(self, "_source_sync_outcome", None)
@@ -793,7 +809,7 @@ class TaskRunner:
             # a partial result or a genuine source-sync failure (#2888).
             detail = (
                 f" business_status={business_status}"
-                if trace_kind in {"source-sync", "borrow", "transfer", "acsm-import", "lender-local-send", "lender-placement-check", "borrow-verification", "materialize", "loan-acquisition", "acsm-stage", "loan-renew", "opening-sync", "deep-sync", "reader-sync"} else ""
+                if trace_kind in {"source-sync", "borrow", "transfer", "acsm-import", "lender-local-send", "lender-placement-check", "borrow-verification", "materialize", "loan-acquisition", "acsm-stage", "loan-renew", "opening-sync", "deep-sync", "reader-sync", "reader-import"} else ""
             )
             # Only Core's explicitly closed BnF reason vocabulary may enter
             # the generic task receipt. Ignore arbitrary provider detail.
@@ -927,6 +943,14 @@ class TaskRunner:
                     if trace_kind == "reader-sync" and business_status == "cancelled"
                     else "Synchronisation de liseuse partielle ; présence à vérifier"
                     if trace_kind == "reader-sync" and business_status == "partial"
+                    else "Import liseuse enregistré ; catalogue à actualiser"
+                    if trace_kind == "reader-import" and business_status == "pending"
+                    else "Import liseuse bloqué : contexte ou fichier modifié"
+                    if trace_kind == "reader-import" and business_status == "blocked"
+                    else "Import liseuse : bibliothèque occupée"
+                    if trace_kind == "reader-import" and business_status == "busy"
+                    else "Import liseuse non confirmé : vérifier le reçu"
+                    if trace_kind == "reader-import"
                     else "Synchronisation déjà en cours" if business_status == "busy"
                     else "Synchronisation en attente de livraison" if business_status == "pending"
                     else "Synchronisation bloquée" if business_status == "blocked"
@@ -951,7 +975,7 @@ class TaskRunner:
                     business_status == "success", feedback_error,
                 )
                 if (business_status in {"pending", "partial", "blocked", "busy", "cancelled"}
-                        and trace_kind in {"source-sync", "borrow", "transfer", "acsm-import", "lender-local-send", "lender-placement-check", "borrow-verification", "materialize", "loan-acquisition", "acsm-stage", "loan-renew", "opening-sync", "deep-sync", "reader-sync"}):
+                        and trace_kind in {"source-sync", "borrow", "transfer", "acsm-import", "lender-local-send", "lender-placement-check", "borrow-verification", "materialize", "loan-acquisition", "acsm-stage", "loan-renew", "opening-sync", "deep-sync", "reader-sync", "reader-import"}):
                     self.window._task_finished(*finish_args, business_status)
                 else:
                     self.window._task_finished(*finish_args)

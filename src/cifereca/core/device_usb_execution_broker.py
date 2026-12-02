@@ -252,6 +252,64 @@ class ReaderUsbExecutionBrokerImpl:
         except Exception:
             return unknown
 
+    def inventory_existing(self, *, identity_id: str, device_id: str,
+                           mountpoint: Path, expected_profile_epoch: int,
+                           mount_key: tuple | None = None):
+        """Explicit advisory inventory; never publish an observation or a right."""
+        from .device_usb_managed_scan import UsbReaderInventory, scan_reader_inventory
+        service = self.service
+        storage, config = service.storage, service.config
+        scope = self._scope(identity_id, device_id)
+        if (scope is None or type(expected_profile_epoch) is not int
+                or scope.epoch != expected_profile_epoch
+                or not self._mount_attested(scope, mountpoint, mount_key=mount_key)):
+            return None
+        try:
+            result = scan_reader_inventory(identity_id=identity_id, binding=scope.binding,
+                                           mountpoint=mountpoint)
+            if (type(result) is not UsbReaderInventory or result.identity_id != identity_id
+                    or result.device_id != device_id or result.fingerprint != scope.fingerprint
+                    or (mount_key is not None and result.mount_key[2:] != mount_key)
+                    or self.service is not service or service.storage is not storage
+                    or service.config is not config
+                    or not self._mount_attested(scope, mountpoint, mount_key=result.mount_key[2:])):
+                return None
+            return result
+        except Exception:
+            return None
+
+    def review_existing(self, *, identity_id: str, device_id: str, mountpoint: Path,
+                        expected_profile_epoch: int, inventory, entry):
+        """Fresh read-only documentary review of one exact inventory selection."""
+        from .device_usb_managed_scan import UsbReaderInventory, UsbInventoryEntry
+        from .device_usb_inventory_review import review_reader_entry
+        service = self.service
+        storage, config = service.storage, service.config
+        scope = self._scope(identity_id, device_id)
+        if (scope is None or type(expected_profile_epoch) is not int
+                or scope.epoch != expected_profile_epoch
+                or type(inventory) is not UsbReaderInventory or type(entry) is not UsbInventoryEntry
+                or inventory.identity_id != identity_id or inventory.device_id != device_id
+                or inventory.fingerprint != scope.fingerprint
+                or not self._mount_attested(scope, mountpoint, mount_key=inventory.mount_key[2:])):
+            return None
+        try:
+            result = review_reader_entry(identity_id=identity_id, binding=scope.binding,
+                mountpoint=mountpoint, inventory=inventory, entry=entry)
+            return result if (self.service is service and service.storage is storage
+                              and service.config is config
+                              and self._mount_attested(scope, mountpoint, mount_key=inventory.mount_key[2:])) else None
+        except Exception:
+            return None
+
+    def prepare_existing_import(self, **options):
+        from .device_usb_import_admission import prepare_existing_import
+        return prepare_existing_import(self, **options)
+
+    def admit_existing_import(self, admission, **options):
+        from .device_usb_import_admission import admit_existing_import
+        return admit_existing_import(self, admission, **options)
+
     def admit_removal(
         self, *, confirmation: UsbRemovalConsent, mountpoint: Path,
         expected_profile_epoch: int, mount_key: tuple,
