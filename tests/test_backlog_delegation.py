@@ -305,3 +305,42 @@ def test_active_reference_refusal_prevents_flow_purge(activated):
         with pytest.raises(core.Refusal, match="active incoming reference"):
             delegation.run_flow_purge(context(), SHA, api=api, stage=stage)
         purge.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["flow-purge", "stock-purge"])
+@pytest.mark.parametrize("event_name", ["workflow_dispatch", "issue_comment"])
+def test_closed_purge_gate_refuses_before_constructing_ports(tmp_path, monkeypatch, mode, event_name):
+    monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", True)
+    monkeypatch.setattr(delegation, "DELEGATED_PURGES_ENABLED", False)
+    monkeypatch.setattr(core, "STOCK_PURGE_ENABLED", False)
+    env = context()
+    policy = json.loads(env["BACKLOG_DELEGATED_AUTHORITY"])
+    policy["modes"] = ["flow-purge", "stock-purge"]
+    policy["stock_limits"] = {"max_issues": 2, "categories": ["diffuse"],
+                              "cutoff": core.STOCK_CUTOFF}
+    env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(policy)
+    env["BACKLOG_STOCK_PURGE_ENABLED"] = "true"
+    review = json.loads(env["BACKLOG_FLOW_REVIEW"])
+    if mode == "stock-purge":
+        review.update(number=1010, generation="2026-10-13T03:15:05Z")
+    env["BACKLOG_STOCK_REVIEW"] = json.dumps(review)
+    selector = mode
+    if event_name == "issue_comment":
+        payload = comment_event(mode)
+        payload["comment"]["body"] = delegation.COMMAND_PREFIX + json.dumps(
+            {"mode": mode, "main_sha": SHA, "request": review})
+        env.update(comment_context(tmp_path, payload))
+        # comment_context supplies defaults; restore the deliberate authority.
+        env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(policy)
+        env["BACKLOG_STOCK_PURGE_ENABLED"] = "true"
+        selector = ""  # workflow_dispatch input is absent on issue_comment
+    with patch.dict(delegation.os.environ, env, clear=True), \
+         patch.object(delegation.sys, "argv", ["delegation", selector]), \
+         patch.object(core, "head", return_value=SHA), \
+         patch.object(core, "WriteAPI") as writer, \
+         patch.object(core, "ReadOnlyAPI") as reader, \
+         patch.object(core, "GitStage") as stage:
+        assert delegation.main() == 2
+        writer.assert_not_called()
+        reader.assert_not_called()
+        stage.assert_not_called()

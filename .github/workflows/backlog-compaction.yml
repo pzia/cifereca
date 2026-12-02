@@ -272,12 +272,22 @@ jobs:
       github.actor == 'pzia' && github.actor == github.triggering_actor &&
       vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
       vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'stock-cycle') ||
+      (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'issue_comment' && github.event.issue.number == 8564 &&
         github.event.issue.state == 'closed' && !github.event.issue.pull_request &&
-        startsWith(github.event.comment.body, 'BACKLOG-DELEGATED v1') &&
-        contains(github.event.comment.body, '"mode":"stock-cycle"'))) &&
-      vars.BACKLOG_STOCK_ENABLED == 'true'
+        startsWith(github.event.comment.body, 'BACKLOG-DELEGATED v1'))) &&
+      ((vars.BACKLOG_STOCK_ENABLED == 'true' &&
+        ((github.event_name == 'workflow_dispatch' && inputs.mode == 'stock-cycle') ||
+         (github.event_name == 'issue_comment' &&
+          contains(github.event.comment.body, '"mode":"stock-cycle"')))) ||
+       (vars.BACKLOG_FLOW_PURGE_ENABLED == 'true' &&
+        ((github.event_name == 'workflow_dispatch' && inputs.mode == 'flow-purge') ||
+         (github.event_name == 'issue_comment' &&
+          contains(github.event.comment.body, '"mode":"flow-purge"')))) ||
+       (vars.BACKLOG_STOCK_PURGE_ENABLED == 'true' &&
+        ((github.event_name == 'workflow_dispatch' && inputs.mode == 'stock-purge') ||
+         (github.event_name == 'issue_comment' &&
+          contains(github.event.comment.body, '"mode":"stock-purge"')))))
     concurrency:
       group: backlog-compaction
       cancel-in-progress: false
