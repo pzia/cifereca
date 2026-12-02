@@ -3080,7 +3080,7 @@ class LibraryService:
                 unavailable()
 
         def coordinates(profiles):
-            return tuple((adept_profiles.profile_reference(p), self._adept_profile_name(p))
+            return tuple((LibraryService._adept_profile_ref(p), self._adept_profile_name(p))
                          for p in profiles)
 
         # Bind the runtime lease to the exact-origin profile candidates.
@@ -3225,14 +3225,14 @@ class LibraryService:
             return list(cache[key])
         # One fresh enumeration for this exact candidate resolution. Never
         # share it across lease/read/recheck boundaries or provenance scopes.
-        profiles = self.kobo_profiles() if len(unique_refs) > 1 else None
-        rows = []
-        for ref in unique_refs:
-            profile = (self._adept_profile_row(ref, profiles)
-                       if profiles is not None else self._adept_profile_row(ref))
-            if type(profile) is not dict:
+        if len(unique_refs) > 1:
+            rows = self._adept_profile_row(unique_refs)
+            if type(rows) is not list or len(rows) != len(unique_refs):
                 raise AttentionRequired("Profil ADEPT absent ou ambigu.", code="adept_origin_profile_missing")
-            rows.append(profile)
+        else:
+            rows = [self._adept_profile_row(ref) for ref in unique_refs]
+        if any(type(profile) is not dict for profile in rows):
+            raise AttentionRequired("Profil ADEPT absent ou ambigu.", code="adept_origin_profile_missing")
         candidates = self._adept_inventory_candidates(row, rows, profile_references)
         if type(cache) is dict:
             cache[key] = list(candidates)
@@ -3530,7 +3530,9 @@ class LibraryService:
     def _adept_profile_name(row: dict[str, Any]) -> str:
         return adept_profiles.profile_name(row)
 
-    def _adept_profile_row(self, reference: str | None, profiles: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    def _adept_profile_row(self, reference: str | tuple[str, ...] | None, profiles: list[dict[str, Any]] | None = None) -> dict[str, Any] | list[dict[str, Any] | None] | None:
+        # A bounded tuple requests a fresh, common enumeration. Scalar
+        # callers keep their historical result and the same listing seam.
         return adept_profiles.profile_row(reference, profiles, list_profiles=self.kobo_profiles)
 
     def _adept_profile_cli_name(self, reference: str | None, profiles: list[dict[str, Any]] | None = None) -> str | None:

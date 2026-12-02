@@ -16,6 +16,17 @@ def profile_name(row):
 
 
 def profile_row(reference, profiles=None, *, list_profiles):
+    """Resolve a scalar or an explicit bounded tuple in one enumeration.
+
+    A tuple returns one row (or None) per reference, in order. Never cache
+    the enumeration across calls; the caller owns origin and admission.
+    """
+    if type(reference) is tuple:
+        if (not 1 <= len(reference) <= 8
+                or any(type(ref) is not str or not ref.strip() for ref in reference)):
+            return None
+        rows = profiles if profiles is not None else list_profiles()
+        return [profile_row(ref, rows, list_profiles=list_profiles) for ref in reference]
     ref = str(reference or '').strip()
     if not ref:
         return None
