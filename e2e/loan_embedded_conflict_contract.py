@@ -140,11 +140,27 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
         from tempfile import TemporaryDirectory
         from cifereca import epub_metadata
         from cifereca.core.local_cover_evidence import project_verified_local_cover_evidence
-        from tests.test_epub_cover_contract import _write_epub
+        from io import BytesIO
+        from PIL import Image
+        from unittest.mock import patch
+        import importlib.util
 
+        # The Core fixture deliberately uses a header-only PNG: valid for
+        # metadata tests, not for native image decoding. Keep its EPUB
+        # structure, but supply a real, distinct image for the GTK scenario.
+        checkpoint("canonical_epub_fixture")
+        fixture_path = Path(__file__).resolve().parents[1] / "tests/test_epub_cover_contract.py"
+        spec = importlib.util.spec_from_file_location("cifereca_8154_epub_fixture", fixture_path)
+        assert spec is not None and spec.loader is not None
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        expected_pixel = (37, 173, 91, 255)
+        encoded = BytesIO()
+        Image.new("RGBA", (32, 48), expected_pixel).save(encoded, format="PNG")
         temporary = TemporaryDirectory(prefix="cifereca-8154-")
         epub = Path(temporary.name) / "owned.epub"
-        data = _write_epub(epub, epub3=True)
+        with patch.object(fixture, "PNG", encoded.getvalue()):
+            data = fixture._write_epub(epub, epub3=True)
         sha = hashlib.sha256(data).hexdigest()
         facts = project_verified_local_cover_evidence(
             identity_id=owner, book_key="artifact:sha256:" + sha,
@@ -169,28 +185,35 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
         assert cold_proof is not None
         cold["_exact_loan_cover_proofs"] = [cold_proof]
 
+        def exact_pixels(cover):
+            from gi.repository import Gdk
+            texture = cover.picture.get_paintable()
+            if not isinstance(texture, Gdk.Texture):
+                return False
+            with Image.open(BytesIO(texture.save_to_png_bytes().get_data())) as painted_image:
+                actual = painted_image.convert("RGBA")
+                # N4 may paint a size-specific preview. For this uniform
+                # fixture every pixel must match, even after resampling.
+                return actual.width > 0 and actual.height > 0 and (
+                    actual.tobytes() == bytes(expected_pixel) * (actual.width * actual.height)
+                )
+
         def cold_painted():
             covers = visible_pair()
             return image.is_file() and len(covers) == 2 and all(
-                cover.picture.get_paintable() is not None
-                and not cover.placeholder.get_visible()
+                not cover.placeholder.get_visible()
                 and not cover.spinner.get_visible()
+                and exact_pixels(cover)
                 for cover in covers
             )
 
         def revoke():
-            from io import BytesIO
-            from PIL import Image
-            from gi.repository import Gdk
+            checkpoint("canonical_epub_verify_pixels")
             with Image.open(image) as cached:
                 expected = cached.convert("RGBA")
-            for cover in visible_pair():
-                texture = cover.picture.get_paintable()
-                assert isinstance(texture, Gdk.Texture)
-                with Image.open(BytesIO(texture.save_to_png_bytes().get_data())) as painted_image:
-                    actual = painted_image.convert("RGBA")
-                    assert actual.size == expected.size
-                    assert actual.tobytes() == expected.tobytes()
+                assert expected.size == (32, 48)
+                assert expected.tobytes() == bytes(expected_pixel) * (32 * 48)
+            assert all(exact_pixels(cover) for cover in visible_pair())
             report["checks"]["P1_8154_canonical_epub_exact_pixels_real_gtk"] = True
             assert tuple(image_gets) == before_gets
             capture("10d-bnf-canonical-epub-cold")
@@ -211,6 +234,7 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
                             lambda: painted(embedded), complete)
 
         assert not image.exists()
+        checkpoint("canonical_epub_publish_cold")
         _library_loan_covers_updated(window, [cold])
         await_condition("canonical_epub_cold_painted", cold_painted, revoke)
 
