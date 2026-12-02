@@ -125,6 +125,15 @@ class SearchDetailPort:
         object.__setattr__(self, "_window", window)
 
     @property
+    def _canonical_cover_projection(self):
+        """Read-only Core-owned Library proof for exact Search detail admission.
+
+        The internal detail controller uses the same occurrence gateway as
+        the list. Do not copy, restamp or publish the projection to plugins.
+        """
+        return getattr(self._window, "_canonical_cover_projection", None)
+
+    @property
     def _route_display_token(self):
         """Read-only generation for asynchronous public web action delivery."""
         return getattr(self._window, "_route_display_token", None)
