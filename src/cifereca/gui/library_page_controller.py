@@ -117,6 +117,9 @@ def update_library_consultation_controls(window):
             "Consultation Bibliothèque, Recherche locale, Récupérations, Prêts et Historique : profil actif, Ensemble ou groupes nommés. "
             "Cliquez pour changer de vue ; identité et comptes actifs inchangés."
         )
+    batch_button = getattr(window, "_consultation_batch_button", None)
+    if batch_button is not None:
+        batch_button.set_sensitive(all_profiles)
     refresh_button = getattr(window, "_library_refresh_button", None)
     if refresh_button is not None:
         refresh_button.set_tooltip_text(
@@ -185,6 +188,18 @@ def build_library_page(window, *, Gtk, MasterDetailPage):
     )
     acquire.connect("clicked", lambda _b: window.navigate("sync"))
     advanced_box.append(acquire)
+
+    batch = Gtk.Button(label="Copier des occurrences vers mon profil…")
+    batch.set_tooltip_text("Préparer un lot de fichiers visibles. Confirmer chaque copie séparément.")
+    def prepare_batch(_button):
+        advanced_popover.popdown()
+        from gi.repository import Adw
+        from .consultation_batch_send import present_library_batch_send
+        present_library_batch_send(window, Adw=Adw)
+    batch.connect("clicked", prepare_batch)
+    advanced_box.append(batch)
+    window._consultation_batch_button = batch
+    batch.set_sensitive(getattr(window, "_library_all_profiles", False) is True)
 
     advanced_popover.set_child(advanced_box)
     advanced.set_popover(advanced_popover)
