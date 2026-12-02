@@ -117,9 +117,10 @@ def update_library_consultation_controls(window):
             "Consultation Bibliothèque, Recherche locale, Récupérations, Prêts et Historique : profil actif, Ensemble ou groupes nommés. "
             "Cliquez pour changer de vue ; identité et comptes actifs inchangés."
         )
-    batch_button = getattr(window, "_consultation_batch_button", None)
-    if batch_button is not None:
-        batch_button.set_sensitive(all_profiles)
+    for name in ("_consultation_batch_button", "_consultation_recent_batch_button"):
+        batch_button = getattr(window, name, None)
+        if batch_button is not None:
+            batch_button.set_sensitive(all_profiles)
     refresh_button = getattr(window, "_library_refresh_button", None)
     if refresh_button is not None:
         refresh_button.set_tooltip_text(
@@ -211,13 +212,22 @@ def build_library_page(window, *, Gtk, MasterDetailPage):
 def build_recent_page(window, *, Gtk, MasterDetailPage):
     page = MasterDetailPage(
         window, "Récupérations récentes",
-        "Dernières matérialisations locales de l’identité courante",
+        "Dernières matérialisations locales de la consultation",
         "Aucune récupération récente",
         "Les acquisitions locales apparaîtront ici.",
     )
     refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
     refresh.set_tooltip_text("Actualiser les récupérations récentes")
     refresh.connect("clicked", lambda _b: window.refresh_recent(refresh)); page.header_actions.append(refresh)
+    batch = Gtk.Button(label="Copier des occurrences…")
+    batch.set_tooltip_text("Préparer les copies étrangères visibles, avec confirmation individuelle.")
+    def prepare_batch(_button):
+        from .consultation_batch_send import open_library_batch_send
+        open_library_batch_send(window, view="recent")
+    batch.connect("clicked", prepare_batch)
+    page.header_actions.append(batch)
+    window._consultation_recent_batch_button = batch
+    batch.set_sensitive(getattr(window, "_library_all_profiles", False) is True)
     page.connect_selected(window._recent_selected)
     window._recent_objects: dict[str, dict[str, Any]] = {}
     return page

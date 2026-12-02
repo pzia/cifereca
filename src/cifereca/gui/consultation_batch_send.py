@@ -25,7 +25,9 @@ def _coordinate(value):
             and value.isprintable() and value == value.strip())
 
 
-def visible_copy_candidates(objects, *, viewer, members, ambiguous=()):
+def visible_copy_candidates(objects, *, viewer, members, ambiguous=(), view="library"):
+    if view not in ("library", "recent") or type(members) is not frozenset:
+        return ()
     if type(objects) is not dict or len(objects) > 20000 or not _coordinate(viewer):
         return ()
     by_placement = {}
@@ -34,8 +36,11 @@ def visible_copy_candidates(objects, *, viewer, members, ambiguous=()):
         if key in ambiguous or type(row) is not dict or row.get("local") is not True:
             continue
         owner, artifact, placement = (row.get(k) for k in ("identity_id", "artifact_id", "placement_id"))
+        marked = (row.get("_library_view_owner") == owner if view == "library"
+                  else row.get("_consultation_recent_foreign") is True
+                  and row.get("_consultation_recent_key") == key)
         if (not all(_coordinate(value) for value in (owner, artifact, placement))
-                or owner == viewer or owner not in members or row.get("_library_view_owner") != owner):
+                or owner == viewer or owner not in members or not marked):
             continue
         title = row.get("title")
         title = title[:160] if type(title) is str and title.isprintable() else "Livre"
@@ -58,7 +63,13 @@ def copy_status(result):
     return "unverified"
 
 
-def present_library_batch_send(window, *, Adw):
+def present_library_batch_send(window, *, Adw, view="library"):
+    if view not in ("library", "recent"):
+        return False
+    scope_attr = "_library_loaded_scope" if view == "library" else "_recent_loaded_scope"
+    objects_attr = "_library_objects" if view == "library" else "_recent_objects"
+    ambiguous_attr = "_library_ambiguous_keys" if view == "library" else "_recent_ambiguous_keys"
+    route = getattr(window, "_route_display_token", None)
     if (getattr(window, "_closed", False)
             or getattr(window, "_library_all_profiles", False) is not True
             or getattr(window, "_consultation_batch_pending", None) is not None
@@ -66,7 +77,7 @@ def present_library_batch_send(window, *, Adw):
         return False
     scope = _library_scope(window)
     if (scope is None or scope[5] is None
-            or not _same_library_scope(scope, getattr(window, "_library_loaded_scope", None))):
+            or not _same_library_scope(scope, getattr(window, scope_attr, None))):
         return False
     service = window.service
     requester = service.current_identity
@@ -80,8 +91,8 @@ def present_library_batch_send(window, *, Adw):
 
     def candidates():
         return visible_copy_candidates(
-            getattr(window, "_library_objects", {}), viewer=viewer, members=members,
-            ambiguous=getattr(window, "_library_ambiguous_keys", ()),
+            getattr(window, objects_attr, {}), viewer=viewer, members=members,
+            ambiguous=getattr(window, ambiguous_attr, ()), view=view,
         )
 
     cohort = candidates()
@@ -102,9 +113,11 @@ def present_library_batch_send(window, *, Adw):
             return (getattr(window, "_consultation_batch_pending", None) is token
                     and not getattr(window, "_closed", False)
                     and window.service is service and service.current_identity is requester
+                    and getattr(window, "_route_display_token", None) is route
+                    and getattr(window, "_library_all_profiles", False) is True
                     and service._account_context_epoch == account_epoch
                     and _same_library_scope(scope, _library_scope(window))
-                    and _same_library_scope(scope, getattr(window, "_library_loaded_scope", None)))
+                    and _same_library_scope(scope, getattr(window, scope_attr, None)))
         except Exception:
             return False
 
@@ -113,7 +126,19 @@ def present_library_batch_send(window, *, Adw):
         state["phase"] = "done"
         if getattr(window, "_consultation_batch_pending", None) is token:
             window._consultation_batch_pending = None
-        if not valid:
+        # A confirmed operation may have committed even after navigation.
+        # Refresh the live local view if the same service remains installed,
+        # without showing the previous profile's titles in a stale dialog.
+        changed = any(status in ("Copie créée", "Déjà présente") for _, status in results)
+        if changed and not getattr(window, "_closed", False) and window.service is service:
+            window.refresh_library(False)
+            window.refresh_recent()
+            from .search_snapshot_refresh import invalidate_search_snapshot
+            invalidate_search_snapshot(window)
+        if (not valid or not results or getattr(window, "_closed", False)
+                or window.service is not service
+                or getattr(window, "_route_display_token", None) is not route
+                or not _same_library_scope(scope, _library_scope(window))):
             return
         # Report each independent outcome, never aggregate it as all-success.
         lines = [f"{candidate.title} ({candidate.owner}) : {status}" for candidate, status in results]
@@ -122,11 +147,7 @@ def present_library_batch_send(window, *, Adw):
         )
         report.add_response("close", "Fermer")
         report.present()
-        if any(status in ("Copie créée", "Déjà présente") for _, status in results):
-            window.refresh_library(False)
-            window.refresh_recent()
-            from .search_snapshot_refresh import invalidate_search_snapshot
-            invalidate_search_snapshot(window)
+        
 
     def advance():
         if not current() or state["index"] >= len(cohort):
@@ -172,11 +193,12 @@ def present_library_batch_send(window, *, Adw):
             from threading import Lock
             lock = Lock()
             dispatched = False
+            retired = False
 
             def work():
                 nonlocal dispatched
                 with lock:
-                    if dispatched:
+                    if dispatched or retired:
                         return None
                     dispatched = True
                 # No GTK state in the worker. Core checks live source epoch,
@@ -194,10 +216,14 @@ def present_library_batch_send(window, *, Adw):
 
             completed = False
             def complete(result):
-                nonlocal completed
-                if completed or state["phase"] != "working":
+                nonlocal completed, retired
+                with lock:
+                    if completed or retired:
+                        return
+                    completed = True
+                    retired = True
+                if state["phase"] != "working":
                     return
-                completed = True
                 state["phase"] = "between"
                 status = {"created": "Copie créée", "already_present": "Déjà présente",
                           "unverified": "Non confirmée"}[copy_status(result)]
@@ -222,7 +248,13 @@ def present_library_batch_send(window, *, Adw):
             answered = True
             answer(dialog, response)
         dialog.connect("response", once)
-        dialog.present()
+        if not current():
+            finish()
+            return
+        try:
+            dialog.present()
+        except Exception:
+            finish()
 
     preview = Adw.MessageDialog.new(
         window, f"Préparer {len(cohort)} copie(s) vers {viewer}",
@@ -249,6 +281,6 @@ def present_library_batch_send(window, *, Adw):
     return True
 
 
-def open_library_batch_send(window):
+def open_library_batch_send(window, *, view="library"):
     from gi.repository import Adw
-    return present_library_batch_send(window, Adw=Adw)
+    return present_library_batch_send(window, Adw=Adw, view=view)

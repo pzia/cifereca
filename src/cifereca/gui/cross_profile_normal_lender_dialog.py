@@ -18,7 +18,7 @@ def present_normal_lender_choice(panel, *, item, rows, current, service,
     execute = getattr(service, "execute_normal_lender_borrow_for_current_identity", None)
 
     def lender_current(row):
-        if native_roster is not None and row is None:
+        if row is None:
             return False
         return (possible_lender_matches(
             row, row._notice if native_roster is not None else item,
@@ -236,6 +236,8 @@ def present_normal_lender_choice(panel, *, item, rows, current, service,
     choices = {f"choice-{i}": row for i, row in enumerate(options)}
 
     def selected(_dialog, response):
+        if not owns("choose"):
+            return
         # The displayed N-way inventory is a single exact choice receipt.
         # An unselected lender can change after painting without changing
         # the selected candidate. Do not turn a stale N-way roster into a
@@ -244,7 +246,11 @@ def present_normal_lender_choice(panel, *, item, rows, current, service,
                 or not roster_current()):
             release()
             return
-        present_confirmation(choices.get(response) if type(response) is str else None)
+        candidate = choices.get(response) if type(response) is str else None
+        if candidate is None:
+            release()
+            return
+        present_confirmation(candidate)
 
     try:
         menu = Adw.MessageDialog.new(

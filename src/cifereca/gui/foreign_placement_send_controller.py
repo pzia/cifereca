@@ -96,7 +96,17 @@ def add_foreign_present_placement_send(
             return
         state["phase"] = "working"
 
+        from threading import Lock
+        dispatch_lock = Lock()
+        dispatched = False
+        retired = False
+
         def work():
+            nonlocal dispatched
+            with dispatch_lock:
+                if dispatched or retired:
+                    return None
+                dispatched = True
             # Admission is the user's confirmed source/target pair. Never
             # consult mutable GTK selection, page token or button from this
             # queued worker: A→B→A is a visual switch, not revocation.
@@ -113,7 +123,17 @@ def add_foreign_present_placement_send(
                 confirmed=True,
             )
 
+        def retire():
+            nonlocal retired
+            with dispatch_lock:
+                if retired:
+                    return False
+                retired = True
+                return True
+
         def completed(result):
+            if not retire():
+                return
             valid = live()
             release()
             if not valid:
@@ -131,6 +151,8 @@ def add_foreign_present_placement_send(
                 )
                 window.refresh_library(False)
                 window.refresh_recent()
+                from .search_snapshot_refresh import invalidate_search_snapshot
+                invalidate_search_snapshot(window)
             else:
                 window.show_error(
                     "Copie locale non confirmée. Vérifiez que le livre "
@@ -139,6 +161,8 @@ def add_foreign_present_placement_send(
                 )
 
         def failed(_exception):
+            if not retire():
+                return
             valid = live()
             release()
             if valid:
@@ -154,11 +178,7 @@ def add_foreign_present_placement_send(
                 kind="transfer",
             )
         except Exception:
-            release()
-            if live():
-                window.show_error(
-                    "Envoi local indisponible.", "Envoi entre profils",
-                )
+            failed(None)
 
     def clicked(_button):
         if state["phase"] != "idle" or not live(mapped=True):
