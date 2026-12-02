@@ -25,6 +25,7 @@ COMMAND_PREFIX = "BACKLOG-DELEGATED v1\n"
 # independently revalidated lots may run in a single delegated job.
 STOCK_JOB_MAX_LOTS = 3
 STOCK_JOB_CONTINUE_SECONDS = 12 * 60
+STOCK_RATE_RESERVE = 20
 
 
 def owner(user):
@@ -311,9 +312,15 @@ def run_stock_campaign(env, current, *, token, stage, comment=None):
     previous = None
     for _ in range(STOCK_JOB_MAX_LOTS):
         api = core.WriteAPI(token)
+        core.main_guard(api, current)
         if comment is not None:
-            core.main_guard(api, current)
             verify_comment(api, comment)
+        # GITHUB_TOKEN's rate limit is repository-wide, not per API object.
+        # Never begin another mutation lot on an unknown/insufficient quota.
+        available = api.rate_remaining
+        if type(available) is not int or available < api.remaining + STOCK_RATE_RESERVE:
+            core.require(previous is not None, "stock rate budget insufficient or unknown")
+            return {**previous, "continuation_deferred": "stock rate budget insufficient or unknown"}
         result = run_stock(env, current, "stock-cycle", api=api, stage=stage)
         status = result["status"]
         core.require(status in ("STOCK_PROGRESS", "STOCK_DONE"),
@@ -321,7 +328,8 @@ def run_stock_campaign(env, current, *, token, stage, comment=None):
         if previous is not None:
             core.require(result["campaign"] == previous["campaign"],
                          "stock campaign receipt drift")
-        if status == "STOCK_DONE":
+        if status == "STOCK_DONE" and "results" not in result:
+            core.require(previous is None, "unexpected stock terminal replay")
             return result
         rows = result["results"]
         core.require(type(rows) is list and len(rows) == 1, "invalid stock lot receipt")
@@ -340,6 +348,10 @@ def run_stock_campaign(env, current, *, token, stage, comment=None):
                                and (row["applied"] > prior["applied"] or
                                     (prior["status"] == "UNIT_PARTIAL" and row["status"] == "UNIT_DONE")))),
                          "stock continuation made no verified progress")
+        if status == "STOCK_DONE":
+            core.require(row["status"] == "UNIT_DONE" and row["pending"] == 0,
+                         "stock terminal lot incomplete")
+            return result
         if _ + 1 == STOCK_JOB_MAX_LOTS or time.monotonic() >= deadline:
             return result
         print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
