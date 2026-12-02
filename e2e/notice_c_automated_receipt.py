@@ -145,27 +145,7 @@ def closed_local_c_failure(report, sha):
     return result
 
 
-def closed_bnf_failure(report, sha):
-    # Closed, code-owned checkpoints only, including a native exit after
-    # a persisted RUNNING checkpoint. Never forward arbitrary report text.
-    if (type(report) is not dict or report.get("git_sha") != sha
-            or report.get("status") not in ("FAIL", "RUNNING")):
-        return {}
-    stages = {
-        "startup", "embedded_conflict_setup", "embedded_conflict_initial_paint",
-        "embedded_conflict_publish", "embedded_conflict_placeholder",
-        "embedded_conflict_validate", "embedded_conflict_restore",
-        "embedded_conflict_recovered", "embedded_conflict_validate_recovery",
-        "canonical_loan_document_publish", "canonical_loan_document_painted",
-        "canonical_epub_fixture", "canonical_epub_publish_cold",
-        "canonical_epub_cold_painted", "canonical_epub_verify_pixels",
-        "canonical_epub_revoked", "canonical_loan_document_restored",
-        "canonical_epub_interprocess_restart", "borrower_c_setup",
-    }
-    stage = report.get("last_stage")
-    if type(stage) is not str or stage not in stages:
-        return {}
-    return {"failed_bnf_stage": stage, "failed_bnf_report_status": report["status"]}
+from bnf_matrix_diagnostics import closed_failure as closed_bnf_failure
 
 
 def read_title_failure(target, scenario, sha):
@@ -178,6 +158,8 @@ def read_title_failure(target, scenario, sha):
             result.update(closed_bnf_failure(report, sha))
         return result
     except (generic.ReviewError, OSError, ValueError):
+        if scenario == "bnf-covers-1366":
+            return {"failed_bnf_reason": "report_unavailable"}
         return {}
 
 
