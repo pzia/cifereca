@@ -31,6 +31,10 @@ def test_identity_aba_and_all_profiles_toggle_keep_exact_library_owner(tmp_path)
         db.adept_profile_binding_set("identity", "alice", "stable-adobe-a")
         db.adept_profile_binding_set("identity", "bob", "stable-adobe-b")
         host.service.storage = db
+        # The real roster is the consultation authority, not projection rows.
+        host.service.identities = [
+            NS(identity_id="alice"), NS(identity_id="bob"),
+        ]
         host.service.kobo_profiles = Mock(side_effect=AssertionError(
             "Library projection must never enumerate ADEPT profiles"
         ))

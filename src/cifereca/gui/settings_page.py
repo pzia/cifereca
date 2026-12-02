@@ -9,6 +9,7 @@ from .settings_lifetime import SettingsPageLifetime
 from .settings_tracking import bind_settings_actions
 from .settings_shell import build_settings_shell
 from .settings_editor_actions import build_settings_editors
+from .settings_consultation_groups import build_consultation_group_editor
 from .settings_library_downloads import build_library_download_section
 from .settings_application_interface import build_settings_application_interface
 from .settings_neutral_sync_section import build_sync_settings_section
@@ -75,6 +76,12 @@ def build_settings_page(self, standalone=False, *, Gtk, Adw, Gdk, TaskPriority,
         library_directory=lambda: sync_settings.library_dir_row.get_text(),
         Gtk=Gtk, Adw=Adw, add_css=add_css,
         page_lifetime=page_lifetime,
+    )
+
+    capture_consultation_groups = build_consultation_group_editor(
+        section=box, config=self.config, identity_editors=identity_editors,
+        mark_dirty=lambda: mark_settings_dirty("accounts"),
+        page_lifetime=page_lifetime, Gtk=Gtk, Adw=Adw,
     )
 
     # ADE is bound only at Paris Identity scope. Provider sub-accounts
@@ -178,6 +185,7 @@ def build_settings_page(self, standalone=False, *, Gtk, Adw, Gdk, TaskPriority,
         refresh_text=refresh_text, track_all_settings_widgets=track_all_settings_widgets,
         update_settings_actions=update_settings_actions,
         refresh_sync_navigation=refresh_sync_navigation,
+        capture_consultation_groups=capture_consultation_groups,
     )
     for button in (settings_bars.save, settings_bars.save_bottom):
         button.connect("clicked", save_settings)

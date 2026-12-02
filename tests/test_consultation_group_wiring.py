@@ -6,7 +6,10 @@ import pytest
 
 from cifereca.config import Config
 from cifereca.core.consultation_scope import ConsultationGroup
-from cifereca.gui.library_page_controller import build_library_page
+from cifereca.gui.library_page_controller import (
+    build_library_page, select_library_consultation, invalidate_library_consultation,
+)
+from cifereca.gui.settings_consultation_groups import capture_group_editors
 from cifereca.gui.settings_draft import _stage_consultation_groups, SettingsValidationError
 from tests.test_core_ui_1129_library_page_controller import _window, _gtk, _page
 from tests.test_core_ui_identity_async_recent import _harness
@@ -19,21 +22,61 @@ def _groups():
     }
 
 
-def test_group_selection_cycles_without_activating_identity():
+def test_direct_group_selection_never_activates_identity():
     host, controls, events, _ = _window()
     host.config = NS(consultation_groups=_groups)
     host._activate_identity = Mock()
     build_library_page(host, Gtk=_gtk(), MasterDetailPage=_page)
     button = controls.primary.children[1]
-    for expected in (None, "g", "empty"):
-        button.click()
-        assert host._library_all_profiles is True
-        assert host._library_consultation_group == expected
-        assert events[-1][1][0] is False
-    button.click()
+    select_library_consultation(host, button, all_profiles=True, group_key="empty")
+    assert host._library_all_profiles is True
+    assert host._library_consultation_group == "empty"
+    assert host._library_scope_generation == 1
+    select_library_consultation(host, button, all_profiles=True, group_key="missing")
+    assert host._library_scope_generation == 1
+    select_library_consultation(host, button, all_profiles=True, group_key="g")
+    assert host._library_consultation_group == "g"
+    select_library_consultation(host, button, all_profiles=False)
     assert host._library_all_profiles is False
-    assert host._library_scope_generation == 4
+    assert host._library_scope_generation == 3
+    assert events[-1][1][0] is False
     host._activate_identity.assert_not_called()
+
+
+def test_committed_group_change_retires_selection_even_for_aba():
+    host, controls, events, _ = _window()
+    host.config = NS(consultation_groups=_groups)
+    build_library_page(host, Gtk=_gtk(), MasterDetailPage=_page)
+    select_library_consultation(
+        host, controls.primary.children[1], all_profiles=True, group_key="g",
+    )
+    host._library_entries_cache = [{"old": True}]
+    invalidate_library_consultation(host)
+    invalidate_library_consultation(host)
+    assert host._library_scope_generation == 3
+    assert host._library_entries_cache == []
+    assert host._library_consultation_group == "g"
+    assert events[-1][1][0] is False
+
+
+def test_group_editor_capture_excludes_deleted_profile_and_validates_name():
+    identities = [
+        {"id": NS(get_text=lambda: "alice")},
+        {"id": NS(get_text=lambda: "bob"), "deleted": True},
+    ]
+    editors = {"g": {
+        "name": NS(get_text=lambda: " Famille "),
+        "checks": {
+            "alice": NS(get_active=lambda: True),
+            "bob": NS(get_active=lambda: True),
+        },
+    }}
+    assert capture_group_editors(editors, identities) == {
+        "g": ConsultationGroup("Famille", frozenset({"alice"})),
+    }
+    editors["g"]["name"] = NS(get_text=lambda: " ")
+    with pytest.raises(SettingsValidationError):
+        capture_group_editors(editors, identities)
 
 
 def test_group_projection_uses_members_and_rejects_removed_group_publication():

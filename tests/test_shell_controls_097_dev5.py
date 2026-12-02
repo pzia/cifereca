@@ -83,7 +83,7 @@ class ShellControls(unittest.TestCase):
         return host
     def test_menu_is_native_and_rightmost_application_control(self):
         host=self.host();header=self.call('_create_shell_header',host)
-        self.assertEqual(header.end.children,[host.identity_dropdown,host.account_dropdown,host.statistics_button,host.pages_menu_button])
+        self.assertEqual(header.end.children,[host.identity_dropdown,host.account_dropdown,host.consultation_button,host.statistics_button,host.pages_menu_button])
         self.assertIs(host.pages_menu_button.popover,host.shell_menu)
         self.assertIsInstance(host.shell_menu.model,Menu)
     def test_model_actions_keep_correct_callback_and_refresh_replaces_group(self):
