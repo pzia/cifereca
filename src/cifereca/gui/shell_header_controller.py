@@ -76,6 +76,16 @@ def create_shell_header(window, *, Gtk, Adw, Gio, Pango):
     window.identity_dropdown.connect("notify::selected", window._identity_changed)
     window.account_dropdown = compact_dropdown("Délégations de l’identité active")
     window.account_dropdown.connect("notify::selected", window._account_changed)
+    # Consultation is independent of identity and delegation selection.
+    from .library_page_controller import toggle_library_consultation
+    window.consultation_button = Gtk.Button(label="Vue : profil")
+    window.consultation_button.set_tooltip_text(
+        "Périmètre de consultation de la Bibliothèque : profil actif ou Ensemble. "
+        "L’identité et les comptes actifs ne changent pas."
+    )
+    window.consultation_button.connect(
+        "clicked", lambda button: toggle_library_consultation(window, button),
+    )
     window.pages_menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic")
     window.pages_menu_button.set_tooltip_text("Menu des pages (F10)")
     window.shell_menu = Gtk.PopoverMenu.new_from_model(Gio.Menu())
@@ -96,6 +106,7 @@ def create_shell_header(window, *, Gtk, Adw, Gio, Pango):
     window.statistics_button.set_tooltip_text("Statistiques de l’identité : inventaire local et derniers prêts connus")
     window.statistics_button.connect('clicked',lambda _b:window._show_statistics())
     controls.append(window.identity_dropdown); controls.append(window.account_dropdown)
+    controls.append(window.consultation_button)
     controls.append(window.statistics_button)
     controls.append(window.pages_menu_button)
     window._header_controls = controls
