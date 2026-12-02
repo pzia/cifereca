@@ -2,7 +2,7 @@
 
 The trusted main workflow supplies the permanent policy from a repository
 setting, not from a request. Agents operate under authenticated pzia authority.
-STOCK cycle requires the explicit permanent authority; purges remain closed.
+STOCK cycle and reviewed purges require explicit permanent authority and their runtime switches.
 """
 import json
 import os
@@ -13,7 +13,7 @@ from . import backlog_compaction as core
 
 
 DELEGATED_REQUESTS_ENABLED = True
-DELEGATED_PURGES_ENABLED = False
+DELEGATED_PURGES_ENABLED = True
 MODES = frozenset(("flow-purge", "stock-cycle", "stock-purge"))
 READ_ONLY_MODES = frozenset(("probe", "unit-preview", "reference-inventory"))
 PREVIEW_NUMBER = 8542

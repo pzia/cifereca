@@ -346,9 +346,28 @@ Fermer le switch V1 avant la mise en service. Le writer nominal exige une
 politique version 2 ; P1, P2, P3 sont des labels configurables, PU reste
 interdit. La quiescence proposée de 24 h doit être reçue avant configuration.
 Les variables de dépôt restent indispensables. Le job curseur seul reste
-fermé pour ne pas avancer sans writer. Le canal délégué ne raccorde que
-stock-cycle ; aucune purge n'est ouverte. La cohorte #1010/#1012 reste liée
+fermé pour ne pas avancer sans writer. Le canal délégué raccorde
+stock-cycle, flow-purge et stock-purge ; l'admission de purge reste soumise
+à l'autorité permanente et à son switch dédié. La cohorte #1010/#1012 reste liée
 aux manifestes de preview reçus. Le garde commun des références actives
 s'applique avant création du curseur et avant le writer ; refus sur dérive,
 budget insuffisant ou référence active. STOCK conserve 300 requêtes REST,
 V2 360. Sérialisation commune et protections #874/#3205/#8418 inchangées.
+
+
+## Activation bornée des purges — 02/12/2026
+
+[Arbitrage propriétaire](https://github.com/pzia/cifereca/issues/8564#issuecomment-7337490108) :
+les modes unitaires flow-purge et stock-purge sont autorisés sous revue
+exacte Backlog, après qualification CI et réception main. Les gardes
+DELEGATED_PURGES_ENABLED et STOCK_PURGE_ENABLED sont ouvertes par cette
+évolution ; elles ne suffisent pas à autoriser une demande. L'autorité
+de dépôt doit contenir le mode correspondant et le switch dédié doit
+être actif. UNIT_WRITES_ENABLED et LEGACY_3205_PURGE_ENABLED restent fermées.
+La première recette STOCK est exclusivement #1010 puis #1012, cohorte
+terminale reçue, catégorie diffuse, maximum 2, cutoff 2026-12-01T00:00:00Z.
+Aucune nouvelle cohorte avant réception de cette recette et mesure nette.
+La revue exacte, DONE, contrôles des références actives, empreintes,
+génération, main et preuves restent indispensables. Aucune purge par âge.
+Les exclusions historiques restent inchangées. Le cron nominal est H:24 UTC
+depuis #8616. L'autorisation ne vaut pas réception d'une exécution.

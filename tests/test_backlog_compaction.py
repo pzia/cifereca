@@ -308,8 +308,9 @@ class Tests(unittest.TestCase):
         env = self.pilot_env()
         env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_PURGE_ENABLED="true",
                    BACKLOG_STOCK_REVIEW=c.encode(review).decode())
-        with self.assertRaisesRegex(c.Refusal, "stock purge not activated"):
-            c.stock_purge_admission(env, HEAD)
+        with patch.object(c, "STOCK_PURGE_ENABLED", False):
+            with self.assertRaisesRegex(c.Refusal, "stock purge not activated"):
+                c.stock_purge_admission(env, HEAD)
         with patch.object(c, "STOCK_PURGE_ENABLED", True):
             self.assertEqual(c.stock_purge_admission(env, HEAD), review)
             for change in ({"BACKLOG_STOCK_ENABLED": "true"}, {"GITHUB_EVENT_NAME": "schedule"},
@@ -354,10 +355,11 @@ class Tests(unittest.TestCase):
             with self.assertRaises(c.Refusal):
                 c.stock_gain(bad, docs)
 
-    def test_stock_purge_cli_closed_even_with_environment_switch(self):
+    def test_stock_purge_cli_closed_without_static_gate_even_with_environment_switch(self):
         env = self.pilot_env()
         env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_PURGE_ENABLED="true")
-        with patch.object(c, "head", return_value=HEAD), patch.dict(c.os.environ, env), \
+        with patch.object(c, "STOCK_PURGE_ENABLED", False), \
+                patch.object(c, "head", return_value=HEAD), patch.dict(c.os.environ, env), \
                 patch.object(c, "WriteAPI") as writer, patch.object(c, "GitStage") as stage, \
                 patch.object(c, "stock_purge") as purge, patch("builtins.print"):
             self.assertEqual(c.main(["stock-purge"]), 2)

@@ -239,8 +239,8 @@ def test_workflow_same_jobs_guarded_nominal_and_read_only_inventory():
     assert 'python3 scripts/backlog_compaction.py flow-cycle' in nominal
     assert flow.FLOW_CURSOR_WRITES_ENABLED and flow.FLOW_COMPACTION_ENABLED
     assert delegation.DELEGATED_REQUESTS_ENABLED
-    assert not delegation.DELEGATED_PURGES_ENABLED
-    assert not core.STOCK_PURGE_ENABLED
+    assert delegation.DELEGATED_PURGES_ENABLED
+    assert core.STOCK_PURGE_ENABLED
 
 
 def test_successful_multi_page_inventory(inventory):

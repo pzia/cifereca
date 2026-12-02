@@ -309,10 +309,11 @@ def test_active_reference_refusal_prevents_flow_purge(activated):
 
 @pytest.mark.parametrize("mode", ["flow-purge", "stock-purge"])
 @pytest.mark.parametrize("event_name", ["workflow_dispatch", "issue_comment"])
-def test_closed_purge_gate_refuses_before_constructing_ports(tmp_path, monkeypatch, mode, event_name):
+@pytest.mark.parametrize("block", ["static", "authority", "runtime"])
+def test_purge_guard_refuses_before_constructing_ports(tmp_path, monkeypatch, mode, event_name, block):
     monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", True)
-    monkeypatch.setattr(delegation, "DELEGATED_PURGES_ENABLED", False)
-    monkeypatch.setattr(core, "STOCK_PURGE_ENABLED", False)
+    monkeypatch.setattr(delegation, "DELEGATED_PURGES_ENABLED", block != "static")
+    monkeypatch.setattr(core, "STOCK_PURGE_ENABLED", True)
     env = context()
     policy = json.loads(env["BACKLOG_DELEGATED_AUTHORITY"])
     policy["modes"] = ["flow-purge", "stock-purge"]
@@ -334,6 +335,12 @@ def test_closed_purge_gate_refuses_before_constructing_ports(tmp_path, monkeypat
         env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(policy)
         env["BACKLOG_STOCK_PURGE_ENABLED"] = "true"
         selector = ""  # workflow_dispatch input is absent on issue_comment
+    if block == "authority":
+        policy["modes"] = ["stock-cycle"]
+        env["BACKLOG_DELEGATED_AUTHORITY"] = json.dumps(policy)
+    if block == "runtime":
+        switch = "BACKLOG_FLOW_PURGE_ENABLED" if mode == "flow-purge" else "BACKLOG_STOCK_PURGE_ENABLED"
+        env[switch] = "false"
     with patch.dict(delegation.os.environ, env, clear=True), \
          patch.object(delegation.sys, "argv", ["delegation", selector]), \
          patch.object(core, "head", return_value=SHA), \
@@ -344,3 +351,20 @@ def test_closed_purge_gate_refuses_before_constructing_ports(tmp_path, monkeypat
         writer.assert_not_called()
         reader.assert_not_called()
         stage.assert_not_called()
+
+
+def test_stock_purge_uses_exact_review_and_common_writer(activated, monkeypatch):
+    monkeypatch.setattr(core, "STOCK_PURGE_ENABLED", True)
+    env = stock_context()
+    review = json.loads(context()["BACKLOG_FLOW_REVIEW"])
+    review.update(number=1010, generation="2026-10-13T03:15:05Z")
+    env.update(BACKLOG_STOCK_PURGE_ENABLED="true", BACKLOG_STOCK_REVIEW=json.dumps(review))
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    with patch.object(core, "main_guard"), \
+         patch.object(core, "stock_exclusions", return_value={777}), \
+         patch.object(core, "stock_purge", return_value={"status": "UNIT_PURGED", "number": 1010}) as purge:
+        result = delegation.run_stock(env, SHA, "stock-purge", api=api, stage=stage)
+        purge.assert_called_once_with(api, stage, review, SHA, {777, 8564})
+    assert result["status"] == "UNIT_PURGED"
+    assert result["delegated_authority"]["mode"] == "stock-purge"
