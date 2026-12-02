@@ -352,7 +352,18 @@ def verify_local_notice_c_views(window, later, capture, report, complete, *, lat
         def run():
             try:
                 fn()
-            except BaseException:
+            except BaseException as exc:
+                # Local report only. The synthetic receipt exporter checks
+                # both the fixed stage and the assertion coordinate against AST.
+                report["local_c_failure_code"] = (
+                    "assertion" if type(exc) is AssertionError else "runtime"
+                )
+                if type(exc) is AssertionError:
+                    tb = exc.__traceback__
+                    while tb is not None:
+                        if tb.tb_frame.f_code.co_filename == __file__:
+                            report["local_c_assertion_line"] = tb.tb_lineno
+                        tb = tb.tb_next
                 cleanup()
                 raise
         return run
@@ -1633,6 +1644,7 @@ epub_metadata._publish_cover(data, "png")
                                         run_step(index)
 
                                     def verify_foreign():
+                                        report["local_c_stage"] = "native_epub_foreign"
                                         foreign = replace(facts, scope=replace(facts.scope, identity_id=owner + "-foreign"))
                                         rejected = dict(local, _exact_local_cover_evidence=foreign)
                                         window.navigate("library")
@@ -1671,6 +1683,7 @@ epub_metadata._publish_cover(data, "png")
                                             verify_occurrences()
 
                                     def verify_occurrences():
+                                        report["local_c_stage"] = "native_epub_exact_setup"
                                         # Exercise the native consumers of an admitted Library
                                         # packet, without fabricating a public/plugin receipt.
                                         from cifereca.core.local_cover_evidence import bind_canonical_local_cover_sources
