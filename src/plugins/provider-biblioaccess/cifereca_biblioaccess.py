@@ -707,7 +707,7 @@ class LaRochelleSession(ProviderSession):
         return (
             inventory.scope, inventory.status, inventory.branches,
             inventory.observed_at,
-            tuple((loan.id, loan.record_id, loan.medium, loan.identity_id,
+            tuple((loan.id, loan.record_id, loan.provider, loan.medium, loan.identity_id,
                    loan.source_provider, loan.source_credential,
                    loan.source_account_id, loan.due_at,
                    loan.raw.get("acsm_offer_present") is True)
@@ -751,19 +751,32 @@ class LaRochelleSession(ProviderSession):
         observed = inventory.observed_at
         if not observed:
             raise ProviderCapabilityError("biblioaccess_inventory_timestamp_missing")
+        inventory_scope = inventory.scope
+        if (inventory_scope.identity_id, inventory_scope.provider_id,
+                inventory_scope.credential_id, inventory_scope.account_id) != (
+                scope.identity_id, scope.provider_id, scope.credential_id,
+                scope.account_id):
+            raise ProviderCapabilityError("biblioaccess_loan_account_unbound")
         resources = {}
+        seen = set()
         ambiguous = set()
         for loan in inventory.loans:
+            if loan.id in seen:
+                resources.pop(loan.id, None)
+                ambiguous.add(loan.id)
+                continue
+            seen.add(loan.id)
+            if (loan.provider != "BIBLIOACCESS" or loan.medium != "digital"
+                    or (loan.identity_id, loan.source_provider,
+                        loan.source_credential, loan.source_account_id) != (
+                        scope.identity_id, scope.provider_id,
+                        scope.credential_id, scope.account_id)):
+                continue
             try:
                 source = self._source_reference(
                     scope, loan.record_id, loan.id, "loan", "biblioaccess",
                 )
             except (ValueError, ProviderCapabilityError):
-                continue
-            # A duplicated product reference may not name a unique action.
-            if loan.id in resources or loan.id in ambiguous:
-                resources.pop(loan.id, None)
-                ambiguous.add(loan.id)
                 continue
             available = loan.raw.get("acsm_offer_present") is True
             resources[loan.id] = ResourceObservation(
@@ -775,11 +788,23 @@ class LaRochelleSession(ProviderSession):
                 evidence_ref="biblioaccess.myloans.authenticated",
                 observed_at=observed,
             )
-        # Do not extend MyLoans screen completeness to resource absence.
+        # Coverage describes only this authenticated digital loan branch,
+        # including a qualified empty MyLoans screen. It does not attest
+        # download availability, negative rights, or any mutation authority.
+        complete = (
+            inventory.status == "success"
+            and len(inventory.branches) == 1
+            and inventory.branch_claims_complete("biblioaccess", "digital")
+            and not ambiguous
+            and len(resources) == len(inventory.loans)
+        )
         return ResourceSnapshot(
             scope=scope, branch="biblioaccess",
-            resources=tuple(resources.values()), status="partial",
-            coverage="partial", observed_at=observed,
+            resources=tuple(resources.values()),
+            status="success" if complete else "partial",
+            coverage="complete" if complete else "partial",
+            pagination_complete=complete, observed_at=observed,
+            snapshot_ref="biblioaccess.myloans.authenticated",
         )
 
     def downloadable_selected_offer_snapshot(

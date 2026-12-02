@@ -565,10 +565,10 @@ class BnfProviderSession(LegacyRightsResourceAdapter, ProviderSession):
     def rights_observation_snapshot(self, account):
         """One authenticated BnF activity read -> positive scoped loan claims.
 
-        Complete coverage is supported only for the exact nonempty,
-        strictly validated active-loan widget and every loan's positive,
-        unambiguous rights projection. An empty/ambiguous/partial widget or
-        dropped/foreign row stays partial. Even a complete observation
+        Complete coverage requires the exact, strictly validated active-loan
+        widget (including an attested zero) and every loan's positive,
+        unambiguous rights projection. An unqualified/ambiguous/partial widget
+        or dropped/foreign row stays partial. Even a complete observation
         never grants negative reconciliation, a purchase right or mutation.
         No ACSM/token call is made here; Core owns matching and acquisition.
         """
@@ -687,7 +687,6 @@ class BnfProviderSession(LegacyRightsResourceAdapter, ProviderSession):
                 and branches[0].medium == 'digital'
                 and branches[0].completeness == 'complete'
                 and branches[0].pagination_complete is True
-                and len(inventory.loans) > 0
                 and len(rights) == len(inventory.loans)
                 and all(
                     type(loan) is Loan
