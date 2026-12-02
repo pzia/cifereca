@@ -1605,11 +1605,57 @@ epub_metadata._publish_cover(data, "png")
                                     recent = dict(local, key=facts.scope.placement_id,
                                                   acquired_at=stamp_value, updated_at=stamp_value)
                                     signatures = {}
+                                    cold_stats = loader.stats()
+                                    warm_stats = None
                                     steps = [(phase, route) for phase in ("cold", "warm")
                                              for route in ("library", "recent", "search")]
 
                                     def advance(index):
+                                        nonlocal warm_stats
+                                        if index == 3:
+                                            warm_stats = loader.stats()
+                                            assert warm_stats["n3_epub_miss"] == cold_stats["n3_epub_miss"] + 1
+                                            assert warm_stats["n3_epub_ok_recent_count"] == cold_stats["n3_epub_ok_recent_count"] + 1
                                         if index == len(steps):
+                                            final_stats = loader.stats()
+                                            assert warm_stats is not None
+                                            assert final_stats["n3_epub_miss"] == warm_stats["n3_epub_miss"]
+                                            assert final_stats["n3_epub_hit"] >= warm_stats["n3_epub_hit"] + 6
+                                            assert final_stats["n3_epub_failed"] == cold_stats["n3_epub_failed"]
+                                            verify_foreign()
+                                            return
+                                        run_step(index)
+
+                                    def verify_foreign():
+                                        foreign = replace(facts, scope=replace(facts.scope, identity_id=owner + "-foreign"))
+                                        rejected = dict(local, _exact_local_cover_evidence=foreign)
+                                        window.navigate("library")
+                                        window._render_library([rejected])
+                                        page = window.library_page
+                                        if page._narrow_master_detail and page._narrow_detail_visible:
+                                            page.detail_back.emit("clicked")
+                                        page.selection.set_selected(0xFFFFFFFF)
+                                        assert page.store.get_n_items() == 1
+                                        row = page.store.get_item(0)
+                                        assert getattr(row, "_cover_local_evidence", None) is None
+                                        assert getattr(row, "_cover_document_ref", None) is None
+                                        assert row.thumbnail_url is None
+
+                                        def rejected_painted(deadline):
+                                            cells = [cell.cover for cell in walk(page) if isinstance(cell, BookListCell)
+                                                     and cell.get_mapped() and cell._bound_key == row.key]
+                                            if not (len(cells) == 1 and cells[0].placeholder.get_visible()
+                                                    and not cells[0].spinner.get_visible()
+                                                    and cells[0].picture.get_paintable() is None):
+                                                assert monotonic() < deadline, "foreign EPUB native rejection timeout"
+                                                later(40, guard(lambda: rejected_painted(deadline)))
+                                                return
+                                            report["checks"]["P1_8154_native_local_epub_foreign_rejected"] = True
+                                            finish_native()
+
+                                        later(80, guard(lambda: rejected_painted(monotonic() + 8)))
+
+                                    def finish_native():
                                             assert (tuple(reads), tuple(gets), tuple(fallback_gets)) == before
                                             assert physical.is_file()
                                             assert loader.stats()["download_ok"] == base["download_ok"]
@@ -1620,7 +1666,8 @@ epub_metadata._publish_cover(data, "png")
                                             cleanup()
                                             window.present()
                                             complete()
-                                            return
+
+                                    def run_step(index):
                                         phase, route = steps[index]
                                         report["local_c_stage"] = "native_epub_" + phase + "_" + route
                                         window._library_entries_cache = [local]

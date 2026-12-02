@@ -42,6 +42,8 @@ CHECKS = (
     "P0_4980_epub_interrupted_publish_recovery_real_gtk",
     "P0_6168_postcommit_rebind_real_gtk",
     "P0_4980_native_preview_decode_repair_redacted",
+    "P1_8154_native_local_epub_three_views",
+    "P1_8154_native_local_epub_foreign_rejected",
 )
 FIELDS = ("appearance", "width", "stage", "sha256", "verdict", "notes")
 
