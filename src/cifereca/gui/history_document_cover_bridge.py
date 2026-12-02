@@ -28,6 +28,7 @@ class VerifiedHistoryCoverEvidence:
     account_epoch: int
     source_epoch: int
     history_revision: int
+    local_evidence: Any = None
 
     @property
     def document(self) -> CoverDocumentScope:
@@ -69,6 +70,14 @@ def exact_history_document_evidence(
     if context is None:
         return None
     scope, account_epoch, source_epoch, history_revision = context
+    from .canonical_occurrence_cover import canonical_cover_for_occurrence
+    local = canonical_cover_for_occurrence(window, item)
+    if local is not None and local.embedded is not None:
+        return VerifiedHistoryCoverEvidence(
+            item, CoverSourceSnapshot(scope=local.scope, revision=1,
+                candidates=local.candidates, snapshot_complete=True),
+            account_epoch, source_epoch, history_revision, local,
+        )
     direct = candidate(
         item.thumbnail_url, tier="catalog", source=item.source_provider,
         evidence_id=item.id,
@@ -128,6 +137,20 @@ def register_exact_history_document(
     if context is None:
         return False
     scope, account_epoch, source_epoch, history_revision = context
+    if evidence.local_evidence is not None:
+        from .canonical_occurrence_cover import canonical_cover_for_occurrence
+        from .local_cover_adapter import LocalCoverEvidenceAdapter
+        adapter = getattr(window, "local_cover_adapter", None)
+        if (account_epoch != evidence.account_epoch
+                or source_epoch != evidence.source_epoch
+                or history_revision != evidence.history_revision
+                or canonical_cover_for_occurrence(window, source_item) != evidence.local_evidence
+                or type(adapter) is not LocalCoverEvidenceAdapter):
+            return False
+        try:
+            return adapter.register(service, evidence.local_evidence) == document
+        except (TypeError, ValueError, RuntimeError):
+            return False
     if (scope != document
             or account_epoch != evidence.account_epoch
             or source_epoch != evidence.source_epoch

@@ -194,6 +194,7 @@ def invalidate_library(self) -> None:
         return
     from .search_snapshot_refresh import invalidate_search_snapshot
     invalidate_search_snapshot(self)
+    self._canonical_cover_projection = None
     if getattr(self, "_library_refresh_pending", False):
         self._library_refresh_dirty = True
         _trace_library_request(self, "publication", "follow_up")
@@ -208,6 +209,8 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     # A delayed request can be emitted after MainWindow's runner/service close.
     if getattr(self, "_closed", False):
         return
+    from .canonical_occurrence_cover import projection_context, CanonicalCoverProjection
+    canonical_context = projection_context(self)
     scope = _library_scope(self)
     previous_scope = getattr(self, "_library_pending_scope", None)
     # A replacement Core cannot deliver the old pending callback. Admit a
@@ -225,6 +228,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
         return
     if control is not None or replaced:
         self._library_refresh_dirty = False
+    self._canonical_cover_projection = None
     self._library_refresh_pending = True
     self._library_pending_scope = scope
     self._library_refresh_explicit_pending = control is not None
@@ -288,6 +292,11 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
                 or unconfirmed != (not local_only and getattr(self, "_startup_sync_state", None) in {"partial", "unconfirmed", "stale"})):
             self.refresh_library(False)
             return
+        if (not all_profiles and canonical_context is not None
+                and projection_context(self) == canonical_context):
+            self._canonical_cover_projection = CanonicalCoverProjection(
+                canonical_context, tuple(entries),
+            )
         self._show_library_entries(entries)
         _set_library_startup_status(self, local_only=local_only)
         # The same scoped snapshot drives the Library provider selector:
