@@ -3226,7 +3226,9 @@ class LibraryService:
         # One fresh enumeration for this exact candidate resolution. Never
         # share it across lease/read/recheck boundaries or provenance scopes.
         if len(unique_refs) > 1:
-            rows = self._adept_profile_row(unique_refs)
+            # Batch resolution is internal; the scalar facade signature stays
+            # frozen. The existing validated listing is injected once.
+            rows = adept_profiles.profile_row(unique_refs, list_profiles=self.kobo_profiles)
             if type(rows) is not list or len(rows) != len(unique_refs):
                 raise AttentionRequired("Profil ADEPT absent ou ambigu.", code="adept_origin_profile_missing")
         else:
@@ -3530,9 +3532,7 @@ class LibraryService:
     def _adept_profile_name(row: dict[str, Any]) -> str:
         return adept_profiles.profile_name(row)
 
-    def _adept_profile_row(self, reference: str | tuple[str, ...] | None, profiles: list[dict[str, Any]] | None = None) -> dict[str, Any] | list[dict[str, Any] | None] | None:
-        # A bounded tuple requests a fresh, common enumeration. Scalar
-        # callers keep their historical result and the same listing seam.
+    def _adept_profile_row(self, reference: str | None, profiles: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
         return adept_profiles.profile_row(reference, profiles, list_profiles=self.kobo_profiles)
 
     def _adept_profile_cli_name(self, reference: str | None, profiles: list[dict[str, Any]] | None = None) -> str | None:
