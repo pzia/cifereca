@@ -161,9 +161,13 @@ class DetailPanel(Gtk.Box):
             from .canonical_occurrence_cover import watch_canonical_cover
             from weakref import ref
             panel_ref = ref(self)
+            revoked = False
+
             def refresh(widget):
+                nonlocal revoked
                 panel = panel_ref()
-                if panel is None:
+                if (panel is None
+                        or getattr(panel, "_last_header_cover", lambda: None)() is not widget):
                     return
                 from .search_document_cover_bridge import exact_remote_search_document
                 from .history_document_cover_bridge import exact_history_document_evidence
@@ -173,8 +177,12 @@ class DetailPanel(Gtk.Box):
                 else:
                     current = exact_history_document_evidence(panel.window, cover_evidence.source_item)
                 if current is None:
-                    widget.reset()
-                elif current != cover_evidence:
+                    if not revoked:
+                        revoked = True
+                        widget.reset()
+                elif revoked or current != cover_evidence:
+                    # Equal evidence after retirement needs a fresh generation.
+                    panel._cancel_meta_request()
                     panel._bind_cover(widget, None, cover_evidence=current)
             watch_canonical_cover(self.window, cover, refresh)
 
@@ -1282,10 +1290,12 @@ class DetailPanel(Gtk.Box):
             panel_ref = ref(self)
             def refresh(widget):
                 panel = panel_ref()
-                if panel is None:
+                if (panel is None
+                        or getattr(panel, "_last_header_cover", lambda: None)() is not widget):
                     return
                 proof = exact_history_document_evidence(panel.window, item)
                 if proof is not None:
+                    panel._cancel_meta_request()
                     panel._bind_cover(widget, None, cover_evidence=proof)
             watch_canonical_cover(self.window, cover, refresh)
         if self._next_cover_evidence is not None:
@@ -1295,8 +1305,12 @@ class DetailPanel(Gtk.Box):
                 and self.window.service.current_account.is_primary):
             context = history_cover_context(self.window)
             cover.show_loading()
+            cover_generation = cover._generation
 
             def resolved(url: str | None) -> None:
+                if (getattr(self, "_last_header_cover", lambda: None)() is not cover
+                        or cover._generation != cover_generation):
+                    return
                 from .canonical_occurrence_cover import canonical_cover_for_occurrence
                 if canonical_cover_for_occurrence(self.window, item) is not None:
                     return
@@ -1356,6 +1370,7 @@ class DetailPanel(Gtk.Box):
                 return
             proof = exact_remote_search_document(panel.window, item, row_key)
             if proof is not None:
+                panel._cancel_meta_request()
                 panel._bind_cover(widget, None, cover_evidence=proof)
         watch_canonical_cover(self.window, cover, refresh)
 
