@@ -14,6 +14,11 @@ def _values(value: object) -> list[str]:
     # Only native scalar/container values belong to the loaded index.
     # Never traverse mappings or run an arbitrary provider object's str(),
     # __iter__ or repr(). Bound traversal even for malformed in-memory rows.
+    # Native scalar values need no bounded container traversal.
+    if value is None:
+        return []
+    if type(value) is str:
+        return [value]
     out: list[str] = []
     stack = [(value, 0)]
     visited = 0
@@ -220,7 +225,19 @@ def local_search_evidence(row: Mapping[str, Any], query: str) -> tuple[int, tupl
     """
     if not isinstance(row, Mapping) or not isinstance(query, str):
         return 0, ()
+    return _local_search_evidence_prepared(row, _prepare_local_query(query))
+
+
+def _prepare_local_query(query: str) -> tuple[tuple[str, ...], tuple[str, ...], str]:
+    """Immutable query-only work; no row, proof or identity is retained."""
     terms, phrases = _local_query_parts(query)
+    return tuple(terms), tuple(phrases), _local_isbn(query) if terms or phrases else ""
+
+
+def _local_search_evidence_prepared(
+    row: Mapping[str, Any], prepared: tuple[tuple[str, ...], tuple[str, ...], str],
+) -> tuple[int, tuple[str, ...]]:
+    terms, phrases, isbn = prepared
     if not terms and not phrases:
         return 0, ()
     meta = _metadata(row)
@@ -262,7 +279,6 @@ def local_search_evidence(row: Mapping[str, Any], query: str) -> tuple[int, tupl
                                      if type(value) is str and value))
               for name, weight, values in groups]
     isbn_score = 0
-    isbn = _local_isbn(query)
     if isbn:
         if row.get("source") == "notice_c_public":
             from .notice_c_loaded_filter import matches_loaded_public_isbn
@@ -532,6 +548,7 @@ def filter_loaded_results(
     result: list[dict[str, Any]] = []
     scored_rows: list[tuple[int, dict[str, Any]]] = []
     rank_local = bool(query and str(field or "all").casefold() == "all")
+    prepared_query = None
     for raw in rows:
         row = dict(raw)
         if provider_set and not (provider_set & _library_filter_providers(row)):
@@ -542,15 +559,23 @@ def filter_loaded_results(
             row_languages = set(_field_values(row, "language"))
             if not row_languages.intersection(language_set):
                 continue
-        medium = support_kind(row)
-        if wanted_scope in {"physical", "digital", "unknown"} and medium != wanted_scope:
+        if (wanted_scope in {"physical", "digital", "unknown"}
+                and support_kind(row) != wanted_scope):
             continue
         if age is not None:
             from .attested_age_filter import attested_age_status
             if attested_age_status(row, age, age_kind=age_kind) != "match":
                 continue
         if rank_local:
-            score, _fields = local_search_evidence(row, query)
+            # Prepare only on the first surviving row. Non-native query
+            # objects retain the public validation path. Each row still
+            # reads and validates its own bibliographic evidence.
+            if type(query) is str:
+                if prepared_query is None:
+                    prepared_query = _prepare_local_query(query)
+                score, _fields = _local_search_evidence_prepared(row, prepared_query)
+            else:
+                score, _fields = local_search_evidence(row, query)
             if not score:
                 continue
             scored_rows.append((score, row))
