@@ -1421,7 +1421,10 @@ def test_canonical_biblioaccess_observation_and_guarded_delivery(monkeypatch, tm
         account.identity_id = "identity-a"
         snapshot = session.downloadable_resource_snapshot(account)
         observed, = snapshot.resources
-        assert snapshot.status == snapshot.coverage == "partial"
+        assert snapshot.status == "success"
+        assert snapshot.coverage == "complete"
+        assert snapshot.pagination_complete is True
+        assert not snapshot.authorizes_negative_reconciliation
         assert observed.source.scope.identity_id == "identity-a"
         assert observed.source.edition_id == "20002"
         assert observed.source.resource_id == "biblioaccess:1409:10001"
@@ -1433,6 +1436,7 @@ def test_canonical_biblioaccess_observation_and_guarded_delivery(monkeypatch, tm
                     resource_id=observed.source.resource_id, kind="loan",
                     branch="biblioaccess", explicit_user_action=True)
         selected = session.downloadable_selected_offer_snapshot(account, **args)
+        assert selected.status == selected.coverage == "partial"
         assert selected.resources[0].capability == observed.capability
         assert not staged
         assert calls.count("live_loans") == 2
@@ -1622,7 +1626,10 @@ def test_2433_myloans_shared_projection_uses_original_observation_and_fresh_offe
         shared = session.downloadable_resource_snapshot_from_loan_inventory(
             account, loan_inventory=inventory,
         )
-        assert shared.status == shared.coverage == "partial"
+        assert shared.status == "success"
+        assert shared.coverage == "complete"
+        assert shared.pagination_complete is True
+        assert not shared.authorizes_negative_reconciliation
         assert shared.observed_at == inventory.observed_at
         resource, = shared.resources
         assert resource.observed_at == inventory.observed_at
@@ -1695,4 +1702,66 @@ def test_2433_myloans_shared_projection_rejects_stale_or_altered_proof(monkeypat
         assert session._last_typed_loan_marker is None
     finally:
         session._http = client
+        session.close()
+
+
+@pytest.mark.parametrize("count", [0, 1, 5])
+def test_8540_myloans_complete_projection_with_unknown_offers(count):
+    from cifereca.plugin_api import read_loan_inventory
+    from cifereca.core.sync_coordination import _complete_digital_loan_scope
+
+    rows = [_canonical_row(offer=False) for _ in range(count)]
+    for i, row in enumerate(rows):
+        row.product_ref = str(10001 + i)
+        row.book_id = str(20002 + i)
+    session, _, calls = _synced_session(rows=rows)
+    try:
+        account, = session.connect()
+        account.identity_id = "identity-a"
+        inventory = read_loan_inventory(session, account)
+        shared = session.downloadable_resource_snapshot_from_loan_inventory(
+            account, loan_inventory=inventory,
+        )
+        assert calls.count("live_loans") == 1
+        assert inventory.branch_claims_complete("biblioaccess", "digital")
+        assert shared.status == "success" and shared.coverage == "complete"
+        assert shared.pagination_complete is True
+        assert shared.snapshot_ref == "biblioaccess.myloans.authenticated"
+        assert len(shared.resources) == count
+        assert all(not row.capability.downloadable and row.right is None
+                   for row in shared.resources)
+        assert not shared.authorizes_acquisition
+        assert not shared.authorizes_negative_reconciliation
+        assert _complete_digital_loan_scope(account, inventory, session) is None
+        fresh = session.downloadable_resource_snapshot(account)
+        assert fresh.status == shared.status and fresh.coverage == shared.coverage
+        assert tuple(row.source for row in fresh.resources) == tuple(
+            row.source for row in shared.resources)
+        assert calls.count("live_loans") == 2 and calls.count("post") == 1
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("case", ["pagination", "rejected", "invalid_id", "duplicate"])
+def test_8540_myloans_incomplete_projection_never_promoted(case):
+    rows = [_canonical_row()]
+    if case == "invalid_id":
+        rows[0].book_id = "invalid"
+    elif case == "duplicate":
+        rows.append(_canonical_row(book="20003"))
+    session, _, calls = _synced_session(
+        rows=rows, pagination=case == "pagination",
+        partial_rows=int(case == "rejected"),
+    )
+    try:
+        account, = session.connect()
+        account.identity_id = "identity-a"
+        snap = session.downloadable_resource_snapshot(account)
+        assert snap.status == snap.coverage == "partial"
+        assert snap.pagination_complete is False
+        assert len(snap.resources) == (0 if case in ("invalid_id", "duplicate") else 1)
+        assert not snap.authorizes_negative_reconciliation
+        assert not snap.authorizes_acquisition
+        assert calls.count("live_loans") == 1
+    finally:
         session.close()

@@ -87,7 +87,7 @@ def test_bnf_positive_loan_rights_0_1_n_without_implicit_acquisition(pairs):
                     "identity-A", "bnf-pret", "credential-A", "credential-A",
                 )
         assert result.branch == "bnf_html"
-        complete = bool(pairs)  # Official, scoped, nonempty unpaginated widget.
+        complete = True  # Official, scoped, unpaginated widget, including zero.
         assert result.status == ("success" if complete else "partial")
         assert result.coverage == ("complete" if complete else "partial")
         assert result.pagination_complete is complete
@@ -507,7 +507,7 @@ def test_bnf_rights_v2_adaptor_preserves_only_attested_branch_coverage(pairs):
         # Exactly one authenticated activity GET; no token, ACSM, ADEPT,
         # download, borrow or return, including the unknown-offer branch.
         snap = session.downloadable_resource_snapshot(account)
-        complete = bool(pairs)
+        complete = True  # Explicitly qualified zero is exhaustive.
         assert snap.status == ("success" if complete else "partial")
         assert snap.coverage == ("complete" if complete else "partial")
         assert snap.pagination_complete is complete
@@ -554,7 +554,7 @@ def test_4480_zero_remaining_quota_is_not_zero_active_loans(pairs):
         assert [(loan.record_id, loan.id) for loan in inventory.loans] == list(pairs)
         assert [(right.edition_id, right.right_id) for right in rights.rights] == list(pairs)
         assert inventory.status == "success"  # Closed zero-card widget is complete.
-        assert rights.coverage == ("complete" if pairs else "partial")
+        assert rights.coverage == "complete"
         assert not rights.authorizes_mutation
         assert not rights.authorizes_negative_reconciliation
         assert resources.scope == rights.scope
@@ -570,7 +570,7 @@ def test_4480_zero_remaining_quota_is_not_zero_active_loans(pairs):
         session.close()
 
 
-def test_4480_unqualified_empty_between_positive_observations_stays_partial():
+def test_8540_qualified_empty_between_positive_observations_stays_complete():
     pairs = (("edition-1", "loan-1"),)
     session, account, client = fixture(activity(*pairs))
     try:
@@ -580,10 +580,10 @@ def test_4480_unqualified_empty_between_positive_observations_stays_partial():
         empty = session.rights_observation_snapshot(account)
         assert empty.scope == first.scope
         assert empty.rights == ()
-        assert empty.status == "partial"
-        assert empty.coverage == "partial"
-        assert not empty.pagination_complete
-        assert not empty.claims_complete_branch
+        assert empty.status == "success"
+        assert empty.coverage == "complete"
+        assert empty.pagination_complete
+        assert empty.claims_complete_branch
         assert not empty.authorizes_negative_reconciliation
         client.html = activity(*pairs)
         again = session.rights_observation_snapshot(account)
