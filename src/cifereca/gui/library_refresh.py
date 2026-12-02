@@ -211,8 +211,11 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     # A delayed request can be emitted after MainWindow's runner/service close.
     if getattr(self, "_closed", False):
         return
-    from .canonical_occurrence_cover import projection_context, CanonicalCoverProjection
+    from .canonical_occurrence_cover import (
+        projection_context, CanonicalCoverProjection, private_documentary_rows,
+    )
     canonical_context = projection_context(self)
+    canonical_rows = None
     scope = _library_scope(self)
     previous_scope = getattr(self, "_library_pending_scope", None)
     # A replacement Core cannot deliver the old pending callback. Admit a
@@ -250,6 +253,7 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
     admitted_identity = lookup(identity_id) if callable(lookup) and identity_id else None
 
     def work() -> list[dict[str, Any]]:
+        nonlocal canonical_rows
         # Scans reconcile the configured local catalogue, not a selected
         # provider account. Navigation and superseding view requests are
         # publication guards only. A disposed/replaced service must not
@@ -275,9 +279,18 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
             if scan and not refresh_covers:
                 service.catalog_scan()
             if unconfirmed:
-                return service.local_library_entries(identity_id=identity_id, include_unconfirmed=True)
-            return service.local_library_entries(identity_id=identity_id)
-        return service.library_entries(identity_id=identity_id, scan=scan and not refresh_covers)
+                entries = service.local_library_entries(identity_id=identity_id, include_unconfirmed=True)
+            else:
+                entries = service.local_library_entries(identity_id=identity_id)
+        else:
+            entries = service.library_entries(identity_id=identity_id, scan=scan and not refresh_covers)
+        # Keep the documentary-only proof outside the visible Library rows:
+        # review-action admission and plugin DTOs retain their existing contract.
+        if canonical_context is not None:
+            canonical_rows = private_documentary_rows(
+                getattr(service, "storage", None), entries, identity_id=identity_id,
+            )
+        return entries
     def ok(entries: list[dict[str, Any]]) -> None:
         if (getattr(self, "_closed", False) or self.service is not service
                 or request_generation != self._library_refresh_generation
@@ -299,7 +312,8 @@ def refresh_library(self, scan: bool = False, control: Gtk.Widget | None = None,
         if (not all_profiles and canonical_context is not None
                 and projection_context(self) == canonical_context):
             self._canonical_cover_projection = CanonicalCoverProjection(
-                canonical_context, tuple(entries),
+                canonical_context,
+                canonical_rows if canonical_rows is not None else tuple(entries),
             )
             rebind_canonical_covers(self)
         self._show_library_entries(entries)
