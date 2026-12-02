@@ -496,6 +496,89 @@ def add_local_book_actions(window, detail, item, *, Gtk, Gio, ArtifactRouteReque
         popover.set_child(choices)
         menu.set_popover(popover)
         buttons.append(menu)
+    # #4325 Q2: an explicit group destination, not the current consultation
+    # scope. An occurrence must already have an exact local placement/artifact.
+    group_reader = getattr(getattr(service, "config", None), "consultation_groups", None)
+    send_copy = getattr(service, "send_present_placement_copy", None)
+    artifact = item.get("artifact_id")
+    if (callable(group_reader) and callable(send_copy)
+            and type(artifact) is str and artifact and eligible):
+        try:
+            groups = group_reader()
+            has_groups = any(
+                any(target.identity_id in group.members for target in eligible)
+                for group in groups.values()
+            )
+        except Exception:
+            has_groups = False
+        if has_groups:
+            group_button = window.action_button("Envoyer à un groupe…", "document-send-symbolic")
+            group_button._cifereca_action_id = "send-local-group"
+            captured_scope_generation = getattr(window, "_library_scope_generation", None)
+            account_epoch = getattr(service, "_account_context_epoch", None)
+
+            def group_current():
+                return (action_current(group_button, gtk=True)
+                        and getattr(window, "_library_scope_generation", None)
+                            == captured_scope_generation
+                        and getattr(service, "_account_context_epoch", None) == account_epoch)
+
+            def group_targets(group_key):
+                # Fresh local-only roster and possession evidence. This
+                # callback is also used by a worker, never reads GTK widgets.
+                try:
+                    if source_context_epoch(service) != source_epoch:
+                        return ()
+                    group = group_reader().get(group_key)
+                    if group is None:
+                        return ()
+                    source = service.storage.placement_get(placement_id)
+                    if (type(source) is not dict
+                            or source.get("identity_id") != identity_id
+                            or source.get("artifact_id") != artifact
+                            or source.get("state") != "present"):
+                        return ()
+                    possessions = ()
+                    if library_read is not None:
+                        logical = library_read.book(source_item_id) if source_item_id else None
+                        if logical is None:
+                            logical = library_read.for_artifact(artifact)
+                        possessions = tuple(logical.possessions) if logical is not None else ()
+                    # Physical ownership is independent from provider rights.
+                    existing = {row.get("identity_id") for row in service.storage.placements()
+                                if type(row) is dict and row.get("artifact_id") == artifact
+                                and row.get("state") == "present"}
+                    destinations = []
+                    for target in service.identities:
+                        target_id = target.identity_id
+                        if (target_id == identity_id or target_id not in group.members
+                                or target_id in existing
+                                or service.identity_by_id(target_id) is not target):
+                            continue
+                        if source_item_id and identity_has_attested_possession(
+                                possessions, identity_id=target_id, provider_id=source_provider,
+                                source_item_id=source_item_id, credential_id=source_credential):
+                            continue
+                        if source_item_id and service.local_placement_for_source(
+                                provider_id=source_provider, credential_id=source_credential,
+                                item_id=source_item_id, identity_id=target_id) is not None:
+                            continue
+                        destinations.append(target)
+                    return tuple(destinations)
+                except Exception:
+                    return ()
+
+            def choose_group(_button):
+                from gi.repository import Adw
+                present_group_recipient_send(
+                    window, Adw=Adw, service=service, groups=group_reader,
+                    targets=group_targets, current=group_current,
+                    placement=placement_id, artifact=artifact, owner=identity_id,
+                    account_epoch=account_epoch, source_epoch=source_epoch,
+                    TaskPriority=TaskPriority,
+                )
+            group_button.connect("clicked", choose_group)
+            buttons.append(group_button)
     routing = manager.broker('artifact.routing') if manager else None
     context = window._book_action_context(item) if routing is not None else None
     if routing is not None and context is not None and context.artifact is not None:
@@ -559,3 +642,199 @@ def add_local_book_actions(window, detail, item, *, Gtk, Gio, ArtifactRouteReque
             if usb is None:
                 popover.set_child(box); menu.set_popover(popover); buttons.append(menu)
     detail.add_actions(buttons)
+
+
+def present_group_recipient_send(
+    window, *, Adw, service, groups, targets, current, placement, artifact,
+    owner, account_epoch, source_epoch, TaskPriority,
+):
+    """Select a named group, then consent to each exact real recipient.
+
+    Reuse the canonical independent-copy executor; a group has no mutation
+    identity. The recipient object is the explicit per-transfer admission.
+    """
+    from threading import Lock
+    from .consultation_batch_send import copy_status
+
+    if (not current() or type(account_epoch) is not int or account_epoch < 0
+            or getattr(window, "_consultation_batch_pending", None) is not None
+            or getattr(window, "_foreign_placement_send_pending", None) is not None):
+        return False
+    try:
+        options = {key: group for key, group in groups().items() if targets(key)}
+    except Exception:
+        return False
+    if not options:
+        return False
+    token = object()
+    window._consultation_batch_pending = token
+    phase = "choose"
+    results = []
+    cohort = ()
+    index = 0
+
+    def live():
+        return (getattr(window, "_consultation_batch_pending", None) is token
+                and current())
+
+    def finish():
+        nonlocal phase
+        valid = live()
+        phase = "done"
+        if getattr(window, "_consultation_batch_pending", None) is token:
+            window._consultation_batch_pending = None
+        if not valid or not results:
+            return
+        try:
+            report = Adw.MessageDialog.new(window, "Résultat des envois",
+                "\n".join(f"{label} : {status}" for label, status in results))
+            report.add_response("close", "Fermer")
+            report.present()
+        finally:
+            if any(status in ("Copie créée", "Déjà présente") for _, status in results):
+                window.refresh_library(False)
+                window.refresh_recent()
+                from .search_snapshot_refresh import invalidate_search_snapshot
+                invalidate_search_snapshot(window)
+
+    def label(target):
+        value = getattr(target, "label", None)
+        return value if type(value) is str and value else target.identity_id
+
+    def advance(key):
+        nonlocal index, phase
+        if not live() or index >= len(cohort):
+            finish()
+            return
+        target = cohort[index]
+        index += 1
+        if not any(row is target for row in targets(key)):
+            results.append((label(target), "Devenu inéligible"))
+            advance(key)
+            return
+        phase = "confirm"
+        answered = False
+        def answer(_dialog, response):
+            nonlocal answered, phase
+            if answered or phase != "confirm":
+                return
+            answered = True
+            if not live():
+                finish()
+                return
+            if response == "stop":
+                results.append((label(target), "Non demandé"))
+                results.extend((label(row), "Non demandé") for row in cohort[index:])
+                finish()
+                return
+            if response != "send":
+                results.append((label(target), "Refusé"))
+                advance(key)
+                return
+            if not any(row is target for row in targets(key)):
+                results.append((label(target), "Devenu inéligible"))
+                advance(key)
+                return
+            phase = "working"
+            lock = Lock()
+            dispatched = False
+            retired = False
+            def work():
+                nonlocal dispatched
+                with lock:
+                    if dispatched or retired:
+                        return None
+                    dispatched = True
+                # Revalidate membership and existing possessions before the
+                # canonical executor rechecks exact source bytes under lock.
+                if not any(row is target for row in targets(key)):
+                    return None
+                return service.send_present_placement_copy(
+                    source_placement_id=placement, source_identity_id=owner,
+                    source_artifact_id=artifact, requesting_identity_id=target.identity_id,
+                    expected_account_context_epoch=account_epoch,
+                    expected_source_context_epoch=source_epoch,
+                    admitted_requester_identity=target, confirmed=True,
+                )
+            def done(result):
+                nonlocal retired, phase
+                with lock:
+                    if retired:
+                        return
+                    retired = True
+                if phase != "working":
+                    return
+                phase = "between"
+                status = {"created": "Copie créée", "already_present": "Déjà présente",
+                          "unverified": "Non confirmée"}[copy_status(result)]
+                results.append((label(target), status))
+                advance(key)
+            try:
+                window.runner.submit("Envoi individuel vers le groupe…", work, done,
+                    lambda _exc: done(None), priority=TaskPriority.USER_ACTION,
+                    kind="transfer", origin="user")
+            except Exception:
+                done(None)
+        try:
+            dialog = Adw.MessageDialog.new(window, f"Envoyer à {label(target)} ?",
+                "Créer une copie indépendante pour ce profil réel ? Aucun droit fournisseur transféré.")
+            dialog.add_response("skip", "Refuser")
+            dialog.add_response("send", "Confirmer cette copie")
+            dialog.add_response("stop", "Arrêter")
+            dialog.connect("response", answer)
+            if live():
+                dialog.present()
+            else:
+                finish()
+        except Exception:
+            finish()
+
+    def selected(_dialog, response):
+        nonlocal phase, cohort
+        if phase != "choose":
+            return
+        if not live() or response not in choices:
+            finish()
+            return
+        key = choices[response]
+        cohort = targets(key)
+        if not cohort or len(cohort) > 20:
+            finish()
+            return
+        phase = "preview"
+        def review(_dialog, response):
+            nonlocal phase
+            if phase != "preview":
+                return
+            phase = "between"
+            if response == "review" and live():
+                advance(key)
+            else:
+                finish()
+        try:
+            preview = Adw.MessageDialog.new(window, "Destinataires éligibles",
+                "\n".join(label(target) for target in cohort)
+                + "\n\nChaque transfert exige une confirmation distincte.")
+            preview.add_response("cancel", "Annuler")
+            preview.add_response("review", "Examiner chaque transfert")
+            preview.connect("response", review)
+            preview.present()
+        except Exception:
+            finish()
+
+    choices = {f"group-{i}": key for i, key in enumerate(options)}
+    try:
+        menu = Adw.MessageDialog.new(window, "Envoyer à un groupe",
+            "Choisissez un groupe nommé. Ensemble n'est pas une destination.")
+        menu.add_response("cancel", "Annuler")
+        for response, key in choices.items():
+            menu.add_response(response, options[key].name)
+        menu.connect("response", selected)
+        if not live():
+            finish()
+            return False
+        menu.present()
+        return True
+    except Exception:
+        finish()
+        return False
