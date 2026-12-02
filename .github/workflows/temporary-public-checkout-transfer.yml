@@ -1,0 +1,50 @@
+name: Temporary public checkout transfer (#8611)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/temporary-public-checkout-transfer.yml'
+permissions:
+  contents: read
+jobs:
+  transfer:
+    if: github.repository == 'pzia/cifereca'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch only the exact public commit
+        uses: actions/checkout@v4
+        with:
+          repository: pzia/cifereca
+          ref: 89d2ac9f5eb71551f07d8c34590cb6e25f8f177e
+          fetch-depth: 1
+          persist-credentials: false
+          path: public-source
+      - name: Verify public commit and produce bounded shallow Git bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=89d2ac9f5eb71551f07d8c34590cb6e25f8f177e
+          tree=e3e5bd62f3ed46d365c29bd2446945d0284d3418
+          cd public-source
+          test "$(git rev-parse HEAD)" = "$sha"
+          test "$(git rev-parse HEAD^{tree})" = "$tree"
+          test "$(git rev-parse --is-shallow-repository)" = true
+          test "$(git rev-list --count HEAD)" = 1
+          test "$(cat .git/shallow)" = "$sha"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          mkdir -p "$RUNNER_TEMP/public-checkout-transfer"
+          git bundle create "$RUNNER_TEMP/public-checkout-transfer/cifereca-public.bundle" HEAD
+          cd "$RUNNER_TEMP/public-checkout-transfer"
+          test "$(stat -c %s cifereca-public.bundle)" -le 262144000
+          test "$(git bundle list-heads cifereca-public.bundle)" = "$sha HEAD"
+          sha256sum cifereca-public.bundle > SHA256SUMS
+      - name: Transfer only public tracked Git objects and digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: cifereca-public-checkout-8611
+          path: |
+            ${{ runner.temp }}/public-checkout-transfer/cifereca-public.bundle
+            ${{ runner.temp }}/public-checkout-transfer/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
