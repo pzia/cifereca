@@ -634,6 +634,20 @@ def stock_exclusions(api, stage):
             "protected pilot staging drift")
     return excluded
 
+def stock_reference_guard(api, target, current):
+    """Shared preflight for STOCK compact/purge; never authorize from a scan."""
+    main_guard(api, current)
+    repo = api.get("")
+    require(type(repo) is dict and repo.get("full_name") == REPO and repo.get("private") is False
+            and repo.get("visibility") == "public", "stock public repository not attested")
+    before = snapshot(api, target)
+    scan_cost = 3 * (3 + (len(before["comments"]) + 2) // 100)
+    reserve = 7 * scan_cost + 6
+    active_reference_guard(api, target, reserve=reserve)
+    require(snapshot(api, target) == before, "stock reference target drift")
+    main_guard(api, current)
+
+
 def unit_eligible(snap, excluded=()):
     issue = snap["issue"]
     n = number(issue["number"])
@@ -1321,9 +1335,9 @@ def unit_restore(api, stage, review, current, excluded=(), evidence_at=canonical
     return {"status": "UNIT_RESTORE_PARTIAL" if pending else "UNIT_RESTORED",
             "number": n, "pending": len(pending), "staging_retained": True}
 
-# General activation remains closed. Owner-authorized pilot #874 only.
+# General unit writer and STOCK purge remain closed. STOCK cycle requires separate authority.
 UNIT_WRITES_ENABLED = False
-STOCK_WRITES_ENABLED = False
+STOCK_WRITES_ENABLED = True
 STOCK_PURGE_ENABLED = False
 UNIT_PILOT_ENABLED = True
 UNIT_PILOT_APPROVAL = {"number": 874,
@@ -1376,6 +1390,7 @@ def stock_admission(env, current):
     require(STOCK_WRITES_ENABLED, "stock writes not activated")
     unit_workflow_context(env, current, manual=True, stock=True)
     require(env.get("BACKLOG_STOCK_ENABLED") == "true"
+            and env.get("BACKLOG_FLOW_V1_8542_ENABLED") != "true"
             and env.get("BACKLOG_UNIT_ENABLED") != "true"
             and env.get("BACKLOG_LEGACY_3205_ENABLED") != "true"
             and env.get("BACKLOG_STOCK_PURGE_ENABLED") != "true", "stock switch closed or conflicting")
@@ -1431,6 +1446,7 @@ def stock_purge(api, stage, review, current, excluded):
     cursor = stock_cursor(stage, previous)
     require(cursor["next_page"] == cursor["stock_total"] + 1 and n in cursor["stock_ids"],
             "stock campaign not received")
+    stock_reference_guard(api, n, current)
     return unit_purge(api, stage, review, current, excluded)
 
 
@@ -1472,10 +1488,11 @@ def stock_gain(report, document_reader=doc_texts):
             "cursor_bytes": cursor, "global_gain_proven": False}
 
 
-def unit_cycle(api, stage, approvals, excluded, closure=None, *, stock=None):
+def unit_cycle(api, stage, approvals, excluded, closure=None, *, stock=None, current=None):
     if stock is not None:
         require(closure is None and bool(approvals), "stock campaign requires manual bounded admissions")
         require(not (set(approvals) & (STOCK_PROTECTED | set(excluded))), "protected stock admission")
+        checked_sha(current)
         predecessor = stock[2] if len(stock) == 3 else None
         campaign = sha256(encode({"cutoff": stock[0], "category": stock[1], "predecessor": predecessor,
                                   "approvals": [approvals[n] for n in sorted(approvals)]}))
@@ -1496,15 +1513,16 @@ def unit_cycle(api, stage, approvals, excluded, closure=None, *, stock=None):
         else:
             require(predecessor is None, "stock predecessor missing")
         require(len(admitted) <= 10000, "stock campaign limit")
+        if page == len(ids) + 1:
+            return {"status": "STOCK_DONE", "campaign": campaign, "next_page": page}
+        n = ids[page - 1]
+        stock_reference_guard(api, n, current)
         if start:
             # Bind the whole cohort before any issue or staging mutation.
             stage.advance_cursor(previous, 1, campaign=campaign, stock_total=len(ids), stock_ids=admitted)
             previous = stage.remote_head("cursor-v2")
             require(previous is not None and stock_cursor(stage, previous)["campaign"] == campaign,
                     "stock cursor start not verified")
-        if page == len(ids) + 1:
-            return {"status": "STOCK_DONE", "campaign": campaign, "next_page": page}
-        n = ids[page - 1]
         result = unit_apply(api, stage, n, approvals[n], excluded, stock=stock)
         require(result["status"] in ("UNIT_DONE", "UNIT_PARTIAL"), "unexpected stock result")
         next_page = page + int(result["status"] == "UNIT_DONE")
@@ -1578,6 +1596,8 @@ def main(argv=None):
             flow.workflow_context(os.environ, current, engine)
             writing = os.environ.get("BACKLOG_FLOW_COMPACTION_ENABLED") == "true"
             require(not writing or flow.FLOW_COMPACTION_ENABLED, "flow compaction not activated")
+            if writing:
+                flow.nominal_policy(os.environ, engine)
             token = os.environ.get("GITHUB_TOKEN", "")
             def accept(results):
                 print(json.dumps({"status": "FLOW_OBSERVATIONS", "results": results},
@@ -1604,7 +1624,8 @@ def main(argv=None):
                 stage = GitStage(directory, token)
                 excluded = stock_exclusions(api, stage)
                 result = unit_cycle(api, stage, approvals, excluded,
-                                    stock=(policy["cutoff"], policy["category"], policy.get("predecessor")))
+                                    stock=(policy["cutoff"], policy["category"], policy.get("predecessor")),
+                                    current=current)
         elif args.mode == "stock-purge":
             review = stock_purge_admission(os.environ, current)
             with tempfile.TemporaryDirectory(prefix="backlog-stock-purge-") as directory:

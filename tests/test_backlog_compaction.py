@@ -206,7 +206,7 @@ class Tests(unittest.TestCase):
         env = self.pilot_env()
         env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_ENABLED="true",
                    BACKLOG_STOCK_POLICY=c.encode(policy).decode())
-        with self.assertRaisesRegex(c.Refusal, "stock writes not activated"):
+        with patch.object(c, "STOCK_WRITES_ENABLED", False), self.assertRaisesRegex(c.Refusal, "stock writes not activated"):
             c.stock_admission(env, HEAD)
         with patch.object(c, "STOCK_WRITES_ENABLED", True):
             self.assertEqual(c.stock_admission(env, HEAD), (policy, {123: approval}))
@@ -226,29 +226,31 @@ class Tests(unittest.TestCase):
         approvals = {n: {"number": n, "manifest_sha256": "a"*64,
                          "public_and_inactive": True} for n in (123, 124)}
         stock = (c.STOCK_CUTOFF, "diffuse")
-        with patch.object(c, "unit_apply", side_effect=[
+        with patch.object(c, "stock_reference_guard") as guard, patch.object(c, "unit_apply", side_effect=[
                 {"status": "UNIT_PARTIAL"}, {"status": "UNIT_DONE"},
                 {"status": "UNIT_DONE"}]) as apply:
-            partial = c.unit_cycle(self.api, stage, approvals, (), stock=stock)
+            partial = c.unit_cycle(self.api, stage, approvals, (), stock=stock, current=HEAD)
             self.assertEqual((partial["status"], partial["next_page"]), ("STOCK_PROGRESS", 1))
             self.assertIsNotNone(stage.remote_head("cursor-v2"))
             with self.assertRaisesRegex(c.Refusal, "campaign drift"):
-                c.unit_cycle(self.api, stage, approvals, (), stock=(c.STOCK_CUTOFF, "dense"))
-            progress = c.unit_cycle(self.api, stage, approvals, (), stock=stock)
+                c.unit_cycle(self.api, stage, approvals, (), stock=(c.STOCK_CUTOFF, "dense"), current=HEAD)
+            progress = c.unit_cycle(self.api, stage, approvals, (), stock=stock, current=HEAD)
             self.assertEqual(progress["next_page"], 2)
             with self.assertRaisesRegex(c.Refusal, "campaign drift"):
-                c.unit_cycle(self.api, stage, approvals, (), stock=(c.STOCK_CUTOFF, "dense"))
-            done = c.unit_cycle(self.api, stage, approvals, (), stock=stock)
+                c.unit_cycle(self.api, stage, approvals, (), stock=(c.STOCK_CUTOFF, "dense"), current=HEAD)
+            done = c.unit_cycle(self.api, stage, approvals, (), stock=stock, current=HEAD)
             self.assertEqual((done["status"], done["next_page"]), ("STOCK_DONE", 3))
-            self.assertEqual(c.unit_cycle(self.api, stage, approvals, (), stock=stock)["status"],
+            self.assertEqual(c.unit_cycle(self.api, stage, approvals, (), stock=stock, current=HEAD)["status"],
                              "STOCK_DONE")
             self.assertEqual([call.args[2] for call in apply.call_args_list], [123, 123, 124])
+            self.assertEqual([call.args[1] for call in guard.call_args_list], [123, 123, 124])
         with self.assertRaisesRegex(c.Refusal, "manual bounded"):
-            c.unit_cycle(self.api, stage, approvals, (), closure=123, stock=stock)
+            c.unit_cycle(self.api, stage, approvals, (), closure=123, stock=stock, current=HEAD)
         with self.assertRaisesRegex(c.Refusal, "protected stock admission"):
-            c.unit_cycle(self.api, stage, approvals, {124}, stock=stock)
+            c.unit_cycle(self.api, stage, approvals, {124}, stock=stock, current=HEAD)
         self.assertEqual(self.api.writes, [])
 
+    @patch.object(c, "STOCK_WRITES_ENABLED", False)
     def test_stock_cycle_cli_closed_even_with_environment_switch(self):
         env = self.pilot_env()
         env.update(BACKLOG_UNIT_ENABLED="false", BACKLOG_STOCK_ENABLED="true")
@@ -282,19 +284,19 @@ class Tests(unittest.TestCase):
         def approval(n):
             return {n: {"number": n, "manifest_sha256": "a"*64, "public_and_inactive": True}}
         stock = (c.STOCK_CUTOFF, "diffuse")
-        with patch.object(c, "unit_apply", return_value={"status": "UNIT_PARTIAL"}) as apply:
-            first = c.unit_cycle(self.api, stage, approval(123), (), stock=stock)
+        with patch.object(c, "stock_reference_guard"), patch.object(c, "unit_apply", return_value={"status": "UNIT_PARTIAL"}) as apply:
+            first = c.unit_cycle(self.api, stage, approval(123), (), stock=stock, current=HEAD)
             successor = (c.STOCK_CUTOFF, "dense", first["campaign"])
             with self.assertRaisesRegex(c.Refusal, "campaign drift"):
-                c.unit_cycle(self.api, stage, approval(124), (), stock=successor)
+                c.unit_cycle(self.api, stage, approval(124), (), stock=successor, current=HEAD)
             apply.return_value = {"status": "UNIT_DONE"}
-            self.assertEqual(c.unit_cycle(self.api, stage, approval(123), (), stock=stock)["status"],
+            self.assertEqual(c.unit_cycle(self.api, stage, approval(123), (), stock=stock, current=HEAD)["status"],
                              "STOCK_DONE")
             with self.assertRaisesRegex(c.Refusal, "already recorded"):
-                c.unit_cycle(self.api, stage, approval(123), (), stock=successor)
+                c.unit_cycle(self.api, stage, approval(123), (), stock=successor, current=HEAD)
             with self.assertRaisesRegex(c.Refusal, "campaign drift"):
-                c.unit_cycle(self.api, stage, approval(124), (), stock=(c.STOCK_CUTOFF, "dense"))
-            second = c.unit_cycle(self.api, stage, approval(124), (), stock=successor)
+                c.unit_cycle(self.api, stage, approval(124), (), stock=(c.STOCK_CUTOFF, "dense"), current=HEAD)
+            second = c.unit_cycle(self.api, stage, approval(124), (), stock=successor, current=HEAD)
             self.assertEqual(second["status"], "STOCK_DONE")
             self.assertEqual(c.stock_cursor(stage, stage.remote_head("cursor-v2"))["stock_ids"], [123, 124])
             self.assertEqual([x.args[2] for x in apply.call_args_list], [123, 123, 124])
@@ -314,7 +316,7 @@ class Tests(unittest.TestCase):
                            {"GITHUB_ACTOR": "other"}):
                 with self.assertRaises(c.Refusal):
                     c.stock_purge_admission(dict(env, **change), HEAD)
-        with patch.object(c, "unit_purge", return_value={"status": "UNIT_PURGED"}) as purge:
+        with patch.object(c, "stock_reference_guard") as guard, patch.object(c, "unit_purge", return_value={"status": "UNIT_PURGED"}) as purge:
             with self.assertRaisesRegex(c.Refusal, "stock campaign missing"):
                 c.stock_purge(self.api, stage, review, HEAD, ())
             stage.advance_cursor(None, 1, campaign="a"*64, stock_total=1, stock_ids=[123])
@@ -328,6 +330,7 @@ class Tests(unittest.TestCase):
             purge.assert_not_called()
             self.assertEqual(c.stock_purge(self.api, stage, review, HEAD, ())["status"], "UNIT_PURGED")
             purge.assert_called_once_with(self.api, stage, review, HEAD, ())
+            guard.assert_called_once_with(self.api, 123, HEAD)
         self.assertEqual(self.api.writes, [])
 
     def test_stock_gain_counts_staging_documents_and_cursor_on_fixed_scope(self):

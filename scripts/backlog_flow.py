@@ -264,8 +264,8 @@ def gain_summary(measurements, *, cursor_bytes, document_delta_bytes):
             "global_gain_proven": False}
 
 
-# Raccordement au workflow unique. Aucune activation par simple variable.
-FLOW_CURSOR_WRITES_ENABLED = False
+# Raccordement au workflow unique ; les variables de dépôt restent obligatoires.
+FLOW_CURSOR_WRITES_ENABLED = True
 FLOW_TERMINAL_REFUSALS = frozenset({"not a repository issue", "foreign or unauthenticated journal",
     "other generation or ref drift", "unit journal state conflict"})
 
@@ -340,7 +340,7 @@ def workflow_context(env, current, engine):
 
 # Permanent admission is separate from cursor permission. Never infer consent
 # from a closure, a public URL, a label, or a successful preview.
-FLOW_COMPACTION_ENABLED = False
+FLOW_COMPACTION_ENABLED = True
 # Separate, bounded headroom for one exact V1 reference review. No change to
 # snapshot/writer reserves, STOCK, purge or read-only budgets.
 FLOW_REFERENCE_REVIEW_MAX_API_REQUESTS = 360
@@ -353,6 +353,13 @@ def flow_policy(env, engine):
     engine.require(FLOW_COMPACTION_ENABLED and env.get("BACKLOG_FLOW_COMPACTION_ENABLED") == "true",
                    "flow compaction not activated")
     return parse_flow_policy(env.get("BACKLOG_FLOW_APPROVALS", ""), engine)
+
+
+def nominal_policy(env, engine):
+    """The nominal workflow admits standing V2 only, never a V1 exception."""
+    policy = flow_policy(env, engine)
+    engine.require(set(policy) == {"standing"}, "nominal V2 policy required")
+    return policy
 
 
 def parse_flow_policy(raw, engine):

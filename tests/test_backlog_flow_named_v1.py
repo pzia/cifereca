@@ -9,6 +9,12 @@ from scripts import backlog_flow as flow
 MAIN = "a" * 40
 
 
+@pytest.fixture(autouse=True)
+def historical_v1_gates(monkeypatch):
+    monkeypatch.setattr(flow, "FLOW_CURSOR_WRITES_ENABLED", False)
+    monkeypatch.setattr(flow, "FLOW_COMPACTION_ENABLED", False)
+
+
 def envelope():
     return {"version": 1, "repository": core.REPO, "cutoff": flow.CUTOFF,
             "approvals": [{"number": 8542, "generation": flow.NAMED_V1_GENERATION,

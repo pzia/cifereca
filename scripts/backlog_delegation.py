@@ -2,7 +2,7 @@
 
 The trusted main workflow supplies the permanent policy from a repository
 setting, not from a request. Agents operate under authenticated pzia authority.
-Runtime mutation remains closed.
+STOCK cycle requires the explicit permanent authority; purges remain closed.
 """
 import json
 import os
@@ -12,7 +12,8 @@ import tempfile
 from . import backlog_compaction as core
 
 
-DELEGATED_REQUESTS_ENABLED = False
+DELEGATED_REQUESTS_ENABLED = True
+DELEGATED_PURGES_ENABLED = False
 MODES = frozenset(("flow-purge", "stock-cycle", "stock-purge"))
 READ_ONLY_MODES = frozenset(("probe", "unit-preview", "reference-inventory"))
 PREVIEW_NUMBER = 8542
@@ -44,7 +45,9 @@ def authorize(env, current, mode):
     """Authenticate pzia and separately enforce the permanent delegation."""
     core.require(DELEGATED_REQUESTS_ENABLED, "delegated requests not activated")
     core.require(mode in MODES, "invalid delegated mode")
+    core.require(mode == "stock-cycle" or DELEGATED_PURGES_ENABLED, "delegated purges not activated")
     trusted_context(env, current)
+    core.require(env.get("BACKLOG_FLOW_V1_8542_ENABLED") != "true", "conflicting named V1 admission")
     raw = env.get(POLICY_KEY, "")
     core.require(type(raw) is str and 0 < len(raw.encode("utf-8")) <= 4096,
                  "missing or oversized delegated authority")
@@ -260,7 +263,8 @@ def run_stock(env, current, mode, *, api, stage):
     if mode == "stock-cycle":
         policy, approvals = request
         result = core.unit_cycle(api, stage, approvals, excluded,
-                                 stock=(policy["cutoff"], policy["category"], policy.get("predecessor")))
+                                 stock=(policy["cutoff"], policy["category"], policy.get("predecessor")),
+                                 current=current)
     else:
         result = core.stock_purge(api, stage, request, current, excluded)
     return {**result, "delegated_authority": authority}

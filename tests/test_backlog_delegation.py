@@ -36,10 +36,11 @@ def context():
 @pytest.fixture
 def activated(monkeypatch):
     monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", True)
+    monkeypatch.setattr(delegation, "DELEGATED_PURGES_ENABLED", True)
 
 
-def test_runtime_guard_is_closed():
-    assert delegation.DELEGATED_REQUESTS_ENABLED is False
+def test_runtime_guard_is_closed(monkeypatch):
+    monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", False)
     with pytest.raises(core.Refusal, match="not activated"):
         delegation.flow_purge_request(context(), SHA)
 
@@ -166,7 +167,7 @@ def test_stock_delegation_calls_common_campaign(activated, monkeypatch):
         result = delegation.run_stock(env, SHA, "stock-cycle", api=api, stage=stage)
         policy = json.loads(env["BACKLOG_STOCK_POLICY"])
         cycle.assert_called_once_with(api, stage, {1010: policy["approvals"][0]}, {8564},
-                                      stock=(core.STOCK_CUTOFF, "diffuse", None))
+                                      stock=(core.STOCK_CUTOFF, "diffuse", None), current=SHA)
     assert result["status"] == "STOCK_DONE"
 
 
@@ -255,7 +256,8 @@ def test_comment_readback_refuses_edit_or_absence():
         delegation.verify_comment(api, comment)
 
 
-def test_probe_is_read_only_without_activating_delegation(tmp_path):
+def test_probe_is_read_only_without_activating_delegation(tmp_path, monkeypatch):
+    monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", False)
     event = comment_event("probe")
     mode, _, comment = delegation.comment_request(comment_context(tmp_path, event), SHA)
     assert mode == "probe"

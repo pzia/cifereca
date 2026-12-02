@@ -333,3 +333,22 @@ Recette bornée, dans l'ordre :
 5. Qualifier ensuite une campagne STOCK finie déclenchée par l'agent habilité, reprendre jusqu'à STOCK_DONE, recevoir les purges autorisées et mesurer le gain net sur périmètre figé (issues, stagings, journaux, documents, curseurs), coûts et absence de perte indispensable. Ne déclarer RUN qu'après réception des preuves et de l'objectif applicable.
 
 Aucune activation, purge ou réouverture de #8564 par cette recette. #874, #3205, #8418 et Focus concurrents restent protégés.
+
+## Passage nominal V2 / STOCK après réception V1
+
+Pilote #8542 reçu : [PARTIAL](https://github.com/pzia/cifereca/actions/runs/46791200814),
+[DONE](https://github.com/pzia/cifereca/actions/runs/46792075429),
+[replay](https://github.com/pzia/cifereca/actions/runs/46792677715).
+Même manifeste et staging bab34218288cdab43567dae694c62410195d1278 ;
+7/7 mutations cumulées, 0 restante, 9688 → 961 octets, staging 11667 octets.
+Gain contextuel seulement ; aucun gain net ni purge reçus.
+Fermer le switch V1 avant la mise en service. Le writer nominal exige une
+politique version 2 ; P1, P2, P3 sont des labels configurables, PU reste
+interdit. La quiescence proposée de 24 h doit être reçue avant configuration.
+Les variables de dépôt restent indispensables. Le job curseur seul reste
+fermé pour ne pas avancer sans writer. Le canal délégué ne raccorde que
+stock-cycle ; aucune purge n'est ouverte. La cohorte #1010/#1012 reste liée
+aux manifestes de preview reçus. Le garde commun des références actives
+s'applique avant création du curseur et avant le writer ; refus sur dérive,
+budget insuffisant ou référence active. STOCK conserve 300 requêtes REST,
+V2 360. Sérialisation commune et protections #874/#3205/#8418 inchangées.
