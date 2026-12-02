@@ -859,6 +859,12 @@ class BookListCell(Gtk.Box):
             old = history
             current = exact_history_document_evidence(self.window, old.source_item)
             field = "_cover_history_evidence"
+        elif getattr(item, "_canonical_search_source", None) is not None:
+            current = exact_remote_search_document(self.window, item._canonical_search_source, item.key)
+            field = "_cover_search_evidence"
+        elif getattr(item, "_history_source_item", None) is not None:
+            current = exact_history_document_evidence(self.window, item._history_source_item)
+            field = "_cover_history_evidence"
         else:
             return
         if current == old:
@@ -1087,6 +1093,7 @@ class BookListCell(Gtk.Box):
         self._thumbnail_handler_id = item.connect(
             "thumbnail-changed", self._thumbnail_changed,
         )
+        self._rebind_canonical_cover()
 
     def unbind(self) -> None:
         self._unbind_thumbnail_signal()

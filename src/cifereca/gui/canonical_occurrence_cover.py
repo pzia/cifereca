@@ -69,6 +69,16 @@ def watch_canonical_cover(window, widget, callback):
     if registry is None:
         registry = WeakKeyDictionary()
         window._canonical_cover_widgets = registry
+    if widget not in registry:
+        from weakref import ref
+        window_ref = ref(window)
+        def mapped(current):
+            owner = window_ref()
+            if owner is not None:
+                refresh = getattr(owner, "_canonical_cover_widgets", {}).get(current)
+                if refresh is not None:
+                    refresh(current)
+        widget.connect("map", mapped)
     registry[widget] = callback
 
 
