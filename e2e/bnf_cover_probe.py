@@ -230,6 +230,8 @@ def main() -> int:
     report = {
         "scenario": f"bnf-covers-{args.width}", "status": "RUNNING",
         "git_sha": sha, "width": args.width, "height": size[1],
+        "bnf_phase": ("restart" if os.environ.get("CIFERECA_8154_PHASE") == "restart"
+                      else "cold"),
         "backend": "GTK4/X11, BnF HTML parser + provider adapter, HTTPX MockTransport",
         "checks": {}, "snapshots": [],
     }
@@ -1151,19 +1153,38 @@ def interprocess_main():
                     for a in argv]
         second_env = dict(env, CIFERECA_8154_PHASE="restart",
                           XDG_CACHE_HOME=str(root / "second-cache"))
-        second = subprocess.run([sys.executable, __file__, *argv],
-                                env=second_env, check=False, timeout=70)
+        from bnf_matrix_diagnostics import restart_failure
+
+        def read_restart():
+            try:
+                return json.loads((second_out / "screen.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+
+        def failed(reason, code=None):
+            restart_failure(report, reason, read_restart(), code)
+            receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            return code or 1
+
+        try:
+            second = subprocess.run([sys.executable, __file__, *argv],
+                                    env=second_env, check=False, timeout=70)
+        except subprocess.TimeoutExpired:
+            return failed("child_timeout")
+        except OSError:
+            return failed("child_runtime")
         if second.returncode:
-            report["status"] = "FAIL"
-            report["last_stage"] = "canonical_epub_interprocess_restart"
-        else:
-            restarted = json.loads((second_out / "screen.json").read_text(encoding="utf-8"))
+            return failed("child_exit", second.returncode)
+        try:
+            restarted = read_restart()
             assert restarted["git_sha"] == report["git_sha"]
             assert restarted["status"] == "PASS"
             assert restarted["checks"]["P1_8154_canonical_epub_restart_real_gtk"] is True
-            report["checks"]["P1_8154_canonical_epub_restart_real_gtk"] = True
+        except (AssertionError, KeyError, TypeError):
+            return failed("child_receipt_invalid")
+        report["checks"]["P1_8154_canonical_epub_restart_real_gtk"] = True
         receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        return second.returncode
+        return 0
 
 
 if __name__ == "__main__":
