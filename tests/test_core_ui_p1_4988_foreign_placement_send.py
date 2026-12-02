@@ -214,3 +214,47 @@ def test_library_scope_toggle_revokes_old_copy_even_if_identity_is_unchanged():
     window._library_scope_generation += 1
     dialog.respond("send")
     assert not queued and not calls
+
+
+def test_foreign_copy_worker_replay_and_duplicate_delivery_are_inert(monkeypatch):
+    from unittest.mock import Mock
+    window, row, detail, actions, events, queued, calls, deps = setup()
+    monkeypatch.setattr("cifereca.gui.search_snapshot_refresh.invalidate_search_snapshot", Mock())
+    dialog = Dialog()
+    assert add_foreign_present_placement_send(
+        window, detail, row, TaskPriority=deps["TaskPriority"],
+        dialog_factory=lambda _window: dialog,
+    )
+    actions[0].click()
+    dialog.respond("send")
+    work, done, failed = queued[0][0][1:4]
+    result = work()
+    assert work() is None
+    done(result)
+    done(result)
+    failed(RuntimeError("obsolete"))
+    assert work() is None
+    assert len(calls) == 1
+    assert sum(ev[0] == "activity" for ev in events) == 1
+
+
+def test_foreign_copy_rejected_submission_retires_retained_worker():
+    window, row, detail, actions, events, queued, calls, deps = setup()
+    retained = []
+    def reject(_label, work, done, failed, **kwargs):
+        retained.append((work, done, failed))
+        raise RuntimeError("rejected")
+    window.runner.submit = reject
+    dialog = Dialog()
+    assert add_foreign_present_placement_send(
+        window, detail, row, TaskPriority=deps["TaskPriority"],
+        dialog_factory=lambda _window: dialog,
+    )
+    actions[0].click()
+    dialog.respond("send")
+    assert len(retained) == 1
+    assert retained[0][0]() is None
+    retained[0][1](None)
+    retained[0][2](None)
+    assert calls == []
+    assert window._foreign_placement_send_pending is None
