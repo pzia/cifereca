@@ -3069,22 +3069,35 @@ class LibraryService:
                 or (scope[3] is not None and type(scope[3]) is not str)
                 or self.identity_by_id(scope[0]) is None):
             unavailable()
+        manager = self._plugin_manager
+        if manager is None:
+            unavailable()
+        generation = getattr(manager, "registry_generation", None)
+
+        def require_current_registry():
+            if (self._plugin_manager is not manager
+                    or getattr(manager, "registry_generation", None) != generation):
+                unavailable()
+
+        def coordinates(profiles):
+            return tuple((adept_profiles.profile_reference(p), self._adept_profile_name(p))
+                         for p in profiles)
+
         # Bind the runtime lease to the exact-origin profile candidates.
         # Arbitrary caller-supplied names must never broaden inventory scope.
         candidates = self.adept_inventory_candidates_for_acquisition(
             row, profile_references=profile_references,
         )
-        allowed_names = tuple(self._adept_profile_name(p) for p in candidates)
+        require_current_registry()
+        allowed_profiles = coordinates(candidates)
+        allowed_names = tuple(name for _, name in allowed_profiles)
         if (not 1 <= len(allowed_names) <= 8
                 or any(type(name) is not str or not name for name in allowed_names)
                 or len(set(allowed_names)) != len(allowed_names)):
             unavailable()
-        manager = self._plugin_manager
-        if manager is None:
-            unavailable()
-
         def live_producer():
             try:
+                require_current_registry()
                 available = manager.candidates("runtime.adapter", ready_only=False)
                 if type(available) not in (list, tuple):
                     unavailable()
@@ -3111,6 +3124,7 @@ class LibraryService:
                 runtime = manager.service(plugin_id)
                 if not callable(getattr(runtime, "loan_inventories", None)):
                     unavailable()
+                require_current_registry()
                 return plugin_id, runtime
             except AttentionRequired:
                 raise
@@ -3125,12 +3139,14 @@ class LibraryService:
                     or len(set(names)) != len(names)
                     or tuple(names) != allowed_names):
                 unavailable()
+            require_current_registry()
             # A profile can be removed or rebound between lease creation
             # and execution. Never reuse a stale scoped profile resolution.
             refreshed = self.adept_inventory_candidates_for_acquisition(
                 row, profile_references=profile_references,
             )
-            if tuple(self._adept_profile_name(p) for p in refreshed) != allowed_names:
+            require_current_registry()
+            if coordinates(refreshed) != allowed_profiles:
                 unavailable()
             next_id, next_runtime = live_producer()
             if next_id != plugin_id or next_runtime is not runtime:
@@ -3147,7 +3163,12 @@ class LibraryService:
             refreshed = self.adept_inventory_candidates_for_acquisition(
                 row, profile_references=profile_references,
             )
-            if tuple(self._adept_profile_name(p) for p in refreshed) != allowed_names:
+            require_current_registry()
+            if coordinates(refreshed) != allowed_profiles:
+                unavailable()
+            # Profile resolution itself may have crossed a runtime change.
+            final_id, final_runtime = live_producer()
+            if final_id != plugin_id or final_runtime is not runtime:
                 unavailable()
             if (type(payload) is not dict
                     or type(payload.get("complete")) is not bool
@@ -3155,6 +3176,10 @@ class LibraryService:
                 unavailable()
             return payload
 
+        # Internal Core witness, not a native inventory generation.
+        read._inventory_cache_witness = (
+            manager, generation, plugin_id, runtime, allowed_profiles,
+        )
         return read
 
     def adept_inventory_candidates_for_acquisition(
@@ -3198,9 +3223,13 @@ class LibraryService:
         key = ("adept_inventory_candidates", identity_id, scope, unique_refs)
         if type(cache) is dict and key in cache:
             return list(cache[key])
+        # One fresh enumeration for this exact candidate resolution. Never
+        # share it across lease/read/recheck boundaries or provenance scopes.
+        profiles = self.kobo_profiles() if len(unique_refs) > 1 else None
         rows = []
         for ref in unique_refs:
-            profile = self._adept_profile_row(ref)
+            profile = (self._adept_profile_row(ref, profiles)
+                       if profiles is not None else self._adept_profile_row(ref))
             if type(profile) is not dict:
                 raise AttentionRequired("Profil ADEPT absent ou ambigu.", code="adept_origin_profile_missing")
             rows.append(profile)
