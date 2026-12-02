@@ -163,3 +163,23 @@ def test_recent_partial_reuse_requires_original_source_occurrence():
     page.window.recent_page = page
     show(page, new)
     assert store.items == new
+
+
+@pytest.mark.parametrize("view", ["library_page", "recent_page"])
+@pytest.mark.parametrize("count", [1, 3])
+def test_unselected_nonempty_local_view_can_shrink_to_empty(view, count):
+    win, controls = owner(), object()
+    old = [row(win, controls, [BookFacet('author', 'Alice', 'Alice')])
+           for _ in range(count)]
+    for i, item in enumerate(old):
+        item.key = str(i)
+    _, show = production_methods()
+    page, store, selection, perf, states, counts = page_with(old[0])
+    store.items[:] = old
+    setattr(page.window, view, page)
+    selection.set_selected(0xFFFFFFFF)
+    show(page, [], total_count=count)
+    assert store.items == [] and store.splice_count == 1
+    assert selection.get_selected_item() is None
+    assert states == ['empty'] and counts == [count]
+    assert perf[-1][0] == 'list.replace'

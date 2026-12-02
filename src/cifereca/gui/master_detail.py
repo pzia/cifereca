@@ -585,7 +585,7 @@ class MasterDetailPage(Gtk.Box):
         # acquisition callbacks or legacy links on the existing rebind path.
         start, stop = 0, existing_count
         replacement = rows
-        if (existing_count and not dirty_search
+        if (existing_count and existing_count == len(rows) and not dirty_search
                 and (self is getattr(self.window, "library_page", None)
                      or self is getattr(self.window, "recent_page", None))
                 and existing_keys == new_keys
