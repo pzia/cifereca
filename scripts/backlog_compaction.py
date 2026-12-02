@@ -83,6 +83,7 @@ class ReadOnlyAPI:
         self.token = token
         self.remaining = MAX_API_REQUESTS
         self.rate_remaining = None  # Reported by GitHub; separate from the local safety budget.
+        self.rate_reset_at = None
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def get(self, path):
@@ -113,6 +114,9 @@ class ReadOnlyAPI:
                 available = headers.get("X-RateLimit-Remaining")
                 self.rate_remaining = int(available) if (
                     isinstance(available, str) and re.fullmatch(r"[0-9]{1,9}", available)) else None
+                reset = headers.get("X-RateLimit-Reset")
+                self.rate_reset_at = int(reset) if (
+                    isinstance(reset, str) and re.fullmatch(r"[0-9]{1,12}", reset)) else None
                 raw = response.read(16 * 1024 * 1024 + 1)
             require(len(raw) <= 16 * 1024 * 1024, "API response too large")
             if status == 204:

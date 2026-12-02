@@ -568,3 +568,72 @@ def test_stock_job_defers_next_lot_without_losing_receipt(activated, monkeypatch
         result = delegation.run_stock_campaign(stock_context(), SHA, token="synthetic", stage=Mock())
     assert result == {**receipt, "continuation_deferred": "stock rate budget insufficient or unknown"}
     run.assert_called_once()
+
+
+def test_stock_root_dispatch_reads_immutable_owner_comment(activated):
+    env = stock_context()
+    env["BACKLOG_STOCK_POLICY"] = ""
+    event = comment_event()
+    root = event["comment"]
+    root["body"] = delegation.ROOT_PREFIX + json.dumps({
+        "mode": "stock-cycle", "main_sha": SHA,
+        "request": json.loads(stock_context()["BACKLOG_STOCK_POLICY"])})
+    env["STOCK_ROOT_COMMENT_ID"] = str(root["id"])
+    env["STOCK_ROOT_SHA256"] = core.sha256(root["body"].encode("utf-8"))
+    api = Mock()
+    api.get.side_effect = [{"number": 8564, "state": "closed"}, [root]]
+    with patch.object(core, "main_guard"):
+        normalized, comment = delegation.dispatch_root_request(env, SHA, "stock-cycle", api)
+    assert comment == root
+    assert delegation.stock_request(normalized, SHA, "stock-cycle")[1][1][1010]["number"] == 1010
+
+
+@pytest.mark.parametrize("change", ["author", "body", "edited", "mode", "main", "prefix"])
+def test_stock_root_refuses_invalid_provenance(activated, change):
+    env = stock_context()
+    request = json.loads(env.pop("BACKLOG_STOCK_POLICY"))
+    root = comment_event()["comment"]
+    root["body"] = delegation.ROOT_PREFIX + json.dumps({
+        "mode": "stock-cycle", "main_sha": SHA, "request": request})
+    if change == "mode":
+        root["body"] = root["body"].replace("stock-cycle", "stock-purge")
+    if change == "main":
+        root["body"] = root["body"].replace(SHA, "d" * 40)
+    if change == "prefix":
+        root["body"] = root["body"].replace(delegation.ROOT_PREFIX, delegation.COMMAND_PREFIX)
+    env["STOCK_ROOT_COMMENT_ID"] = str(root["id"])
+    env["STOCK_ROOT_SHA256"] = core.sha256(root["body"].encode("utf-8"))
+    if change == "author":
+        root["user"] = {"login": "other", "id": 42}
+    if change == "body":
+        root["body"] += " "
+    if change == "edited":
+        root["updated_at"] = "2026-12-01T08:01:00Z"
+    api = Mock()
+    api.get.side_effect = [{"number": 8564, "state": "closed"}, [root]]
+    with patch.object(core, "main_guard"), pytest.raises(core.Refusal):
+        delegation.dispatch_root_request(env, SHA, "stock-cycle", api)
+
+
+def test_stock_root_known_quota_deferral_is_read_only(activated):
+    port = stock_port(100)
+    port.rate_reset_at = 3600
+    with patch.object(delegation.time, "time", return_value=1000), \
+         patch.object(core, "WriteAPI", return_value=port), \
+         patch.object(delegation, "run_stock") as run:
+        result = delegation.run_stock_campaign(stock_context(), SHA, token="synthetic",
+                                               stage=Mock(), rooted=True)
+    assert result["status"] == "STOCK_RATE_DEFERRED"
+    assert result["rate_reset_at"] == 3600
+    run.assert_not_called()
+
+
+def test_stock_root_unknown_reset_refuses_without_mutation(activated):
+    port = stock_port(100)
+    port.rate_reset_at = None
+    with patch.object(core, "WriteAPI", return_value=port), \
+         patch.object(delegation, "run_stock") as run:
+        with pytest.raises(core.Refusal, match="rate reset"):
+            delegation.run_stock_campaign(stock_context(), SHA, token="synthetic",
+                                          stage=Mock(), rooted=True)
+    run.assert_not_called()
