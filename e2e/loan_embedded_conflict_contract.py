@@ -204,6 +204,14 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
         ), cold)
         assert cold_proof is not None
         cold["_exact_loan_cover_proofs"] = [cold_proof]
+        assert "loan_id" not in cold_proof and "url" not in cold_proof
+        # The canonical EPUB must work even when the supplier provides
+        # no thumbnail. Keep the original Loan and inventory for recovery.
+        from copy import copy
+        original_loans = list(window.service.last_loans)
+        missing = copy(loan)
+        missing.thumbnail_url = None
+        assert loan_source_key(missing) == key
 
         def exact_pixels(cover):
             from gi.repository import Gdk
@@ -234,7 +242,10 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
                 assert expected.size == (32, 48)
                 assert expected.tobytes() == bytes(expected_pixel) * (32 * 48)
             assert all(exact_pixels(cover) for cover in visible_pair())
+            assert window.loan_objects[key] is missing
+            assert missing.thumbnail_url is None and loan.thumbnail_url == supplier
             report["checks"]["P1_8154_canonical_epub_exact_pixels_real_gtk"] = True
+            report["checks"]["P1_8154_canonical_epub_no_thumbnail_real_gtk"] = True
             assert tuple(image_gets) == before_gets
             # Keep the closed 224-capture visual inventory unchanged.
             # Exact native pixels are attested by the boolean witness above.
@@ -253,24 +264,40 @@ def verify_loan_embedded_conflict(window, loan, *, await_condition, capture,
             _library_loan_covers_updated(window, [
                 {**cold, "_exact_loan_cover_proofs": []},
             ])
-            await_condition("canonical_epub_revoked",
-                            lambda: painted(supplier), revoked)
+            await_condition("canonical_epub_revoked", neutral_without_thumbnail, revoked)
+
+        def neutral_without_thumbnail():
+            covers = visible_pair()
+            return len(covers) == 2 and all(
+                cover.picture.get_paintable() is None
+                and cover.placeholder.get_visible() and not cover.spinner.get_visible()
+                for cover in covers
+            )
 
         def revoked():
             from cifereca.gui.loan_cover_n2_bridge import loan_embedded_cover_for_host
-            assert loan_embedded_cover_for_host(window, loan) is None
+            assert loan_embedded_cover_for_host(window, missing) is None
+            assert tuple(image_gets) == before_gets
+            assert missing.thumbnail_url is None
             report["checks"]["P1_8154_canonical_epub_revocation_real_gtk"] = True
             if phase == "restart":
                 report["checks"]["P1_8154_canonical_epub_restart_real_gtk"] = True
             if temporary is not None:
                 temporary.cleanup()
+            window._populate_loans(original_loans)
             _library_loan_covers_updated(window, list(rows))
+            assert page.select_key(key)
             await_condition("canonical_loan_document_restored",
                             lambda: painted(embedded), complete)
 
         assert image.exists() == (phase == "restart")
         checkpoint("canonical_epub_publish_cold")
+        # Set the exact projection before rendering, so a transient legacy
+        # supplier path cannot make an extra GET during the inventory swap.
+        window._loan_cover_projection = (epoch, owner, (cold,))
+        window._populate_loans([missing if x is loan else x for x in original_loans])
         _library_loan_covers_updated(window, [cold])
+        assert page.select_key(key)
         await_condition("canonical_epub_cold_painted", cold_painted, revoke)
 
 

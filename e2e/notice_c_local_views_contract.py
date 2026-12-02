@@ -1619,17 +1619,35 @@ epub_metadata._publish_cover(data, "png")
                                                  path=str(epub), media_format="epub",
                                                  thumbnail_url=None,
                                                  _exact_local_cover_evidence=facts)
+                                    # Same native Placement, same exact loan edition.
+                                    # Use only the synthetic canonical OriginLink proof,
+                                    # not a loan transaction or supplier thumbnail.
+                                    from cifereca.core.loan_cover_fallback import canonical_loan_document_proof
+                                    from cifereca.core.loan_source_identity import loan_source_key
+                                    native_loan = replace(
+                                        state["projected_rows"][3],
+                                        id="fixture-native-epub-loan", thumbnail_url=None,
+                                    )
+                                    proof = canonical_loan_document_proof((
+                                        owner, native_loan.source_provider,
+                                        native_loan.source_credential,
+                                        native_loan.source_account_id,
+                                        native_loan.record_id, "loan",
+                                    ), local)
+                                    assert proof is not None
+                                    local["_exact_loan_cover_proofs"] = [proof]
+                                    assert "loan_id" not in proof and "url" not in proof
                                     recent = dict(local, key=facts.scope.placement_id,
                                                   acquired_at=stamp_value, updated_at=stamp_value)
                                     signatures = {}
                                     cold_stats = loader.stats()
                                     warm_stats = None
                                     steps = [(phase, route) for phase in ("cold", "warm")
-                                             for route in ("library", "recent", "search")]
+                                             for route in ("library", "recent", "search", "loans")]
 
                                     def advance(index):
                                         nonlocal warm_stats
-                                        if index == 3:
+                                        if index == len(steps) // 2:
                                             warm_stats = loader.stats()
                                             assert warm_stats["n3_epub_miss"] == cold_stats["n3_epub_miss"] + 1
                                             assert warm_stats["n3_epub_ok_recent_count"] == cold_stats["n3_epub_ok_recent_count"] + 1
@@ -1637,8 +1655,9 @@ epub_metadata._publish_cover(data, "png")
                                             final_stats = loader.stats()
                                             assert warm_stats is not None
                                             assert final_stats["n3_epub_miss"] == warm_stats["n3_epub_miss"]
-                                            assert final_stats["n3_epub_hit"] >= warm_stats["n3_epub_hit"] + 6
+                                            assert final_stats["n3_epub_hit"] >= warm_stats["n3_epub_hit"] + 8
                                             assert final_stats["n3_epub_failed"] == cold_stats["n3_epub_failed"]
+                                            report["checks"]["P1_8154_native_epub_loan_no_thumbnail_cold_warm"] = True
                                             verify_foreign()
                                             return
                                         run_step(index)
@@ -2017,12 +2036,21 @@ epub_metadata._publish_cover(data, "png")
                                         window._recent_entries_cache = [recent]
                                         window.library_controls.set_state(QueryState(), notify=False)
                                         window.search_controls.set_state(QueryState(), notify=False)
+                                        if route == "loans":
+                                            # Reuse the already-admitted Core projection
+                                            # boundary; keep the actual Loan DTO unchanged.
+                                            report["local_c_stage"] = (
+                                                "cold_loans_list" if phase == "cold"
+                                                else "offline_loans_list")
+                                            window._loan_cover_projection = (account_epoch, owner, (local,))
+                                            window.loan_filter = "all"
+                                            window._populate_loans([native_loan])
                                         window.navigate(route)
                                         if route == "library":
                                             window._render_library([local])
                                         elif route == "search":
                                             window._populate_local_search([local])
-                                        page = getattr(window, route + "_page")
+                                        page = window.loan_page if route == "loans" else getattr(window, route + "_page")
                                         if page._narrow_master_detail and page._narrow_detail_visible:
                                             page.detail_back.emit("clicked")
                                         page.selection.set_selected(0xFFFFFFFF)
@@ -2036,6 +2064,10 @@ epub_metadata._publish_cover(data, "png")
                                                 row = page.store.get_item(0)
                                                 assert row._cover_local_evidence == facts
                                                 assert row._cover_document_ref == facts.scope
+                                                if route == "loans":
+                                                    assert window.loan_objects[loan_source_key(native_loan)] is native_loan
+                                                    assert native_loan.thumbnail_url is None
+                                                    assert row.thumbnail_url is None
                                                 widgets = [cell.cover for cell in walk(page)
                                                            if isinstance(cell, BookListCell)
                                                            and cell.get_mapped() and cell._bound_key == row.key]
@@ -2059,7 +2091,14 @@ epub_metadata._publish_cover(data, "png")
                                             assert signatures.setdefault(variant, signature) == signature
                                             assert physical.is_file()
                                             assert (tuple(reads), tuple(gets), tuple(fallback_gets)) == before
+                                            if route == "loans":
+                                                assert native_loan.thumbnail_url is None
+                                                assert window.loan_objects[loan_source_key(native_loan)] is native_loan
                                             if variant == "list":
+                                                if route == "loans":
+                                                    report["local_c_stage"] = (
+                                                        "cold_loans_detail" if phase == "cold"
+                                                        else "offline_loans_detail")
                                                 page.selection.set_selected(0)
                                                 later(80, guard(lambda: painted("detail", monotonic() + 8)))
                                             else:
