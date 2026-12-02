@@ -176,11 +176,28 @@ def staged_plugin_exact_public_c(
 
     if not same_original_recommendation():
         return False, nullcontext()
+    from contextlib import contextmanager
     from .local_public_c_detail_guard import staged_local_public_c_detail
-    return True, staged_local_public_c_detail(
-        panel, same_original_recommendation,
-        minimum_revision=minimum_revision,
-    )
+
+    @contextmanager
+    def stage():
+        # Keep the existing public C floor and explicit-click guard. Only
+        # a matching opaque receipt may authorize the internal EPUB path.
+        previous = getattr(panel, "_next_plugin_cover_receipt", None)
+        if (receipt.binding is not None
+                and type(minimum_revision) is int
+                and receipt.minimum_revision == minimum_revision):
+            panel._next_plugin_cover_receipt = receipt
+        try:
+            with staged_local_public_c_detail(
+                panel, same_original_recommendation,
+                minimum_revision=minimum_revision,
+            ):
+                yield
+        finally:
+            panel._next_plugin_cover_receipt = previous
+
+    return True, stage()
 
 
 __all__ = [

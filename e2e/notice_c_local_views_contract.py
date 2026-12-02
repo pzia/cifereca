@@ -1710,6 +1710,16 @@ epub_metadata._publish_cover(data, "png")
                                         assert evidence.canonical_sources == (source,)
                                         context = projection_context(window)
                                         assert context is not None
+                                        # This synthetic GTK fixture already constructs its
+                                        # local EPUB packet and exact source aliases above.
+                                        # Reuse the real worker-produced C receipt's public
+                                        # documentary coordinates on that synthetic placement.
+                                        # The separate Core producer tests cover real OriginLinks.
+                                        link = state["projected_rows"][0]["_public_canonical_cover_link"]
+                                        admitted["_public_canonical_document_link"] = replace(
+                                            link, artifact_id=evidence.scope.artifact_id,
+                                            placement_id=evidence.scope.placement_id,
+                                        )
                                         projection = CanonicalCoverProjection(context, (admitted,))
                                         window._canonical_cover_projection = projection
                                         history = HistoryItem(
@@ -1771,25 +1781,51 @@ epub_metadata._publish_cover(data, "png")
                                             final = loader.stats()
                                             assert final["n3_epub_miss"] == initial["n3_epub_miss"]
                                             assert final["n3_epub_failed"] == initial["n3_epub_failed"]
-                                            assert final["n3_epub_hit"] >= initial["n3_epub_hit"] + 4
+                                            assert final["n3_epub_hit"] >= initial["n3_epub_hit"] + 7
                                             check_no_io()
                                             assert projection_context(window) == context
                                             report["checks"]["P1_8154_native_epub_exact_occurrences"] = True
                                             report["checks"]["P1_8154_native_epub_occurrence_revoke_aba"] = True
-                                            assert late_count == 8
+                                            assert late_count == 14
                                             report["checks"]["P1_8154_native_epub_late_callbacks"] = True
+                                            report["checks"]["P1_8154_native_epub_recommendations"] = True
                                             report["local_c_stage"] = "complete"
                                             cleanup()
                                             window.present()
                                             complete()
 
                                         def show_occurrence(index):
-                                            if index == 2:
+                                            if index == 3:
                                                 finish_occurrences()
                                                 return
-                                            route = ("search", "history")[index]
-                                            report["local_c_stage"] = "native_epub_exact_" + route
-                                            window.navigate(route)
+                                            route = ("search", "history", "recommendations")[index]
+                                            explicit_detail = False
+                                            if route == "recommendations":
+                                                report["local_c_stage"] = "offline_recommendations_list"
+                                                plugin = state.get("recommendations_plugin")
+                                                widget = state.get("recommendations_widget")
+                                                if plugin is None:
+                                                    plugin = RecommendationsPlugin().activate(
+                                                        NS(config={"exclude_owned": False}))
+                                                    state["recommendations_plugin"] = plugin
+                                                    widget = plugin.build(_UiHost(window))
+                                                    state["recommendations_widget"] = widget
+                                                    window.view_stack.add_named(widget, recommendation_route)
+                                                view = plugin._view
+                                                view._start_refresh = lambda: None
+                                                view._score.set_value(0)
+                                                view._query_controls.set_state(QueryState(), notify=False)
+                                                view._ranked = [state["projected_rows"][5]]
+                                                view._reload_providers((("fixture-c-a", "Catalogue A"),
+                                                                        ("fixture-c-b", "Catalogue B"),
+                                                                        (recorded_provider, "Numilog")))
+                                                view._reload_languages(view._ranked)
+                                                view._reload_document_choices()
+                                                view._render()
+                                                window.view_stack.set_visible_child_name(recommendation_route)
+                                            else:
+                                                report["local_c_stage"] = "native_epub_exact_" + route
+                                                window.navigate(route)
                                             if route == "search":
                                                 query = QueryState(text=title, field="all", scope="all")
                                                 window.search_controls.set_state(query, notify=False)
@@ -1799,19 +1835,30 @@ epub_metadata._publish_cover(data, "png")
                                                 window._online_cover_context = search_cover_context(window)
                                                 window._remote_search_results = [remote]
                                                 window._populate_search([remote], announce=False)
-                                            else:
+                                            elif route == "history":
                                                 window.service.last_history = [history]
                                                 window._populate_history([history])
-                                            page = getattr(window, route + "_page")
+                                            page = (view._master._page if route == "recommendations"
+                                                    else getattr(window, route + "_page"))
                                             if page._narrow_master_detail and page._narrow_detail_visible:
                                                 page.detail_back.emit("clicked")
                                             page.selection.set_selected(0xFFFFFFFF)
                                             assert page.store.get_n_items() == 1
                                             row = page.store.get_item(0)
-                                            assert row._cover_document_ref == evidence.scope
-                                            field = ("_cover_search_evidence" if index == 0
-                                                     else "_cover_history_evidence")
-                                            assert getattr(row, field).local_evidence == evidence
+                                            if route == "recommendations":
+                                                from cifereca.gui.canonical_occurrence_cover import canonical_cover_for_plugin
+                                                receipt = row._cover_plugin_c_receipt
+                                                assert receipt is not None
+                                                assert row._cover_document_ref == doc
+                                                assert receipt.minimum_revision == link.epoch
+                                                assert canonical_cover_for_plugin(window, receipt) == evidence
+                                                assert receipt.source_row.cover_document_ref == doc
+                                                assert receipt.source_row.cover_document_ref != evidence.scope
+                                            else:
+                                                assert row._cover_document_ref == evidence.scope
+                                                field = ("_cover_search_evidence" if index == 0
+                                                         else "_cover_history_evidence")
+                                                assert getattr(row, field).local_evidence == evidence
 
                                             def current_cover(variant):
                                                 if variant == "list":
@@ -1926,6 +1973,7 @@ epub_metadata._publish_cover(data, "png")
                                                 late_count += 1
 
                                                 def after_late():
+                                                    nonlocal explicit_detail
                                                     assert current_cover(variant) is cover
                                                     assert cover._request is restored and restored.still_current
                                                     assert not retired.still_current
@@ -1933,8 +1981,25 @@ epub_metadata._publish_cover(data, "png")
                                                     assert not cover.placeholder.get_visible()
                                                     assert not cover.spinner.get_visible()
                                                     check_no_io()
+                                                    if route == "recommendations":
+                                                        assert row._cover_document_ref == doc
+                                                        assert receipt.source_row.cover_document_ref == doc
                                                     if variant == "list":
+                                                        if route == "recommendations":
+                                                            report["local_c_stage"] = "offline_recommendations_detail"
                                                         page.selection.set_selected(0)
+                                                        later(80, guard(lambda: painted("detail", monotonic() + 8)))
+                                                    elif route == "recommendations" and not explicit_detail:
+                                                        explicit_detail = True
+                                                        # Exercise the actual Core detail renderer used
+                                                        # after an explicit holdings request fails, without
+                                                        # issuing a supplier request from this fixture.
+                                                        view._master.show_existing_search_unavailable(
+                                                            known_item, public_c_document=doc,
+                                                            c_selection_is_current=lambda: (
+                                                                page.selection.get_selected_item() is row),
+                                                            public_c_minimum_revision=receipt.minimum_revision,
+                                                        )
                                                         later(80, guard(lambda: painted("detail", monotonic() + 8)))
                                                     else:
                                                         show_occurrence(index + 1)
