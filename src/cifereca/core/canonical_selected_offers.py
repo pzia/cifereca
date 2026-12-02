@@ -90,6 +90,29 @@ def _selected_resource_transport(selected, key: SourceKey):
         return None
 
 
+def _selected_preflight_candidates(snapshot, persisted_consent):
+    """Select only exact rights that this read-only stage can upgrade."""
+    candidates = []
+    for index, row in enumerate(snapshot.rights):
+        if not row.provider_attested or row.delivery != "unknown":
+            continue
+        key = SourceKey(snapshot.scope, row.edition_id, row.right_id,
+                        row.kind, snapshot.branch)
+        if persisted_consent is None or key in persisted_consent:
+            candidates.append((index, row, key))
+    return candidates
+
+
+def _selected_presence_snapshot(snapshot, candidates):
+    # This plan only suppresses selected-offer I/O for its own candidates.
+    # A and the independent execution-stage B plan keep the full snapshot.
+    # A narrowed observation is never promoted to complete coverage.
+    if len(candidates) == len(snapshot.rights):
+        return snapshot
+    return replace(snapshot, rights=tuple(row for _, row, _ in candidates),
+                   status="partial", coverage="partial", pagination_complete=False)
+
+
 def qualify_selected_offers(
     service, account: Account, session: object, snapshot: ProviderRightsSnapshot,
     *, admitted_epoch: int, shared_lock: InterProcessLock,
@@ -133,12 +156,8 @@ def qualify_selected_offers(
     # The optional ABI is producer-neutral and remains absent on older
     # installed providers. Do not call any legacy download/loans/library
     # fallback, and never try this preflight without exact persisted consent.
-    if not any(SourceKey(scope, row.edition_id, row.right_id,
-                         row.kind, snapshot.branch) in (persisted_consent or ())
-               or (persisted_consent is None and row.provider_attested
-                   and row.delivery == "unknown")
-               for row in snapshot.rights if row.provider_attested
-               and row.delivery == "unknown"):
+    candidates = _selected_preflight_candidates(snapshot, persisted_consent)
+    if not candidates:
         return snapshot
     reader_name = (
         "downloadable_selected_offer_snapshot"
@@ -234,16 +253,14 @@ def qualify_selected_offers(
     # A verified provider OriginLink + correctly hashed Placement is already
     # satisfied. Even a selected preflight must not issue another private GET.
     plan = plan_existing_verified_presence(
-        initial_storage, snapshot, library_root=library_root)
+        initial_storage, _selected_presence_snapshot(snapshot, candidates),
+        library_root=library_root)
     satisfied = {decision.source for decision in plan.decisions
                  if decision.provider_satisfied}
 
     rights = list(snapshot.rights)
-    for i, row in enumerate(snapshot.rights):
-        key = SourceKey(scope, row.edition_id, row.right_id, row.kind,
-                        snapshot.branch)
-        if (not row.provider_attested or row.delivery != "unknown"
-                or (persisted_consent is not None and key not in persisted_consent) or key in satisfied):
+    for i, row, key in candidates:
+        if key in satisfied:
             continue
         if cancelled():
             raise Cancelled("canonical_offer_preflight_cancelled")
