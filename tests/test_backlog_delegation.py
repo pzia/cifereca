@@ -453,3 +453,22 @@ def test_reference_review_digest_preserves_legacy_and_binds_full_request():
     assert digest == core.sha256(core.encode(request))
     refs["references"][0]["body_sha256"] = "1" * 64
     assert core.purge_review_digest(base, refs) != digest
+
+
+def test_prior_main_reference_review_revalidates_current_without_rebinding_journal(activated):
+    env = reviewed_flow_context()
+    review = json.loads(env["BACKLOG_FLOW_REVIEW"])
+    review["main_sha"] = review["reference_review"]["main_sha"] = "d" * 40
+    env["BACKLOG_FLOW_REVIEW"] = json.dumps(review)
+    refs = review.pop("reference_review")
+    api, stage = Mock(spec=core.WriteAPI), Mock()
+    api.get.return_value = {"full_name": core.REPO, "private": False, "visibility": "public"}
+    with patch.object(core, "main_guard"), \
+         patch.object(core, "stock_exclusions", return_value=set()), \
+         patch.object(core, "active_reference_guard") as guard, \
+         patch.object(core, "unit_purge", return_value={"status": "UNIT_PURGED", "number": 9000}) as purge:
+        delegation.run_flow_purge(env, SHA, api=api, stage=stage)
+    guard.assert_called_once_with(api, 9000, reserve=6 * (2 + core.MAX_PAGES),
+                                  review={**refs, "main_sha": SHA}, current=SHA)
+    purge.assert_called_once_with(api, stage, review, SHA, core.STOCK_PROTECTED | {8564},
+                                  reference_review=refs)

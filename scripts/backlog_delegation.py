@@ -193,7 +193,7 @@ def flow_purge_request(env, current):
     if reviewed_refs:
         refs = review["reference_review"]
         core.exact_keys(refs, ("main_sha", "reviewed", "references", "evidence"))
-        core.require(refs["main_sha"] == review["main_sha"] == current
+        core.require(refs["main_sha"] == review["main_sha"]
                      and refs["reviewed"] is True
                      and type(refs["references"]) is list and bool(refs["references"])
                      and refs["evidence"] == review["evidence"],
@@ -228,8 +228,12 @@ def run_flow_purge(env, current, *, api, stage):
     if "reference_review" in review:
         # Keep the original request intact for authenticated START binding.
         refs = review["reference_review"]
+        # Revalidate the original evidence and source hashes on current main.
+        # Only the observation binding is refreshed; the journal keeps the
+        # exact original request. unit_purge refuses a prior-main request
+        # without its matching authenticated START (or terminal receipt).
         core.active_reference_guard(api, review["number"], reserve=reserve,
-                                    review=refs, current=current)
+                                    review={**refs, "main_sha": current}, current=current)
         base_review = {k: v for k, v in review.items() if k != "reference_review"}
         result = core.unit_purge(api, stage, base_review, current, core.STOCK_PROTECTED | excluded,
                                  reference_review=refs)
