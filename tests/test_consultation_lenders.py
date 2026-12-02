@@ -72,3 +72,23 @@ def test_contextual_dialog_aba_before_queued_dispatch(monkeypatch):
     assert work() == {"status": "blocked"}
     done({"status": "blocked"})
     args["service"].execute_normal_lender_borrow_for_current_identity.assert_not_called()
+
+
+def test_replayed_chooser_response_does_not_cancel_selected_confirmation(monkeypatch):
+    from tests.test_core_ui_p0_4988_normal_lender_dialog import setup
+    from cifereca.gui.cross_profile_normal_lender_dialog import present_normal_lender_choice
+    panel, args, dialogs = setup()
+    host = panel.window
+    host._library_all_profiles = True
+    scope = (args["service"], 5, "bob", 0, 1, object(), frozenset({"alice", "carol"}))
+    monkeypatch.setattr("cifereca.gui.consultation_lenders._library_scope", lambda _: scope)
+    assert present_normal_lender_choice(panel, **args)
+    dialogs[0].respond("choice-1")
+    dialogs[0].respond("cancel")
+    assert len(dialogs) == 2
+    dialogs[1].respond("borrow")
+    _, work, done, _ = host.runner.submit.call_args.args
+    done(work())
+    executed = args["service"].execute_normal_lender_borrow_for_current_identity
+    executed.assert_called_once()
+    assert executed.call_args.kwargs["captured_candidate"] is args["rows"][1]
