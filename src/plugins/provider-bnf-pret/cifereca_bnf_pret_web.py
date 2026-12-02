@@ -274,7 +274,7 @@ def parse_search_page(html: str) -> CatalogPage:
             rid, title, tuple(props.get("author", ())),
             single("publisher"), single("isbn"), single("inLanguage"),
             descriptions[0] if len(descriptions) == 1 else None,
-            thumbnail_url=_catalog_book_cover(book, rid),
+            thumbnail_url=_catalog_book_cover(book, rid, decorative_card=card),
             web_reference_evidence=True,
         )
         if rid in records and records[rid] != record:
@@ -449,7 +449,9 @@ def _public_cover_url(value: str) -> str | None:
     return url
 
 
-def _catalog_book_cover(book: _Node, resource_id: str | None = None) -> str | None:
+def _catalog_book_cover(
+    book: _Node, resource_id: str | None = None, *, decorative_card: _Node | None = None,
+) -> str | None:
     """A cover only within the validated, unique Book microdata scope.
 
     Do not consult global og:image, adjacent result cards, page header,
@@ -482,6 +484,8 @@ def _catalog_book_cover(book: _Node, resource_id: str | None = None) -> str | No
                 visit(child)
 
     visit(book)
+    if decorative_card is not None and resource_id is not None:
+        declared.extend(_decorative_card_covers(decorative_card, book, resource_id))
     # A declared Book cover outranks unrelated/decorative unmarked images.
     # Keep the old conservative fallback for legacy Book markup without
     # explicit microdata/class markers. Conflicting declared covers stay null.
@@ -525,6 +529,53 @@ def _visible_nodes(node):
             yield from _visible_nodes(child)
 
 
+def _decorative_card_covers(card: _Node, article: _Node, resource_id: str) -> list[str]:
+    """The observed BnF duplicate cover link is hidden only from AT.
+
+    Admit just the direct cover path of the already identified card, not
+    hidden actions, arbitrary aria-hidden descendants or nested scopes.
+    The separately visible resource link is still mandatory.
+    """
+    if (article.tag != "article" or not article.closed
+            or not article.has_class("view-details")
+            or not any(child is article for child in card.children)
+            or not any(node is article for node in _visible_nodes(card))):
+        return []
+    if not any(node.tag == "a" and node.closed and node.text()
+               and _id(node.attrs.get("href", ""), "resources") == resource_id
+               for node in _visible_nodes(article)):
+        return []
+
+    def eligible(node: _Node, *, decorative: bool = False) -> bool:
+        style = "".join(node.attrs.get("style", "").lower().split())
+        return (node.closed and "itemscope" not in node.attrs
+                and "hidden" not in node.attrs
+                and "display:none" not in style and "visibility:hidden" not in style
+                and (decorative or node.attrs.get("aria-hidden", "").strip().lower() != "true"))
+
+    sources: list[str] = []
+    for outer in article.children:
+        if not (isinstance(outer, _Node) and outer.tag == "div"
+                and outer.has_class("view-details__cover") and eligible(outer)):
+            continue
+        for inner in outer.children:
+            if not (isinstance(inner, _Node) and inner.tag == "div"
+                    and inner.has_class("display-cover-img") and eligible(inner)):
+                continue
+            for anchor in inner.children:
+                if not (isinstance(anchor, _Node) and anchor.tag == "a"
+                        and anchor.attrs.get("aria-hidden") == "true"
+                        and anchor.attrs.get("tabindex") == "-1"
+                        and _id(anchor.attrs.get("href", ""), "resources") == resource_id
+                        and eligible(anchor, decorative=True)):
+                    continue
+                for image in anchor.children:
+                    if (isinstance(image, _Node) and image.tag == "img"
+                            and image.has_class("cover") and eligible(image)):
+                        sources.append(image.attrs.get("data-src") or image.attrs.get("src") or "")
+    return sources
+
+
 def _loan_cover_candidates(card: _Node, resource_id: str) -> list[str]:
     """Only attributes nested in the *exact* linked resource of this loan."""
     sources: list[str] = []
@@ -534,6 +585,11 @@ def _loan_cover_candidates(card: _Node, resource_id: str) -> list[str]:
         for node in _visible_nodes(anchor):
             if node.tag == 'img':
                 sources.append(node.attrs.get('data-src') or node.attrs.get('src') or '')
+    if card.has_class('js-loan'):
+        articles = [node for node in card.children if isinstance(node, _Node)
+                    and node.tag == 'article' and node.has_class('js-loan__content')]
+        if len(articles) == 1:
+            sources.extend(_decorative_card_covers(card, articles[0], resource_id))
     return sources
 
 
