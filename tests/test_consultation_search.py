@@ -16,6 +16,7 @@ def _service():
             "key": "same", "identity_id": identity_id,
             "title": "Le livre", "state": "local", "local": True,
             "provider_id": "local", "placement_id": "p-" + identity_id,
+            "medium": "digital",
             "metadata": {"secret": "not for foreign UI", "publisher": "Éditeur"},
         }]
     return NS(
@@ -39,6 +40,7 @@ def test_known_aggregate_preserves_exact_owner_and_placement():
     assert rows[1]["_consultation_source_key"] == "same"
     assert rows[1]["_consultation_foreign"] is True
     assert rows[1]["placement_id"] == "p-b"
+    assert rows[1]["medium"] == "digital"
     assert rows[1]["metadata"] == {"publisher": "Éditeur"}
     assert rows[1]["thumbnail_url"] is None
     svc.catalog_entries.assert_called_once_with()
@@ -80,3 +82,39 @@ def test_scope_transition_retires_loaded_search_and_pending_generation():
     assert window._loaded_search_context is None
     window._populate_local_search.assert_called_once_with([])
     window._search_selected.assert_called_once_with(None)
+
+
+def test_public_cursor_read_once_and_public_rows_never_relabelled_as_foreign(monkeypatch):
+    from cifereca.core import consultation_search as module
+
+    svc = _service()
+    page = object()
+    cursor = Mock(return_value=page)
+
+    def merge(rows, current_page, *, identity_id):
+        assert current_page is page
+        return [{
+            "key": "public", "source": "notice_c_public",
+            "identity_id": identity_id,
+        }, *rows]
+
+    monkeypatch.setattr(module, "_known_public_c_page", cursor)
+    monkeypatch.setattr(module, "merge_public_notice_c_known_rows", merge)
+    own, foreign = module.search_consultation_known(
+        svc, "livre", "all", field="title",
+        members=frozenset({"a", "b", "c"}), viewer="a",
+    )
+    cursor.assert_called_once_with(svc, "livre", "all", field="title")
+    public = [row for row in own if row.get("source") == "notice_c_public"]
+    assert len(public) == 1 and public[0]["identity_id"] == "a"
+    assert len(foreign) == 2
+    assert all(w["entry"].get("source") != "notice_c_public" for w in foreign)
+
+
+def test_online_request_is_not_cancelled_by_local_consultation_transition():
+    window = NS(_search_mode="local", _search_generation=7,
+                _online_pending_key=object(), _online_pending_generation=7,
+                _populate_local_search=Mock())
+    invalidate_consultation_search(window)
+    assert window._search_generation == 7
+    window._populate_local_search.assert_not_called()
