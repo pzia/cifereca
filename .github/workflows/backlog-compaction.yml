@@ -6,7 +6,7 @@ on:
   issue_comment:
     types: [created]
   schedule:
-    - cron: '17 * * * *'
+    - cron: '24 * * * *'
   push:
     branches: [main]
     paths:
