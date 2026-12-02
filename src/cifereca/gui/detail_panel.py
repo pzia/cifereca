@@ -1273,13 +1273,31 @@ class DetailPanel(Gtk.Box):
             item.thumbnail_url or present_cover or item.default_thumbnail_url,
             [medium, item.year or ""],
         )
-        if (not item.thumbnail_url and not present_cover
+        if self._next_cover_evidence is None and self._next_cover_document_ref is None:
+            from .canonical_occurrence_cover import watch_canonical_cover
+            from .history_document_cover_bridge import exact_history_document_evidence
+            from weakref import ref
+            panel_ref = ref(self)
+            def refresh(widget):
+                panel = panel_ref()
+                if panel is None:
+                    return
+                proof = exact_history_document_evidence(panel.window, item)
+                if proof is not None:
+                    panel._bind_cover(widget, None, cover_evidence=proof)
+            watch_canonical_cover(self.window, cover, refresh)
+        if self._next_cover_evidence is not None:
+            pass  # N2 owns the cover; do not overwrite it with metadata fallback.
+        elif (not item.thumbnail_url and not present_cover
                 and self._next_cover_document_ref is None
                 and self.window.service.current_account.is_primary):
             context = history_cover_context(self.window)
             cover.show_loading()
 
             def resolved(url: str | None) -> None:
+                from .canonical_occurrence_cover import canonical_cover_for_occurrence
+                if canonical_cover_for_occurrence(self.window, item) is not None:
+                    return
                 if (context is not None
                         and history_cover_context(self.window) != context):
                     return  # A prior account/identity epoch is no longer UI.
