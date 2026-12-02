@@ -36,10 +36,11 @@ def context():
 @pytest.fixture
 def activated(monkeypatch):
     monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", True)
+    monkeypatch.setattr(delegation, "DELEGATED_PURGES_ENABLED", True)
 
 
-def test_runtime_guard_is_closed():
-    assert delegation.DELEGATED_REQUESTS_ENABLED is False
+def test_runtime_guard_is_closed(monkeypatch):
+    monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", False)
     with pytest.raises(core.Refusal, match="not activated"):
         delegation.flow_purge_request(context(), SHA)
 
@@ -151,9 +152,12 @@ def stock_context():
     return env
 
 
-def test_stock_delegation_retains_static_guard(activated):
+@pytest.mark.parametrize("static_gate,runtime_gate", [(False, "true"), (True, "false")])
+def test_stock_delegation_retains_static_guard(activated, monkeypatch, static_gate, runtime_gate):
+    monkeypatch.setattr(core, "STOCK_WRITES_ENABLED", static_gate)
+    env = dict(stock_context(), BACKLOG_STOCK_ENABLED=runtime_gate)
     with pytest.raises(core.Refusal, match="stock switch"):
-        delegation.stock_request(stock_context(), SHA, "stock-cycle")
+        delegation.stock_request(env, SHA, "stock-cycle")
 
 
 def test_stock_delegation_calls_common_campaign(activated, monkeypatch):
@@ -166,7 +170,7 @@ def test_stock_delegation_calls_common_campaign(activated, monkeypatch):
         result = delegation.run_stock(env, SHA, "stock-cycle", api=api, stage=stage)
         policy = json.loads(env["BACKLOG_STOCK_POLICY"])
         cycle.assert_called_once_with(api, stage, {1010: policy["approvals"][0]}, {8564},
-                                      stock=(core.STOCK_CUTOFF, "diffuse", None))
+                                      stock=(core.STOCK_CUTOFF, "diffuse", None), current=SHA)
     assert result["status"] == "STOCK_DONE"
 
 
@@ -255,7 +259,8 @@ def test_comment_readback_refuses_edit_or_absence():
         delegation.verify_comment(api, comment)
 
 
-def test_probe_is_read_only_without_activating_delegation(tmp_path):
+def test_probe_is_read_only_without_activating_delegation(tmp_path, monkeypatch):
+    monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", False)
     event = comment_event("probe")
     mode, _, comment = delegation.comment_request(comment_context(tmp_path, event), SHA)
     assert mode == "probe"

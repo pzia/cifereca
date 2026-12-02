@@ -168,7 +168,7 @@ jobs:
           python3 scripts/backlog_compaction.py flow-cycle
 
   flow-compact:
-    # Named V1 remains separately authorized. Nominal writer is hard-disabled.
+    # Named V1 is historical; nominal V2 requires the repository policy and switches.
     if: >-
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 &&
@@ -180,7 +180,7 @@ jobs:
         vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
         vars.BACKLOG_FLOW_CURSOR_ENABLED != 'true' &&
         vars.BACKLOG_FLOW_COMPACTION_ENABLED != 'true') ||
-       (false && vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
+       (vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
         vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
         vars.BACKLOG_FLOW_COMPACTION_ENABLED == 'true' &&
         (github.event_name == 'issues' || github.event_name == 'schedule' ||
@@ -267,21 +267,17 @@ jobs:
 
   delegated:
     if: >-
-      false &&
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 &&
       github.actor == 'pzia' && github.actor == github.triggering_actor &&
+      vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
       vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
-      ((github.event_name == 'workflow_dispatch' &&
-        contains(fromJSON('["flow-purge","stock-cycle","stock-purge"]'), inputs.mode)) ||
+      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'stock-cycle') ||
        (github.event_name == 'issue_comment' && github.event.issue.number == 8564 &&
         github.event.issue.state == 'closed' && !github.event.issue.pull_request &&
         startsWith(github.event.comment.body, 'BACKLOG-DELEGATED v1') &&
-        !contains(github.event.comment.body, '"mode":"probe"') &&
-        !contains(github.event.comment.body, '"mode":"unit-preview"') &&
-        !contains(github.event.comment.body, '"mode":"reference-inventory"'))) &&
-      (vars.BACKLOG_FLOW_PURGE_ENABLED == 'true' || vars.BACKLOG_STOCK_ENABLED == 'true' ||
-       vars.BACKLOG_STOCK_PURGE_ENABLED == 'true')
+        contains(github.event.comment.body, '"mode":"stock-cycle"'))) &&
+      vars.BACKLOG_STOCK_ENABLED == 'true'
     concurrency:
       group: backlog-compaction
       cancel-in-progress: false
@@ -299,6 +295,7 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           BACKLOG_DELEGATED_AUTHORITY: ${{ vars.BACKLOG_DELEGATED_AUTHORITY }}
+          BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
           BACKLOG_FLOW_PURGE_ENABLED: ${{ vars.BACKLOG_FLOW_PURGE_ENABLED }}
           BACKLOG_FLOW_REVIEW: ${{ inputs.review }}
           BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}

@@ -80,7 +80,9 @@ def test_ingress_refused(tmp_path, change):
         delegation.comment_request(env_for(tmp_path, payload), SHA)
 
 
-def test_native_preview_and_exclusions(tmp_path):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_native_preview_and_exclusions(tmp_path, monkeypatch, enabled):
+    monkeypatch.setattr(delegation, "DELEGATED_REQUESTS_ENABLED", enabled)
     payload = event()
     mode, _, comment = delegation.comment_request(env_for(tmp_path, payload), SHA)
     assert mode == 'unit-preview'
@@ -93,7 +95,9 @@ def test_native_preview_and_exclusions(tmp_path):
     assert result == {**receipt(), 'main_sha': SHA, 'comment_id': 123456}
     assert api.get.call_count == 4
     assert not stage.mock_calls
-    assert delegation.DELEGATED_REQUESTS_ENABLED is False
+    assert delegation.DELEGATED_REQUESTS_ENABLED is enabled
+    assert result["authorization_verified"] is False
+    assert result["destruction_enabled"] is False
 
 
 @pytest.mark.parametrize('drift', ['main', 'comment', 'exclusions'])

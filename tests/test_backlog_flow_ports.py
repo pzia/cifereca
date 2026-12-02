@@ -455,6 +455,7 @@ class TestFlowAdmission(unittest.TestCase):
         return {"BACKLOG_FLOW_COMPACTION_ENABLED": "true", "BACKLOG_FLOW_APPROVALS": c.encode({
             "version": 1, "repository": c.REPO, "cutoff": f.CUTOFF, "approvals": rows}).decode()}
 
+    @patch.object(f, "FLOW_COMPACTION_ENABLED", False)
     def test_compaction_gate_before_ports(self):
         api, stage, accept = Mock(), Mock(), Mock()
         with patch.object(f, "workflow_context", return_value="schedule"):
