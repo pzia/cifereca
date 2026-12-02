@@ -1,0 +1,52 @@
+name: Temporary public checkout transfer (#8545)
+on:
+  push:
+    branches:
+      - ci/8545-main-transfer-20261202
+    paths:
+      - '.github/workflows/temporary-8545-main-transfer.yml'
+permissions:
+  contents: read
+jobs:
+  transfer:
+    if: github.repository == 'pzia/cifereca'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch only the exact public commit
+        uses: actions/checkout@v4
+        with:
+          repository: pzia/cifereca
+          ref: dbb4ec5e3cc7192d30adced334287b1e1b23d25f
+          fetch-depth: 1
+          persist-credentials: false
+          path: public-source
+      - name: Verify public commit and produce bounded shallow Git bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=dbb4ec5e3cc7192d30adced334287b1e1b23d25f
+          tree=51eb92c4ab4a0ae05ca221bac9ce1bb33d13ccff
+          cd public-source
+          test "$(git rev-parse HEAD)" = "$sha"
+          test "$(git rev-parse HEAD^{tree})" = "$tree"
+          test "$(git rev-parse --is-shallow-repository)" = true
+          test "$(git rev-list --count HEAD)" = 1
+          test "$(cat .git/shallow)" = "$sha"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          mkdir -p "$RUNNER_TEMP/public-checkout-transfer"
+          git bundle create "$RUNNER_TEMP/public-checkout-transfer/cifereca-public.bundle" HEAD
+          cd "$RUNNER_TEMP/public-checkout-transfer"
+          test "$(stat -c %s cifereca-public.bundle)" -le 262144000
+          test "$(git bundle list-heads cifereca-public.bundle)" = "$sha HEAD"
+          sha256sum cifereca-public.bundle > SHA256SUMS
+      - name: Transfer only public tracked Git objects and digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: cifereca-public-checkout-8545
+          path: |
+            ${{ runner.temp }}/public-checkout-transfer/cifereca-public.bundle
+            ${{ runner.temp }}/public-checkout-transfer/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
