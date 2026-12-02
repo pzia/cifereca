@@ -1734,6 +1734,9 @@ class LibraryMaintenanceBrokerImpl:
             old = Path(str(row.get("path") or ""))
             if private_derived_path(old):
                 raise _LibraryFilenameConflict("Zone privée de publication dérivée")
+            from .core.device_usb_import_paths import reserved_reader_import_path
+            if reserved_reader_import_path(old):
+                raise _LibraryFilenameConflict("Reçu d’import liseuse : renommage non qualifié")
             stem, suffix = split_filename_suffix(old)
             ext = suffix.lstrip(".") or str(entry.get("media_format") or "epub")
             new_name = self.service.preview_library_filename(

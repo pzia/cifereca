@@ -66,12 +66,13 @@ def _fd_mount_id(fd: int) -> int | None:
 
 
 def _directory_chain_current(
-    mountpoint: Path, managed: str, descriptors: list[int], mount_id: int,
+    mountpoint: Path, managed: str | None, descriptors: list[int], mount_id: int,
 ) -> bool:
     """Check that pinned directory inodes still occupy the configured path."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     parent_fd = None
-    for name, fd in zip((mountpoint, *managed.split("/")), descriptors, strict=True):
+    components = () if managed is None else managed.split("/")
+    for name, fd in zip((mountpoint, *components), descriptors, strict=True):
         live_fd = os.open(name, flags, dir_fd=parent_fd)
         try:
             current = os.fstat(live_fd)

@@ -112,6 +112,14 @@ def build_readers_page(window, *, Gtk, MasterDetailPage):
         request_reader_usb_preview(window, button, Gtk=Gtk)
     inspect.connect("clicked", examine_clicked)
     page.header_actions.append(inspect)
+    inventory = Gtk.Button.new_from_icon_name("view-list-symbolic")
+    inventory._cifereca_action_id = "reader-existing-inventory"
+    inventory.set_tooltip_text("Inventorier les livres présents sur la liseuse, en lecture seule.")
+    def inventory_clicked(button):
+        from .reader_usb_preview_actions import request_reader_usb_preview
+        request_reader_usb_preview(window, button, Gtk=Gtk, inventory=True)
+    inventory.connect("clicked", inventory_clicked)
+    page.header_actions.append(inventory)
     sync = Gtk.Button(label="Synchroniser")
     sync._cifereca_action_id = "reader-sync-delta"
     sync.set_tooltip_text("Examiner puis confirmer les changements du lecteur sélectionné.")
@@ -221,6 +229,10 @@ def render_readers(window, *, Gtk, BookListItem) -> None:
         return
     window._readers_rendering = True
     try:
+        inventory_dialog = getattr(window, "_reader_inventory_dialog", None)
+        if inventory_dialog is not None:
+            window._reader_inventory_dialog = None
+            inventory_dialog.close()
         window._reader_items = {}
         window._reader_source_items = {}
         window._reader_library_snapshot = None

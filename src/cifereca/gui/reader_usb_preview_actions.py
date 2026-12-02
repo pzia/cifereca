@@ -132,14 +132,16 @@ def _discover_mounted_binding(*, storage, identity_id: str, device_id: str,
         return None
 
 
-def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False) -> None:
+def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False,
+                               inventory: bool = False) -> None:
     """User click -> worker mount discovery -> worker scan or manual fallback.
 
     The Core scanner independently attests an exact block-device mount,
     never trusting the chosen folder or this read-only discovery as authority.
     No scan occurs during page construction or implicit navigation.
     """
-    if type(manual) is not bool or getattr(window, "_closed", False):
+    if (type(manual) is not bool or type(inventory) is not bool
+            or getattr(window, "_closed", False)):
         return
     service = getattr(window, "service", None)
     storage = getattr(service, "storage", None)
@@ -189,6 +191,19 @@ def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False) -> 
     )
     nonce = object()
     window._reader_usb_preview_nonce = nonce
+    broker = None
+    epoch = getattr(service, "_account_context_epoch", None)
+    if inventory:
+        try:
+            broker = window.plugin_manager.broker("reader.usb")
+        except Exception:
+            broker = None
+        if (type(epoch) is not int or not callable(getattr(broker, "inventory_existing", None))
+                or not callable(getattr(broker, "review_existing", None))
+                or not callable(getattr(broker, "prepare_existing_import", None))
+                or not callable(getattr(broker, "admit_existing_import", None))):
+            window._reader_status_label.set_label("Inventaire indisponible. Aucun transfert effectué.")
+            return
 
     def root_current() -> bool:
         try:
@@ -202,6 +217,11 @@ def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False) -> 
         return (
             not getattr(window, "_closed", False)
             and getattr(window, "_reader_usb_preview_nonce", None) is nonce
+            and (not inventory or (
+                getattr(window, "service", None) is service
+                and getattr(service, "storage", None) is storage
+                and getattr(window, "config", None) is config
+                and getattr(service, "_account_context_epoch", None) == epoch))
             and getattr(getattr(service, "current_identity", None),
                         "identity_id", None) == scope[0]
             and getattr(window, "_reader_scope_identity", None) == scope[0]
@@ -219,6 +239,26 @@ def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False) -> 
 
     def finish(report):
         if not current():
+            return
+        if inventory:
+            from ..core.device_usb_managed_scan import UsbReaderInventory
+            if (type(report) is not tuple or len(report) != 2
+                    or type(report[0]) is not UsbReaderInventory or not isinstance(report[1], Path)):
+                window._reader_status_label.set_label("Inventaire indisponible. Aucun transfert effectué.")
+                return
+            observed_inventory, root = report
+            from .reader_inventory_dialog import show_reader_inventory
+            def review_selected(entry):
+                return broker.review_existing(identity_id=identity, device_id=device,
+                    mountpoint=root, expected_profile_epoch=epoch, inventory=observed_inventory, entry=entry)
+            def prepare_selected(entry):
+                return broker.prepare_existing_import(identity_id=identity, device_id=device,
+                    mountpoint=root, expected_profile_epoch=epoch, inventory=observed_inventory, entry=entry)
+            window._reader_status_label.set_label(
+                f"Inventaire consultatif : {len(observed_inventory.entries)} fichier(s). Aucun transfert.")
+            show_reader_inventory(window, Gtk=Gtk, inventory=observed_inventory,
+                                  current=current, review_selected=review_selected,
+                                  prepare_selected=prepare_selected, admit_selected=broker.admit_existing_import)
             return
         window._reader_status_label.set_label(_summary(report))
         if source_snapshot is None:
@@ -290,6 +330,11 @@ def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False) -> 
                         or type(live) is not MountedUsbVolume
                         or live.selection_key() != observed.selection_key()):
                     raise ValueError("USB mount changed since discovery")
+            if inventory:
+                result = broker.inventory_existing(identity_id=identity, device_id=device,
+                    mountpoint=mountpoint, expected_profile_epoch=epoch,
+                    mount_key=observed.selection_key() if observed is not None else None)
+                return (result, mountpoint)
             return inspect_usb_dry_run(
                 storage=storage, identity_id=identity,
                 device_id=device, identity_root=scope[7],
@@ -297,7 +342,7 @@ def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False) -> 
             )
 
         window.runner.submit(
-            "Examiner les changements USB…", work,
+            "Inventorier les livres de la liseuse…" if inventory else "Examiner les changements USB…", work,
             ok=finish, err=error, control=button,
             priority=TaskPriority.USER_ACTION,
             kind="maintenance-inspection", origin="user",

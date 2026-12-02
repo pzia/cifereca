@@ -218,6 +218,19 @@ class LocalCatalog:
         # Likewise a top-level directory is not a supplier declaration.
         return None, None
 
+    def _scan_canonical_stage_visible(self, path: Path) -> bool:
+        if self._canonical_stage_visible(path):
+            return True
+        from .core.device_usb_import_paths import reader_import_operation_for_path
+        operation = reader_import_operation_for_path(path.relative_to(self.root))
+        if operation is not None:
+            from .core.device_usb_import_finalization import reader_import_pending
+            if not reader_import_pending(self.storage, path.resolve(strict=True), operation):
+                # Refuse the negative inventory transition. A reserved name
+                # without its exact receipt is a conflict, not a missing book.
+                raise OSError("catalog_scan_reserved_reader_import_conflict")
+        return False
+
     def _canonical_stage_visible(self, path: Path) -> bool:
         """Uncommitted candidate bytes are not public library placements.
 
@@ -236,6 +249,17 @@ class LocalCatalog:
         # even if a historical/erroneous Placement exists for its bytes.
         if _private_publication_path(relative):
             return False
+        # #8188: a reserved manual-reader final name is not ordinary stock
+        # until the atomic manual provenance/placement/journal commit.
+        from .core.device_usb_import_finalization import (
+            reader_import_operation_for_path, reader_import_visible,
+        )
+        operation = reader_import_operation_for_path(relative)
+        if operation is not None:
+            try:
+                return reader_import_visible(self.storage, path.resolve(strict=True), operation)
+            except (OSError, ValueError, RuntimeError):
+                return False
         # #3909: copied canonical final bytes stay invisible until their
         # exact provider OriginLink and Placement have been committed.
         # Reserved 64-hex file names distinguish Core-managed acquisitions
@@ -757,7 +781,7 @@ class LocalCatalog:
             except (OSError, ValueError, RuntimeError):
                 return False
 
-        for path in sorted(p for p in _ordinary_catalog_files(self.root) if not _private_publication_path(p.relative_to(self.root)) and p.is_file() and not p.name.endswith(".part") and not inside_bundle(p) and not any(part.startswith(".cifereca-migration-") for part in p.relative_to(self.root).parts) and self._canonical_stage_visible(p)):
+        for path in sorted(p for p in _ordinary_catalog_files(self.root) if not _private_publication_path(p.relative_to(self.root)) and p.is_file() and not p.name.endswith(".part") and not inside_bundle(p) and not any(part.startswith(".cifereca-migration-") for part in p.relative_to(self.root).parts) and self._scan_canonical_stage_visible(p)):
             scanned += 1
             if not is_unlinked_local_file(path):
                 invalid += 1
