@@ -74,12 +74,18 @@ def test_global_mode_is_explicit_and_reads_core_without_scan_or_current_only():
 def test_refresh_global_mode_only_reads_core_projection_without_scans():
     host = _harness()
     host._library_all_profiles = True
+    host.service.identities = [
+        NS(identity_id="alice"), NS(identity_id="bob"),
+    ]
     host.service.library_entries_all_profiles = Mock(return_value=[
         {"identity_id": "alice", "entry": {
             "key": "a", "identity_id": "alice", "title": "Alice",
         }},
         {"identity_id": "bob", "entry": {
             "key": "b", "identity_id": "bob", "title": "Bob",
+        }},
+        {"identity_id": "removed", "entry": {
+            "key": "removed", "identity_id": "removed", "title": "Removed",
         }},
     ])
     host.service.library_entries = Mock(side_effect=AssertionError(
@@ -295,3 +301,57 @@ def test_foreign_metadata_malformed_and_urls_fail_closed_not_crash():
         )
         assert len(rows) == 1
         assert rows[0]["metadata"] == {}
+
+
+
+def test_ensemble_read_rejects_snapshot_after_roster_change():
+    host = _harness()
+    host._library_all_profiles = True
+    host._library_scope_generation = 1
+    host.service.identities = [NS(identity_id="alice"), NS(identity_id="bob")]
+    host.service.library_entries_all_profiles = Mock(return_value=[
+        {"identity_id": owner, "entry": {"identity_id": owner, "key": owner}}
+        for owner in ("alice", "bob")
+    ])
+    host.refresh_library(False)
+    old = host.runner.requests[-1]
+    stale_rows = old.work()
+    assert [row["identity_id"] for row in stale_rows] == ["alice", "bob"]
+    host.service.identities.pop()
+    old.ok(stale_rows)
+    assert host.library_shown == []
+    fresh = host.runner.requests[-1]
+    assert fresh is not old
+    assert [row["identity_id"] for row in fresh.work()] == ["alice"]
+
+
+def test_ensemble_scope_aba_rejects_earlier_publication():
+    host = _harness()
+    host.service.identities = [NS(identity_id="alice"), NS(identity_id="bob")]
+    host._library_all_profiles = True
+    host._library_scope_generation = 1
+    host.service.library_entries_all_profiles = Mock(return_value=[
+        {"identity_id": "alice", "entry": {"identity_id": "alice", "key": "a"}},
+    ])
+    host.refresh_library(False)
+    old = host.runner.requests[-1]
+    stale_rows = old.work()
+    host._library_all_profiles = False
+    host._library_scope_generation += 1
+    host._library_all_profiles = True
+    host._library_scope_generation += 1
+    old.ok(stale_rows)
+    assert host.library_shown == []
+    assert host.runner.requests[-1] is not old
+
+
+def test_ensemble_empty_roster_does_not_read_or_scan():
+    host = _harness()
+    host._library_all_profiles = True
+    host.service.identities = []
+    host.service.library_entries_all_profiles = Mock()
+    host.service.catalog_scan = Mock()
+    host.refresh_library(True, control=object(), refresh_covers=True)
+    assert host.runner.requests[-1].work() == []
+    host.service.library_entries_all_profiles.assert_not_called()
+    host.service.catalog_scan.assert_not_called()
