@@ -50,6 +50,7 @@ def group_occurrences(entries):
             continue
         indices = groups.get(document, (index,))
         grouped = len(indices) > 1
+        token = object() if grouped else None
         for position, i in enumerate(indices, start=1):
             item = entries[i][0]
             # Clear previous presentation annotation before recalculation.
@@ -57,7 +58,9 @@ def group_occurrences(entries):
                 item = dict(item)
                 item.pop("_consultation_document_group_size", None)
                 item.pop("_consultation_document_group_position", None)
+                item.pop("_consultation_document_group_token", None)
             if grouped:
+                item["_consultation_document_group_token"] = token
                 item["_consultation_document_group_size"] = len(indices)
                 item["_consultation_document_group_position"] = position
             result.append(item)
@@ -71,3 +74,24 @@ def documentary_group_label(row):
     if type(size) is int and type(position) is int and 2 <= size <= 20000 and 1 <= position <= size:
         return f"Notice commune · occurrence {position}/{size}"
     return ""
+
+
+def documentary_cards(rows):
+    """Project filtered occurrences into cards, without assigning business authority.
+
+    Tokens are snapshot-local opaque identities minted only after exact proof
+    admission. Never infer a cohort from descriptive fields or group counts.
+    Return tuples of original occurrences; no mutation or representative action.
+    """
+    cards = []
+    cohorts = {}
+    for row in rows:
+        token = row.get("_consultation_document_group_token")
+        if type(token) is not object:
+            cards.append([row])
+            continue
+        if token not in cohorts:
+            cohorts[token] = []
+            cards.append(cohorts[token])
+        cohorts[token].append(row)
+    return tuple(tuple(card) for card in cards)
