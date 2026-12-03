@@ -2077,6 +2077,11 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
 class ParisProviderPlugin(ProviderPlugin):
     startup_parallel_connect_v1 = True
     descriptor = DESCRIPTOR
+    # Historical full-business digest only when DILICOM is empty. The
+    # adapter refuses enriched digital rows rather than inventing author parity.
+    health_replay_producer = "provider.paris"
+    health_replay_recorded_coordinates = True
+    health_replay_modules = ("cifereca_paris_scraping_loans", "cifereca_paris_health_replay")
 
     def activate(self, context):
         self._identity_broker = context.broker("identities")

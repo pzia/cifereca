@@ -166,13 +166,17 @@ def _execute_replay(envelope):
     modules = envelope["modules"]
     entries = envelope["entries"]
     capability = envelope["capability"]
+    recorded_account = envelope.get("recorded_account")
+    if "recorded_account" in envelope and (type(recorded_account) is not str
+            or not 1 <= len(recorded_account) <= 256):
+        raise ValueError("replay_coordinates")
     if (type(modules) is not list or not 1 <= len(modules) <= 16
             or type(entries) is not list or not 1 <= len(entries) <= 32
             or type(capability) is not str):
         raise ValueError("replay_envelope")
     allowed = {name: sys.modules[name] for name in (
         "dataclasses", "datetime", "html", "html.parser", "re", "urllib",
-        "urllib.parse", "__future__")}
+        "urllib.parse", "__future__", "json")}
     sources = []
     total = 0
     for name, source in modules:
@@ -231,7 +235,12 @@ def _execute_replay(envelope):
     parser = sources[-1][0].__dict__.get("parse_projection")
     if not callable(parser):
         raise ValueError("replay_entrypoint")
-    rows = parser(capability, read)
+    if recorded_account is None:
+        rows = parser(capability, read)
+    else:
+        # Exact coordinates of this admitted tape only, no headers or new I/O.
+        rows = parser(capability, read, coordinates=tuple(row[:2] for row in tape),
+                      account_id=recorded_account)
     if failed or cursor != len(tape):
         raise ValueError("replay_incomplete")
     digest = projection_digest(rows)

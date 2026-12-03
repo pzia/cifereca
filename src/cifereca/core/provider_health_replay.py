@@ -189,12 +189,15 @@ def loan_snapshot_digest(snapshot, account):
         return None
 
 
-def _run_isolated_replay(modules, entries, capability):
+def _run_isolated_replay(modules, entries, capability, *, recorded_account=None):
     from pathlib import Path
     import subprocess
     import sys
     from .notice_consolidator_worker import MAX_REPLAY_REQUEST_BYTES, MAX_RESPONSE_BYTES
-    wire = json.dumps({"modules": modules, "entries": entries, "capability": capability},
+    envelope = {"modules": modules, "entries": entries, "capability": capability}
+    if recorded_account is not None:
+        envelope["recorded_account"] = recorded_account
+    wire = json.dumps(envelope,
                       ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     if len(wire) > MAX_REPLAY_REQUEST_BYTES:
         raise ReplayUnavailable("replay_request_limit")
@@ -250,6 +253,14 @@ def _declared_producer(record):
     return producer
 
 
+def _declared_coordinates(record):
+    """Explicit opt-in to recorded URL coordinates inside the isolated worker."""
+    value = vars(type(record.service)).get("health_replay_recorded_coordinates", False)
+    if type(value) is not bool:
+        raise ReplayUnavailable("replay_coordinates")
+    return value
+
+
 def replay_archived_observation(manager, scope, capability, evidence_ref, payload):
     """One exact historical capture, one isolated parser, no live session."""
     unknown = {"outcome": "unknown"}
@@ -274,11 +285,19 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
             replay_version = record.descriptor.version
             modules = _declared_modules(manager, record)
             producer = _declared_producer(record)
+            coordinates = _declared_coordinates(record)
         if type(replay_version) is not str or not replay_version or replay_version == "unknown":
             return unknown
         tape = CapturedReadTransport(checked, evidence_ref=evidence_ref, producer=producer)
         try:
-            actual = _run_isolated_replay(modules, tape.isolated_entries(), capability)
+            if coordinates:
+                account = scope.account_id
+                if type(account) is not str or not 1 <= len(account) <= 256:
+                    return unknown
+                actual = _run_isolated_replay(modules, tape.isolated_entries(), capability,
+                                              recorded_account=account)
+            else:
+                actual = _run_isolated_replay(modules, tape.isolated_entries(), capability)
         finally:
             tape.close()
         with manager.hold_descriptive_lifecycle():
@@ -287,7 +306,8 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
                     or current.state not in ("ready", "degraded")
                     or current.descriptor.version != replay_version
                     or _declared_modules(manager, current) != modules
-                    or _declared_producer(current) != producer):
+                    or _declared_producer(current) != producer
+                    or _declared_coordinates(current) != coordinates):
                 return unknown
         return {"outcome": "equal" if actual["digest"] == baseline else "different",
                 "observed_version": version, "replay_version": replay_version,
