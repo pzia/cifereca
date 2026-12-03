@@ -236,6 +236,7 @@ jobs:
           test_native_gtk_card_choice_is_single_use_and_rejects_aba()
           print("CONSULTATION_NATIVE_SELECTION: PASS (no skip)")
           PY
+          PYTHONPATH=src "$PY" -m pytest -v tests/test_consultation_batch_send.py
 
       - name: Replay impacted GTK/XTEST scenarios
         if: steps.select.outputs.count != '0'
@@ -287,6 +288,21 @@ jobs:
               --source e2e-artifacts/summary.json \
               --out-dir "$RUNNER_TEMP/cifereca-e2e-public"
           fi
+
+      - name: Emit closed Maintenance failure diagnostics
+        if: always()
+        shell: bash
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          path = Path(os.environ["RUNNER_TEMP"]) / "cifereca-e2e-public" / "summary.json"
+          if path.is_file():
+              # Only the existing privacy-reviewed exporter output, never raw artifacts.
+              data = json.loads(path.read_text(encoding="utf-8"))
+              print("CIFERECA_SAFE_E2E_SUMMARY:", json.dumps(data, ensure_ascii=True))
+          PY
 
       - name: Publish privacy-safe E2E summary
         if: always()
