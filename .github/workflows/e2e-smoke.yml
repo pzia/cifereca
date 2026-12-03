@@ -58,6 +58,7 @@ on:
       - 'tests/test_ci_e2e_artifact_export.py'
       - 'tests/test_e2e_ci_paths.py'
       - 'tests/test_ci_select_e2e.py'
+      - 'tests/test_consultation_document_card_selection.py'
   pull_request:
     paths:
       - 'e2e/**'
@@ -106,6 +107,7 @@ on:
       - 'tests/test_ci_e2e_artifact_export.py'
       - 'tests/test_e2e_ci_paths.py'
       - 'tests/test_ci_select_e2e.py'
+      - 'tests/test_consultation_document_card_selection.py'
 
 permissions:
   contents: read
@@ -217,6 +219,23 @@ jobs:
         run: |
           set -euo pipefail
           PYTHONPATH=src dbus-run-session -- xvfb-run -a "$RUNNER_TEMP/cifereca-e2e-venv/bin/python" e2e/notice_work_heartbeat_contract.py
+
+      - name: Verify native consultation occurrence selection
+        if: matrix.shard == 0 && steps.select.outputs.count != '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
+          "$PY" -m pip install --disable-pip-version-check "pytest>=8,<10"
+          PYTHONPATH=src dbus-run-session -- xvfb-run -a "$PY" - <<'PY'
+          import gi
+          gi.require_version("Gtk", "4.0")
+          from gi.repository import Gtk, Gdk
+          assert Gtk.init_check() and Gdk.Display.get_default() is not None
+          from tests.test_consultation_document_card_selection import test_native_gtk_card_choice_is_single_use_and_rejects_aba
+          test_native_gtk_card_choice_is_single_use_and_rejects_aba()
+          print("CONSULTATION_NATIVE_SELECTION: PASS (no skip)")
+          PY
 
       - name: Replay impacted GTK/XTEST scenarios
         if: steps.select.outputs.count != '0'
