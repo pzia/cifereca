@@ -34,9 +34,15 @@ apt_options=(-o Acquire::Retries=0 -o Acquire::http::Timeout=8 -o Acquire::https
 
 if (("${#missing[@]}" > 0)); then
   echo "GTK E2E runtime missing: ${missing[*]}"
-  if ! sudo timeout --signal=TERM --kill-after=10s 75s \
-      apt-get "${apt_options[@]}" install -y --no-install-recommends "${missing[@]}"; then
-    echo "APT runner mirror unavailable or stale: retrying once via signed Ubuntu archive."
+  # Download-only cannot interrupt dpkg's local unpack/configure transaction.
+  # Use the same source options for download and subsequent offline install.
+  selected_options=("${apt_options[@]}")
+  if sudo timeout --signal=TERM --kill-after=10s 75s \
+      apt-get "${apt_options[@]}" install --download-only -y --no-install-recommends "${missing[@]}"; then
+    echo "GTK E2E runtime download complete."
+  else
+    download_status=$?
+    echo "APT download failed (status $download_status): retrying once via signed Ubuntu archive."
     # Only the supported GitHub Actions Ubuntu 24.04 runner is in scope.
     . /etc/os-release
     if [[ "${ID:-}" != ubuntu || "${VERSION_CODENAME:-}" != noble ]]; then
@@ -63,7 +69,30 @@ APT_SOURCES
     sudo timeout --signal=TERM --kill-after=10s 90s \
       apt-get "${alternate_options[@]}" update
     sudo timeout --signal=TERM --kill-after=10s 150s \
-      apt-get "${alternate_options[@]}" install -y --no-install-recommends "${missing[@]}"
+      apt-get "${alternate_options[@]}" install --download-only -y --no-install-recommends "${missing[@]}"
+    selected_options=("${alternate_options[@]}")
+  fi
+
+  # No network fetch during the separately bounded local transaction. A
+  # transaction failure is not a mirror failure: do not switch sources or
+  # retry installation. Best-effort bounded dpkg recovery on this disposable
+  # runner, then fail with the original status even if recovery succeeds.
+  if sudo timeout --signal=TERM --kill-after=10s 150s \
+      apt-get "${selected_options[@]}" install --no-download -y --no-install-recommends "${missing[@]}"; then
+    echo "GTK E2E runtime transaction complete."
+  else
+    install_status=$?
+    echo "GTK E2E runtime transaction failed (status $install_status)." >&2
+    if sudo timeout --signal=TERM --kill-after=10s 60s dpkg --configure -a; then
+      if audit=$(sudo timeout --signal=TERM --kill-after=5s 15s dpkg --audit) && [[ -z "$audit" ]]; then
+        echo "dpkg recovery verified; original installation failure preserved." >&2
+      else
+        echo "dpkg recovery audit failed or reported incomplete packages." >&2
+      fi
+    else
+      echo "dpkg recovery failed or timed out." >&2
+    fi
+    exit "$install_status"
   fi
 else
   echo "GTK E2E runtime already available."
