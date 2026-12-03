@@ -8,6 +8,44 @@ from __future__ import annotations
 from typing import Any
 
 
+def toggle_library_consultation(window, control):
+    """One read-selection transition for the shell and Library toolbar.
+
+    Only Library consumes this selection for now. Never activate an identity,
+    account, supplier session or scan from this callback.
+    """
+    if (getattr(window, "_closed", False)
+            or getattr(window, "_library_scope_button", None) is None):
+        return
+    window._library_all_profiles = not (
+        getattr(window, "_library_all_profiles", False) is True
+    )
+    window._library_scope_generation += 1
+    window._library_entries_cache = []
+    render = getattr(window, "_render_library", None)
+    if callable(render):
+        render()
+    update_library_consultation_controls(window)
+    window.refresh_library(False, control)
+
+
+def update_library_consultation_controls(window):
+    all_profiles = getattr(window, "_library_all_profiles", False) is True
+    for name, label in (
+        ("_library_scope_button", "Profil courant" if all_profiles else "Tous les profils"),
+        ("consultation_button", "Vue : Ensemble" if all_profiles else "Vue : profil"),
+    ):
+        setter = getattr(getattr(window, name, None), "set_label", None)
+        if callable(setter):
+            setter(label)
+    refresh_button = getattr(window, "_library_refresh_button", None)
+    if refresh_button is not None:
+        refresh_button.set_tooltip_text(
+            "Actualiser la lecture des profils sans scan"
+            if all_profiles else "Rescanner la bibliothèque"
+        )
+
+
 def build_library_page(window, *, Gtk, MasterDetailPage):
     page = MasterDetailPage(window, "Bibliothèque", "Fichiers locaux · droits distants non confirmés.", "Bibliothèque vide", "Fichiers locaux, livres possédés et empruntés.")
     window.library_filter = "all"
@@ -25,36 +63,7 @@ def build_library_page(window, *, Gtk, MasterDetailPage):
         "ni lancer de téléchargement ou synchronisation."
     )
 
-    def choose_scope(_button):
-        if getattr(window, "_closed", False):
-            return
-        window._library_all_profiles = not (
-            getattr(window, "_library_all_profiles", False) is True
-        )
-        # Revoke retained foreign-copy actions on the GTK click itself.
-        # Merely incrementing the identity generation would be wrong: the
-        # Core reader stays B, only the Library read view changes.
-        window._library_scope_generation += 1
-        window._library_entries_cache = []
-        render = getattr(window, "_render_library", None)
-        if callable(render):
-            render()
-        set_label = getattr(scope, "set_label", None)
-        if callable(set_label):
-            set_label(
-                "Profil courant" if window._library_all_profiles
-                else "Tous les profils"
-            )
-        refresh_button = getattr(window, "_library_refresh_button", None)
-        if refresh_button is not None:
-            refresh_button.set_tooltip_text(
-                "Actualiser la lecture des profils sans scan"
-                if window._library_all_profiles else
-                "Rescanner la bibliothèque"
-            )
-        window.refresh_library(False, scope)
-
-    scope.connect("clicked", choose_scope)
+    scope.connect("clicked", lambda button: toggle_library_consultation(window, button))
     controls.primary.append(scope)
     window._library_scope_button = scope
     actions = page.header_actions
@@ -63,6 +72,7 @@ def build_library_page(window, *, Gtk, MasterDetailPage):
     window._library_refresh_button = refresh
     refresh.connect("clicked", lambda _b: window.refresh_library(True, refresh))
     actions.append(refresh)
+    update_library_consultation_controls(window)
 
     folder = Gtk.Button.new_from_icon_name("folder-open-symbolic")
     folder.set_tooltip_text("Ouvrir le dossier de la bibliothèque")

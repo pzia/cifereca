@@ -200,6 +200,7 @@ def test_no_plugin_still_renders_stable_shell_header_and_empty_menu():
     assert window._header_controls.children == [
         window.identity_dropdown,
         window.account_dropdown,
+        window.consultation_button,
         window.statistics_button,
         window.pages_menu_button,
     ]
@@ -334,3 +335,42 @@ def test_compact_dropdown_factory_handles_missing_string_object():
     factory.handlers["bind"](factory, row)
     assert row.child.props["label"] == ""
     assert row.child.tooltip == ""
+
+
+def test_header_consultation_and_library_toolbar_share_one_read_selection():
+    from unittest.mock import Mock
+    from cifereca.gui.library_page_controller import build_library_page
+    from tests.test_core_ui_1129_library_page_controller import (
+        _window as library_window, _gtk, _page,
+    )
+
+    window, events = _window()
+    _build(window)
+    library, controls, library_events, _states = library_window()
+    for name in (
+        "_query_controls", "_render_library", "_library_search_online",
+        "_library_selected", "refresh_library", "open_library_folder",
+        "choose_acsm", "navigate",
+    ):
+        setattr(window, name, getattr(library, name))
+    window._activate_identity = Mock(side_effect=AssertionError("identity activation"))
+    build_library_page(window, Gtk=_gtk(), MasterDetailPage=_page)
+
+    button = window.consultation_button
+    assert button.props["label"] == "Vue : profil"
+    button.click()
+    assert window._library_all_profiles is True
+    assert window._library_scope_generation == 1
+    assert button.props["label"] == "Vue : Ensemble"
+    assert library_events[-1] == ("rescan", (False, button), {})
+    controls.primary.children[1].click()
+    assert window._library_all_profiles is False
+    assert window._library_scope_generation == 2
+    assert button.props["label"] == "Vue : profil"
+    assert library_events[-1][1][0] is False
+    window._activate_identity.assert_not_called()
+    assert ("identity",) not in events and ("account",) not in events
+
+    window._closed = True
+    button.click()
+    assert window._library_scope_generation == 2

@@ -76,12 +76,32 @@ def create_shell_header(window, *, Gtk, Adw, Gio, Pango):
     window.identity_dropdown.connect("notify::selected", window._identity_changed)
     window.account_dropdown = compact_dropdown("Délégations de l’identité active")
     window.account_dropdown.connect("notify::selected", window._account_changed)
+    # Consultation is independent of identity and delegation selection.
+    from .library_page_controller import toggle_library_consultation
+    window.consultation_button = Gtk.Button(label="Vue : profil")
+    # Keep the new global control within the existing narrow-header budget.
+    # Preserve the full label for assistive technology even when ellipsized.
+    shrink_consultation = getattr(window.consultation_button, "set_can_shrink", None)
+    if callable(shrink_consultation):
+        shrink_consultation(True)
+    else:
+        child_getter = getattr(window.consultation_button, "get_child", None)
+        child = child_getter() if callable(child_getter) else None
+        if child is not None:
+            child.set_ellipsize(Pango.EllipsizeMode.END)
+    window.consultation_button.set_tooltip_text(
+        "Périmètre de consultation de la Bibliothèque : profil actif ou Ensemble. "
+        "L’identité et les comptes actifs ne changent pas."
+    )
+    window.consultation_button.connect(
+        "clicked", lambda button: toggle_library_consultation(window, button),
+    )
     window.pages_menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic")
     window.pages_menu_button.set_tooltip_text("Menu des pages (F10)")
     window.shell_menu = Gtk.PopoverMenu.new_from_model(Gio.Menu())
     window.pages_menu_button.set_popover(window.shell_menu)
     # One ordered box makes the menu the rightmost application control.
-    controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
     window.statistics_button=Gtk.Button(label="— livres · — prêts")
     # Full semantic text remains the accessible label and opens the same
     # dialog, but must not impose its natural width on the entire window.
@@ -96,6 +116,7 @@ def create_shell_header(window, *, Gtk, Adw, Gio, Pango):
     window.statistics_button.set_tooltip_text("Statistiques de l’identité : inventaire local et derniers prêts connus")
     window.statistics_button.connect('clicked',lambda _b:window._show_statistics())
     controls.append(window.identity_dropdown); controls.append(window.account_dropdown)
+    controls.append(window.consultation_button)
     controls.append(window.statistics_button)
     controls.append(window.pages_menu_button)
     window._header_controls = controls
