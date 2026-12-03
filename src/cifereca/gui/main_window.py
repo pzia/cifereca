@@ -1378,6 +1378,10 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def refresh_history(self, force: bool = False, control: Gtk.Widget | None = None) -> None:
+        from cifereca.gui.consultation_inventory import aggregate_inventory_active, refresh_inventory
+        if aggregate_inventory_active(self):
+            refresh_inventory(self, "history", control=control)
+            return
         from ..core.source_context import source_context_epoch
         # A queued history GET has an explicit borrower and exact Core owner.
         # GTK's later service binding must never retarget the request.
@@ -1491,6 +1495,10 @@ class MainWindow(Adw.ApplicationWindow):
         return row
 
     def _rerender_history(self) -> None:
+        from cifereca.gui.consultation_inventory import aggregate_inventory_active, render_inventory
+        if aggregate_inventory_active(self):
+            render_inventory(self, "history", row_factory=BookListItem)
+            return
         rows = list(getattr(self, '_history_all_rows', ()))
         self._populate_history(rows, preserve_all=True)
 
@@ -1503,6 +1511,10 @@ class MainWindow(Adw.ApplicationWindow):
     def _append_history_chunk(self) -> bool:
         return secondary_results_controller.append_history_chunk(self)
     def _history_selected(self, row: BookListItem | None) -> None:
+        from cifereca.gui.consultation_inventory import aggregate_inventory_active, select_inventory
+        if aggregate_inventory_active(self):
+            select_inventory(self, "history", row)
+            return
         if row:
             item = self.history_objects.get(row.key)
             if item:

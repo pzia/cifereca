@@ -89,6 +89,15 @@ def _build_search_page(self: SearchControllerHost) -> MasterDetailPage:
     self.search_global_button = Gtk.Button(label="Étendre en ligne")
     self.search_global_button.set_tooltip_text("Interroger les catalogues distants avec la requête et les filtres actuels")
     self.search_global_button.connect("clicked", lambda _b: self.run_search(True)); self.search_controls.primary.append(self.search_global_button)
+    batch = Gtk.Button.new_from_icon_name("document-send-symbolic")
+    batch.set_tooltip_text("Préparer les copies étrangères des résultats locaux visibles ; confirmer chaque copie.")
+    def prepare_batch(_button):
+        from .consultation_batch_send import open_library_batch_send
+        open_library_batch_send(self, view="search")
+    batch.connect("clicked", prepare_batch)
+    page.header_actions.append(batch)
+    self._consultation_search_batch_button = batch
+    batch.set_sensitive(False)
     self._search_response_facets = SearchResponseFacets()
     page.page_header.insert_child_after(self._search_response_facets, page.count_label)
     page.connect_selected(self._search_selected)
@@ -232,6 +241,11 @@ def run_search(self: SearchControllerHost, force: bool = False, *, keyboard: boo
                 (state.text, state.field, state.scope)
         )
     if not force:
+        from cifereca.gui.consultation_search import (
+            consultation_search_current, read_local_search,
+        )
+        witness = getattr(self, "consultation_search_scope", None)
+        self._search_consultation_witness = witness
         self._last_search_query = state.text
         self._search_mode = "local"
         # The SQLite worker belongs to the Core active at enqueue, not to a
@@ -243,13 +257,22 @@ def run_search(self: SearchControllerHost, force: bool = False, *, keyboard: boo
             # Core execution remains valid after navigation; GTK delivery does
             # not, including A→B→A with the same visible identity label.
             if (current() and self.service is known_core
+                    and (witness is None or consultation_search_current(self, witness))
                     and getattr(self, "_identity_context_generation", None) == identity_generation
                     and getattr(self, "_account_context_generation", None) == account_generation):
                 self._populate_local_search(rows)
         self.runner.submit("Recherche dans le connu…",
-            lambda: known_core.search_known_catalog(state.text, state.scope, field=state.field, identity_id=identity_id),
+            lambda: read_local_search(
+                known_core, state.text, state.scope, field=state.field,
+                identity_id=identity_id, witness=witness,
+            ),
             done, control=self.search_button, priority=TaskPriority.USER_ACTION, kind="search-known")
         return
+    from cifereca.gui.consultation_search import aggregate_scope
+    if aggregate_scope(getattr(self, "_search_consultation_witness", None)):
+        # No cross-profile rows may be extended by a live active-account query.
+        self._search_local_objects = {}
+    self._search_consultation_witness = None
     # A NEW explicit online request is a new source/account snapshot even
     # when the text and local facets are unchanged. Merging its batches with
     # earlier rows could retain a Paris edition from the former primary

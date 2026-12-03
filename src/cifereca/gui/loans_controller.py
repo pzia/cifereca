@@ -206,6 +206,10 @@ def _loan_display_cover(self, loan: Loan) -> Loan:
 def _render_loans(self) -> None:
     if not hasattr(self, "loan_page"):
         return
+    from cifereca.gui.consultation_inventory import aggregate_inventory_active, render_inventory
+    if aggregate_inventory_active(self):
+        render_inventory(self, "loans", row_factory=BookListItem)
+        return
     # Service cache/async writers can be updated independently of GTK; never
     # trust a mixed-identity last_loans projection at display time.
     identity_id = getattr(getattr(self.service, "current_identity", None), "identity_id", None)
@@ -373,6 +377,10 @@ def _render_loans(self) -> None:
 
 
 def _loan_selected(self, row: BookListItem | None) -> None:
+    from cifereca.gui.consultation_inventory import aggregate_inventory_active, select_inventory
+    if aggregate_inventory_active(self):
+        select_inventory(self, "loans", row)
+        return
     if row is None: return
     loan = self.loan_objects.get(row.key)
     if loan:
@@ -397,6 +405,10 @@ def _loan_selected(self, row: BookListItem | None) -> None:
 
 
 def refresh_loans(self, force: bool = True, control: Gtk.Widget | None = None) -> None:
+    from cifereca.gui.consultation_inventory import aggregate_inventory_active, refresh_inventory
+    if aggregate_inventory_active(self):
+        refresh_inventory(self, "loans", control=control)
+        return
     # Pin the service and explicit identity before TaskRunner queues the GET.
     # A later MainWindow service rebind must not execute this request for B.
     service = self.service
@@ -488,6 +500,13 @@ def refresh_loans(self, force: bool = True, control: Gtk.Widget | None = None) -
 
 
 def _loans_refreshed(self, rows):
+    from cifereca.gui.consultation_inventory import aggregate_inventory_active
+    if aggregate_inventory_active(self):
+        # A previously admitted real-profile GET may complete, but it must
+        # not repopulate the aggregate detail with an actionable loan.
+        self._displayed_loan = None
+        self._populate_loans(rows)
+        return
     displayed=getattr(self, '_displayed_loan', None)
     self._populate_loans(rows)
     if displayed:

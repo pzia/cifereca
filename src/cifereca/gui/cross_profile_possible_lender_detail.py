@@ -53,6 +53,10 @@ def append_possible_lender_summary(panel, item: SearchResult, *,
                   if canonical_binding is not None else
                   service.possible_borrow_lenders_for_current_identity)
         submit = window.runner.submit
+        from .consultation_lenders import (
+            capture_lender_consultation, lender_consultation_current, displayed_lenders,
+        )
+        consultation = capture_lender_consultation(window)
         if (type(identity_id) is not str or not identity_id
                 or type(account_epoch) is not int or account_epoch < 0
                 or type(source_epoch) is not int or source_epoch < 0
@@ -69,7 +73,8 @@ def append_possible_lender_summary(panel, item: SearchResult, *,
                     and service._source_context_epoch == source_epoch
                     and getattr(window, "_route_display_token", None) is route
                     and getattr(window, "_identity_context_generation", None) == ui_identity
-                    and getattr(window, "_account_context_generation", None) == ui_account)
+                    and getattr(window, "_account_context_generation", None) == ui_account
+                    and lender_consultation_current(window, consultation))
 
         def work():
             if not scope_current():
@@ -133,6 +138,12 @@ def append_possible_lender_summary(panel, item: SearchResult, *,
                         or not roster_current()
                         or any(not lender_current(row, native) for row in rows)):
                     return
+                options = displayed_lenders(rows, consultation)
+                if not options:
+                    panel._group("Emprunt sur et avec · information", [
+                        ("Consultation", "Aucun compte prêteur observé dans cette vue."),
+                    ])
+                    return
                 details = [
                     (
                         f"Profil prêteur {i}",
@@ -140,7 +151,7 @@ def append_possible_lender_summary(panel, item: SearchResult, *,
                         "offre et quota fournisseur non vérifiés · "
                         "aucun emprunt lancé",
                     )
-                    for i, row in enumerate(rows, 1)
+                    for i, row in enumerate(options, 1)
                 ]
                 panel._group("Emprunt sur et avec · information" if native is not None
                              else "Emprunt avec un autre profil · information", details)

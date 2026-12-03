@@ -328,9 +328,13 @@ def _source_alternative(hit: PublicNoticeCHit) -> dict[str, Any]:
 
 def merge_public_notice_c_known_rows(
     known: list[dict[str, Any]], page: PublicNoticeCPage,
-    *, identity_id: str,
+    *, identity_id: str, mirror_identity_ids: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Present known C before the mirror; source C never conveys rights.
+
+    An explicit aggregate read may suppress exact anonymous mirrors of
+    several admitted owners, without rebinding the public document receipt.
+    Ordinary per-profile calls retain the original one-owner behavior.
 
     The C query cursor limits itself to 50 known documents or source facts, so this first
     stage has no claim to full query coverage. An empty page is unknown, not
@@ -444,10 +448,18 @@ def merge_public_notice_c_known_rows(
                     page.status, page.has_more)
         for row in rows:
             row[_QUERY_COVERAGE_FIELD] = coverage
+    mirror_owners = (
+        frozenset((identity_id,)) if mirror_identity_ids is None else mirror_identity_ids
+    )
+    if (type(mirror_owners) is not frozenset
+            or any(type(owner) is not str or not owner for owner in mirror_owners)):
+        raise ValueError("invalid_known_public_c_mirror_owners")
     for row in known:
         # Do not replace local placements, verified rights, private sources,
         # different revisions or medium with public descriptive metadata.
-        if _public_mirror_key(row, identity_id=identity_id) not in admitted:
+        owner = row.get("identity_id") if type(row) is dict else None
+        if (type(owner) is not str or owner not in mirror_owners
+                or _public_mirror_key(row, identity_id=owner) not in admitted):
             rows.append(row)
     return rows
 

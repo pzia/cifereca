@@ -50,6 +50,8 @@ def _populate_local_search(self, rows: list[dict[str, Any]]) -> None:
     self._search_mode = "local"
     self._loaded_search_context = None
     self.search_objects = {}
+    from cifereca.gui.consultation_search_batch import publish_search_batch
+    publish_search_batch(self)
     shown = self._render_search_results()
     self._sync_search_detail_after_results()
     self.search_global_button.set_sensitive(True)
@@ -57,6 +59,8 @@ def _populate_local_search(self, rows: list[dict[str, Any]]) -> None:
 
 def _populate_search(self, rows: list[SearchResult], *, announce: bool = True) -> None:
     self._search_mode = "global"
+    from cifereca.gui.consultation_search_batch import retire_search_batch
+    retire_search_batch(self)
     # Only Search batches for the current request may later be opened as
     # *exact* notices from a plugin. Cached rows from an old identity/query
     # never acquire a fresh stamp by being re-rendered.
@@ -207,7 +211,7 @@ def _render_search_results(self) -> int:
             # Reuse N2 only after Core requalifies the exact same source under
             # the captured reading identity; no title/ISBN/legacy-row join.
             bridge = getattr(self, "_search_cover_bridge", None)
-            if bridge is not None:
+            if bridge is not None and item.get("_consultation_foreign") is not True:
                 from cifereca.gui.search_cover_bridge import SearchCoverBridge
                 from cifereca.core.known_catalog_provenance import (
                     known_catalog_search_result,
@@ -260,8 +264,14 @@ def _render_search_results(self) -> int:
             else:
                 summary = " · ".join(x for x in [
                     self._library_state_label(item),
+                    ("Profil : " + item["identity_id"]
+                     if item.get("_consultation_foreign") is True else ""),
                     local_match_explanation(item, state.text, field=state.field),
                 ] if x)
+            from cifereca.gui.consultation_document_groups import documentary_group_label
+            document_label = documentary_group_label(item)
+            if document_label:
+                summary = " · ".join(part for part in (summary, document_label) if part)
             view_row = BookListItem(
                 key, str(item.get("title") or "Sans titre"), str(item.get("author") or ""),
                 summary,
@@ -332,6 +342,8 @@ def _render_search_results(self) -> int:
                     proof if proof is not None else document_ref,
                     signature[-1],
                 )
+        from cifereca.gui.consultation_search_batch import render_search_batch
+        render_search_batch(self, local_rows)
         self.search_page.show_rows(local_rows)
         self._search_local_snapshot_dirty = False
         shown = len(local_rows)

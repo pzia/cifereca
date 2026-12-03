@@ -2182,6 +2182,31 @@ def search_local_library(self, query: str, scope: str='all', *, field: str='all'
     return rows
 
 
+def _known_public_c_page(self, query, scope, *, field, provider_ids=None,
+                         content_types=None, age=None, age_kind=None):
+    """Reuse the bounded public C cursor once for either local read scope."""
+    c_page = None
+    if (type(query) is str and 2 <= len(query.strip()) <= 160
+            and field in ("all", "title", "author", "publisher", "subject", "series", "collection", "language", "isbn")
+            and scope in ("all", "digital", "physical", "unknown")):
+        from ..storage import Storage
+        if isinstance(getattr(self, "storage", None), Storage):
+            from .notice_c_public_search import search_public_notice_c
+            from sqlite3 import Error as SQLiteError
+            try:
+                c_page = search_public_notice_c(
+                    self.storage, query, field=field, scope=scope,
+                    provider_ids=tuple(provider_ids or ()), group_by_document=True,
+                    content_types=tuple(content_types or ()),
+                    age=age, age_kind=age_kind,
+                )
+            except (SQLiteError, ValueError, TypeError, AttributeError):
+                # Failed public metadata must never erase private possessions
+                # or turn an unproven empty C page into a search-zero verdict.
+                c_page = None
+    return c_page
+
+
 def search_known_catalog(self, query: str, scope: str='all', *, field: str='all', identity_id: str, provider_ids: list[str] | tuple[str, ...] | None=None, content_types: list[str] | tuple[str, ...] | None=None, age: int | None=None, age_kind: str | None=None, logger) -> list[dict[str, Any]]:
     """Read a known-catalogue snapshot only for a pre-admitted identity.
 
@@ -2199,32 +2224,17 @@ def search_known_catalog(self, query: str, scope: str='all', *, field: str='all'
     # legacy mirrors/possessions, and before any separate online extension.
     # The current synchronous known-task callback still returns a combined
     # snapshot; progressive public C UI batches remain a subsequent gate.
-    c_page = None
-    if (type(query) is str and 2 <= len(query.strip()) <= 160
-            and field in ("all", "title", "author", "publisher", "subject", "series", "collection", "language", "isbn")
-            and scope in ("all", "digital", "physical", "unknown")):
-        from ..storage import Storage
-        if isinstance(getattr(self, "storage", None), Storage):
-            from .notice_c_public_search import search_public_notice_c
-            from .notice_c_known_projection import merge_public_notice_c_known_rows
-            from sqlite3 import Error as SQLiteError
-            try:
-                c_page = search_public_notice_c(
-                    self.storage, query, field=field, scope=scope,
-                    provider_ids=tuple(provider_ids or ()), group_by_document=True,
-                    content_types=tuple(content_types or ()),
-                    age=age, age_kind=age_kind,
-                )
-            except (SQLiteError, ValueError, TypeError, AttributeError):
-                # Failed public metadata must never erase private possessions
-                # or turn an unproven empty C page into a search-zero verdict.
-                c_page = None
+    c_page = _known_public_c_page(
+        self, query, scope, field=field, provider_ids=provider_ids,
+        content_types=content_types, age=age, age_kind=age_kind,
+    )
     rows = KnownCatalogSearch(self.catalog_entries, self.library_entries).search(
         query, identity_id=resolved_identity, scope=scope, field=field,
         providers=provider_ids, content_types=content_types,
         age=age, age_kind=age_kind,
     )
     if c_page is not None:
+        from .notice_c_known_projection import merge_public_notice_c_known_rows
         # The C cursor already filters each source BEFORE grouping/page.
         # The mirror is suppressed only against a visible exact source.
         rows = merge_public_notice_c_known_rows(

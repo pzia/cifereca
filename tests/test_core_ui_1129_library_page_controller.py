@@ -34,6 +34,12 @@ class Widget:
     def set_tooltip_text(self, text):
         self.tooltip = text
 
+    def set_sensitive(self, value):
+        self.sensitive = value
+
+    def popdown(self):
+        pass
+
     def set_child(self, child):
         self.child = child
 
@@ -157,7 +163,9 @@ def test_library_advanced_actions_never_trigger_global_kobo_acquisition():
     window, controls, events, states = _window()
     page = build_library_page(window, Gtk=_gtk(), MasterDetailPage=_page)
     advanced = page.header_actions.children[2]
-    covers, acsm, sync = advanced.popover.child.children
+    covers, acsm, sync, batch = advanced.popover.child.children
+    assert batch.label == "Copier des occurrences vers mon profil…"
+    assert batch.sensitive is False
     assert [b.label for b in (covers, acsm, sync)] == [
         "Réinspecter les couvertures",
         "Importer un ACSM…",
@@ -179,8 +187,9 @@ def test_recent_page_refresh_only_in_header_and_selection_stays_scoped():
     assert page.title == "Récupérations récentes"
     assert page.args[2] == "Aucune récupération récente"
     assert page.toolbar.children == []
-    assert len(page.header_actions.children) == 1
-    refresh = page.header_actions.children[0]
+    assert len(page.header_actions.children) == 2
+    refresh, batch = page.header_actions.children
+    assert batch is window._consultation_recent_batch_button
     assert refresh.icon == "view-refresh-symbolic"
     assert refresh.tooltip == "Actualiser les récupérations récentes"
     refresh.click()

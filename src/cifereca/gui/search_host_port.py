@@ -77,7 +77,7 @@ SEARCH_RUN_CAPABILITIES = frozenset({
     "_online_pending_token", "_online_pending_generation",
     "_online_source_context", "_online_source_statuses", "_online_cover_context", "_search_response_facets",
     "_online_search_warnings", "_account_context_generation",
-    "_populate_search",
+    "_populate_search", "_search_consultation_witness",
     "show_error",
 })
 
@@ -89,6 +89,11 @@ class SearchRunPort:
 
     def __init__(self, window: Any) -> None:
         object.__setattr__(self, "_window", window)
+
+    @property
+    def consultation_search_scope(self):
+        from .consultation_search import capture_consultation_search
+        return capture_consultation_search(self._window)
 
     def __getattr__(self, name: str) -> Any:
         if name not in SEARCH_RUN_CAPABILITIES:

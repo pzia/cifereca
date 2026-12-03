@@ -61,6 +61,10 @@ def _build_sync_page(self):
     self._sync_summary = Gtk.Label(label="Sélectionnez une identité", xalign=0)
     self._sync_summary.set_wrap(True)
     heading.append(self._sync_summary)
+    self._consultation_sources_summary = Gtk.Label(label="", xalign=0)
+    self._consultation_sources_summary.set_wrap(True)
+    self._consultation_sources_summary.set_visible(False)
+    heading.append(self._consultation_sources_summary)
     # Aggregated, closed-state attention summary is independent from
     # per-account acquisition or inventory consent, and reveals no account ID.
     alert_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -214,6 +218,8 @@ def _build_sync_page(self):
 def _refresh_sync_page(self) -> None:
     if getattr(self, "_closed", False):
         return
+    from cifereca.gui.consultation_sources import update_consultation_sources
+    update_consultation_sources(self)
     box = getattr(self, "_sync_sources_box", None)
     if box is None: return
     clear_box(box)
