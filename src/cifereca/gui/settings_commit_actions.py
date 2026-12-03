@@ -1,6 +1,7 @@
 """Capture GTK values and bind validated, revision-safe asynchronous settings commits."""
 from __future__ import annotations
 
+from copy import deepcopy
 from .settings_model import SettingsCommitController
 from .settings_draft import build_settings_draft, SettingsValidationError
 from .llm_settings import LLMSettingsError
@@ -39,7 +40,8 @@ def bind_settings_commit(self, *, page_lifetime, settings_state,
                          download_settings, application_ui, sync_settings,
                          settings_bars, ai_ui, ai_cfg, capture_ai_settings,
                          refresh_text, track_all_settings_widgets,
-                         update_settings_actions, refresh_sync_navigation):
+                         update_settings_actions, refresh_sync_navigation,
+                         capture_consultation_groups=None):
     global_dir_row = download_settings.global_dir_row
     global_ebook_row = download_settings.global_ebook_row
     global_audio_row = download_settings.global_audio_row
@@ -109,6 +111,10 @@ def bind_settings_commit(self, *, page_lifetime, settings_state,
             "levels": tuple(levels),
             "ai": capture_ai_settings() if settings_state.dirty("ai") else {},
         }
+        if capture_consultation_groups is not None:
+            groups = capture_consultation_groups()
+            if groups is not None:
+                values["consultation_groups"] = groups
         values["diagnostics_enabled"] = True
         values["audiobook_directory"] = global_audio_row.get_text()
         values["download_command"] = global_cmd_row.get_text()
@@ -154,8 +160,15 @@ def bind_settings_commit(self, *, page_lifetime, settings_state,
         ai_restart_required = draft.ai_restart_required
         new_ai_settings = draft.data.get("llm", {})
         staged = settings_committer.stage(draft.data)
+        previous_groups = deepcopy(self.config.get("consultation_groups", []))
+        groups_changed = previous_groups != staged.get("consultation_groups", [])
         staged_settings_revisions = settings_state.snapshot()
         def ok(result):
+            # A committed group change invalidates even if Settings was closed
+            # while the save was in flight. No provider reconnect is requested.
+            if groups_changed:
+                from .library_page_controller import invalidate_library_consultation
+                invalidate_library_consultation(self)
             if not page_lifetime.alive:
                 return
             self.diagnostics.enabled = True

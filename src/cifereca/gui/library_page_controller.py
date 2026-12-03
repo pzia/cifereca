@@ -8,18 +8,35 @@ from __future__ import annotations
 from typing import Any
 
 
-def toggle_library_consultation(window, control):
-    """One read-selection transition for the shell and Library toolbar.
+def configured_consultation_groups(window):
+    """Read the canonical persisted group snapshot, never infer from rows."""
+    config = getattr(window, "config", None)
+    reader = getattr(config, "consultation_groups", None)
+    return reader() if callable(reader) else {}
 
-    Only Library consumes this selection for now. Never activate an identity,
-    account, supplier session or scan from this callback.
-    """
+
+def select_library_consultation(window, control, *, all_profiles, group_key=None):
+    """Select a read scope directly, without activating a business identity."""
     if (getattr(window, "_closed", False)
             or getattr(window, "_library_scope_button", None) is None):
         return
-    window._library_all_profiles = not (
-        getattr(window, "_library_all_profiles", False) is True
-    )
+    if group_key is not None and (
+        not all_profiles or group_key not in configured_consultation_groups(window)
+    ):
+        return
+    if (getattr(window, "_library_all_profiles", False) is all_profiles
+            and getattr(window, "_library_consultation_group", None) == group_key):
+        return
+    window._library_all_profiles = all_profiles
+    window._library_consultation_group = group_key
+    invalidate_library_consultation(window, control=control)
+
+
+def invalidate_library_consultation(window, *, control=None):
+    """Revoke rows and retained actions, including group membership ABA."""
+    if (getattr(window, "_closed", False)
+            or getattr(window, "_library_scope_button", None) is None):
+        return
     window._library_scope_generation += 1
     window._library_entries_cache = []
     render = getattr(window, "_render_library", None)
@@ -29,15 +46,69 @@ def toggle_library_consultation(window, control):
     window.refresh_library(False, control)
 
 
+def toggle_library_consultation(window, control):
+    select_library_consultation(
+        window, control,
+        all_profiles=getattr(window, "_library_all_profiles", False) is not True,
+    )
+
+
+def open_library_consultation(window, control, *, Gtk):
+    """One explicit menu choice; no cycling through intermediate groups."""
+    if (getattr(window, "_closed", False)
+            or getattr(window, "_library_scope_button", None) is None):
+        return
+    groups = configured_consultation_groups(window)
+    if not groups:
+        toggle_library_consultation(window, control)
+        return
+    popover = Gtk.Popover()
+    popover.set_parent(control)
+    choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    popover.set_child(choices)
+
+    def choose(_button, all_profiles, key):
+        popover.popdown()
+        select_library_consultation(
+            window, control, all_profiles=all_profiles, group_key=key,
+        )
+
+    options = [
+        ("Profil actif", False, None),
+        ("Ensemble", True, None),
+        *((f"Groupe : {group.name}", True, key) for key, group in groups.items()),
+    ]
+    for label, all_profiles, key in options:
+        button = Gtk.Button(label=label)
+        button.set_tooltip_text(label)
+        button.connect("clicked", choose, all_profiles, key)
+        choices.append(button)
+    popover.connect("closed", lambda widget: widget.unparent())
+    popover.popup()
+
+
 def update_library_consultation_controls(window):
     all_profiles = getattr(window, "_library_all_profiles", False) is True
+    groups = configured_consultation_groups(window)
+    key = getattr(window, "_library_consultation_group", None)
+    group = groups.get(key)
+    caption = (
+        group.name if group is not None else "Groupe indisponible"
+    ) if key is not None and all_profiles else "Ensemble" if all_profiles else "profil"
     for name, label in (
-        ("_library_scope_button", "Profil courant" if all_profiles else "Tous les profils"),
-        ("consultation_button", "Vue : Ensemble" if all_profiles else "Vue : profil"),
+        ("_library_scope_button", f"Vue : {caption}" if groups else
+         "Profil courant" if all_profiles else "Tous les profils"),
+        ("consultation_button", f"Vue : {caption}"),
     ):
         setter = getattr(getattr(window, name, None), "set_label", None)
         if callable(setter):
             setter(label)
+    header = getattr(window, "consultation_button", None)
+    if header is not None:
+        header.set_tooltip_text(
+            "Consultation Bibliothèque : profil actif, Ensemble ou groupes nommés. "
+            "Cliquez pour changer de vue ; identité et comptes actifs inchangés."
+        )
     refresh_button = getattr(window, "_library_refresh_button", None)
     if refresh_button is not None:
         refresh_button.set_tooltip_text(
@@ -56,6 +127,7 @@ def build_library_page(window, *, Gtk, MasterDetailPage):
     # Optional cross-profile *read* scope. Opening the page still displays
     # the selected profile; only an explicit click loads all Core projections.
     window._library_all_profiles = False
+    window._library_consultation_group = None
     window._library_scope_generation = 0
     scope = Gtk.Button(label="Tous les profils")
     scope.set_tooltip_text(
@@ -63,7 +135,7 @@ def build_library_page(window, *, Gtk, MasterDetailPage):
         "ni lancer de téléchargement ou synchronisation."
     )
 
-    scope.connect("clicked", lambda button: toggle_library_consultation(window, button))
+    scope.connect("clicked", lambda button: open_library_consultation(window, button, Gtk=Gtk))
     controls.primary.append(scope)
     window._library_scope_button = scope
     actions = page.header_actions

@@ -77,7 +77,7 @@ def create_shell_header(window, *, Gtk, Adw, Gio, Pango):
     window.account_dropdown = compact_dropdown("Délégations de l’identité active")
     window.account_dropdown.connect("notify::selected", window._account_changed)
     # Consultation is independent of identity and delegation selection.
-    from .library_page_controller import toggle_library_consultation
+    from .library_page_controller import open_library_consultation
     window.consultation_button = Gtk.Button(label="Vue : profil")
     # Keep the new global control within the existing narrow-header budget.
     # Preserve the full label for assistive technology even when ellipsized.
@@ -94,7 +94,7 @@ def create_shell_header(window, *, Gtk, Adw, Gio, Pango):
         "L’identité et les comptes actifs ne changent pas."
     )
     window.consultation_button.connect(
-        "clicked", lambda button: toggle_library_consultation(window, button),
+        "clicked", lambda button: open_library_consultation(window, button, Gtk=Gtk),
     )
     window.pages_menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic")
     window.pages_menu_button.set_tooltip_text("Menu des pages (F10)")
