@@ -246,12 +246,14 @@ class Core0915(unittest.TestCase):
         page.toolbar.append.assert_called_once_with(controls)
     def test_recent_refresh_in_header_not_toolbar(self):
         page=NS(header_actions=Mock(),toolbar=Mock(),connect_selected=Mock());button=Mock()
-        ns={'MasterDetailPage':lambda *args:page,'Gtk':NS(Button=NS(new_from_icon_name=lambda name:button))}
+        batch=Mock();factory=Mock(return_value=batch);factory.new_from_icon_name.return_value=button
+        ns={'MasterDetailPage':lambda *args:page,'Gtk':NS(Button=factory)}
         from cifereca.gui import library_page_controller
         library_page_controller.build_recent_page(
             NS(_recent_selected=Mock()), Gtk=ns['Gtk'], MasterDetailPage=ns['MasterDetailPage'],
         )
-        page.header_actions.append.assert_called_once_with(button);page.toolbar.append.assert_not_called()
+        self.assertEqual([call.args[0] for call in page.header_actions.append.call_args_list], [button, batch])
+        batch.set_sensitive.assert_called_once_with(False);page.toolbar.append.assert_not_called()
     def test_scan_preserves_registered_owner_in_unconfigured_directory(self):
         self.book('target');self.service.catalog_scan();self.storage.identity_put({'identity_id':'other','label':'Other','directory_name':'elsewhere'})
         with self.storage._connect() as db:db.execute("UPDATE placements SET identity_id='other' WHERE path LIKE ?",(str(self.root/'target')+'/%',))

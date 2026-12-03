@@ -187,8 +187,9 @@ def test_recent_page_refresh_only_in_header_and_selection_stays_scoped():
     assert page.title == "Récupérations récentes"
     assert page.args[2] == "Aucune récupération récente"
     assert page.toolbar.children == []
-    assert len(page.header_actions.children) == 1
-    refresh = page.header_actions.children[0]
+    assert len(page.header_actions.children) == 2
+    refresh, batch = page.header_actions.children
+    assert batch is window._consultation_recent_batch_button
     assert refresh.icon == "view-refresh-symbolic"
     assert refresh.tooltip == "Actualiser les récupérations récentes"
     refresh.click()
