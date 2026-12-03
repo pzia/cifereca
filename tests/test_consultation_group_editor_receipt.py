@@ -1,5 +1,4 @@
 """#4325: GTK group editor lifecycle and staged local configuration receipt."""
-from copy import deepcopy
 import os
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -102,9 +101,16 @@ def _descendants(widget, children):
         yield from _descendants(child, children)
 
 
-def test_editor_add_rename_members_delete_and_save_snapshot(tmp_path, widgets):
+def test_editor_add_rename_members_delete_and_save_snapshot(tmp_path, widgets, monkeypatch):
+    from cifereca import services
+    from cifereca.diagnostics import Diagnostics
+    from cifereca.storage import Storage
+    monkeypatch.setattr(services, "acquisition_lock_file", lambda: tmp_path / "acquisition.lock")
     Gtk, Adw = widgets.Gtk, widgets.Adw
     config = Config(tmp_path / "config.json")
+    library = tmp_path / "library"
+    library.mkdir()
+    config.set("library.directory", str(library))
     config.set("identities", [
         {"id": "a", "label": "Alice"},
         {"id": "b", "label": "Bob"},
@@ -150,22 +156,28 @@ def test_editor_add_rename_members_delete_and_save_snapshot(tmp_path, widgets):
     scheduled = []
     outcomes = []
 
-    def save(payload):
-        config.data = deepcopy(payload)
-        config.save()
-        return {"migrated": False}
-
-    controller = SettingsCommitController(
-        save, lambda _label, work, ok, err, **kw: scheduled.append((work, ok, err)),
-        Mock(),
-    )
-    assert controller.submit("Configuration", draft.data, outcomes.append)
-    # A later edit must not change the already admitted immutable snapshot.
-    name.set_text("Après admission")
-    work, ok, _err = scheduled[0]
-    assert config.path.read_bytes() == initial_bytes
-    ok(work())
-    assert outcomes == [{"migrated": False}]
+    storage = Storage(tmp_path / "library.sqlite")
+    try:
+        service = services.LibraryService(config, storage, Diagnostics())
+        active = service.current_identity.identity_id
+        epoch = service._source_context_epoch
+        controller = SettingsCommitController(
+            service.save_configuration,
+            lambda _label, work, ok, err, **kw: scheduled.append((work, ok, err)),
+            Mock(),
+        )
+        assert controller.submit("Configuration", draft.data, outcomes.append)
+        # A later edit must not change the already admitted immutable snapshot.
+        name.set_text("Après admission")
+        work, ok, _err = scheduled[0]
+        assert config.path.read_bytes() == initial_bytes
+        ok(work())
+        assert len(outcomes) == 1 and outcomes[0]["migrated"] == 0
+        assert service.current_identity.identity_id == active
+        assert service._source_context_epoch > epoch
+        assert service.config.consultation_groups() == captured
+    finally:
+        storage.close()
     assert Config(config.path).consultation_groups() == captured
     assert capture()[key].name == "Après admission"
     assert Config(config.path).identities() == draft.identities()
