@@ -12,7 +12,8 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from biblioaccess_observations import MAX_HTML_BYTES, book_id_from_url
+from biblioaccess_scraping_catalogue import MAX_HTML_BYTES
+from biblioaccess_scraping_coordinates import book_id_from_url
 
 MAX_SCRIPT_BYTES = 100_000
 _MAX_TEXT = 1_024

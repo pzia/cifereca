@@ -233,6 +233,23 @@ def _declared_modules(manager, record):
     return tuple((name, snapshot["files"][name + ".py"].decode("utf-8")) for name in declaration)
 
 
+def _declared_producer(record):
+    """One exact producer of the already scope-bound observation.
+
+    An installed provider may declare its transport's producer name when it
+    differs from the descriptor ID. This is not a wildcard, scope selector,
+    or permission to replay another observation. The archive's exact task,
+    scope and complete ordered tape remain mandatory.
+    """
+    import re
+    producer = vars(type(record.service)).get(
+        "health_replay_producer", record.descriptor.id)
+    if (type(producer) is not str
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", producer) is None):
+        raise ReplayUnavailable("replay_producer")
+    return producer
+
+
 def replay_archived_observation(manager, scope, capability, evidence_ref, payload):
     """One exact historical capture, one isolated parser, no live session."""
     unknown = {"outcome": "unknown"}
@@ -256,9 +273,10 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
             service = record.service
             replay_version = record.descriptor.version
             modules = _declared_modules(manager, record)
+            producer = _declared_producer(record)
         if type(replay_version) is not str or not replay_version or replay_version == "unknown":
             return unknown
-        tape = CapturedReadTransport(checked, evidence_ref=evidence_ref, producer=scope.provider_id)
+        tape = CapturedReadTransport(checked, evidence_ref=evidence_ref, producer=producer)
         try:
             actual = _run_isolated_replay(modules, tape.isolated_entries(), capability)
         finally:
@@ -268,7 +286,8 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
             if (current is not record or current.service is not service or not current.enabled
                     or current.state not in ("ready", "degraded")
                     or current.descriptor.version != replay_version
-                    or _declared_modules(manager, current) != modules):
+                    or _declared_modules(manager, current) != modules
+                    or _declared_producer(current) != producer):
                 return unknown
         return {"outcome": "equal" if actual["digest"] == baseline else "different",
                 "observed_version": version, "replay_version": replay_version,
