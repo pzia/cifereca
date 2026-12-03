@@ -27,12 +27,51 @@ def collapse_document_rows(rows, objects, factory):
         row = factory(key, first.title, first.subtitle,
                       f"{len(card)} occurrences · choisir une provenance", "", None)
         row._document_card_members = members
-        row._public_row_content = ("document-card", key, tuple(id(item) for item in card))
+        row._public_row_content = ("document-card", key, tuple((id(member), id(item)) for member, item in members))
         result.append(row)
     return result
 
 
-def show_document_card(window, row, *, page, objects, Gtk, select):
+def reveal_document_occurrence(page, card, member, *, current):
+    """Expose one explicitly chosen real row and select it through GTK.
+
+    Never call a detail controller on a hidden occurrence. The existing
+    native selection notifications remain the only entry to its actions.
+    The overview card stays available; a subsequent choice or normal
+    render replaces the transient occurrence.
+    """
+    store = getattr(page, "store", None)
+    if store is None or not current():
+        return False
+    if not any(row is member for row, _ in card._document_card_members):
+        return False
+    previous = getattr(page, "_document_revealed_row", None)
+    for index in range(store.get_n_items()):
+        if previous is not None and store.get_item(index) is previous:
+            store.remove(index)
+            break
+    page._document_revealed_row = None
+    if not current():
+        return False
+    index = None
+    for pos in range(store.get_n_items()):
+        visible = store.get_item(pos)
+        if visible is card:
+            index = pos
+        elif visible.key == member.key:
+            return False
+    if index is None or not current():
+        return False
+    store.insert(index + 1, member)
+    page._document_revealed_row = member
+    if not current() or store.get_item(index + 1) is not member:
+        return False
+    page._document_card_selection_receipt = None
+    page.selection.set_selected(index + 1)
+    return page.selection.get_selected_item() is member
+
+
+def show_document_card(window, row, *, page, objects, Gtk):
     members = getattr(row, "_document_card_members", None)
     if members is None:
         return False
@@ -43,11 +82,17 @@ def show_document_card(window, row, *, page, objects, Gtk, select):
         "_identity_context_generation", "_library_scope_generation", "_search_generation",
         "_search_detail_request_generation"))
     service = getattr(window, "service", None)
+    route = getattr(window, "_route_display_token", None)
+    epochs = (getattr(service, "_account_context_epoch", None),
+              getattr(service, "_source_context_epoch", None))
     panel.empty(row.title, "Choisissez une occurrence pour accéder à ses actions propres.")
     def current():
         return (not getattr(window, "_closed", False)
                 and getattr(page, "_document_card_selection_receipt", None) is receipt
                 and getattr(window, "service", None) is service
+                and getattr(window, "_route_display_token", None) is route
+                and epochs == (getattr(service, "_account_context_epoch", None),
+                               getattr(service, "_source_context_epoch", None))
                 and generation == tuple(getattr(window, name, None) for name in (
                     "_identity_context_generation", "_library_scope_generation", "_search_generation",
                     "_search_detail_request_generation"))
@@ -61,9 +106,7 @@ def show_document_card(window, row, *, page, objects, Gtk, select):
                            ("identity_id", "provider_id", "placement_id"))
         button = Gtk.Button(label=label)
         def activate(_button, member=member):
-            if current():
-                page._document_card_selection_receipt = None
-                select(member)
+            reveal_document_occurrence(page, row, member, current=current)
         button.connect("clicked", activate)
         actions.append(button)
     panel.add_actions(actions)

@@ -48,8 +48,7 @@ def library_selected(window, row, *, Gtk, unique_library_loan, book_detail_prese
         return
     from .consultation_document_cards import show_document_card
     if getattr(row, "_document_card_members", None) is not None and show_document_card(window, row, page=window.library_page,
-                          objects=lambda: window._library_objects, Gtk=Gtk,
-                          select=window._library_selected):
+                          objects=lambda: window._library_objects, Gtk=Gtk):
         return
     item = window._library_objects.get(row.key)
     if not item:

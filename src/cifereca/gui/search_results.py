@@ -343,10 +343,9 @@ def _render_search_results(self) -> int:
                     signature[-1],
                 )
         from cifereca.gui.consultation_search_batch import render_search_batch
+        render_search_batch(self, local_rows)
         from cifereca.gui.consultation_document_cards import collapse_document_rows
         local_rows = collapse_document_rows(local_rows, self._search_local_objects, BookListItem)
-        render_search_batch(self, [row for row in local_rows
-                                  if getattr(row, "_document_card_members", None) is None])
         self.search_page.show_rows(local_rows)
         self._search_local_snapshot_dirty = False
         shown = len(local_rows)

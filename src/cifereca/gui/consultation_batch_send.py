@@ -98,6 +98,14 @@ def present_library_batch_send(window, *, Adw, view="library"):
             or getattr(requester, "identity_id", None) != viewer):
         return False
 
+    original_objects = None
+
+    def visible_objects():
+        if view == "search":
+            receipt = current_search_batch(window, scope)
+            return receipt.visible if receipt is search_receipt else {}
+        return getattr(window, objects_attr, {})
+
     def candidates():
         if view == "search":
             receipt = current_search_batch(window, scope)
@@ -108,10 +116,22 @@ def present_library_batch_send(window, *, Adw, view="library"):
         else:
             objects = getattr(window, objects_attr, {})
             ambiguous = getattr(window, ambiguous_attr, ())
-        return visible_copy_candidates(
+        admitted = visible_copy_candidates(
             objects, viewer=viewer, members=members, ambiguous=ambiguous, view=view,
         )
+        if original_objects is None:
+            return admitted
+        # A same-key replacement cannot inherit an open confirmation.
+        # Keep conflict detection against the entire live mapping first.
+        unchanged = {key: row for key, row in objects.items()
+                     if original_objects.get(key) is row}
+        retained = set(visible_copy_candidates(
+            unchanged, viewer=viewer, members=members, ambiguous=ambiguous, view=view,
+        ))
+        return tuple(candidate for candidate in admitted if candidate in retained)
 
+    initial = visible_objects()
+    original_objects = dict(initial) if type(initial) is dict else {}
     cohort = candidates()
     if not cohort:
         window.toast("Aucune occurrence étrangère locale admissible dans les résultats visibles.")

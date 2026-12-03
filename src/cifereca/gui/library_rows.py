@@ -271,5 +271,4 @@ def project_library_rows(
                     *row._public_row_content, link.document, link.epoch,
                 )
         rows.append(row)
-    from .consultation_document_cards import collapse_document_rows
-    return collapse_document_rows(rows, objects, row_factory), objects
+    return rows, objects

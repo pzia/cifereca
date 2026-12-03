@@ -36,8 +36,7 @@ def _search_selected(self: SearchDetailHost, row: BookListItem | None) -> None:
         from cifereca.gui.consultation_document_cards import show_document_card
         self._selected_search_id = None
         show_document_card(self, row, page=self.search_page,
-                           objects=lambda: self._search_local_objects, Gtk=Gtk,
-                           select=lambda member: _search_selected(self, member))
+                           objects=lambda: self._search_local_objects, Gtk=Gtk)
         return
     if row.key in self._search_local_objects:
         item = self._search_local_objects.get(row.key)

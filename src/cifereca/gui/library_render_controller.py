@@ -127,6 +127,8 @@ def render_library(window, entries: list[dict[str, Any]] | None = None, *, perf_
     if phase is not None:
         phase("row_projection")  # includes filtering and BookListItem creation
     window._attach_row_facets(rows, window._library_objects, window.library_controls)
+    from .consultation_document_cards import collapse_document_rows
+    rows = collapse_document_rows(rows, window._library_objects, BookListItem)
     if phase is not None:
         phase("facets")
     # GC observation is opt-in and only surrounds native GTK model updates.
