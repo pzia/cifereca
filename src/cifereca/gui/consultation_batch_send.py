@@ -116,6 +116,8 @@ def present_library_batch_send(window, *, Adw, view="library"):
         else:
             objects = getattr(window, objects_attr, {})
             ambiguous = getattr(window, ambiguous_attr, ())
+        if type(objects) is not dict:
+            return ()
         admitted = visible_copy_candidates(
             objects, viewer=viewer, members=members, ambiguous=ambiguous, view=view,
         )

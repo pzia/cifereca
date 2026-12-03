@@ -153,3 +153,29 @@ def test_scope_aba_revokes_remaining_unconfirmed_operations(monkeypatch):
     dialogs[1].answer("send")
     host.runner.submit.assert_not_called()
     assert host._consultation_batch_pending is None
+
+
+def test_equal_replacement_does_not_inherit_individual_consent(monkeypatch):
+    host, dialogs, adw = _host(monkeypatch)
+    assert batch.present_library_batch_send(host, Adw=adw)
+    dialogs[0].answer("review")
+    # Same coordinates and display metadata, but not the admitted occurrence.
+    host._library_objects["one"] = dict(host._library_objects["one"])
+    dialogs[1].answer("send")
+    host.runner.submit.assert_not_called()
+    assert "Copie 2/3" in dialogs[-1].title
+    dialogs[-1].answer("send")
+    assert host.runner.submit.call_count == 1
+    work = host.runner.submit.call_args.args[1]
+    work()
+    assert host.service.send_present_placement_copy.call_args.kwargs["source_placement_id"] == "q"
+
+
+def test_new_conflict_cannot_be_hidden_by_snapshot_intersection(monkeypatch):
+    host, dialogs, adw = _host(monkeypatch)
+    assert batch.present_library_batch_send(host, Adw=adw)
+    dialogs[0].answer("review")
+    host._library_objects["conflict"] = _row("c", "p", "different")
+    dialogs[1].answer("send")
+    host.runner.submit.assert_not_called()
+    assert "Copie 2/3" in dialogs[-1].title

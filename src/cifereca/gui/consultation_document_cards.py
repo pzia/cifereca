@@ -65,6 +65,14 @@ def reveal_document_occurrence(page, card, member, *, current):
     store.insert(index + 1, member)
     page._document_revealed_row = member
     if not current() or store.get_item(index + 1) is not member:
+        # Insertion can synchronously publish a new model or scope. Retire
+        # only our own transient row; never select a replacement by key.
+        if getattr(page, "_document_revealed_row", None) is member:
+            for pos in range(store.get_n_items()):
+                if store.get_item(pos) is member:
+                    store.remove(pos)
+                    break
+            page._document_revealed_row = None
         return False
     page._document_card_selection_receipt = None
     page.selection.set_selected(index + 1)
