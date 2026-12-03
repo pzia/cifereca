@@ -37,6 +37,8 @@ def show_document_card(window, row, *, page, objects, Gtk, select):
     if members is None:
         return False
     panel = page.detail
+    receipt = object()
+    page._document_card_selection_receipt = receipt
     generation = tuple(getattr(window, name, None) for name in (
         "_identity_context_generation", "_library_scope_generation", "_search_generation",
         "_search_detail_request_generation"))
@@ -44,6 +46,7 @@ def show_document_card(window, row, *, page, objects, Gtk, select):
     panel.empty(row.title, "Choisissez une occurrence pour accéder à ses actions propres.")
     def current():
         return (not getattr(window, "_closed", False)
+                and getattr(page, "_document_card_selection_receipt", None) is receipt
                 and getattr(window, "service", None) is service
                 and generation == tuple(getattr(window, name, None) for name in (
                     "_identity_context_generation", "_library_scope_generation", "_search_generation",
@@ -59,6 +62,7 @@ def show_document_card(window, row, *, page, objects, Gtk, select):
         button = Gtk.Button(label=label)
         def activate(_button, member=member):
             if current():
+                page._document_card_selection_receipt = None
                 select(member)
         button.connect("clicked", activate)
         actions.append(button)
