@@ -10,12 +10,11 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 import re
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
-from xml.etree import ElementTree as ET
+from biblioaccess_scraping_delivery import (AcsmStructure, MAX_ACSM_BYTES, inspect_acsm_structure)
 
 BOOK_HOST = "www.biblioaccess.com"
 TENANT = "1409"
 MAX_HTML_BYTES = 2_000_000
-MAX_ACSM_BYTES = 128_000
 MAX_PAGE_INDEX = 100
 _BOOK_PATH = re.compile(r"^/1409/Catalog/Book/([0-9]{1,18})(?:/[^/?#]*)?/?$")
 _SEARCH_PATH = "/1409/Catalog/Search"
@@ -24,7 +23,6 @@ _ALLOWED_SEARCH_PARAMS = frozenset({
     "query", "type", "pageindex", "format", "pubDateRange",
     "language", "subjectFilter",
 })
-_ADEPT = "http://ns.adobe.com/adept"
 
 
 def _parts(url: str):
@@ -510,53 +508,3 @@ def summary_attests_zero(request_url: str, html: str) -> bool:
     parser.feed(html)
     parser.close()
     return parser.summary_zero and not parser.summary_refused and not parser._summary_stack
-
-
-@dataclass(frozen=True)
-class AcsmStructure:
-    kind: str
-    drm: str
-    format: str
-    duration_display_seconds: int | None
-    duration_play_seconds: int | None
-    content_available: bool = False
-    fulfillment_complete: bool = False
-
-
-def inspect_acsm_structure(data: bytes) -> AcsmStructure:
-    """Structural ADEPT validation only. Deliberately drop tokens and URLs.
-
-    Does not infer borrowing due date, issuer identity, token validity,
-    authentication, completed ADEPT fulfillment or EPUB presence.
-    """
-    if type(data) is not bytes or not 0 < len(data) <= MAX_ACSM_BYTES:
-        raise ValueError("biblioaccess_invalid_acsm")
-    if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
-        raise ValueError("biblioaccess_invalid_acsm")
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError:
-        raise ValueError("biblioaccess_invalid_acsm") from None
-    if root.tag != "{" + _ADEPT + "}fulfillmentToken":
-        raise ValueError("biblioaccess_not_adept")
-    def duration(operation):
-        nodes = root.findall(
-            ".//{" + _ADEPT + "}permissions/{" + _ADEPT + "}" +
-            operation + "/{" + _ADEPT + "}duration"
-        )
-        if len(nodes) != 1 or nodes[0].text is None:
-            return None
-        value = nodes[0].text.strip()
-        if not re.fullmatch(r"[0-9]{1,10}", value):
-            return None
-        seconds = int(value)
-        return seconds if 0 <= seconds <= 315_360_000 else None
-
-    return AcsmStructure(
-        kind="loan" if root.attrib.get("fulfillmentType") == "loan"
-        else "unknown",
-        drm="adobe-adept",
-        format="acsm",
-        duration_display_seconds=duration("display"),
-        duration_play_seconds=duration("play"),
-    )

@@ -10,13 +10,14 @@ import uuid
 import html
 import ipaddress
 import re
-from html.parser import HTMLParser
+from cifereca_paris_scraping_borrow import parse_borrow_links
 from importlib import metadata
 from dataclasses import asdict, replace
 from typing import Any, Iterable, Callable
 from urllib.parse import quote, urljoin, urlparse, unquote
 import httpx
 from cifereca.plugin_api import HTTPX_TRANSPORT
+from cifereca.plugin_api.delivery_admission import optional_admission_current
 from cifereca.plugin_api import Account, HistoryItem, ItemDetail, Loan, SearchResult, AttentionRequired
 from cifereca_paris_constants import ACCOUNT_SERVICE, BASE_URL, CHECK_AVAILABILITY_PATH, HOLDINGS_PATH, LOGIN_PATH, SEARCH_PATH
 from cifereca_paris_trace import (
@@ -54,33 +55,11 @@ class ParisPnbOperations:
         if not isinstance(html_view,str):html_view=""
         # Parse HTML attributes, not a regex requiring a specific quote style.
         # Decode only for classification: use the server's original URL for navigation.
-        class Links(HTMLParser):
-            def __init__(self):
-                super().__init__(convert_charrefs=True)
-                self.hrefs = []
-                self.forms = 0
-                self.post_forms = 0
-                self.form_actions = 0
-
-            def handle_starttag(self, tag, attrs):
-                attrs = {str(k).casefold(): v for k, v in attrs if k is not None}
-                if tag.casefold() == "a":
-                    href = attrs.get("href")
-                    if type(href) is str and href.strip():
-                        self.hrefs.append(href.strip())
-                elif tag.casefold() == "form":
-                    self.forms += 1
-                    if str(attrs.get("method") or "").casefold() == "post":
-                        self.post_forms += 1
-                    if type(attrs.get("action")) is str and attrs["action"].strip():
-                        self.form_actions += 1
-
         # Keep all actionable candidates under the pre-existing exact
         # selector. The counters below are closed diagnostic classes only:
         # observing a form, a DOM marker, or an unknown host does NOT grant
         # permission to navigate, send a POST or infer a signed borrow URL.
-        links = Links()
-        links.feed(html_view[:2_000_000])
+        links = parse_borrow_links(html_view)
         candidates = []
         candidate_requests = set()
         assaredirect_hrefs = 0
@@ -252,14 +231,8 @@ class ParisPnbOperations:
         admission_current = kwargs.pop("admission_current", None)
 
         def require_admission():
-            if admission_current is None:
-                return
-            try:
-                if callable(admission_current) and admission_current() is True:
-                    return
-            except Exception:
-                pass
-            raise ParisError("Paris PNB Core admission revoked")
+            if not optional_admission_current(admission_current):
+                raise ParisError("Paris PNB Core admission revoked")
 
         require_admission()
         self._validate_pnb_redirect_url(url)
