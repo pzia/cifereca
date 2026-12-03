@@ -3,7 +3,13 @@ from .consultation_document_groups import documentary_cards
 
 
 def collapse_document_rows(rows, objects, factory):
-    eligible = [objects.get(row.key, {}) for row in rows]
+    from collections import Counter
+    if any(not hasattr(row, "key") for row in rows):
+        return rows
+    counts = Counter(row.key for row in rows)
+    eligible = [objects.get(row.key, {}) if counts[row.key] == 1
+                and not getattr(row, "_library_ambiguous_key", False)
+                else {} for row in rows]
     cards = documentary_cards(eligible)
     if all(len(card) == 1 for card in cards):
         return rows
@@ -31,9 +37,17 @@ def show_document_card(window, row, *, page, objects, Gtk, select):
     if members is None:
         return False
     panel = page.detail
+    generation = tuple(getattr(window, name, None) for name in (
+        "_identity_context_generation", "_library_scope_generation", "_search_generation",
+        "_search_detail_request_generation"))
+    service = getattr(window, "service", None)
     panel.empty(row.title, "Choisissez une occurrence pour accéder à ses actions propres.")
     def current():
         return (not getattr(window, "_closed", False)
+                and getattr(window, "service", None) is service
+                and generation == tuple(getattr(window, name, None) for name in (
+                    "_identity_context_generation", "_library_scope_generation", "_search_generation",
+                    "_search_detail_request_generation"))
                 and page.selection.get_selected_item() is row
                 and all(objects().get(member.key) is item for member, item in members))
     if not current():

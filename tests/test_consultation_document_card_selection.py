@@ -28,3 +28,13 @@ def test_card_selection_and_snapshot_revocation():
     objects["b"] = dict(objects["b"])
     actions[0].callback(None)
     assert selected == [rows[1]]
+
+
+def test_legacy_tuple_factory_and_duplicate_keys_are_not_collapsed():
+    rows = [("a",), ("b",)]
+    assert collapse_document_rows(rows, {}, None) is rows
+    token = object()
+    objects = {"a": {"_consultation_document_group_token": token},
+               "b": {"_consultation_document_group_token": token}}
+    rows = [SimpleNamespace(key=k) for k in ("a", "a", "b")]
+    assert collapse_document_rows(rows, objects, None) is rows
