@@ -321,7 +321,12 @@ class _ObservedRows(HTMLParser):
             r"[0-9]{2}/[0-9]{2}/[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}", dates[0],
         ):
             try:
-                date = datetime.strptime(dates[0], "%d/%m/%Y %H:%M:%S")
+                # Fixed-width digits were validated above. Use the calendar
+                # constructor, avoiding strptime's lazy import in replay.
+                value = dates[0]
+                date = datetime(int(value[6:10]), int(value[3:5]),
+                                int(value[0:2]), int(value[11:13]),
+                                int(value[14:16]), int(value[17:19]))
                 valid_date = 2000 <= date.year <= 2100
             except ValueError:
                 pass
