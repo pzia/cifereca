@@ -21,12 +21,45 @@ def configured_source_counts(configured, *, members):
     return tuple((owner, provider, count) for (owner, provider), count in sorted(counts.items()))
 
 
+def _profile_actions(window, label, counts):
+    # Rebuild a small explicit navigation area. No credential identifiers
+    # or callbacks from the source configurations enter these buttons.
+    parent = getattr(label, "get_parent", lambda: None)()
+    if parent is None:
+        return
+    from gi.repository import Gtk
+    from .consultation_profile_navigation import profile_navigation
+    previous = getattr(window, "_consultation_source_actions", None)
+    if previous is not None and previous.get_parent() is parent:
+        parent.remove(previous)
+    window._consultation_source_actions = None
+    if not counts:
+        return
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    for owner in sorted({owner for owner, _, _ in counts}):
+        action = profile_navigation(window, owner, route="sync",
+                                    current=lambda: getattr(window, "_consultation_source_actions", None) is box)
+        if action is None:
+            continue
+        button = Gtk.Button(label=f"Synchronisation · ouvrir le profil {owner}")
+        button.set_tooltip_text("Choisir ensuite une source réelle et confirmer l’action. Aucune synchronisation automatique.")
+        child = button.get_child()
+        if callable(getattr(child, "set_wrap", None)):
+            child.set_wrap(True)
+        button.connect("clicked", action)
+        box.append(button)
+    if box.get_first_child() is not None:
+        window._consultation_source_actions = box
+        parent.insert_child_after(box, label)
+
+
 def update_consultation_sources(window):
     label = getattr(window, "_consultation_sources_summary", None)
     if label is None:
         return
     if getattr(window, "_library_all_profiles", False) is not True:
         label.set_visible(False)
+        _profile_actions(window, label, None)
         return
     label.set_visible(True)
     scope = _library_scope(window)
@@ -40,11 +73,10 @@ def update_consultation_sources(window):
     if counts is None:
         summary = "Sources configurées : état non vérifié."
     elif counts:
-        # Owner and provider are local display coordinates, never a
-        # credential identifier, consent or a broker execution target.
         summary = "Sources configurées dans la consultation : " + " ; ".join(
             f"{owner} — {provider} : {count}" for owner, provider, count in counts
         ) + ". Connexions non vérifiées."
     else:
         summary = "Aucune source configurée dans cette consultation."
     label.set_label(summary + " Les commandes ci-dessous restent limitées au profil actif.")
+    _profile_actions(window, label, counts)

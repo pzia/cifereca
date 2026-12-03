@@ -79,6 +79,30 @@ def reveal_document_occurrence(page, card, member, *, current):
     return page.selection.get_selected_item() is member
 
 
+def occurrence_summary(item):
+    """Describe only this owner's observed facts, never infer rights from a file."""
+    from .local_book_detail_sections import possession_usage_label
+    owner = item.get("identity_id")
+    def text(value):
+        return value if type(value) is str and 0 < len(value) <= 160 and value.isprintable() else "—"
+    def owned_rows(key):
+        rows = item.get(key)
+        if type(rows) not in (tuple, list):
+            return ()
+        return tuple(row for row in rows if type(row) is dict
+                     and type(owner) is str and row.get("identity_id") == owner)
+    placements = owned_rows("placements")
+    present = tuple(p for p in placements if p.get("state", "present") == "present")
+    file_state = (f"{len(present)} fichier(s) présent(s)" if present else
+                  "Fichier local observé" if item.get("local") is True
+                  else "Aucun fichier local attesté")
+    rights = tuple(possession_usage_label(p, text(p.get("provider_id")))
+                   for p in owned_rows("possessions"))
+    return (f"{text(owner)} · {text(item.get('provider_id'))} · {text(item.get('placement_id'))}",
+            " · ".join((text(item.get("media_format")), file_state,
+                         *rights, *(() if rights else ("Droit non attesté",)))))
+
+
 def show_document_card(window, row, *, page, objects, Gtk):
     members = getattr(row, "_document_card_members", None)
     if members is None:
@@ -108,11 +132,22 @@ def show_document_card(window, row, *, page, objects, Gtk):
                 and all(objects().get(member.key) is item for member, item in members))
     if not current():
         return True
+    add_group = getattr(panel, "add_group", None)
+    if callable(add_group):
+        add_group("Occurrences · états observés indépendants",
+                  [occurrence_summary(item) for _, item in members])
+    if not current():
+        return True
     actions = []
     for member, item in members:
-        label = " · ".join(str(item.get(k) or "—") for k in
-                           ("identity_id", "provider_id", "placement_id"))
+        label, summary = occurrence_summary(item)
         button = Gtk.Button(label=label)
+        tooltip = getattr(button, "set_tooltip_text", None)
+        if callable(tooltip):
+            tooltip(summary)
+        child = getattr(button, "get_child", lambda: None)()
+        if callable(getattr(child, "set_wrap", None)):
+            child.set_wrap(True)
         def activate(_button, member=member):
             reveal_document_occurrence(page, row, member, current=current)
         button.connect("clicked", activate)
