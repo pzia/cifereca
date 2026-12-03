@@ -12,7 +12,7 @@ from urllib.parse import urljoin
 
 import httpx
 from cifereca.plugin_api import HTTPX_TRANSPORT
-from cifereca.plugin_api.delivery_admission import optional_admission_current
+from cifereca.plugin_api import optional_admission_current
 from biblioaccess_scraping_delivery import MAX_ACSM_BYTES, inspect_acsm_structure
 from biblioaccess_delivery_url import (
     classify_loan_delivery, allowed_delivery_redirect,

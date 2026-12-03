@@ -12,7 +12,7 @@ from html.parser import HTMLParser
 import re
 from urllib.parse import urljoin, urlsplit
 
-from biblioaccess_observations import book_id_from_url
+from biblioaccess_scraping_coordinates import book_id_from_url
 from biblioaccess_delivery_url import classify_loan_delivery
 
 MY_LOANS_URL = "https://www.biblioaccess.com/1409/Catalog/MyLoans"
@@ -380,4 +380,19 @@ def inspect_myloans_html(html: str) -> LoanPageCandidates:
         _loan_rows=tuple(rows.rows),
         _book_ids=tuple(parser.urls),
         _book_urls=tuple(parser.urls.items()),
+    )
+
+
+def myloans_page_complete(observation, *, status, row_count: int) -> bool:
+    """Structural coverage only; live/archived identity scope is external."""
+    return (
+        type(status) is int
+        and status == 200
+        and observation.logout_form_observed is True
+        and type(getattr(observation, "page_loan_row_count", None)) is int
+        and observation.page_loan_row_count == row_count
+        and type(getattr(observation, "page_loan_row_partial_count", None)) is int
+        and observation.page_loan_row_partial_count == 0
+        and type(getattr(observation, "pagination_observed", None)) is bool
+        and observation.pagination_observed is False
     )

@@ -1,5 +1,5 @@
 """Contract of the optional delivery lease shared by the two PNB adapters."""
-from cifereca.plugin_api.delivery_admission import optional_admission_current
+from cifereca.plugin_api import optional_admission_current
 
 
 def test_optional_legacy_and_exact_true():

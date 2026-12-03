@@ -17,6 +17,8 @@ from threading import RLock
 from time import monotonic
 from urllib.parse import urlsplit
 
+from biblioaccess_loans_page import myloans_page_complete
+
 import cifereca.plugin_api as plugin_api
 from cifereca.plugin_api import (
     ProviderCapabilities, ProviderCapabilityError, ProviderConfigurationError,
@@ -569,16 +571,9 @@ class LaRochelleSession(ProviderSession):
                 # Success is intentionally narrower than HTTP 200: unknown
                 # pagination/row counts, rejected rows and partial HTML
                 # remain positive-only, never negative absence evidence.
-                complete = (
-                    type(getattr(observation, "status", None)) is int
-                    and observation.status == 200
-                    and observation.logout_form_observed is True
-                    and type(getattr(observation, "page_loan_row_count", None)) is int
-                    and observation.page_loan_row_count == len(loan_rows)
-                    and type(getattr(observation, "page_loan_row_partial_count", None)) is int
-                    and observation.page_loan_row_partial_count == 0
-                    and type(getattr(observation, "pagination_observed", None)) is bool
-                    and observation.pagination_observed is False
+                complete = myloans_page_complete(
+                    observation, status=getattr(observation, "status", None),
+                    row_count=len(loan_rows),
                 )
                 reason = None if complete else (
                     "pagination_incomplete"
