@@ -101,7 +101,7 @@ def present_library_batch_send(window, *, Adw, view="library"):
     def candidates():
         if view == "search":
             receipt = current_search_batch(window, scope)
-            if receipt is not search_receipt:
+            if receipt is None or receipt is not search_receipt:
                 return ()
             objects = receipt.visible
             ambiguous = ()
@@ -166,7 +166,6 @@ def present_library_batch_send(window, *, Adw, view="library"):
         )
         report.add_response("close", "Fermer")
         report.present()
-        
 
     def advance():
         if not current() or state["index"] >= len(cohort):

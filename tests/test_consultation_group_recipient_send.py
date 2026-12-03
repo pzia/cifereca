@@ -69,3 +69,27 @@ def test_removed_recipient_between_consent_and_dispatch_is_not_copied(monkeypatc
     args["service"].send_present_placement_copy.assert_not_called()
     assert "Non confirmée" in dialogs[-1].body
     assert host._consultation_batch_pending is None
+
+
+def test_duplicate_recipient_identity_fails_closed(monkeypatch):
+    host, args, dialogs, recipients, live = setup(monkeypatch)
+    live[0] = (recipients[0], NS(identity_id=recipients[0].identity_id, label="Duplicate"))
+    assert present_group_recipient_send(host, **args)
+    dialogs[0].answer("group-0")
+    assert len(dialogs) == 1
+    assert host._consultation_batch_pending is None
+    host.runner.submit.assert_not_called()
+
+
+def test_roster_read_failure_during_confirmation_never_dispatches(monkeypatch):
+    host, args, dialogs, recipients, _ = setup(monkeypatch)
+    reader = Mock(return_value=recipients)
+    args["targets"] = reader
+    assert present_group_recipient_send(host, **args)
+    dialogs[0].answer("group-0")
+    dialogs[1].answer("review")
+    reader.side_effect = RuntimeError("unavailable")
+    dialogs[2].answer("send")
+    assert host._consultation_batch_pending is None
+    host.runner.submit.assert_not_called()
+    assert "Devenu inéligible" in dialogs[-1].body

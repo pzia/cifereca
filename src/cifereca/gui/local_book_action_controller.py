@@ -654,7 +654,7 @@ def present_group_recipient_send(
     identity. The recipient object is the explicit per-transfer admission.
     """
     from threading import Lock
-    from .consultation_batch_send import copy_status
+    from .consultation_batch_send import copy_status, MAX_BATCH
 
     if (not current() or type(account_epoch) is not int or account_epoch < 0
             or getattr(window, "_consultation_batch_pending", None) is not None
@@ -674,8 +674,21 @@ def present_group_recipient_send(
     index = 0
 
     def live():
-        return (getattr(window, "_consultation_batch_pending", None) is token
-                and current())
+        try:
+            return (getattr(window, "_consultation_batch_pending", None) is token
+                    and current())
+        except Exception:
+            return False
+
+    def eligible(key):
+        try:
+            rows = tuple(targets(key))
+            ids = [row.identity_id for row in rows]
+            if any(type(value) is not str or not value or value == owner for value in ids) or len(set(ids)) != len(ids):
+                return ()
+            return rows
+        except Exception:
+            return ()
 
     def finish():
         nonlocal phase
@@ -708,7 +721,7 @@ def present_group_recipient_send(
             return
         target = cohort[index]
         index += 1
-        if not any(row is target for row in targets(key)):
+        if not any(row is target for row in eligible(key)):
             results.append((label(target), "Devenu inéligible"))
             advance(key)
             return
@@ -731,7 +744,7 @@ def present_group_recipient_send(
                 results.append((label(target), "Refusé"))
                 advance(key)
                 return
-            if not any(row is target for row in targets(key)):
+            if not any(row is target for row in eligible(key)):
                 results.append((label(target), "Devenu inéligible"))
                 advance(key)
                 return
@@ -747,7 +760,7 @@ def present_group_recipient_send(
                     dispatched = True
                 # Revalidate membership and existing possessions before the
                 # canonical executor rechecks exact source bytes under lock.
-                if not any(row is target for row in targets(key)):
+                if not any(row is target for row in eligible(key)):
                     return None
                 return service.send_present_placement_copy(
                     source_placement_id=placement, source_identity_id=owner,
@@ -793,12 +806,12 @@ def present_group_recipient_send(
         nonlocal phase, cohort
         if phase != "choose":
             return
-        if not live() or response not in choices:
+        if not live() or type(response) is not str or response not in choices:
             finish()
             return
         key = choices[response]
-        cohort = targets(key)
-        if not cohort or len(cohort) > 20:
+        cohort = eligible(key)
+        if not cohort or len(cohort) > MAX_BATCH:
             finish()
             return
         phase = "preview"
