@@ -41,7 +41,7 @@ def group_occurrences(entries):
             cohorts[document].append(index)
     groups = {
         key: tuple(indices) for key, indices in cohorts.items()
-        if len({entries[i][0].get("identity_id") for i in indices}) > 1
+        if len(indices) > 1
     }
     result = []
     emitted = set()
@@ -54,7 +54,7 @@ def group_occurrences(entries):
         for position, i in enumerate(indices, start=1):
             item = entries[i][0]
             # Clear previous presentation annotation before recalculation.
-            if grouped or "_consultation_document_group_size" in item or "_consultation_document_group_position" in item:
+            if grouped or "_consultation_document_group_size" in item or "_consultation_document_group_position" in item or "_consultation_document_group_token" in item:
                 item = dict(item)
                 item.pop("_consultation_document_group_size", None)
                 item.pop("_consultation_document_group_position", None)

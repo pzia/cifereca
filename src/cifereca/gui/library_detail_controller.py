@@ -46,6 +46,11 @@ def library_selected(window, row, *, Gtk, unique_library_loan, book_detail_prese
             "Actualisez la bibliothèque avant d'ouvrir ce détail.",
         )
         return
+    from .consultation_document_cards import show_document_card
+    if show_document_card(window, row, page=window.library_page,
+                          objects=lambda: window._library_objects, Gtk=Gtk,
+                          select=window._library_selected):
+        return
     item = window._library_objects.get(row.key)
     if not item:
         return

@@ -32,6 +32,13 @@ def _search_selected(self: SearchDetailHost, row: BookListItem | None) -> None:
         self._selected_search_id = None
         self.search_page.detail.empty("Aucun document sélectionné", "Sélectionnez un résultat pour afficher ses détails.")
         return
+    from .consultation_document_cards import show_document_card
+    if getattr(row, "_document_card_members", None) is not None:
+        self._selected_search_id = None
+        show_document_card(self, row, page=self.search_page,
+                           objects=lambda: self._search_local_objects, Gtk=Gtk,
+                           select=self._search_selected)
+        return
     if row.key in self._search_local_objects:
         item = self._search_local_objects.get(row.key)
         if not item:
