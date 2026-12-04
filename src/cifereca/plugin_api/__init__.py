@@ -10,6 +10,7 @@ from .catalogue_json import (
     CatalogueJSONError, parse_bounded_catalogue_json, validate_catalogue_json,
 )
 from .digital_loan_availability import DigitalLoanAvailability, digital_loan_availability_lines
+from .consultation_capacity import (ConsultationCapacityView, DigitalCapacityAccountView, ConsultationCapacityReadBroker, UiConsultationCapacityHost, consultation_capacity_lines)
 from .usb_storage import USB_STAGE_CAPABILITY, UsbStorageStageWriter
 from cifereca.document_classification import (
     DOCUMENT_CLASSIFICATION_CONTRACT, ClassificationEvidence,
@@ -154,6 +155,7 @@ __all__ = [
     "OptionalRightMetadata", "ResourceObservation", "ResourceSnapshot",
     "LegacyRightsResourceAdapter", "DeliveryCandidate", "RetryableContentDownload", "ContentTransferUnavailable", "from_legacy_rights_snapshot", "as_legacy_rights_snapshot",
     "DigitalLoanAvailability", "digital_loan_availability_lines",
+    "ConsultationCapacityView", "DigitalCapacityAccountView", "ConsultationCapacityReadBroker", "UiConsultationCapacityHost", "consultation_capacity_lines",
     "PLUGIN_API_VERSION", "MANIFEST_VERSION", "PluginContext", "PluginApiError",
     "RUNTIME_STATUS_CONTRACT", "RuntimeStatusSnapshot", "RuntimeStatusReader",
     "UserFacingError", "AttentionRequired", "AdeptFulfillmentNotSubmitted", "RuntimeDispatchNotSubmitted", "UnsupportedOperation", "AuthenticationRequired", "ConfigurationRequired", "TemporaryUnavailable", "NotFound", "Conflict", "Cancelled", "BorrowRequestNotSubmitted", "AcquisitionOffer", "AcquisitionPreferences", "AcquisitionOfferSet", "normalize_acquisition_format", "acquisition_offer_formats", "acquisition_offer_preferred_format", "acquisition_offers_metadata", "ArtifactInput",

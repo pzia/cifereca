@@ -51,6 +51,11 @@ def invalidate_library_consultation(window, *, control=None):
     if callable(render):
         render()
     update_library_consultation_controls(window)
+    # Home consumes the same local scope; only refresh a visible dashboard.
+    route = getattr(getattr(window, "view_stack", None), "get_visible_child_name", None)
+    dashboard = getattr(window, "_render_dashboard", None)
+    if callable(route) and route() == "dashboard" and callable(dashboard):
+        dashboard()
     window.refresh_library(False, control)
 
 
@@ -146,7 +151,7 @@ def update_library_consultation_controls(window):
     header = getattr(window, "consultation_button", None)
     if header is not None:
         header.set_tooltip_text(
-            "Consultation Bibliothèque, Recherche locale, Récupérations, Prêts et Historique : profil actif, Ensemble ou groupes nommés. "
+            "Consultation Accueil, Bibliothèque, Recherche locale, Récupérations, Prêts et Historique : profil actif, Ensemble ou groupes nommés. "
             "Cliquez pour changer de vue ; identité et comptes actifs inchangés."
         )
     for name in ("_consultation_batch_button", "_consultation_recent_batch_button"):

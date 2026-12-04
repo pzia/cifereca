@@ -1427,6 +1427,9 @@ class IdentityBrokerImpl:
         # provider GET, session refresh or SQLite mutation at Home rendering.
         from .core.digital_loan_availability import digital_loan_availability
         return digital_loan_availability(self.service, identity_id)
+    def consultation_loan_capacity(self, *, kind: str, key: str | None = None):
+        from .core.consultation_capacity_view import consultation_capacity_view
+        return consultation_capacity_view(self.service, kind=kind, key=key)
 
 
 @dataclass(slots=True)

@@ -280,7 +280,7 @@ class Core0915(unittest.TestCase):
         def box(**kwargs):
             widget=Mock();widget.children=[];widget.append.side_effect=widget.children.append;boxes.append(widget);return widget
         grid=Mock();scroll=Mock();window=NS(action_button=Mock(return_value=Mock()))
-        ns={'Gtk':NS(ScrolledWindow=lambda:scroll,PolicyType=NS(NEVER=0,AUTOMATIC=1),Box=box,Label=lambda **kw:Mock(),FlowBox=lambda:grid,Orientation=NS(VERTICAL=0,HORIZONTAL=1),SelectionMode=NS(NONE=0),Align=NS(END=1)), 'add_css':Mock(), 'AdaptiveActionBar':lambda source=None:box()}
+        ns={'Gtk':NS(ScrolledWindow=lambda:scroll,PolicyType=NS(NEVER=0,AUTOMATIC=1),Box=box,Label=lambda **kw:Mock(),Expander=lambda **kw:Mock(),FlowBox=lambda:grid,Orientation=NS(VERTICAL=0,HORIZONTAL=1),SelectionMode=NS(NONE=0),Align=NS(END=1)), 'add_css':Mock(), 'AdaptiveActionBar':lambda source=None:box()}
         build_dashboard_page(window, Gtk=ns['Gtk'], add_css=ns['add_css'],
                              AdaptiveActionBar=ns['AdaptiveActionBar'])
         grid.set_max_children_per_line.assert_called_once_with(3)
