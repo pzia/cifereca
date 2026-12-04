@@ -243,11 +243,12 @@ jobs:
           class RequireNative:
               def pytest_sessionfinish(self, session, exitstatus):
                   reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-                  if reporter is None or reporter.stats.get("skipped") or len(reporter.stats.get("passed", [])) != 4:
+                  if reporter is None or reporter.stats.get("skipped") or len(reporter.stats.get("passed", [])) != 6:
                       session.exitstatus = 1
 
           raise SystemExit(pytest.main([
               "-v", "tests/test_consultation_native_controller.py",
+              "tests/test_consultation_native_navigation.py",
               "tests/test_consultation_group_editor_receipt.py::test_editor_add_rename_members_delete_and_save_snapshot[native]",
               "tests/test_consultation_group_editor_receipt.py::test_editor_rebuild_after_removing_profile_keeps_only_real_members[native]",
           ], plugins=[RequireNative()]))

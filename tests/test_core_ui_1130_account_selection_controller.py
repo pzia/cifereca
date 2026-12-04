@@ -33,6 +33,7 @@ def _window(*, with_pages=True):
     b = _account("b", display="Compte B", credential="vault-b")
     service = NS(
         current_account=a,
+        current_identity=NS(identity_id="alice"),
         accounts=[a, b],
         identities=[NS(identity_id="alice"), NS(identity_id="bob")],
         last_history=["A privée"],

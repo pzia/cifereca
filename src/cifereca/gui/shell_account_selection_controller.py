@@ -56,7 +56,18 @@ def account_changed(window, dropdown, _pspec) -> None:
     if idx < 0 or idx >= len(accounts):
         return
     account = accounts[idx]
-    current = window.service.current_account
+    service = window.service
+    owner = getattr(getattr(service, "current_identity", None), "identity_id", None)
+    coordinates = (account.unique_id, account.provider_id, account.credential_id)
+    # The canonical Core selector accepts these three coordinates, not an
+    # owner argument. Reject stale foreign GTK rows and ambiguous coordinates
+    # before it can select the first matching account under another profile.
+    if (type(owner) is not str or not owner or account.identity_id != owner
+            or sum((candidate.unique_id, candidate.provider_id, candidate.credential_id)
+                   == coordinates for candidate in service.accounts) != 1
+            or not any(candidate is account for candidate in service.accounts)):
+        return
+    current = service.current_account
     if current is not None and (
         current.unique_id == account.unique_id
         and current.provider_id == account.provider_id
