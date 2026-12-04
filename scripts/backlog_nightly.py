@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from . import backlog_compaction as core
 from . import backlog_delegation as delegation
 from . import backlog_flow as flow
+from . import backlog_stock_controller as controller
 
 PREFIX = "BACKLOG-NIGHTLY-PLAN v1\n"
 CURSOR = "nightly-cursor-v1"
@@ -124,7 +125,7 @@ def latest_plan(api):
 def decode_state(raw):
     state = core.strict_json(raw)
     core.exact_keys(state, ("version", "repository", "plan_id", "plan_sha256",
-                             "main_sha", "index", "attempts", "phase"))
+                             "main_sha", "index", "attempts", "phase", "last", "reason"))
     core.require(raw == core.encode(state) and type(state["version"]) is int
                  and state["version"] == 1 and state["repository"] == core.REPO
                  and type(state["index"]) is int and 0 <= state["index"] <= MAX_COMMANDS
@@ -133,6 +134,16 @@ def decode_state(raw):
                  and type(state["plan_sha256"]) is str
                  and bool(re.fullmatch(r"[0-9a-f]{64}", state["plan_sha256"])),
                  "invalid nightly cursor")
+    core.require(state["reason"] is None or (type(state["reason"]) is str and
+                 0 < len(state["reason"]) <= 200), "invalid nightly refusal")
+    if state["last"] is not None:
+        last = state["last"]
+        core.exact_keys(last, ("index", "mode", "receipt", "api_requests", "rate_remaining", "rate_reset_at"))
+        core.require(type(last["index"]) is int and 0 <= last["index"] <= state["index"]
+                     and last["mode"] in ORDER and type(last["receipt"]) is dict
+                     and last["receipt"].get("status") in ("STOCK_PROGRESS", "STOCK_DONE", "UNIT_PURGED")
+                     and type(last["api_requests"]) is int and 0 <= last["api_requests"] <= core.MAX_API_REQUESTS,
+                     "invalid nightly receipt")
     core.checked_sha(state["main_sha"])
     core.number(state["plan_id"])
     return state
@@ -169,7 +180,7 @@ def adopt(stage, selection, current):
                  "nightly predecessor or unfinished queue drift")
     state = {"version": 1, "repository": core.REPO, "plan_id": comment["id"],
              "plan_sha256": digest, "main_sha": current, "index": 0,
-             "attempts": 0, "phase": "ready"}
+             "attempts": 0, "phase": "ready", "last": None, "reason": None}
     return save(stage, revision, state), state
 
 
@@ -205,7 +216,7 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
     def accept(rows):
         emit("NIGHTLY_FLOW_OBSERVATIONS", results=rows)
         return True
-    result = flow.run_flow(env, current, now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    result = flow.run_flow(env, current, now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                            engine=core, api=fapi, stage=stage, accept=accept)
     emit("NIGHTLY_FLOW", receipt={k: v for k, v in result.items() if k != "results"},
          **cost(fapi, flow.FLOW_STANDING_MAX_API_REQUESTS))
@@ -252,7 +263,7 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
         if not enough(api, api.remaining):
             emit("NIGHTLY_RATE_DEFERRED", **cost(api, core.MAX_API_REQUESTS))
             return
-        state = {**state, "phase": "running", "attempts": state["attempts"] + 1}
+        state = {**state, "phase": "running", "attempts": state["attempts"] + 1, "reason": None}
         revision = save(stage, revision, state)
         try:
             if mode == "flow-purge":
@@ -261,18 +272,28 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
             else:
                 result = delegation.run_stock(normalized, current, mode, api=api,
                                               stage=stage, scheduled=binding)
-            terminal = result["status"] == ("STOCK_DONE" if mode == "stock-cycle" else "UNIT_PURGED")
-            core.require(terminal or (mode == "stock-cycle" and result["status"] == "STOCK_PROGRESS"),
-                         "unexpected nightly writer receipt")
-            if not terminal:
-                row = result["results"][0]
-                core.require(row["status"] in ("UNIT_DONE", "UNIT_PARTIAL") and row["applied"] > 0,
-                             "nightly stock progress not attested")
+            if mode == "stock-cycle":
+                policy, approvals = core.stock_policy(core.encode(command["request"]))
+                campaign = core.sha256(core.encode({"cutoff": policy["cutoff"],
+                    "category": policy["category"], "predecessor": policy.get("predecessor"),
+                    "approvals": [approvals[n] for n in sorted(approvals)]}))
+                last = state["last"]
+                previous = last["receipt"] if last is not None and last["index"] == index else None
+                core.require(result["status"] in ("STOCK_PROGRESS", "STOCK_DONE"),
+                             "unexpected nightly stock receipt")
+                controller.progress(result, {"campaign": campaign, "request": command["request"]}, previous)
+                terminal = result["status"] == "STOCK_DONE"
+            else:
+                core.require(result["status"] == "UNIT_PURGED"
+                             and result["number"] == command["request"]["number"]
+                             and result["physical_erasure_proven"] is False,
+                             "unexpected nightly purge receipt")
+                terminal = True
         except core.Refusal as exc:
             # Only known pre-writer inventory drift is eligible for a later
             # scheduled retry. Never retry a transport/unknown mutation error.
             transient = str(exc) in TRANSIENT and state["attempts"] < MAX_ATTEMPTS
-            state = {**state, "phase": "deferred" if transient else "blocked"}
+            state = {**state, "phase": "deferred" if transient else "blocked", "reason": str(exc)}
             save(stage, revision, state)
             emit("NIGHTLY_REFERENCE_DEFERRED" if transient else "NIGHTLY_BLOCKED",
                  plan_id=comment["id"], index=index, reason=str(exc),
@@ -280,8 +301,9 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
             return
         # Durable native journal/cursor precedes this acknowledgement. A lost
         # queue-CAS acknowledgement leaves running state for explicit review.
+        last = {"index": index, "mode": mode, "receipt": result, **cost(api, core.MAX_API_REQUESTS)}
         index += int(terminal)
-        state = {**state, "index": index, "attempts": 0,
+        state = {**state, "index": index, "attempts": 0, "last": last, "reason": None,
                  "phase": "done" if index == len(plan["commands"]) else "ready"}
         revision = save(stage, revision, state)
         emit("NIGHTLY_RECEIPT", plan_id=comment["id"], plan_sha256=digest, main_sha=current,
