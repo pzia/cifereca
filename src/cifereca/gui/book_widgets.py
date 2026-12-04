@@ -667,8 +667,16 @@ class BookListCell(Gtk.Box):
         self.badge_label.set_ellipsize(Pango.EllipsizeMode.END)
         self.badge_label.set_max_width_chars(18)
         self._source_callback = None
+        # The child GObject owns its signal closure. Capturing the parent
+        # cell strongly here (or via a bound method on the action button)
+        # retains detached cells beyond Gtk.ListItemFactory teardown.
+        from weakref import ref
+        cell_ref = ref(self)
+
         def source_link(_label, _uri):
-            if self._source_callback: self._source_callback(None)
+            cell = cell_ref()
+            if cell is not None and cell._source_callback:
+                cell._source_callback(None)
             return True
         self.badge_label.connect("activate-link", source_link)
         _add_css(self.badge_label, "badge")
@@ -679,7 +687,11 @@ class BookListCell(Gtk.Box):
         self.action_button.add_css_class('flat')
         self.action_button.set_valign(Gtk.Align.CENTER)
         self.action_button.set_visible(False)
-        self.action_button.connect("clicked", self._action_clicked)
+        def action_clicked(button):
+            cell = cell_ref()
+            if cell is not None:
+                cell._action_clicked(button)
+        self.action_button.connect("clicked", action_clicked)
         self.append(self.action_button)
         self._action_callback: Callable[[Gtk.Button], None] | None = None
 
