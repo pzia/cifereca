@@ -184,7 +184,12 @@ def begin_account_read(service, session, account, capability):
         call = begin_public_search(service, session, identity, capability=capability)
         exact = Scope(account.provider_id, account.credential_id, account.unique_id,
                       account.identity_id, capability)
-        return call if call is not None and call[1] == exact else None
+        if call is None or call[1] != exact:
+            return None
+        if capability == "loans":
+            from ..diagnostic_task_context import arm_loan_inventory_trace
+            arm_loan_inventory_trace(call[2])
+        return call
     except Exception:
         return None
 
@@ -197,6 +202,13 @@ def finish_account_read(service, session, account, call, outcome, *, rows=(), lo
         exact = Scope(account.provider_id, account.credential_id, account.unique_id,
                       account.identity_id, call[1].capability)
         if exact == call[1]:
+            if exact.capability == "loans":
+                from ..diagnostic_task_context import finish_loan_inventory_trace
+                used, child_ref = finish_loan_inventory_trace(call[2])
+                if used:
+                    if child_ref is None:
+                        return
+                    call = (call[0], call[1], child_ref, call[3])
             finish_public_search(service, session,
                                  SimpleNamespace(identity_id=account.identity_id), call, outcome, rows=rows,
                                  business_digest=_loan_digest(loan_snapshot, account),

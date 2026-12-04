@@ -32,10 +32,9 @@ def _coordinate(method, url, branch, account_id):
             return False
         timestamp = params["timestamp"]
         borrower = params["userUniqueIdentifier"]
-        # The primary account is represented by the explicit Core alias;
-        # linked accounts must match exactly, never a different borrower.
-        expected = "" if account_id == "primary" else account_id
-        return (params["serviceCode"] == branch and borrower == expected
+        # Exact upstream borrower. Empty primary and literal "primary"
+        # are different coordinates; no alias substitution.
+        return (params["serviceCode"] == branch and borrower == account_id
                 and params["token"] == timestamp
                 and re.fullmatch(r"[0-9]{13}", timestamp) is not None)
     except (ValueError, UnicodeError):
@@ -62,7 +61,7 @@ def _branch_projection(rows, medium=""):
 def parse_projection(capability, read, *, coordinates, account_id, projection_kind=None):
     if (projection_kind not in (None, "loan_inventory_v1")
             or capability != "loans" or type(account_id) is not str
-            or not 1 <= len(account_id) <= 256
+            or len(account_id) > 256
             or type(coordinates) is not tuple or len(coordinates) != 2):
         return None
     if not all(_coordinate(method, url, branch, account_id)

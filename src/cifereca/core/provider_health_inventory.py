@@ -29,6 +29,9 @@ def registered_health(service, health, identity_id):
     if not identity_id or identity_id not in {row.identity_id for row in service.identities}:
         return ()
     accounts = tuple(service.accounts_for_identity(identity_id))
+    from .capture_vault_service import capture_scope_authorizer
+    from ..plugin_api.capture_vault import CaptureScope
+    authorize = capture_scope_authorizer(service)
     rows = []
     for plugin in service.registry.all():
         descriptor = plugin.descriptor
@@ -37,7 +40,9 @@ def registered_health(service, health, identity_id):
         enabled = service._provider_enabled_for_identity(provider, identity_id) is True
         coordinates = [(a.credential_id, a.unique_id, identity_id) for a in accounts
                        if a.provider_id == provider and a.identity_id == identity_id
-                       and a.credential_id and a.unique_id and a.credential_id != "__public__"]
+                       and a.credential_id and a.credential_id != "__public__"
+                       and (a.unique_id or (a.unique_id == "" and authorize(
+                           "ui.page.diagnostics", CaptureScope(provider, a.credential_id, "", identity_id))))]
         if not getattr(descriptor, "credential_fields", ()):
             coordinates.append(("", "", ""))
         for capability in ("search", "personal_library", "loans"):
@@ -158,8 +163,8 @@ def diagnostic_health_selection_current(service, scope, capability, evidence_ref
 
     if (type(scope) is not CaptureScope
             or not all(type(value) is str and value for value in (
-                scope.provider_id, scope.instance_id, scope.account_id, scope.identity_id,
-                evidence_ref))
+                scope.provider_id, scope.instance_id, scope.identity_id, evidence_ref))
+            or type(scope.account_id) is not str
             or type(capability) is not str
             or capability not in ("search", "detail", "rights", "loans", "personal_library", "pagination", "availability")
             or (capture_id is not None and (type(capture_id) is not str or not capture_id))

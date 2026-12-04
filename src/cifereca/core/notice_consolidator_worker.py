@@ -220,7 +220,7 @@ def _execute_replay(envelope):
             or capability != "loans"):
         raise ValueError("replay_projection_kind")
     if "recorded_account" in envelope and (type(recorded_account) is not str
-            or not 1 <= len(recorded_account) <= 256):
+            or len(recorded_account) > 256):
         raise ValueError("replay_coordinates")
     if (type(modules) is not list or not 1 <= len(modules) <= 16
             or type(entries) is not list or not 1 <= len(entries) <= 32

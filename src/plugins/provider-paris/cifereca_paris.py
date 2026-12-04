@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
 import cifereca.plugin_api as plugin_api
+from cifereca.plugin_api import loan_inventory_trace_scope
 from cifereca.plugin_api import (
     Account, HistoryItem, ItemDetail, Loan, SearchResult,
     AcquisitionOffer, AcquisitionOfferSet, AcquisitionPreferences,
@@ -914,64 +915,65 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
                 and current[0] is bound
             )
 
-        for upstream in ("DILICOM", "SYRACUSE"):
-            if not scope_current():
-                raise ProviderConfigurationError("account_scope_mismatch")
-            started = time.perf_counter()
-            stage_status = "success"
-            stage_rows = 0
-            try:
-                branch_rows = self.client.loans(upstream, borrower_id)
-                stage_rows = len(branch_rows)
-                rows.extend(branch_rows)
-            except Cancelled:
-                stage_status = "cancelled"
-                # Cooperative cancellation is NOT an unavailable branch.
-                # Stop the second upstream GET and never publish a partial
-                # inventory or synthetic negative-rights evidence.
-                raise
-            except Exception as exc:
-                stage_status = "failed"
-                # Neither branch failure nor sibling success proves an empty
-                # inventory. Keep the compatibility code and attach only the
-                # separately typed HTTP/transport reason when attested.
-                reason = (
-                    exc.code if isinstance(exc, ParisLoanListError) else
-                    "paris_loans_transport_timeout" if isinstance(exc, httpx.TimeoutException) else
-                    "paris_loans_transport_failed" if isinstance(exc, httpx.RequestError) else
-                    "paris_loans_inventory_shape_invalid"
-                    if type(exc) is ParisError and str(exc) == "paris_loans_inventory_shape_invalid" else
-                    None
-                )
-                failure = {
-                    "upstream": upstream,
-                    "code": "paris_loans_upstream_failed",
-                    **({"reason_code": reason} if reason is not None else {}),
-                }
-                errors.append(failure)
+        with loan_inventory_trace_scope():
+            for upstream in ("DILICOM", "SYRACUSE"):
+                if not scope_current():
+                    raise ProviderConfigurationError("account_scope_mismatch")
+                started = time.perf_counter()
+                stage_status = "success"
+                stage_rows = 0
                 try:
-                    self.diagnostics.add(
-                        "API", f"loans {upstream}", "error",
-                        detail={"provider": "paris", **failure},
+                    branch_rows = self.client.loans(upstream, borrower_id)
+                    stage_rows = len(branch_rows)
+                    rows.extend(branch_rows)
+                except Cancelled:
+                    stage_status = "cancelled"
+                    # Cooperative cancellation is NOT an unavailable branch.
+                    # Stop the second upstream GET and never publish a partial
+                    # inventory or synthetic negative-rights evidence.
+                    raise
+                except Exception as exc:
+                    stage_status = "failed"
+                    # Neither branch failure nor sibling success proves an empty
+                    # inventory. Keep the compatibility code and attach only the
+                    # separately typed HTTP/transport reason when attested.
+                    reason = (
+                        exc.code if isinstance(exc, ParisLoanListError) else
+                        "paris_loans_transport_timeout" if isinstance(exc, httpx.TimeoutException) else
+                        "paris_loans_transport_failed" if isinstance(exc, httpx.RequestError) else
+                        "paris_loans_inventory_shape_invalid"
+                        if type(exc) is ParisError and str(exc) == "paris_loans_inventory_shape_invalid" else
+                        None
                     )
-                except Exception:
-                    pass
-            finally:
-                # One measurement per actual upstream attempt. A failed or
-                # cancelled branch is not a complete, empty loan inventory.
-                _TRACE_LOG.info(
-                    "TRACE paris list-loans timing phase=branch consumer=%s"
-                    " upstream=%s identity_id=%s credential_id=%s borrower_id=%s"
-                    " status=%s duration_ms=%s loans=%s",
-                    self._loan_read_consumer.get(), upstream, borrower_scope[1],
-                    borrower_scope[3], borrower_id, stage_status,
-                    max(0, int((time.perf_counter() - started) * 1000)), stage_rows,
-                )
-            # This check must run OUTSIDE the exception handler: a borrower
-            # change is an authorization failure, never merely a partial
-            # provider branch failure that permits another private GET.
-            if not scope_current():
-                raise ProviderConfigurationError("account_scope_mismatch")
+                    failure = {
+                        "upstream": upstream,
+                        "code": "paris_loans_upstream_failed",
+                        **({"reason_code": reason} if reason is not None else {}),
+                    }
+                    errors.append(failure)
+                    try:
+                        self.diagnostics.add(
+                            "API", f"loans {upstream}", "error",
+                            detail={"provider": "paris", **failure},
+                        )
+                    except Exception:
+                        pass
+                finally:
+                    # One measurement per actual upstream attempt. A failed or
+                    # cancelled branch is not a complete, empty loan inventory.
+                    _TRACE_LOG.info(
+                        "TRACE paris list-loans timing phase=branch consumer=%s"
+                        " upstream=%s identity_id=%s credential_id=%s borrower_id=%s"
+                        " status=%s duration_ms=%s loans=%s",
+                        self._loan_read_consumer.get(), upstream, borrower_scope[1],
+                        borrower_scope[3], borrower_id, stage_status,
+                        max(0, int((time.perf_counter() - started) * 1000)), stage_rows,
+                    )
+                # This check must run OUTSIDE the exception handler: a borrower
+                # change is an authorization failure, never merely a partial
+                # provider branch failure that permits another private GET.
+                if not scope_current():
+                    raise ProviderConfigurationError("account_scope_mismatch")
         # Closed, per-read branch evidence; never publish a mutable error
         # side channel or use a v1 empty list as negative-rights evidence.
         self._loan_branch_failures.set(frozenset(error["upstream"] for error in errors))

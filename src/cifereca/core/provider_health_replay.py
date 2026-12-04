@@ -357,8 +357,16 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
         try:
             if coordinates:
                 account = scope.account_id
-                if type(account) is not str or not 1 <= len(account) <= 256:
+                if type(account) is not str or len(account) > 256:
                     return unknown
+                if account == "":
+                    # Vault authorizes the exact live primary account before
+                    # invoking replay. The installed descriptor must still
+                    # attest the empty-borrower convention.
+                    from ..providers.base import ProviderDescriptor
+                    if (type(record.descriptor) is not ProviderDescriptor
+                            or not record.descriptor.existing_primary_loan_account_alias):
+                        return unknown
                 options = {"recorded_account": account}
             else:
                 options = {}

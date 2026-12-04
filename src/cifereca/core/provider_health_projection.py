@@ -118,7 +118,7 @@ class PassiveHealth:
         if not scope.provider or not scope.capability:
             raise ValueError("invalid scope")
         if any((scope.instance, scope.account, scope.identity)) and not all(
-                (scope.instance, scope.account, scope.identity)):
+                (scope.instance, scope.identity)):
             raise ValueError("partial scope")
         if not isinstance(observation.outcome, Outcome) or not all(
                 type(v) is str and 0 < len(v) <= 256

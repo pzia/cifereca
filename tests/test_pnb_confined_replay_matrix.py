@@ -60,7 +60,7 @@ def test_paris_legacy_physical(count):
     rows = paris_rows(count, "p")
     tape = [paris_entry("DILICOM"), paris_entry("SYRACUSE", rows)]
     expected = tuple((r["Id"], r["RecordId"], r["Title"], "") for r in rows)
-    assert_worker(modules("provider-paris", PARIS), tape, expected, recorded_account="primary")
+    assert_worker(modules("provider-paris", PARIS), tape, expected, recorded_account="")
 
 
 @pytest.mark.parametrize("digital,physical", ((0, 0), (1, 0), (3, 0), (1, 1), (3, 2)))
@@ -70,7 +70,7 @@ def test_paris_inventory_distinct(digital, physical):
     expected = tuple((r["Id"], r["RecordId"], r["Title"], medium)
                      for rows, medium in ((d, "digital"), (p, "physical")) for r in rows)
     assert_worker(modules("provider-paris", PARIS), tape, expected,
-                  recorded_account="primary", projection_kind="loan_inventory_v1")
+                  recorded_account="", projection_kind="loan_inventory_v1")
 
 
 @pytest.mark.parametrize("case", ("digital_legacy", "swapped", "borrower", "extra", "missing",
@@ -79,7 +79,7 @@ def test_paris_inventory_distinct(digital, physical):
 def test_paris_fail_closed(case):
     d, p = paris_entry("DILICOM"), paris_entry("SYRACUSE")
     tape = [d, p]
-    options = {"recorded_account": "primary", "projection_kind": "loan_inventory_v1"}
+    options = {"recorded_account": "", "projection_kind": "loan_inventory_v1"}
     if case == "digital_legacy":
         tape[0] = paris_entry("DILICOM", paris_rows(1, "d"))
         options.pop("projection_kind")

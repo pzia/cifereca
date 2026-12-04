@@ -16,7 +16,7 @@ def coordinate(branch, borrower="", timestamp="1796300000000"):
                                            "userUniqueIdentifier": borrower, "timestamp": timestamp}))
 
 
-def project(digital, physical, *, coordinates=None, account="primary", status=200):
+def project(digital, physical, *, coordinates=None, account="", status=200):
     coords = coordinates if coordinates is not None else (coordinate("DILICOM"), coordinate("SYRACUSE"))
     calls = []
     data = iter((digital, physical))
@@ -68,3 +68,11 @@ def test_ambiguous_physical_rows_refused(rows):
 @pytest.mark.parametrize("status", (302, 401, 403, 429, 500))
 def test_http_error_is_unknown(status):
     assert project([], [], status=status)[0] is None
+
+
+def test_literal_primary_is_not_empty_borrower():
+    empty = (coordinate("DILICOM"), coordinate("SYRACUSE"))
+    literal = (coordinate("DILICOM", "primary"), coordinate("SYRACUSE", "primary"))
+    assert project([], [], coordinates=empty, account="primary") == (None, [])
+    assert project([], [], coordinates=literal, account="")[0] is None
+    assert project([], [], coordinates=literal, account="primary")[0] == ()

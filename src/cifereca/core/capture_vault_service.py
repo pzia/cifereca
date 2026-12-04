@@ -83,7 +83,7 @@ def _validate_scope(scope: CaptureScope) -> None:
     if not all(_identifier(value, optional=True) for value in values):
         raise VaultError("vault_scope_invalid")
     # Manual/unbound captures and exact connected accounts are separate.
-    if any(values) and not all(values):
+    if any(values) and not all((scope.provider_id, scope.instance_id, scope.identity_id)):
         raise VaultError("vault_scope_invalid")
 
 
@@ -904,13 +904,30 @@ def capture_scope_authorizer(library):
             identity = library.identity_for_connection(scope.provider_id, scope.instance_id)
             if identity.identity_id != scope.identity_id:
                 return False
-            return any(
-                account.provider_id == scope.provider_id
+            matches = [
+                account for account in library.accounts_for_identity(scope.identity_id)
+                if account.provider_id == scope.provider_id
                 and account.credential_id == scope.instance_id
                 and account.unique_id == scope.account_id
                 and account.identity_id == scope.identity_id
-                for account in library.accounts_for_identity(scope.identity_id)
-            )
+            ]
+            if scope.account_id != "":
+                return bool(matches)
+            # Empty is an exact existing primary borrower, never a wildcard.
+            # Only Diagnostics may use this new descriptive scope.
+            if producer != "ui.page.diagnostics" or len(matches) != 1:
+                return False
+            from ..models import Account
+            from ..providers.base import ProviderDescriptor
+            from ..plugin_api.loan_inventory import LoanInventoryScope
+            account = matches[0]
+            if type(account) is not Account or account.is_primary is not True:
+                return False
+            descriptors = [plugin.descriptor for plugin in library.registry.all()
+                           if plugin.descriptor.id == scope.provider_id]
+            return (len(descriptors) == 1 and type(descriptors[0]) is ProviderDescriptor
+                    and LoanInventoryScope.for_account(
+                        account, descriptor=descriptors[0]).primary_account_alias is not None)
         except Exception:
             return False
     return authorize

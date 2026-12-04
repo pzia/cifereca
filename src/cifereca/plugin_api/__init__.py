@@ -33,6 +33,7 @@ from .capability_families import (
 )
 from .provider_rights_observation import (RIGHTS_OBSERVATION_CONTRACT, ProviderRightsScope, ProviderRightObservation, ProviderRightsSnapshot)
 from .delivery_admission import optional_admission_current
+from cifereca.diagnostic_task_context import loan_inventory_trace_scope
 from .downloadable_resources import (
     LegacyRightsResourceAdapter,
     DOWNLOADABLE_RESOURCE_CONTRACT, SourceReference, DownloadCapability,
@@ -125,6 +126,7 @@ from .catalogue_xml import (
 )
 
 __all__ = [
+    "loan_inventory_trace_scope",
     "optional_admission_current",
     "HTTPX_TRANSPORT", "TraceHTTPTransport", "TraceAsyncHTTPTransport", "TraceHTTPClient", "TraceAsyncHTTPClient",
     "DiagnosticsPseudonyms", "DISPLAY_PSEUDONYMS",
