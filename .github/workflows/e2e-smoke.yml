@@ -58,6 +58,7 @@ on:
       - 'tests/test_ci_e2e_artifact_export.py'
       - 'tests/test_e2e_ci_paths.py'
       - 'tests/test_ci_select_e2e.py'
+      - 'tests/test_consultation_document_card_selection.py'
   pull_request:
     paths:
       - 'e2e/**'
@@ -106,6 +107,7 @@ on:
       - 'tests/test_ci_e2e_artifact_export.py'
       - 'tests/test_e2e_ci_paths.py'
       - 'tests/test_ci_select_e2e.py'
+      - 'tests/test_consultation_document_card_selection.py'
 
 permissions:
   contents: read
@@ -218,6 +220,40 @@ jobs:
           set -euo pipefail
           PYTHONPATH=src dbus-run-session -- xvfb-run -a "$RUNNER_TEMP/cifereca-e2e-venv/bin/python" e2e/notice_work_heartbeat_contract.py
 
+      - name: Verify native consultation occurrence selection
+        if: matrix.shard == 0 && steps.select.outputs.count != '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
+          "$PY" -m pip install --disable-pip-version-check "pytest>=8,<10"
+          PYTHONPATH=src dbus-run-session -- xvfb-run -a "$PY" - <<'PY'
+          import gi
+          gi.require_version("Gtk", "4.0")
+          from gi.repository import Gtk, Gdk
+          assert Gtk.init_check() and Gdk.Display.get_default() is not None
+          from tests.test_consultation_document_card_selection import test_native_gtk_card_choice_is_single_use_and_rejects_aba
+          test_native_gtk_card_choice_is_single_use_and_rejects_aba()
+          print("CONSULTATION_NATIVE_SELECTION: PASS (no skip)")
+          PY
+          PYTHONPATH=src "$PY" -m pytest -v tests/test_consultation_batch_send.py
+          PYTHONPATH=src dbus-run-session -- xvfb-run -a "$PY" - <<'PY'
+          import pytest
+
+          class RequireNative:
+              def pytest_sessionfinish(self, session, exitstatus):
+                  reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+                  if reporter is None or reporter.stats.get("skipped") or len(reporter.stats.get("passed", [])) != 6:
+                      session.exitstatus = 1
+
+          raise SystemExit(pytest.main([
+              "-v", "tests/test_consultation_native_controller.py",
+              "tests/test_consultation_native_navigation.py",
+              "tests/test_consultation_group_editor_receipt.py::test_editor_add_rename_members_delete_and_save_snapshot[native]",
+              "tests/test_consultation_group_editor_receipt.py::test_editor_rebuild_after_removing_profile_keeps_only_real_members[native]",
+          ], plugins=[RequireNative()]))
+          PY
+
       - name: Replay impacted GTK/XTEST scenarios
         if: steps.select.outputs.count != '0'
         shell: bash
@@ -268,6 +304,21 @@ jobs:
               --source e2e-artifacts/summary.json \
               --out-dir "$RUNNER_TEMP/cifereca-e2e-public"
           fi
+
+      - name: Emit closed Maintenance failure diagnostics
+        if: always()
+        shell: bash
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          path = Path(os.environ["RUNNER_TEMP"]) / "cifereca-e2e-public" / "summary.json"
+          if path.is_file():
+              # Only the existing privacy-reviewed exporter output, never raw artifacts.
+              data = json.loads(path.read_text(encoding="utf-8"))
+              print("CIFERECA_SAFE_E2E_SUMMARY:", json.dumps(data, ensure_ascii=True))
+          PY
 
       - name: Publish privacy-safe E2E summary
         if: always()

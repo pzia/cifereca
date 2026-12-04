@@ -73,9 +73,28 @@ def open_library_consultation(window, control, *, Gtk):
     popover = Gtk.Popover()
     popover.set_parent(control)
     choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-    popover.set_child(choices)
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroller.set_max_content_height(300)
+    scroller.set_propagate_natural_height(True)
+    scroller.set_child(choices)
+    popover.set_child(scroller)
+    receipt = object()
+    window._consultation_menu_receipt = receipt
+    generation = getattr(window, "_library_scope_generation", None)
+    route = getattr(window, "_route_display_token", None)
+    service = getattr(window, "service", None)
 
     def choose(_button, all_profiles, key):
+        if (getattr(window, "_closed", False)
+                or getattr(window, "_consultation_menu_receipt", None) is not receipt
+                or getattr(window, "_library_scope_generation", None) != generation
+                or getattr(window, "_route_display_token", None) is not route
+                or getattr(window, "service", None) is not service
+                or configured_consultation_groups(window) != groups):
+            popover.popdown()
+            return
+        window._consultation_menu_receipt = None
         popover.popdown()
         select_library_consultation(
             window, control, all_profiles=all_profiles, group_key=key,
@@ -89,10 +108,23 @@ def open_library_consultation(window, control, *, Gtk):
     for label, all_profiles, key in options:
         button = Gtk.Button(label=label)
         button.set_tooltip_text(label)
+        child = button.get_child()
+        if callable(getattr(child, "set_wrap", None)):
+            child.set_wrap(True)
+            child.set_max_width_chars(32)
         button.connect("clicked", choose, all_profiles, key)
         choices.append(button)
-    popover.connect("closed", lambda widget: widget.unparent())
+
+    def closed(widget):
+        if getattr(window, "_consultation_menu_receipt", None) is receipt:
+            window._consultation_menu_receipt = None
+        widget.unparent()
+
+    popover.connect("closed", closed)
     popover.popup()
+    first = choices.get_first_child()
+    if first is not None:
+        first.grab_focus()
 
 
 def update_library_consultation_controls(window):

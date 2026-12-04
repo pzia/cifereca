@@ -68,9 +68,15 @@ def _ui_host():
         refresh_history=lambda **_kw: ["history"],
     )
     accounts = (first, second)
+    # Mirror the canonical live registry, independently from the GTK list.
+    service.accounts = list(accounts)
 
-    def select_account(unique_id, _provider, _credential):
-        service.current_account = next(a for a in accounts if a.unique_id == unique_id)
+    def select_account(unique_id, provider, credential):
+        service.current_account = next(
+            a for a in service.accounts
+            if (a.unique_id, a.provider_id, a.credential_id)
+            == (unique_id, provider, credential)
+        )
 
     service.select_account = select_account
     host = type("AccountHost", (), {n: namespace[n] for n in method_names})()
