@@ -233,6 +233,7 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
         emit("NIGHTLY_WINDOW_DEFERRED")
         return
     core.main_guard(read, current)
+    core.require(latest_plan(read) == selection, "nightly plan selection drift")
     delegation.verify_comment(read, comment)
     revision, state = adopt(stage, selection, current)
     if state is None:
@@ -250,9 +251,12 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
         mode, normalized = delegation.normalize_command(env, current,
             delegation.ROOT_PREFIX + core.encode(command).decode(), delegation.ROOT_PREFIX)
         binding = (comment, index)
-        # Re-read owner comment, live main and quota before each writer.
+        # Re-read the complete latest selection, not just the previously selected
+        # comment: a newer immutable owner plan may have arrived in this tick.
         api = core.WriteAPI(token)
         core.main_guard(api, current)
+        observed = latest_plan(api)
+        core.require(observed == selection, "nightly plan selection drift")
         delegation.verify_comment(api, comment)
         # The same per-mode switches, authority limits and review parser apply.
         if mode == "flow-purge":
