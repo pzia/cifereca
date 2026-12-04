@@ -190,7 +190,12 @@ def test_serialized_queue_native_receipts_and_terminal_no_replay(monkeypatch):
     def stock(*args, **kwargs):
         mode = args[2]
         order.append(mode)
-        return {"status": "STOCK_DONE" if mode == "stock-cycle" else "UNIT_PURGED"}
+        if mode == "stock-cycle":
+            policy = cycle()["request"]
+            campaign = core.sha256(core.encode({"cutoff": policy["cutoff"],
+                "category": policy["category"], "predecessor": None, "approvals": policy["approvals"]}))
+            return {"status": "STOCK_DONE", "campaign": campaign, "next_page": 2}
+        return {"status": "UNIT_PURGED", "number": 1234, "physical_erasure_proven": False}
     monkeypatch.setattr(delegation, "run_stock", stock)
     stage = Stage()
     nightly.run(env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
@@ -235,3 +240,21 @@ def test_outside_window_precedes_remote_ports(monkeypatch):
     monkeypatch.setattr(core, "ReadOnlyAPI", api)
     nightly.run(env(), SHA, token="fake", stage=Stage(), clock=lambda: WINTER - dt.timedelta(hours=1))
     api.assert_not_called()
+
+
+def test_stock_progress_persisted_and_stagnation_blocks(monkeypatch):
+    ports(monkeypatch, comment=plan([cycle()]))
+    policy = cycle()["request"]
+    campaign = core.sha256(core.encode({"cutoff": policy["cutoff"], "category": policy["category"],
+        "predecessor": None, "approvals": policy["approvals"]}))
+    partial = {"status": "STOCK_PROGRESS", "campaign": campaign, "page": 1, "next_page": 1,
+               "results": [{"number": 1234, "manifest_sha256": "b" * 64, "applied": 17,
+                            "pending": 10, "stage_sha": "c" * 40, "status": "UNIT_PARTIAL"}]}
+    writer = Mock(return_value=partial)
+    monkeypatch.setattr(delegation, "run_stock", writer)
+    stage = Stage()
+    nightly.run(env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    assert writer.call_count == 2
+    assert stage.writes[-1]["phase"] == "blocked"
+    assert stage.writes[-1]["last"]["receipt"] == partial
+    assert stage.writes[-1]["reason"] == "no verified progress across runs"
