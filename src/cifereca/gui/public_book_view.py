@@ -244,30 +244,10 @@ class PublicBookMasterDetailView:
                 button = action_button(str(action.title), str(action.icon_name or "view-more-symbolic"))
                 callback = getattr(action, "callback", None)
                 if callable(callback):
-                    def activate(clicked, cb=callback, action_id=str(action.id)):
+                    def activate(clicked, cb=callback):
                         if action_context_revoked(clicked):
                             return
-                        # Capture the real clicked action before its callback
-                        # switches routes: mouse clicks need not give GTK focus.
-                        window = self._window
-                        youth = getattr(window, "_plugin_page_widgets", {}).get("youth")
-                        intent = (
-                            action_id == "search-library"
-                            and not getattr(window, "_closed", False)
-                            and window.view_stack.get_visible_child_name() == "youth"
-                            and youth is not None and clicked.is_ancestor(youth)
-                            and clicked.get_mapped() and clicked.get_sensitive()
-                        )
-                        if intent:
-                            identity = getattr(
-                                getattr(window.service, "current_identity", None),
-                                "identity_id", None,
-                            )
-                            window._youth_return_focus = (clicked, identity)
-                        result = cb()
-                        if intent and result is False:
-                            window._youth_return_focus = None
-                        return result
+                        return cb()
                     button.connect("clicked", activate)
             from cifereca.gui.detail_action_state import apply_detail_action_state
             apply_detail_action_state(button, action)
