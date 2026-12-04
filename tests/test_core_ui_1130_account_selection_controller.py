@@ -258,3 +258,22 @@ def test_secondary_invalidated_only_once_for_a_single_account_change():
     assert [event[0] for event in events].count("history-clear") == 1
     assert [event[0] for event in events].count("booking-clear") == 1
     assert [event[0] for event in events].count("toast") == 1
+
+
+@pytest.mark.parametrize("registry_state", ["missing", "removed", "duplicate"])
+def test_account_selection_without_unique_live_registry_entry_is_inert(registry_state):
+    window, events, a, b = _window()
+    if registry_state == "missing":
+        del window.service.accounts
+    elif registry_state == "removed":
+        window.service.accounts = [a]
+    else:
+        window.service.accounts.append(_account(
+            b.unique_id, identity="bob", provider=b.provider_id,
+            credential=b.credential_id,
+        ))
+    account_changed(window, _dropdown(1), None)
+    assert window.service.current_account is a
+    assert window._account_context_generation == 4
+    assert window.service.last_history == ["A privée"]
+    assert events == []
