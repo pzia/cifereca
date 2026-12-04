@@ -179,3 +179,10 @@ gap = "Composition hôte, contexte/lifecycle et mounting guidé ; scénarios GTK
 contract_tests = ["tests/test_core_p1_4552_standard_age_package.py", "tests/test_core_p1_4552_age_core_composition.py"]
 data = []
 gap = "Consolidateur âge local : installation, priorité exacte, conflit, héritage et composition Core ; aucun corpus de simulation spécifique ni recette GTK autonome attestée"
+
+[package.search-preferences]
+contract_tests = ["tests/test_search_personalization_2311.py", "tests/test_search_personalization_contribution_2311.py"]
+failure_tests = ["tests/test_search_preferences_cache_only_2311.py"]
+gtk_scenarios = ["e2e/search_personalization_native_probe.py"]
+data = []
+gap = "Contribution declarative locale : preuves source et recette native synthetique ; pas de serveur HTTP propre ni validation terrain attestee"

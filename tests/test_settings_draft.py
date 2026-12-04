@@ -2017,3 +2017,29 @@ def test_legacy_remote_save_uses_destination_bound_profile(editor):
     assert saved['active_profile'] == 'legacy'
     assert selected_settings(saved)['allow_remote'] is True
     assert config.get('llm.enabled') is False
+
+
+def test_optional_search_age_roundtrip_and_clear_per_stable_identity(editor):
+    from cifereca.identities.models import IdentityPreferences
+    config, values = editor
+    values["identities"][0]["search_target_age"] = "0"
+    values["identities"].append(dict(id="bob", label="Bob", directory="bob",
+        adept_profile="", languages="en", prefer_vo=False, search_target_age="12"))
+    draft = validate(editor)
+    config.data = draft.data
+    config.save()
+    reopened = Config(config.path)
+    def age(owner):
+        return IdentityPreferences.from_value(reopened.identity(owner)["preferences"]).search_target_age
+    assert (age("alice"), age("bob")) == (0, 12)
+    values["identities"][0]["search_target_age"] = ""
+    values["identities"][1].pop("search_target_age")
+    draft = validate((reopened, values), current_dirs={"alice": "alice", "bob": "bob"})
+    reopened.data = draft.data
+    reopened.save()
+    reopened = Config(config.path)
+    assert (age("alice"), age("bob")) == (None, 12)
+    values["identities"][0]["search_target_age"] = "18"
+    with pytest.raises(SettingsValidationError, match="Âge cible"):
+        validate((reopened, values), current_dirs={"alice": "alice", "bob": "bob"})
+    assert age("bob") == 12

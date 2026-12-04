@@ -105,6 +105,8 @@ def _build_search_page(self: SearchControllerHost) -> MasterDetailPage:
     self._remote_search_results = []
     self._online_source_statuses = {}
     self._online_source_context = None
+    from cifereca.gui.search_personalization_contribution import mount_personalization
+    mount_personalization(self, page, Gtk)
     return page
 
 
@@ -203,6 +205,16 @@ def run_search(self: SearchControllerHost, force: bool = False, *, keyboard: boo
     self._loaded_search_context = None
     generation = self._search_generation
     identity_id = request_identity
+    # SearchRunPort keeps the actual MainWindow private. The two narrow
+    # operations capture and publish on that same owner, not on this proxy.
+    # Older lightweight controller hosts have no personalization extension.
+    begin_preferences = getattr(self, "begin_search_personalization", None)
+    admit_preferences = getattr(self, "admit_search_personalization", None)
+    personalization_receipt = begin_preferences() if callable(begin_preferences) else None
+
+    def publish_preferences():
+        if personalization_receipt is not None and callable(admit_preferences):
+            admit_preferences(personalization_receipt)
     # Never reuse source verdicts across requests, accounts or generations.
     self._online_source_statuses = {}
     self._online_search_warnings = ()
@@ -260,6 +272,7 @@ def run_search(self: SearchControllerHost, force: bool = False, *, keyboard: boo
                     and (witness is None or consultation_search_current(self, witness))
                     and getattr(self, "_identity_context_generation", None) == identity_generation
                     and getattr(self, "_account_context_generation", None) == account_generation):
+                publish_preferences()
                 self._populate_local_search(rows)
         self.runner.submit("Recherche dans le connu…",
             lambda: read_local_search(
@@ -320,6 +333,7 @@ def run_search(self: SearchControllerHost, force: bool = False, *, keyboard: boo
             )
     def deliver_batch(batch):
         if not current(): return False
+        publish_preferences()
         if response_facets is not None:
             response_facets.receive(batch)
         from .search_batch_feedback import public_batch_status
@@ -365,6 +379,7 @@ def run_search(self: SearchControllerHost, force: bool = False, *, keyboard: boo
         for row in rows:
             preserved[row["key"]] = row
         self._search_local_objects = preserved
+        publish_preferences()
         self._populate_search(self._remote_search_results, announce=False)
         return False
     def on_batch(batch):
@@ -378,6 +393,7 @@ def run_search(self: SearchControllerHost, force: bool = False, *, keyboard: boo
         self._online_search_warnings = tuple(summary.warnings)
         # Final ranking and exact deduplication belong to this request only.
         self._remote_search_results = list(rows)
+        publish_preferences()
         self._populate_search(self._remote_search_results, announce=True)
     class AdmittedSearchControl:
         def cancelled(self):

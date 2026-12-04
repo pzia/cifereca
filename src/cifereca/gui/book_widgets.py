@@ -188,6 +188,7 @@ class CoverView(Gtk.Overlay):
         on_texture_applied: Callable[[str, Path], None] | None = None,
         is_current: Callable[[], bool] | None = None,
         minimum_revision: int | None = None,
+        cache_only: bool = False,
     ) -> None:
         """Bind N2 DocumentRef before N3; same GTK generation and decode sink.
 
@@ -205,6 +206,9 @@ class CoverView(Gtk.Overlay):
         if variant not in ("list", "detail"):
             raise ValueError("invalid cover variant")
 
+        # Keep the transition policy in the binding closure, including a
+        # delayed N2 source revision or a single decode retry.
+        cache_only = cache_only or getattr(service.loader, "cache_only_active", False) is True
         self.reset()
         self._loader = service.loader
         self._priority = priority
@@ -258,6 +262,7 @@ class CoverView(Gtk.Overlay):
                     service, document, variant=variant, priority=priority,
                     on_texture_applied=on_texture_applied,
                     is_current=is_current,
+                    **({"cache_only": True} if cache_only else {}),
                     **({"minimum_revision": minimum_revision}
                        if minimum_revision is not None else {}),
                 )
@@ -278,7 +283,8 @@ class CoverView(Gtk.Overlay):
             width=self._width * scale if variant == "list" else self._width,
             height=self._height * scale if variant == "list" else self._height,
             on_source_changed=source_changed,
-            **({"minimum_revision": minimum_revision}
+            **({"cache_only": True} if cache_only else {}),
+                    **({"minimum_revision": minimum_revision}
                if minimum_revision is not None else {}),
         )
         self._request = request
@@ -302,7 +308,8 @@ class CoverView(Gtk.Overlay):
                 service, document, variant=variant, priority=priority,
                 on_texture_applied=on_texture_applied,
                 is_current=is_current,
-                **({"minimum_revision": minimum_revision}
+                **({"cache_only": True} if cache_only else {}),
+                    **({"minimum_revision": minimum_revision}
                    if minimum_revision is not None else {}),
             )
             # bind_document resets the widget. Bound the repair to one
@@ -315,7 +322,9 @@ class CoverView(Gtk.Overlay):
         self, loader: CoverLoader, url: str | None, *,
         priority: int = 10,
         on_texture_applied: Callable[[str, Path], None] | None = None,
+        cache_only: bool = False,
     ) -> None:
+        cache_only = cache_only or getattr(loader, "cache_only_active", False) is True
         # A rapid GTK list rebuild can rebind the same URL before the
         # asynchronous cache/preview callback reaches the main loop.
         # Resetting here invalidates that callback's generation repeatedly,
@@ -325,6 +334,7 @@ class CoverView(Gtk.Overlay):
         # changing loader, URL or priority retains the normal cancellation.
         if (url and self._loader is loader and self._url == url
                 and getattr(self, "_document_check", None) is None
+                and getattr(self, "_cache_only", False) == cache_only
                 and self._priority == priority and self.spinner.get_visible()):
             self._on_texture_applied = (
                 on_texture_applied if callable(on_texture_applied) else None
@@ -340,6 +350,7 @@ class CoverView(Gtk.Overlay):
         self._loader = loader
         self._url = url
         self._priority = priority
+        self._cache_only = cache_only
         self._start_cover_request(force=False)
 
     def _start_cover_request(self, *, force: bool) -> None:
@@ -361,9 +372,10 @@ class CoverView(Gtk.Overlay):
 
         if self._width<=80 and hasattr(loader,'load_preview'):
             scale=max(3,int(self.get_scale_factor()))
-            self._request=loader.load_preview(self._url,received,width=self._width*scale,height=self._height*scale,priority=self._priority,force=force)
+            self._request=loader.load_preview(self._url,received,width=self._width*scale,height=self._height*scale,priority=self._priority,force=force, **({"cache_only": True} if getattr(self, "_cache_only", False) else {}))
         else:
-            self._request = loader.load(self._url, received, priority=self._priority, force=force)
+            self._request = loader.load(self._url, received, priority=self._priority, force=force,
+                                        **({"cache_only": True} if getattr(self, "_cache_only", False) else {}))
 
     def _apply_result(self, generation: int, loader: CoverLoader, path: Path | None) -> bool:
         if generation != self._generation:
@@ -902,6 +914,9 @@ class BookListCell(Gtk.Box):
         return canonical_cover_for_plugin(self.window, receipt)
 
     def _bind_plugin_native_cover(self, item, facts):
+        if getattr(item, "_search_preferences_cache_only", False):
+            self.cover.reset()
+            return
         receipt = item._cover_plugin_c_receipt
         bind_epoch = self._bind_epoch
         from .plugin_public_c_guard import plugin_public_c_cell_current
@@ -982,6 +997,10 @@ class BookListCell(Gtk.Box):
         service = getattr(self.window, "document_covers", None)
         native = (self._plugin_native_facts(item)
                   if getattr(item, "_cover_plugin_c_source", None) is not None else None)
+        if native is not None and getattr(item, "_search_preferences_cache_only", False):
+            self.cover.reset()
+            # No fallback URL for a private plugin receipt.
+            return
         if native is not None:
             self._canonical_bound_evidence = native
             self._bind_plugin_native_cover(item, native)
@@ -993,6 +1012,7 @@ class BookListCell(Gtk.Box):
             self.cover.bind_document(
                 service, document, variant="list", priority=10,
                 on_texture_applied=getattr(item, "_cover_paint_observer", None),
+                **({"cache_only": True} if getattr(item, "_search_preferences_cache_only", False) else {}),
                 **(self._search_cover_guard(item)
                    if (getattr(item, "_cover_search_evidence", None) is not None
                        or getattr(item, "_cover_history_evidence", None) is not None
@@ -1015,6 +1035,7 @@ class BookListCell(Gtk.Box):
             self.cover_loader, item.thumbnail_url or item.default_thumbnail_url,
             priority=10,
             on_texture_applied=getattr(item, "_cover_paint_observer", None),
+                **({"cache_only": True} if getattr(item, "_search_preferences_cache_only", False) else {}),
         )
 
     def bind(self, item: BookListItem) -> None:
@@ -1115,6 +1136,10 @@ class BookListCell(Gtk.Box):
         service = getattr(self.window, "document_covers", None)
         native = (self._plugin_native_facts(item)
                   if getattr(item, "_cover_plugin_c_source", None) is not None else None)
+        if native is not None and getattr(item, "_search_preferences_cache_only", False):
+            self.cover.reset()
+            # No fallback URL for a private plugin receipt.
+            return
         if native is not None:
             self._canonical_bound_evidence = native
             self._bind_plugin_native_cover(item, native)
@@ -1127,6 +1152,7 @@ class BookListCell(Gtk.Box):
                 self.cover.bind_document(
                     service, document, variant="list", priority=10,
                     on_texture_applied=getattr(item, "_cover_paint_observer", None),
+                **({"cache_only": True} if getattr(item, "_search_preferences_cache_only", False) else {}),
                     **(self._search_cover_guard(item)
                        if (getattr(item, "_cover_search_evidence", None) is not None
                        or getattr(item, "_cover_history_evidence", None) is not None
@@ -1147,8 +1173,9 @@ class BookListCell(Gtk.Box):
             self.cover.bind_url(
                 self.cover_loader, item.thumbnail_url, priority=10,
                 on_texture_applied=getattr(item, "_cover_paint_observer", None),
+                **({"cache_only": True} if getattr(item, "_search_preferences_cache_only", False) else {}),
             )
-        elif item.cover_provider and item.cover_title:
+        elif item.cover_provider and item.cover_title and not getattr(item, "_search_preferences_cache_only", False):
             # L'historique lié observé ne fournit aucune ThumbnailUrl. Résoudre
             # via Search.svc uniquement pour cette cellule visible/recyclée.
             self.cover.reset()
@@ -1202,6 +1229,7 @@ class BookListCell(Gtk.Box):
             self.cover.bind_url(
                 self.cover_loader, item.default_thumbnail_url, priority=10,
                 on_texture_applied=getattr(item, "_cover_paint_observer", None),
+                **({"cache_only": True} if getattr(item, "_search_preferences_cache_only", False) else {}),
             )
         # No source-key mutation or selection invalidation is necessary when
         # asynchronous detail discovery provides a stronger cover for this row.

@@ -1044,6 +1044,7 @@ class DocumentCoverService:
         width: int = 180, height: int = 270,
         on_source_changed: Callable[[], None] | None = None,
         minimum_revision: int | None = None,
+        cache_only: bool = False,
     ) -> CoverReadRequest:
         """Use N2 HIT first; only N3 fetch/extraction follows an N1 selection.
 
@@ -1057,6 +1058,9 @@ class DocumentCoverService:
         documentary 'missing'. For complete, attested public canonical C,
         a direct exact HTTP 404/410 may qualify a bounded alternative.
         """
+        # Capture the synchronous UI restriction for the entire N2 read.
+        # A cache miss is not a supplier absence even on delayed delivery.
+        cache_only = cache_only or getattr(self.loader, "cache_only_active", False) is True
         if type(document) is not CoverDocumentScope:
             raise TypeError("expected exact DocumentRef")
         document = CoverDecisionCache._snapshot_scope(document)
@@ -1240,6 +1244,10 @@ class DocumentCoverService:
                         handle._offer_paint_receipt(path, record_texture)
             if handle.still_current:
                 callback(path)
+                if cache_only:
+                    # An absent physical cache is not a supplier absence
+                    # receipt and must never qualify an alternate N2 source.
+                    return
                 if (path is None and decision.tier == "embedded"
                         and on_source_changed is not None):
                     self._qualify_failed_embedded_in_worker(
@@ -1269,9 +1277,11 @@ class DocumentCoverService:
             if variant == "list":
                 child = self.loader.load_preview(
                     decision.uri, delivered, width=width, height=height,
+                    **({"cache_only": True} if cache_only else {}),
                 )
             else:
-                child = self.loader.load(decision.uri, delivered)
+                child = self.loader.load(decision.uri, delivered,
+                                         **({"cache_only": True} if cache_only else {}))
         else:
             delivered(None)
             return handle

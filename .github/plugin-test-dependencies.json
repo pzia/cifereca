@@ -25,6 +25,7 @@
     "provider-reference",
     "recommendations",
     "runtime-kobo-adept",
+    "search-preferences",
     "storage-usb",
     "transport-http"
   ],

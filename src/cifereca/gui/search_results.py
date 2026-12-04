@@ -268,6 +268,8 @@ def _render_search_results(self) -> int:
             from cifereca.gui.search_detail_cover_reuse import attach_known_local_cover
             attach_known_local_cover(self, view_row, item)
             local_rows.append(view_row)
+        from cifereca.gui.search_personalization_view import personalize_visible_rows
+        local_rows = personalize_visible_rows(self, local_rows, self._search_local_objects)
         self._attach_row_facets(local_rows, self._search_local_objects, self.search_controls)
         for row in local_rows:
             row._public_row_content = (
@@ -559,6 +561,8 @@ def _render_search_results(self) -> int:
         **self._search_local_objects,
         **{key: project(item) for key, item in remote_rows},
     }
+    from cifereca.gui.search_personalization_view import personalize_visible_rows
+    ui_rows = personalize_visible_rows(self, ui_rows, objects)
     self._attach_row_facets(ui_rows, objects, self.search_controls)
     # MasterDetailPage may preserve same SourceKeys in append-fast mode; it
     # must replace a row when its title, action context or cover changed.

@@ -70,6 +70,7 @@ class _OfflineParisSession(ProviderSession):
         self.search_calls = 0
         self.holdings_calls = 0
         self.borrow_calls = 0
+        self.personalization_fixture = False
 
     def connect(self):
         return list(self._accounts)
@@ -80,7 +81,7 @@ class _OfflineParisSession(ProviderSession):
     def search(self, query, scope="all", page=0, field="all"):
         self.search_calls += 1
         assert query == "Serpentine"
-        return [SearchResult(
+        base = SearchResult(
             id="paris:" + self.credential_id,
             record_id="edition-" + self.credential_id,
             docbase="DILICOM", medium="digital",
@@ -98,7 +99,19 @@ class _OfflineParisSession(ProviderSession):
                 "docbase": "DILICOM",
                 "record_id": "edition-" + self.credential_id,
             }},
-        )]
+        )
+        if not self.personalization_fixture:
+            return [base]
+        from dataclasses import replace
+        return [
+            replace(base, id=base.id + ":" + suffix,
+                    record_id=base.record_id + "-" + suffix,
+                    title=base.title + " " + suffix,
+                    thumbnail_url="https://covers.example.test/prefs-" + suffix + ".png",
+                    metadata={"language": language} if language else {})
+            for suffix, language in (("compatible", "fr"), ("unknown", None),
+                                     ("incompatible", "en"))
+        ]
 
     def search_with_response_facets(
         self, query, scope="all", *, field="all", content_types=(),
@@ -217,6 +230,8 @@ def main() -> int:
                                "selection": True, "scroll": True, "search_requests": True},
     }
     result["p1_3687_phase"] = "setup"
+    # Private report only; the exporter accepts closed phase/type/AST line.
+    result["p0_2311_stage"] = "legacy_scenario"
     capture = None
     window = None
     device = None
@@ -389,6 +404,19 @@ def main() -> int:
                     )
                 callback()
             except Exception as exc:
+                if args.matched_display and args.width == 1366 and args.appearance is None:
+                    # Never publish a traceback or arbitrary exception message.
+                    # The deepest frame in this source locates the failed
+                    # assertion or call site even if a dependency raised.
+                    lines = [frame.lineno for frame in traceback.extract_tb(exc.__traceback__)
+                             if Path(frame.filename).resolve() == Path(__file__).resolve()]
+                    if lines:
+                        result["p0_2311_probe_line"] = lines[-1]
+                    result["p0_2311_failure_kind"] = (
+                        "assertion" if isinstance(exc, AssertionError) else
+                        "attribute" if isinstance(exc, AttributeError) else
+                        "type" if isinstance(exc, TypeError) else
+                        "runtime" if isinstance(exc, RuntimeError) else "other")
                 if args.width == 1024:
                     try:
                         frames = [
@@ -1504,8 +1532,282 @@ def main() -> int:
         window.search_controls.set_state(QueryState(text="Serpentine"), notify=False)
         search_paris("camille")
 
+    # #2311: extend the existing real MainWindow/provider fixture on one
+    # matched desktop. Native 760/1366 control probes independently cover
+    # geometry, focus, exact row binding and provenance.
+    preference_receipt = {}
+    # Only closed labels are eligible for the public receipt. Preserve
+    # actual counters per session, including calls to the other profile.
+    preference_io_phases = ("strict_before_handler", "strict_handler",
+                            "strict_deferred", "reversal_before_handler",
+                            "reversal_handler", "reversal_deferred")
+
+    def preference_changed(before, after):
+        changed = []
+        if before[0] != after[0]:
+            changed.append("local_search")
+        for index, name in enumerate(("provider_search", "holdings", "borrow")):
+            if any(a[index] != b[index] for a, b in zip(after[1], before[1])):
+                changed.append(name)
+        if before[2] != after[2]:
+            changed.append("http")
+        return changed
+
+    def observe_preference_toggle(original, owner, contribution, strict):
+        prefix = "strict" if strict else "reversal"
+        # Capture both boundaries of the actual GTK signal handler, not
+        # merely the return of XTEST which queues events asynchronously.
+        before = preference_counts()
+        diagnostics = result.setdefault("p0_2311_io_phases", {})
+        diagnostics[prefix + "_before_handler"] = preference_changed(
+            preference_receipt["keyboard_counts"], before)
+        preference_receipt["io_phase"] = prefix + "_handler"
+        try:
+            return original(owner, contribution, strict)
+        finally:
+            after = preference_counts()
+            diagnostics[prefix + "_handler"] = preference_changed(before, after)
+            preference_receipt["handler_counts"] = after
+            preference_receipt["io_phase"] = prefix + "_deferred"
+
+    def record_preference_admission(category):
+        phase = preference_receipt.get("io_phase")
+        if phase not in preference_io_phases:
+            return
+        admitted = result.setdefault("p0_2311_io_admissions", {}).setdefault(phase, [])
+        if category not in admitted:
+            admitted.append(category)
+
+    def install_preference_observers(loader):
+        from unittest.mock import patch
+        from cifereca.gui import search_personalization_contribution as module
+        original_toggle = module.apply_strict_toggle
+        original_load = loader.load
+        original_submit = window.runner.submit
+
+        def observed_toggle(owner, contribution, strict):
+            if owner is window and "keyboard_counts" in preference_receipt:
+                return observe_preference_toggle(original_toggle, owner, contribution, strict)
+            return original_toggle(owner, contribution, strict)
+
+        def observed_load(url, callback, **kwargs):
+            # Observe a potential remote admission, not a network request.
+            # Only fixture URLs are inspected; do not retain their values.
+            if (type(url) is str and url.startswith("https://covers.example.test/prefs-")
+                    and kwargs.get("cache_only", False) is not True
+                    and not loader.cache_only_active):
+                if kwargs.get("force", False) or not loader._path(url).is_file():
+                    record_preference_admission("cold_network_enabled_cover")
+                else:
+                    record_preference_admission("warm_network_enabled_cover")
+            return original_load(url, callback, **kwargs)
+
+        def observed_submit(*args, **kwargs):
+            if kwargs.get("kind") == "holdings":
+                record_preference_admission("holdings_task")
+            return original_submit(*args, **kwargs)
+
+        patches = (
+            patch.object(module, "apply_strict_toggle", new=observed_toggle),
+            patch.object(loader, "load", new=observed_load),
+            patch.object(window.runner, "submit", new=observed_submit),
+        )
+        for observer in patches:
+            observer.start()
+        preference_receipt["observers"] = patches
+
+    def begin_personalization_receipt():
+        result["p0_2311_stage"] = "fixture_setup"
+        from io import BytesIO
+        from unittest.mock import patch
+        import httpx
+        from PIL import Image
+        from cifereca.gui.query_model import QueryState
+        from cifereca.gui.search_personalization_contribution import mount_personalization
+        from cifereca.plugin_api.search_preferences import SEARCH_PREFERENCES_CAPABILITY
+
+        assert core.library.current_identity.identity_id == "camille"
+        assert core.library.current_identity.preferences.reading_languages == ("fr",)
+        assert core.library.current_identity.preferences.search_target_age is None
+        result["p0_2311_stage"] = "capability"
+        manager = window.plugin_manager
+        original_candidates = manager.candidates
+        candidate = SimpleNamespace(
+            state="ready", enabled=True,
+            descriptor=SimpleNamespace(entrypoint=None,
+                                       capabilities=(SEARCH_PREFERENCES_CAPABILITY,)),
+        )
+        def candidates(category, *, ready_only=True):
+            existing = list(original_candidates(category, ready_only=ready_only))
+            return existing + [candidate] if category == "meta.bundle" else existing
+        capability = patch.object(manager, "candidates", side_effect=candidates)
+        capability.start()
+        mount_personalization(window, window.search_page, Gtk)
+        contribution = window._search_personalization_contribution
+        assert contribution is not None
+        result["p0_2311_stage"] = "transport"
+        loader = window.covers
+        image = BytesIO()
+        Image.new("RGB", (40, 60), (60, 90, 120)).save(image, format="PNG")
+        payload = image.getvalue()
+        requests = []
+        def handler(request):
+            requests.append(str(request.url))
+            return httpx.Response(200, content=payload,
+                                  headers={"content-type": "image/png"})
+        original_client = loader.client
+        mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+        loader.client = mock_client
+        preference_receipt.update(capability=capability, contribution=contribution,
+                                  loader=loader, original_client=original_client,
+                                  mock_client=mock_client, requests=requests,
+                                  deadline=monotonic() + 8,
+                                  initial_search=paris["camille"].search_calls)
+        install_preference_observers(loader)
+        result["p0_2311_stage"] = "submit"
+        paris["camille"].personalization_fixture = True
+        window.search_controls.set_state(QueryState(text="Serpentine"), notify=False)
+        window.run_search(True)
+        later(100, wait_personalization_results)
+
+    def preference_counts():
+        return (search_requests[0], tuple(
+            (paris[key].search_calls, paris[key].holdings_calls, paris[key].borrow_calls)
+            for key in ("camille", "alex")
+        ), len(preference_receipt["requests"]))
+
+    def preference_keys():
+        store = window.search_page.store
+        return tuple(store.get_item(i).key for i in range(store.get_n_items()))
+
+    def preference_loader_idle():
+        loader = preference_receipt["loader"]
+        with loader._lock:
+            return not (loader._queued or loader._callbacks or loader._preview_jobs)
+
+    def wait_personalization_results():
+        result["p0_2311_stage"] = "wait_results"
+        contribution = preference_receipt["contribution"]
+        if (not window.search_global_button.get_sensitive()
+                or len(window._remote_search_results) != 3
+                or len(preference_keys()) != 3
+                or not contribution.button.get_sensitive()
+                or not preference_loader_idle()
+                or not preference_receipt["requests"]):
+            assert monotonic() < preference_receipt["deadline"], "Preference search/positive HTTP control"
+            later(100, wait_personalization_results)
+            return
+        result["p0_2311_stage"] = "admitted_results"
+        assert paris["camille"].search_calls > preference_receipt["initial_search"]
+        assert not contribution.strict
+        preference_receipt["keys"] = preference_keys()
+        preference_receipt["source_rows"] = tuple(window._remote_search_results)
+        assert all(row.thumbnail_url and row.thumbnail_url.startswith(
+            "https://covers.example.test/prefs-") for row in window._remote_search_results)
+        store = window.search_page.store
+        assert "compatible" in store.get_item(0).meta
+        # Select a real admitted occurrence first, so strict must clear an
+        # actual detail without repeating its provider holdings request.
+        preference_receipt["holdings_before"] = paris["camille"].holdings_calls
+        window.search_page.selection.set_selected(0)
+        later(200, cool_personalization_cache)
+
+    def cool_personalization_cache():
+        result["p0_2311_stage"] = "wait_holdings"
+        if (paris["camille"].holdings_calls <= preference_receipt["holdings_before"]
+                or not preference_loader_idle()):
+            assert monotonic() < preference_receipt["deadline"], "Preference initial holdings"
+            later(100, cool_personalization_cache)
+            return
+        # The positive initial HTTP control makes an accidentally disconnected
+        # transport detectable. Remove only physical bytes for these three
+        # fixture URLs, keeping every documentary N2 receipt unchanged.
+        result["p0_2311_stage"] = "cool_cache"
+        loader = preference_receipt["loader"]
+        urls = tuple(row.thumbnail_url for row in window._remote_search_results)
+        assert any(loader._path(url).is_file() for url in urls)
+        for url in urls:
+            loader.invalidate(loader._path(url))
+            assert not loader._path(url).exists()
+        result["p0_2311_stage"] = "strict_keyboard"
+        preference_receipt["counts"] = preference_counts()
+        preference_receipt["keyboard_counts"] = preference_receipt["counts"]
+        preference_receipt["io_phase"] = "strict_before_handler"
+        contribution = preference_receipt["contribution"]
+        assert contribution.button.grab_focus()
+        assert contribution.button.has_focus()
+        device.key("space", True)
+        device.key("space", False)
+        later(250, check_personalization_strict)
+
+    def check_personalization_strict():
+        result["p0_2311_stage"] = "strict_check"
+        contribution = preference_receipt["contribution"]
+        assert contribution.strict
+        assert len(preference_keys()) == 1
+        assert preference_keys() == preference_receipt["keys"][:1]
+        assert window.search_page.selection.get_selected_item() is None
+        now = preference_counts()
+        result["p0_2311_io_phases"]["strict_deferred"] = preference_changed(
+            preference_receipt["handler_counts"], now)
+        assert now == preference_receipt["counts"]
+        assert preference_loader_idle()
+        result["p0_2311_stage"] = "reversal_keyboard"
+        preference_receipt["keyboard_counts"] = now
+        preference_receipt["io_phase"] = "reversal_before_handler"
+        assert contribution.button.has_focus()
+        device.key("space", True)
+        device.key("space", False)
+        later(300, check_personalization_reversal)
+
+    def check_personalization_reversal():
+        result["p0_2311_stage"] = "reversal_check"
+        contribution = preference_receipt["contribution"]
+        assert not contribution.strict
+        assert preference_keys() == preference_receipt["keys"]
+        assert window.search_page.selection.get_selected_item() is None
+        assert tuple(window._remote_search_results) == preference_receipt["source_rows"]
+        assert all(current is original for current, original in zip(
+            window._remote_search_results, preference_receipt["source_rows"]))
+        now = preference_counts()
+        result["p0_2311_io_phases"]["reversal_deferred"] = preference_changed(
+            preference_receipt["handler_counts"], now)
+        assert now == preference_receipt["counts"]
+        assert preference_loader_idle()
+        assert all(not preference_receipt["loader"]._path(row.thumbnail_url).exists()
+                   for row in window._remote_search_results)
+        assert paris["camille"].borrow_calls == paris["alex"].borrow_calls == 0
+        print("SEARCH_PREFERENCES_MAINWINDOW search=0 holdings=0 borrow=0 HTTP=0 cold_reversal=PASS",
+              flush=True)
+        result["checks"]["P0_2311_mainwindow_cache_only"] = True
+        before = preference_receipt["counts"]
+        after = preference_counts()
+        result["p0_2311_zero_io"] = {
+            "local_search": after[0] - before[0],
+            "provider_search": sum(a[0] - b[0] for a, b in zip(after[1], before[1])),
+            "holdings": sum(a[1] - b[1] for a, b in zip(after[1], before[1])),
+            "borrow": sum(a[2] - b[2] for a, b in zip(after[1], before[1])),
+            "http": after[2] - before[2],
+        }
+        result["p0_2311_stage"] = "cleanup"
+        preference_receipt["io_phase"] = None
+        for observer in reversed(preference_receipt["observers"]):
+            observer.stop()
+        preference_receipt["loader"].client = preference_receipt["original_client"]
+        preference_receipt["mock_client"].close()
+        preference_receipt["capability"].stop()
+        paris["camille"].personalization_fixture = False
+        window.search_page.remove(contribution.button.get_parent())
+        window._search_personalization_contribution = None
+        window._search_personalization_witness = None
+        result["p0_2311_stage"] = "complete"
+        finish()
+
     def finish():
         if args.matched_display and args.width == 1366 and args.appearance is None:
+            if not result["checks"].get("P0_2311_mainwindow_cache_only"):
+                begin_personalization_receipt()
+                return
             from page_lifecycle_witness import verify_page_lifecycle
             verify_page_lifecycle(window, Gtk)
             assert paris["camille"].borrow_calls == paris["alex"].borrow_calls == 0

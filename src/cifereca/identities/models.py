@@ -8,6 +8,7 @@ from typing import Any
 class IdentityPreferences:
     prefer_original_language: bool = False
     reading_languages: tuple[str, ...] = ("fr",)
+    search_target_age: int | None = None
 
     @classmethod
     def from_value(cls, value: Any) -> "IdentityPreferences":
@@ -18,7 +19,11 @@ class IdentityPreferences:
             for x in (raw if isinstance(raw, (list, tuple)) else [raw])
             if str(x).strip()
         )
+        age = data.get("search_target_age")
+        if type(age) is not int or not 0 <= age < 18:
+            age = None
         return cls(
+            search_target_age=age,
             prefer_original_language=bool(data.get("prefer_original_language", False)),
             reading_languages=langs or ("fr",),
         )

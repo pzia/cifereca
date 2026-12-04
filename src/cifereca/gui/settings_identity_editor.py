@@ -58,6 +58,13 @@ def build_identity_settings_editor(
     vo_row.add_suffix(vo_switch)
     group.add(vo_row)
 
+    age_row = Adw.EntryRow()
+    age_row.set_title("Âge cible de recherche (facultatif, 0–17)")
+    age = prefs.get("search_target_age")
+    age_row.set_text(str(age) if type(age) is int and 0 <= age < 18 else "")
+    age_row.set_tooltip_text("Préférence descriptive, pas un âge réel ni un contrôle parental. Laissez vide pour la retirer.")
+    group.add(age_row)
+
     primary_row = Adw.EntryRow()
     primary_row.set_title("Connexion Paris principale (ID de source)")
     saved_primary = data.get("primary_paris_connection_id", "")
@@ -131,6 +138,7 @@ def build_identity_settings_editor(
         "group": group, "id": id_row, "label": label_row,
         "directory": directory_row, "languages": languages_row,
         "prefer_vo": vo_switch, "adept_profile": adept_row,
+        "search_target_age": age_row,
         "primary_paris_connection_id": primary_row,
         "adept_source_provider_id": source_provider_row,
         "adept_source_connection_id": source_connection_row,
