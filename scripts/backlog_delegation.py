@@ -50,12 +50,16 @@ def trusted_context(env, current):
                  "unauthenticated delegated principal")
 
 
-def authorize(env, current, mode):
+def authorize(env, current, mode, *, scheduled=None):
     """Authenticate pzia and separately enforce the permanent delegation."""
     core.require(DELEGATED_REQUESTS_ENABLED, "delegated requests not activated")
     core.require(mode in MODES, "invalid delegated mode")
     core.require(mode == "stock-cycle" or DELEGATED_PURGES_ENABLED, "delegated purges not activated")
-    trusted_context(env, current)
+    if scheduled is None:
+        trusted_context(env, current)
+    else:
+        from . import backlog_nightly as nightly
+        nightly.authorize_command(env, current, mode, scheduled)
     core.require(env.get("BACKLOG_FLOW_V1_8542_ENABLED") != "true", "conflicting named V1 admission")
     raw = env.get(POLICY_KEY, "")
     core.require(type(raw) is str and 0 < len(raw.encode("utf-8")) <= 4096,
@@ -226,9 +230,9 @@ def named_reference_inventory(api, current, comment):
             "authorization_verified": False, "destruction_enabled": False}
 
 
-def flow_purge_request(env, current):
+def flow_purge_request(env, current, *, scheduled=None):
     """Validate authority and request envelope before constructing remote ports."""
-    authority = authorize(env, current, "flow-purge")
+    authority = authorize(env, current, "flow-purge", scheduled=scheduled)
     core.require(env.get("BACKLOG_FLOW_PURGE_ENABLED") == "true"
                  and all(env.get(k) != "true" for k in (
                      "BACKLOG_UNIT_ENABLED", "BACKLOG_LEGACY_3205_ENABLED")),
@@ -267,9 +271,9 @@ def public_repository(api):
                  "flow public repository not attested")
 
 
-def run_flow_purge(env, current, *, api, stage):
+def run_flow_purge(env, current, *, api, stage, scheduled=None):
     """Delegate exactly one reviewed FLUX generation to the existing unit_purge."""
-    authority, review = flow_purge_request(env, current)
+    authority, review = flow_purge_request(env, current, scheduled=scheduled)
     core.require(isinstance(api, core.WriteAPI), "flow purge writer port required")
     core.main_guard(api, current)
     public_repository(api)
@@ -296,8 +300,8 @@ def run_flow_purge(env, current, *, api, stage):
     return {**result, "delegated_authority": authority}
 
 
-def stock_request(env, current, mode):
-    authority = authorize(env, current, mode)
+def stock_request(env, current, mode, *, scheduled=None):
+    authority = authorize(env, current, mode, scheduled=scheduled)
     core.require(mode in ("stock-cycle", "stock-purge"), "invalid stock mode")
     writing = mode == "stock-cycle"
     core.require((core.STOCK_WRITES_ENABLED if writing else core.STOCK_PURGE_ENABLED)
@@ -329,8 +333,8 @@ def stock_request(env, current, mode):
     return authority, review
 
 
-def run_stock(env, current, mode, *, api, stage):
-    authority, request = stock_request(env, current, mode)
+def run_stock(env, current, mode, *, api, stage, scheduled=None):
+    authority, request = stock_request(env, current, mode, scheduled=scheduled)
     core.require(isinstance(api, core.WriteAPI), "stock writer port required")
     core.main_guard(api, current)
     public_repository(api)
