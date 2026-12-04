@@ -50,6 +50,31 @@ def primary_c_preference_packet(original, identity_id):
     return packet
 
 
+def remote_preference_packet(original, item):
+    """Reuse the Core same-call age witness, which asdict() cannot carry.
+
+    Preserve legacy exact-row structured evidence for private/local mirrors.
+    Public same-call ages must not fall back to a loose or copied claim.
+    """
+    from ..models import SearchResult
+    from ..core.notice_c_public_age import verified_same_call_public_age
+    if type(item) is not SearchResult:
+        return {}
+    if (original.get("provider_id") != item.source_provider
+            or original.get("item_id") != item.record_id):
+        return {}
+    packet = dict(original)
+    if item.source_credential == "__public__" and item.source_collection == "public_catalog":
+        # The public DTO's serialized mirror deliberately omits native age.
+        # Only the actual admitted object can supply the missing observation.
+        age = verified_same_call_public_age(item)
+        if age is not None:
+            packet["youth_age_ranges"] = age.wire()["ranges"]
+        elif (item.metadata or {}).get("search_provenance") != "known_catalog_stale":
+            packet["youth_age_ranges"] = ()
+    return packet
+
+
 def personalize_visible_rows(window, rows, objects):
     # No plugin runtime or control has been mounted yet: preserve all legacy
     # ordering, including the historic linguistic ranking, at zero evidence cost.
@@ -89,6 +114,14 @@ def personalize_visible_rows(window, rows, objects):
         else:
             if original.get("source") == "notice_c_public":
                 packet = primary_c_preference_packet(original, current[2])
+            elif original.get("state") == "remote_catalog" and hasattr(view, "_canonical_search_source"):
+                source = view._canonical_search_source
+                admitted_sources = getattr(window, "search_objects", None)
+                packet = (
+                    remote_preference_packet(original, source)
+                    if type(admitted_sources) is dict and admitted_sources.get(key) is source
+                    else {}
+                )
             else:
                 packet = dict(original)
         packets.append(packet)

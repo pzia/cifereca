@@ -254,6 +254,16 @@ jobs:
           ], plugins=[RequireNative()]))
           PY
 
+      - name: Verify native Search personalization control at 760 and 1366 px
+        if: matrix.shard == 0 && steps.select.outputs.count != '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
+          for width in 760 1366; do
+            PYTHONPATH=src dbus-run-session -- xvfb-run -a -s "-screen 0 ${width}x900x24" "$PY" e2e/search_personalization_native_probe.py --width "$width"
+          done
+
       - name: Verify native digital capacity on both Home paths
         if: matrix.shard == 0 && steps.select.outputs.count != '0'
         shell: bash

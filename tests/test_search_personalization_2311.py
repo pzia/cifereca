@@ -115,3 +115,25 @@ def test_structured_language_codes_and_indeterminate_values():
     assert result.rows[0] is known
     assert [e.language for e in result.evidence] == ["unknown", "unknown", "match"]
     assert projection((unknown, unrelated, known), strict=True).rows == (known,)
+
+
+def test_remote_same_call_age_uses_native_witness_not_serialized_claim():
+    from dataclasses import replace
+    from cifereca.gui.query_model import result_row
+    from cifereca.gui.search_personalization_view import remote_preference_packet
+    from tests.test_core_p0_4530_public_age_c import original, project
+
+    item = project(original())
+    prefs = IdentityPreferences(reading_languages=("fr",), search_target_age=13)
+    packet = remote_preference_packet(result_row(item), item)
+    assert projection((packet,), preferences=prefs).evidence[0].age == "match"
+    prefs = IdentityPreferences(reading_languages=("fr",), search_target_age=9)
+    assert projection((packet,), preferences=prefs).evidence[0].age == "incompatible"
+    # Same title and coordinates are not authority to clone the proof.
+    copied = replace(item)
+    forged = result_row(copied)
+    forged["youth_age_ranges"] = [{"age_min": 8, "age_max": 15,
+                                   "age_kind": "publisher", "source_label": "fixture"}]
+    assert projection((remote_preference_packet(forged, copied),)).evidence[0].age == "unknown"
+    other = {**result_row(item), "item_id": "unrelated"}
+    assert projection((remote_preference_packet(other, item),)).evidence[0].age == "unknown"
