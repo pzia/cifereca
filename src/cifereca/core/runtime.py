@@ -123,14 +123,15 @@ class CiferecaCore:
         from .provider_health_recipe import recipe_options
         from ..paths import data_dir
         capture_root = database_path.parent if database_path is not None else data_dir(create=False)
-        from .provider_health_source import snapshot_provider_source
-        from .provider_health_replay import replay_archived_observation
+        from .provider_health_replay import (
+            replay_archived_observation, snapshot_published_provider_source,
+        )
         brokers["capture.vault"] = CoreCaptureVault(
             capture_root / "capture-vault-v1", config.path.parent / "capture-secrets",
             authorize_scope=capture_scope_authorizer(library),
             health=library._provider_health,
-            provider_source=lambda provider_id: snapshot_provider_source(plugins, provider_id),
-            provider_replay=lambda *args: replay_archived_observation(plugins, *args),
+            provider_source=lambda provider_id: snapshot_published_provider_source(plugins, library, provider_id),
+            provider_replay=lambda *args: replay_archived_observation(plugins, *args, library=library),
             selection_current=lambda *args: diagnostic_health_selection_current(library, *args),
             restore_current=lambda scope, generation: any(
                 row["scope"] == scope and row["generation"] == generation

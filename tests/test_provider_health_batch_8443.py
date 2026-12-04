@@ -1,5 +1,18 @@
 """Deterministic cross-lot foundations: no supplier I/O."""
 from types import SimpleNamespace
+from threading import RLock
+from cifereca.providers.base import ProviderDescriptor, ProviderCapabilities
+
+
+def _published_fixture(manager, provider):
+    service = manager._records[provider].service
+    return SimpleNamespace(
+        _source_context_lock=RLock(), _plugin_manager=manager,
+        _direct_provider_manager=manager, _virtual_collection_closed=False,
+        _attached_direct_providers={provider: (provider, service, "multiple")},
+        _provider_plugin_ids={provider: provider},
+        registry=SimpleNamespace(maybe_get=lambda key: service if key == provider else None),
+    )
 import pytest
 import httpx
 
@@ -107,6 +120,7 @@ def test_generic_replay_matches_initial_digest_and_refuses_extra_reads(monkeypat
 
     from cifereca.core import provider_health_source
     class Plugin:
+        descriptor = ProviderDescriptor("fixture", "Fixture", "Fixture", "implemented", ProviderCapabilities())
         health_replay_modules = ("fixture_parser",)
 
     source = {"fixture_parser.py": b"""
@@ -123,7 +137,8 @@ def parse_projection(capability, read):
                              enabled=True, state="ready", service=service)
     manager = SimpleNamespace(_records={"fixture": record}, hold_descriptive_lifecycle=nullcontext)
     scope = CaptureScope("fixture", "i", "a", "owner")
-    replay = lambda: replay_archived_observation(manager, scope, "loans", ref, payload)
+    library = _published_fixture(manager, "fixture")
+    replay = lambda: replay_archived_observation(manager, scope, "loans", ref, payload, library=library)
     assert replay() == {"outcome": "equal", "observed_version": "1", "replay_version": "2",
                         "rows": 1, "empty_attested": False}
     source["fixture_parser.py"] = b"def parse_projection(capability, read):\n    read('GET', 'https://fixture.invalid/read')\n    return ()"
@@ -158,6 +173,7 @@ def test_installed_real_parser_in_shared_confined_worker(monkeypatch, html, rows
 
     root = Path(__file__).resolve().parents[1] / "src/plugins/provider-bnf-pret"
     class Plugin:
+        descriptor = ProviderDescriptor("provider.bnf-pret", "Fixture", "Fixture", "implemented", ProviderCapabilities())
         health_replay_modules = ("cifereca_bnf_pret_web", "cifereca_bnf_pret_health_replay")
 
     provider = "provider.bnf-pret"
@@ -183,7 +199,8 @@ def test_installed_real_parser_in_shared_confined_worker(monkeypatch, html, rows
         "schema": "cifereca.health-observation/1", "capability": "loans",
         "version": "test", "business_digest": projection_digest(rows if rows is not None else ())}
     result = replay_archived_observation(manager, CaptureScope(provider, "i", "a", "owner"),
-                                         "loans", ref, http_trace.build_http_trace_zip(snapshot))
+                                         "loans", ref, http_trace.build_http_trace_zip(snapshot),
+                                         library=_published_fixture(manager, provider))
     if rows is None:
         assert result == {"outcome": "unknown"}
     else:

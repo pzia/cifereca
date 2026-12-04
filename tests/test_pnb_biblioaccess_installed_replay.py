@@ -1,5 +1,7 @@
 """Real BiblioAccess parser through the existing scoped replay worker."""
-from contextlib import nullcontext
+from threading import RLock
+from cifereca.plugins.manager import PluginManager, _RuntimeRecord, InstalledPackage
+from cifereca.plugins.manifest import load_manifest
 from pathlib import Path
 from types import SimpleNamespace
 import importlib
@@ -40,12 +42,22 @@ def test_installed_biblioaccess_replay(monkeypatch, count, producer, extra, inva
     monkeypatch.syspath_prepend(str(root))
     plugin = importlib.import_module("cifereca_biblioaccess").PLUGIN
     provider = plugin.descriptor.id
-    record = SimpleNamespace(
-        descriptor=SimpleNamespace(id=provider, type="provider.library", version="test"),
-        package=SimpleNamespace(root=root, sha256="test",
-                                manifest=SimpleNamespace(package=SimpleNamespace(version="test"))),
-        enabled=True, state="ready", service=plugin)
-    manager = SimpleNamespace(_records={provider: record}, hold_descriptive_lifecycle=nullcontext)
+    manifest = load_manifest(root / "cifereca-plugin.json")
+    descriptor = next(d for d in manifest.plugins if d.type == "provider.library")
+    package = InstalledPackage(manifest, root, "test")
+    record = _RuntimeRecord(descriptor, package, True, descriptor.priority,
+                            state="ready", service=plugin)
+    manager = object.__new__(PluginManager)
+    manager._lifecycle_lock = RLock()
+    manager._records = {descriptor.id: record}
+    library = SimpleNamespace(
+        _source_context_lock=RLock(), _plugin_manager=manager,
+        _direct_provider_manager=manager, _virtual_collection_closed=False,
+        _attached_direct_providers={provider: (descriptor.id, plugin, "multiple")},
+        _provider_plugin_ids={provider: descriptor.id},
+        registry=SimpleNamespace(maybe_get=lambda key: plugin if key == provider else None),
+    )
+    assert descriptor.id != provider
     monkeypatch.setattr(http_trace, "_trace_active", lambda: True)
     capture = http_trace.HTTPTraceCapture()
     body = LOGOUT + "".join(_row(i) for i in range(1, count+1))
@@ -69,10 +81,10 @@ def test_installed_biblioaccess_replay(monkeypatch, count, producer, extra, inva
         "version": "test", "business_digest": projection_digest(rows)}
     result = replay_archived_observation(
         manager, CaptureScope(provider, "i", "a", "owner"), "loans", ref,
-        http_trace.build_http_trace_zip(snapshot))
+        http_trace.build_http_trace_zip(snapshot), library=library)
     if expected == "unknown":
         assert result == {"outcome": "unknown"}
     else:
         assert result == {"outcome": "equal", "observed_version": "test",
-                          "replay_version": "test", "rows": count,
+                          "replay_version": descriptor.version, "rows": count,
                           "empty_attested": count == 0}
