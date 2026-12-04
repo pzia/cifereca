@@ -109,6 +109,31 @@ dispatch récursif, nouveau workflow ou writer de corpus.
   le nouveau main, sans commande locale. Ne pas réécrire les anciennes
   revues ou purger sur main périmé. Aucun rebind automatique n'est admis.
 
+### Sonde réelle non mutatrice avant activation
+
+Après fusion et réception main, publier sur #8564 un commentaire OWNER immuable
+non déclenchant, avec exactement deux lignes :
+
+```text
+BACKLOG-NIGHTLY-PROBE v1
+{"main_sha":"<main exact>"}
+```
+
+Le propriétaire active uniquement `BACKLOG_NIGHTLY_PROBE_ENABLED=true`,
+laisse `BACKLOG_NIGHTLY_ENABLED` absent/false ; la sonde schedule a les
+permissions contents/issues read et ne crée aucun port writer ou GitStage.
+Les jobs mutateurs historiques sont suspendus pendant ce mode opt-in ;
+les deux switches simultanément vrais ferment les deux nouveaux chemins.
+Recevoir un tick dans la fenêtre Paris sur main exact, avec
+`NIGHTLY_READ_ONLY_PROBE`, ID/empreinte du commentaire, date locale, quota
+REST, flags authorization_verified=false et destruction_enabled=false.
+Le commentaire de sonde n'est jamais un plan ni une admission STOCK.
+Vérifier tous les jobs mutateurs ignorés, refs/curseurs inchangés.
+Un tick hors fenêtre ne consulte aucun port distant. Main avancé, commentaire
+modifié ou plus récent : refus ; renouveler explicitement la sonde sur main
+exact. Désactiver le switch de sonde après réception avant tout arbitrage
+writer. Aucun switch n'est configuré par cette PR.
+
 ### Réception nécessaire avant exploitation
 
 CI synthétique : DST et heures creuses, contexte et provenance, limites

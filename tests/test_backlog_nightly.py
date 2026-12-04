@@ -258,3 +258,94 @@ def test_stock_progress_persisted_and_stagnation_blocks(monkeypatch):
     assert stage.writes[-1]["phase"] == "blocked"
     assert stage.writes[-1]["last"]["receipt"] == partial
     assert stage.writes[-1]["reason"] == "no verified progress across runs"
+
+
+@pytest.mark.parametrize("when, expected_writes", [(1, 0), (2, 1)])
+def test_latest_plan_drift_refuses_before_next_queue_mutation(monkeypatch, when, expected_writes):
+    ports(monkeypatch)
+    first = selected(plan())
+    newer = selected(plan(id=9877))
+    monkeypatch.setattr(nightly, "latest_plan", Mock(side_effect=[first] * when + [newer]))
+    writer = Mock()
+    monkeypatch.setattr(delegation, "run_stock", writer)
+    stage = Stage()
+    with pytest.raises(core.Refusal, match="nightly plan selection drift"):
+        nightly.run(env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    writer.assert_not_called()
+    assert len(stage.writes) == expected_writes
+
+
+def probe_env():
+    return dict(env(), **{nightly.SWITCH: "false", nightly.PROBE_SWITCH: "true"})
+
+
+def probe_comment(**changes):
+    return dict(plan(), body=nightly.PROBE_PREFIX + core.encode({"main_sha": SHA}).decode(), **changes)
+
+
+def test_real_probe_is_read_only_and_exact(monkeypatch, capsys):
+    read = Mock(remaining=290, rate_remaining=900, rate_reset_at=123)
+    monkeypatch.setattr(core, "ReadOnlyAPI", Mock(return_value=read))
+    writer, git_stage = Mock(), Mock()
+    monkeypatch.setattr(core, "WriteAPI", writer)
+    monkeypatch.setattr(core, "GitStage", git_stage)
+    monkeypatch.setattr(core, "main_guard", Mock())
+    monkeypatch.setattr(delegation, "public_repository", Mock())
+    monkeypatch.setattr(delegation, "verify_comment", Mock())
+    comment = probe_comment()
+    monkeypatch.setattr(core, "snapshot", Mock(return_value={"comments": [comment]}))
+    nightly.probe(probe_env(), SHA, token="fake", clock=lambda: WINTER)
+    receipt = core.strict_json(capsys.readouterr().out)
+    assert receipt["status"] == "NIGHTLY_READ_ONLY_PROBE"
+    assert receipt["main_sha"] == SHA and receipt["comment_id"] == comment["id"]
+    assert receipt["comment_sha256"] == core.sha256(comment["body"].encode())
+    assert receipt["local_time"] == "2026-12-04T03:24:00+01:00"
+    assert receipt["authorization_verified"] is False and receipt["destruction_enabled"] is False
+    assert receipt["api_requests"] == 10
+    assert core.snapshot.call_count == 2 and core.main_guard.call_count == 2
+    delegation.verify_comment.assert_called_once_with(read, comment)
+    writer.assert_not_called()
+    git_stage.assert_not_called()
+
+
+def test_probe_and_writer_switches_are_exclusive(monkeypatch):
+    api = Mock()
+    monkeypatch.setattr(core, "ReadOnlyAPI", api)
+    both = dict(probe_env(), **{nightly.SWITCH: "true"})
+    with pytest.raises(core.Refusal, match="writer active"):
+        nightly.probe(both, SHA, token="fake", clock=lambda: WINTER)
+    with pytest.raises(core.Refusal, match="probe active"):
+        nightly.context(both, SHA)
+    api.assert_not_called()
+
+
+def test_probe_outside_window_no_remote_access(monkeypatch, capsys):
+    api = Mock()
+    monkeypatch.setattr(core, "ReadOnlyAPI", api)
+    nightly.probe(probe_env(), SHA, token="fake", clock=lambda: WINTER - dt.timedelta(hours=1))
+    assert core.strict_json(capsys.readouterr().out)["status"] == "NIGHTLY_PROBE_OUTSIDE_WINDOW"
+    api.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [{"updated_at": "2026-12-03T01:00:00Z"},
+    {"author_association": "MEMBER"}, {"body": nightly.PROBE_PREFIX + '{"main_sha":"' + "d" * 40 + '"}'}])
+def test_probe_rejects_modified_or_stale_owner_comment(monkeypatch, change):
+    comment = dict(probe_comment(), **change)
+    monkeypatch.setattr(core, "snapshot", Mock(return_value={"comments": [comment]}))
+    with pytest.raises(core.Refusal):
+        nightly.latest_probe(Mock(), SHA)
+
+
+def test_probe_refuses_newer_owner_comment_between_reads(monkeypatch):
+    read = Mock()
+    monkeypatch.setattr(core, "ReadOnlyAPI", Mock(return_value=read))
+    monkeypatch.setattr(core, "main_guard", Mock())
+    monkeypatch.setattr(delegation, "public_repository", Mock())
+    monkeypatch.setattr(delegation, "verify_comment", Mock())
+    first = probe_comment()
+    later = dict(first, id=first["id"] + 1)
+    monkeypatch.setattr(core, "snapshot", Mock(side_effect=[
+        {"comments": [first]}, {"comments": [first, later]}]))
+    with pytest.raises(core.Refusal, match="nightly probe selection drift"):
+        nightly.probe(probe_env(), SHA, token="fake", clock=lambda: WINTER)
+    delegation.verify_comment.assert_not_called()

@@ -21,6 +21,8 @@ from . import backlog_stock_controller as controller
 PREFIX = "BACKLOG-NIGHTLY-PLAN v1\n"
 CURSOR = "nightly-cursor-v1"
 SWITCH = "BACKLOG_NIGHTLY_ENABLED"
+PROBE_SWITCH = "BACKLOG_NIGHTLY_PROBE_ENABLED"
+PROBE_PREFIX = "BACKLOG-NIGHTLY-PROBE v1\n"
 ZONE = ZoneInfo("Europe/Paris")
 MAX_COMMANDS = 21
 MAX_LOTS = 3
@@ -44,9 +46,8 @@ def in_window(now):
     return 3 * 60 <= local.hour * 60 + local.minute < 5 * 60 + 40
 
 
-def context(env, current):
+def schedule_context(env, current):
     core.checked_sha(current)
-    core.require(env.get(SWITCH) == "true", "nightly host not activated")
     core.require(all(env.get(k) == v for k, v in {
         "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": core.REPO,
         "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": current,
@@ -62,7 +63,19 @@ def context(env, current):
     flow.nominal_policy(env, core)
 
 
-def parse_plan(comment):
+def context(env, current):
+    core.require(env.get(SWITCH) == "true" and env.get(PROBE_SWITCH) != "true",
+                 "nightly host not activated or probe active")
+    schedule_context(env, current)
+
+
+def probe_context(env, current):
+    core.require(env.get(PROBE_SWITCH) == "true" and env.get(SWITCH) != "true",
+                 "nightly probe not activated or writer active")
+    schedule_context(env, current)
+
+
+def immutable_owner_comment(comment, prefix):
     core.require(type(comment) is dict and delegation.owner(comment.get("user"))
                  and comment.get("author_association") == "OWNER"
                  and comment.get("issue_url") == core.API + "/issues/" + str(delegation.CONTROL_ISSUE)
@@ -70,8 +83,13 @@ def parse_plan(comment):
                  "invalid nightly plan provenance")
     core.number(comment["id"])
     body = comment.get("body")
-    core.require(type(body) is str and body.startswith(PREFIX)
-                 and len(body.encode("utf-8")) <= 65536, "invalid nightly plan body")
+    core.require(type(body) is str and body.startswith(prefix)
+                 and len(body.encode("utf-8")) <= 65536, "invalid nightly comment body")
+    return body
+
+
+def parse_plan(comment):
+    body = immutable_owner_comment(comment, PREFIX)
     plan = core.strict_json(body[len(PREFIX):])
     core.exact_keys(plan, ("main_sha", "predecessor", "commands"))
     core.checked_sha(plan["main_sha"])
@@ -120,6 +138,42 @@ def latest_plan(api):
     comment = max(candidates, key=lambda c: c["id"])
     plan, digest = parse_plan(comment)
     return comment, plan, digest
+
+
+def latest_probe(api, current):
+    snap = core.snapshot(api, delegation.CONTROL_ISSUE)
+    candidates = [c for c in snap["comments"] if delegation.owner(c.get("user"))
+                  and c["body"].startswith(PROBE_PREFIX)]
+    core.require(bool(candidates), "nightly probe comment missing")
+    comment = max(candidates, key=lambda c: c["id"])
+    body = immutable_owner_comment(comment, PROBE_PREFIX)
+    request = core.strict_json(body[len(PROBE_PREFIX):])
+    core.exact_keys(request, ("main_sha",))
+    core.require(request["main_sha"] == current, "nightly probe main drift")
+    return comment, core.sha256(body.encode("utf-8"))
+
+
+def probe(env, current, *, token, clock=lambda: dt.datetime.now(dt.timezone.utc)):
+    """Actual schedule and owner channel, no writer, GitStage or cursor CAS."""
+    probe_context(env, current)
+    now = clock()
+    if not in_window(now):
+        emit("NIGHTLY_PROBE_OUTSIDE_WINDOW", main_sha=current,
+             local_time=now.astimezone(ZONE).isoformat(), destruction_enabled=False)
+        return
+    api = core.ReadOnlyAPI(token)
+    core.main_guard(api, current)
+    delegation.public_repository(api)
+    selected = latest_probe(api, current)
+    core.require(latest_probe(api, current) == selected, "nightly probe selection drift")
+    comment, digest = selected
+    delegation.verify_comment(api, comment)
+    core.main_guard(api, current)
+    core.require(in_window(clock()), "nightly probe window elapsed")
+    emit("NIGHTLY_READ_ONLY_PROBE", main_sha=current, comment_id=comment["id"],
+         comment_sha256=digest, local_time=now.astimezone(ZONE).isoformat(),
+         authorization_verified=False, destruction_enabled=False,
+         **cost(api, core.MAX_API_REQUESTS))
 
 
 def decode_state(raw):
@@ -320,6 +374,10 @@ def main():
     try:
         env = os.environ
         current = core.head()
+        if sys.argv[1:] == ["--probe"]:
+            probe(env, current, token=env.get("GITHUB_TOKEN", ""))
+            return 0
+        core.require(len(sys.argv) == 1, "invalid nightly mode")
         context(env, current)
         if not in_window(dt.datetime.now(dt.timezone.utc)):
             emit("NIGHTLY_OUTSIDE_WINDOW")
