@@ -2,7 +2,8 @@
 
 Digital loans may have authors added from cache/catalogue; their historical
 business digest is not reproducible from ListLoans alone. Return unknown in
-that case, never a manufactured equal/different result. No rights or I/O.
+that case for historical digests. The distinct loan_inventory_v1 projection
+uses identifiers/title/medium only. No rights or I/O.
 """
 import json
 import re
@@ -41,7 +42,7 @@ def _coordinate(method, url, branch, account_id):
         return False
 
 
-def _physical_projection(rows):
+def _branch_projection(rows, medium=""):
     result = []
     seen = set()
     for row in rows:
@@ -54,12 +55,13 @@ def _physical_projection(rows):
         if loan_id in seen:
             return None
         seen.add(loan_id)
-        result.append((loan_id, record_id, str(row.get("Title") or "Sans titre"), ""))
+        result.append((loan_id, record_id, str(row.get("Title") or "Sans titre"), medium))
     return tuple(result)
 
 
-def parse_projection(capability, read, *, coordinates, account_id):
-    if (capability != "loans" or type(account_id) is not str
+def parse_projection(capability, read, *, coordinates, account_id, projection_kind=None):
+    if (projection_kind not in (None, "loan_inventory_v1")
+            or capability != "loans" or type(account_id) is not str
             or not 1 <= len(account_id) <= 256
             or type(coordinates) is not tuple or len(coordinates) != 2):
         return None
@@ -80,6 +82,15 @@ def parse_projection(capability, read, *, coordinates, account_id):
             branches.append(inspect_loan_rows(data))
     except (LoanEnvelopeError, ValueError, UnicodeError, RecursionError):
         return None
+    if projection_kind == "loan_inventory_v1":
+        digital = _branch_projection(branches[0], "digital")
+        physical = _branch_projection(branches[1], "physical")
+        if digital is None or physical is None:
+            return None
+        combined = digital + physical
+        if len({row[0] for row in combined}) != len(combined):
+            return None
+        return combined
     if branches[0]:
         return None
-    return _physical_projection(branches[1])
+    return _branch_projection(branches[1])

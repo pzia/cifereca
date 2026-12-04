@@ -167,6 +167,10 @@ def _execute_replay(envelope):
     entries = envelope["entries"]
     capability = envelope["capability"]
     recorded_account = envelope.get("recorded_account")
+    projection_kind = envelope.get("projection_kind")
+    if "projection_kind" in envelope and (projection_kind != "loan_inventory_v1"
+            or capability != "loans"):
+        raise ValueError("replay_projection_kind")
     if "recorded_account" in envelope and (type(recorded_account) is not str
             or not 1 <= len(recorded_account) <= 256):
         raise ValueError("replay_coordinates")
@@ -235,15 +239,19 @@ def _execute_replay(envelope):
     parser = sources[-1][0].__dict__.get("parse_projection")
     if not callable(parser):
         raise ValueError("replay_entrypoint")
-    if recorded_account is None:
-        rows = parser(capability, read)
-    else:
+    options = {}
+    if recorded_account is not None:
         # Exact coordinates of this admitted tape only, no headers or new I/O.
-        rows = parser(capability, read, coordinates=tuple(row[:2] for row in tape),
-                      account_id=recorded_account)
+        options.update(coordinates=tuple(row[:2] for row in tape), account_id=recorded_account)
+    if projection_kind is not None:
+        options["projection_kind"] = projection_kind
+    rows = parser(capability, read, **options)
     if failed or cursor != len(tape):
         raise ValueError("replay_incomplete")
     digest = projection_digest(rows)
+    if projection_kind == "loan_inventory_v1" and (digest is None
+            or any(row[3] not in ("digital", "physical") for row in rows)):
+        raise ValueError("replay_projection")
     if digest is None:
         raise ValueError("replay_projection")
     return {"digest": digest, "rows": len(rows)}

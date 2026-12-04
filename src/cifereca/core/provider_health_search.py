@@ -74,7 +74,8 @@ def begin_public_search(service, session, identity, *, capability="search"):
                 _installed_version(service, scope.provider))
 
 
-def finish_public_search(service, session, identity, call, outcome, *, rows=(), business_digest=None):
+def finish_public_search(service, session, identity, call, outcome, *, rows=(), business_digest=None,
+                         loan_inventory_digest_v1=None):
     if call is None or outcome is None:
         return
     with service._source_context_lock:
@@ -84,7 +85,8 @@ def finish_public_search(service, session, identity, call, outcome, *, rows=(), 
             return
         observation = Observation(Outcome(outcome), version,
                                   datetime.now(timezone.utc).isoformat(), reference,
-                                  business_digest=business_digest)
+                                  business_digest=business_digest,
+                                  loan_inventory_digest_v1=loan_inventory_digest_v1)
         health = service._provider_health
         health.observe(scope, observation, lease=lease)
         if scope.capability == "search" and outcome == "success":
@@ -197,7 +199,9 @@ def finish_account_read(service, session, account, call, outcome, *, rows=(), lo
         if exact == call[1]:
             finish_public_search(service, session,
                                  SimpleNamespace(identity_id=account.identity_id), call, outcome, rows=rows,
-                                 business_digest=_loan_digest(loan_snapshot, account))
+                                 business_digest=_loan_digest(loan_snapshot, account),
+                                 loan_inventory_digest_v1=_inventory_digest(loan_snapshot, account)
+                                 if call[1].capability == "loans" else None)
     except Exception:
         pass
 
@@ -262,3 +266,10 @@ def _loan_digest(snapshot, account):
         return None
     from .provider_health_replay import loan_snapshot_digest
     return loan_snapshot_digest(snapshot, account)
+
+
+def _inventory_digest(snapshot, account):
+    if snapshot is None:
+        return None
+    from .provider_health_replay import loan_inventory_digest_v1
+    return loan_inventory_digest_v1(snapshot, account)

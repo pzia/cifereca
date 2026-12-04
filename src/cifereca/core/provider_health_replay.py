@@ -172,7 +172,7 @@ def compare_business_projection(baseline, replayed, *, baseline_version, replay_
 
 
 
-def loan_snapshot_digest(snapshot, account):
+def _complete_loan_snapshot_rows(snapshot, account):
     from ..plugin_api.loan_inventory import LoanInventorySnapshot
     try:
         if (type(snapshot) is not LoanInventorySnapshot or snapshot.status != "success"
@@ -183,13 +183,44 @@ def loan_snapshot_digest(snapshot, account):
                     snapshot.scope.identity_id) != (account.provider_id, account.credential_id,
                                                     account.unique_id, account.identity_id)):
             return None
-        return projection_digest(tuple((row.id, row.record_id, row.title, row.author or "")
-                                       for row in snapshot.loans))
+        return snapshot.loans
     except (ValueError, TypeError, AttributeError):
         return None
 
 
-def _run_isolated_replay(modules, entries, capability, *, recorded_account=None):
+def loan_snapshot_digest(snapshot, account):
+    rows = _complete_loan_snapshot_rows(snapshot, account)
+    if rows is None:
+        return None
+    try:
+        return projection_digest(tuple((row.id, row.record_id, row.title, row.author or "")
+                                       for row in rows))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def loan_inventory_digest_v1(snapshot, account):
+    """Separate descriptive inventory identity, never an enriched business digest.
+
+    Complete typed inventory and exact scope are mandatory. No dates, author,
+    availability, rights or delivery claim is inferred by comparing this hash.
+    """
+    rows = _complete_loan_snapshot_rows(snapshot, account)
+    if rows is None:
+        return None
+    try:
+        media = {branch.medium for branch in snapshot.branches}
+        if any(type(row.medium) is not str or row.medium not in ("digital", "physical")
+               or row.medium not in media for row in rows):
+            return None
+        return projection_digest(tuple((row.id, row.record_id, row.title, row.medium)
+                                       for row in rows))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _run_isolated_replay(modules, entries, capability, *, recorded_account=None,
+                         projection_kind=None):
     from pathlib import Path
     import subprocess
     import sys
@@ -197,6 +228,8 @@ def _run_isolated_replay(modules, entries, capability, *, recorded_account=None)
     envelope = {"modules": modules, "entries": entries, "capability": capability}
     if recorded_account is not None:
         envelope["recorded_account"] = recorded_account
+    if projection_kind is not None:
+        envelope["projection_kind"] = projection_kind
     wire = json.dumps(envelope,
                       ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     if len(wire) > MAX_REPLAY_REQUEST_BYTES:
@@ -261,6 +294,18 @@ def _declared_coordinates(record):
     return value
 
 
+def _declared_inventory_projection(record):
+    value = vars(type(record.service)).get("health_replay_loan_inventory_v1", False)
+    if type(value) is not bool:
+        raise ReplayUnavailable("replay_projection_kind")
+    return value
+
+
+def _valid_digest(value):
+    return (type(value) is str and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+
 def replay_archived_observation(manager, scope, capability, evidence_ref, payload):
     """One exact historical capture, one isolated parser, no live session."""
     unknown = {"outcome": "unknown"}
@@ -268,11 +313,9 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
         checked = project_archived_http_zip(payload, include_binary=True, source_session_ref=evidence_ref)
         with ZipFile(BytesIO(checked)) as archive:
             meta = json.loads(archive.read("index.json"))["health_observation"]
-        baseline = meta.get("business_digest")
         version = meta.get("version")
         if (meta.get("schema") != "cifereca.health-observation/1"
-                or meta.get("capability") != capability or type(baseline) is not str
-                or len(baseline) != 64 or any(c not in "0123456789abcdef" for c in baseline)
+                or meta.get("capability") != capability
                 or type(version) is not str or not version or version == "unknown"):
             return unknown
         with manager.hold_descriptive_lifecycle():
@@ -286,6 +329,12 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
             modules = _declared_modules(manager, record)
             producer = _declared_producer(record)
             coordinates = _declared_coordinates(record)
+            inventory_supported = _declared_inventory_projection(record)
+        inventory = (inventory_supported and capability == "loans"
+                     and meta.get("loan_inventory_digest_v1") is not None)
+        baseline = meta.get("loan_inventory_digest_v1" if inventory else "business_digest")
+        if not _valid_digest(baseline):
+            return unknown
         if type(replay_version) is not str or not replay_version or replay_version == "unknown":
             return unknown
         tape = CapturedReadTransport(checked, evidence_ref=evidence_ref, producer=producer)
@@ -294,10 +343,12 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
                 account = scope.account_id
                 if type(account) is not str or not 1 <= len(account) <= 256:
                     return unknown
-                actual = _run_isolated_replay(modules, tape.isolated_entries(), capability,
-                                              recorded_account=account)
+                options = {"recorded_account": account}
             else:
-                actual = _run_isolated_replay(modules, tape.isolated_entries(), capability)
+                options = {}
+            if inventory:
+                options["projection_kind"] = "loan_inventory_v1"
+            actual = _run_isolated_replay(modules, tape.isolated_entries(), capability, **options)
         finally:
             tape.close()
         with manager.hold_descriptive_lifecycle():
@@ -307,9 +358,16 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
                     or current.descriptor.version != replay_version
                     or _declared_modules(manager, current) != modules
                     or _declared_producer(current) != producer
-                    or _declared_coordinates(current) != coordinates):
+                    or _declared_coordinates(current) != coordinates
+                    or _declared_inventory_projection(current) != inventory_supported):
                 return unknown
-        return {"outcome": "equal" if actual["digest"] == baseline else "different",
+        equal = actual["digest"] == baseline
+        if inventory:
+            return {"outcome": "inventory_equal" if equal else "inventory_different",
+                    "projection": "loan_inventory_v1",
+                    "observed_version": version, "replay_version": replay_version,
+                    "rows": actual["rows"]}
+        return {"outcome": "equal" if equal else "different",
                 "observed_version": version, "replay_version": replay_version,
                 "rows": actual["rows"], "empty_attested": actual["rows"] == 0}
     except Exception:

@@ -658,6 +658,8 @@ class _DiagnosticsPort(_Port):
                                    in health.book_witnesses(exact)
                                    if version == observation.version and ref == source_ref],
             }
+            if observation.loan_inventory_digest_v1 is not None:
+                snapshot["health_observation"]["loan_inventory_digest_v1"] = observation.loan_inventory_digest_v1
             payload = build_http_trace_zip(snapshot)
             self._check_selection(scope, capability, source_ref, None, generation)
             if HTTP_TRACE.status()["active"] is not True:
