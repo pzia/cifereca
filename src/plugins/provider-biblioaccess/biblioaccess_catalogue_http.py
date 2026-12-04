@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 import httpx
 from cifereca.plugin_api import HTTPX_TRANSPORT
 from biblioaccess_metadata import BibliographicNotice, parse_book_metadata
-from biblioaccess_observations import (
+from biblioaccess_scraping_catalogue import (
     MAX_HTML_BYTES, MAX_PAGE_INDEX, _SUMMARY_PATH, _parts, _search_coordinates,
     classify_search_response, extract_catalogue_links, extract_summary_catalogue_links,
     search_summary_url,

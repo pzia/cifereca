@@ -41,7 +41,7 @@ def update_navigation_buttons(host: NavigationHost) -> None:
 
 
 def visit_route(host: NavigationHost, route: str) -> None:
-    if getattr(host, "_closed", False) or route not in host._pages:
+    if getattr(host, "_closed", False) or route == "youth" or route not in host._pages:
         return
     if not getattr(host, "_restoring_navigation", False):
         state = host._navigation_state(route)
@@ -58,6 +58,13 @@ def visit_route(host: NavigationHost, route: str) -> None:
 def restore_navigation_state(host: NavigationHost, state: NavigationState | None) -> None:
     if getattr(host, "_closed", False):
         return
+    if state is not None and state.route == "youth":
+        # Do not replay an old profile or query from the retired route.
+        if "search" in host._pages:
+            state = NavigationState("search")
+        else:
+            host._update_navigation_buttons()
+            return
     if state is None or state.route not in host._pages:
         host._update_navigation_buttons()
         return
@@ -123,6 +130,8 @@ def nav_selected(host: NavigationHost, _listbox: Any, row: Any) -> None:
 
 def navigate(host: NavigationHost, route: str) -> None:
     if getattr(host, "_closed", False):
+        return
+    if route == "youth":
         return
     row = host.nav_rows.get(route)
     if row:

@@ -58,11 +58,18 @@ class CapturedReadTransport(httpx.BaseTransport):
                             or entry["response_body"]["observed_bytes"] != entry["response_body"]["stored_bytes"]):
                         raise ReplayUnavailable("replay_incomplete")
                     headers = _headers(res["headers"])
-                    # Compressed transport needs a separately bounded decoder;
-                    # never silently certify compressed or truncated responses.
-                    if any(k == b"content-encoding" and v.lower().strip() != b"identity"
-                           for k, v in headers):
+                    # Only a single attested Brotli encoding is supported.
+                    # Buffered HTTPX content is already decoded. Never guess
+                    # the representation from bytes or retry after failure.
+                    encodings = [v.lower().strip() for k, v in headers if k == b"content-encoding"]
+                    if len(encodings) > 1 or (encodings and encodings[0] not in (b"identity", b"br")):
                         raise ReplayUnavailable("replay_encoding")
+                    encoding = "identity"
+                    if encodings == [b"br"]:
+                        representation = entry["response_body"].get("representation")
+                        if representation not in ("transport_bytes", "httpx_buffered_content"):
+                            raise ReplayUnavailable("replay_encoding")
+                        encoding = "br" if representation == "transport_bytes" else "buffered-br"
                     status = res["status_code"]
                     if type(status) is not int or not 100 <= status <= 599:
                         raise ReplayUnavailable("replay_metadata")
@@ -70,7 +77,7 @@ class CapturedReadTransport(httpx.BaseTransport):
                     if type(url) is not str or httpx.URL(url).scheme not in ("http", "https"):
                         raise ReplayUnavailable("replay_metadata")
                     entries.append((req["method"], url, _headers(req["headers"]),
-                                    status, headers, archive.read(entry["response_body"]["blob"])))
+                                    status, headers, archive.read(entry["response_body"]["blob"]), encoding))
                 self._entries = tuple(entries)
         except ReplayUnavailable:
             raise
@@ -81,7 +88,10 @@ class CapturedReadTransport(httpx.BaseTransport):
         if self._closed or self._failed or self._cursor >= len(self._entries):
             self._failed = True
             raise ReplayUnavailable("replay_unmatched_request")
-        method, url, headers, status, response_headers, body = self._entries[self._cursor]
+        method, url, headers, status, response_headers, body, encoding = self._entries[self._cursor]
+        if encoding != "identity":
+            self._failed = True
+            raise ReplayUnavailable("replay_encoding")
         if (request.method != method or str(request.url) != url
                 or tuple((k.lower(), v) for k, v in request.headers.raw) != headers
                 or request.read() != b""):
@@ -95,7 +105,10 @@ class CapturedReadTransport(httpx.BaseTransport):
         if self._closed or self._failed or self._cursor >= len(self._entries):
             self._failed = True
             raise ReplayUnavailable("replay_unmatched_request")
-        recorded_method, recorded_url, _, status, headers, body = self._entries[self._cursor]
+        recorded_method, recorded_url, _, status, headers, body, encoding = self._entries[self._cursor]
+        if encoding != "identity":
+            self._failed = True
+            raise ReplayUnavailable("replay_encoding")
         if (method, url) != (recorded_method, recorded_url):
             self._failed = True
             raise ReplayUnavailable("replay_unmatched_request")
@@ -115,7 +128,7 @@ class CapturedReadTransport(httpx.BaseTransport):
         total = 0
         if self._closed or self._failed or self._cursor or not 1 <= len(self._entries) <= 32:
             raise ReplayUnavailable("replay_incomplete")
-        for method, url, _, status, headers, body in self._entries:
+        for method, url, _, status, headers, body, encoding in self._entries:
             total += len(body)
             if total > 4 * 1024 * 1024:
                 raise ReplayUnavailable("replay_body_limit")
@@ -123,7 +136,10 @@ class CapturedReadTransport(httpx.BaseTransport):
             if len(content_types) > 1:
                 raise ReplayUnavailable("replay_metadata")
             content_type = content_types[0].decode("latin-1") if content_types else ""
-            entries.append((method, url, status, content_type, b64encode(body).decode("ascii")))
+            row = (method, url, status, content_type, b64encode(body).decode("ascii"))
+            # The worker alone decodes raw Brotli, under existing limits.
+            # The archive and its wire body are never rewritten.
+            entries.append((*row, "br") if encoding == "br" else row)
         return entries
 
     def require_complete(self):
@@ -172,7 +188,7 @@ def compare_business_projection(baseline, replayed, *, baseline_version, replay_
 
 
 
-def loan_snapshot_digest(snapshot, account):
+def _complete_loan_snapshot_rows(snapshot, account):
     from ..plugin_api.loan_inventory import LoanInventorySnapshot
     try:
         if (type(snapshot) is not LoanInventorySnapshot or snapshot.status != "success"
@@ -183,18 +199,54 @@ def loan_snapshot_digest(snapshot, account):
                     snapshot.scope.identity_id) != (account.provider_id, account.credential_id,
                                                     account.unique_id, account.identity_id)):
             return None
-        return projection_digest(tuple((row.id, row.record_id, row.title, row.author or "")
-                                       for row in snapshot.loans))
+        return snapshot.loans
     except (ValueError, TypeError, AttributeError):
         return None
 
 
-def _run_isolated_replay(modules, entries, capability):
+def loan_snapshot_digest(snapshot, account):
+    rows = _complete_loan_snapshot_rows(snapshot, account)
+    if rows is None:
+        return None
+    try:
+        return projection_digest(tuple((row.id, row.record_id, row.title, row.author or "")
+                                       for row in rows))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def loan_inventory_digest_v1(snapshot, account):
+    """Separate descriptive inventory identity, never an enriched business digest.
+
+    Complete typed inventory and exact scope are mandatory. No dates, author,
+    availability, rights or delivery claim is inferred by comparing this hash.
+    """
+    rows = _complete_loan_snapshot_rows(snapshot, account)
+    if rows is None:
+        return None
+    try:
+        media = {branch.medium for branch in snapshot.branches}
+        if any(type(row.medium) is not str or row.medium not in ("digital", "physical")
+               or row.medium not in media for row in rows):
+            return None
+        return projection_digest(tuple((row.id, row.record_id, row.title, row.medium)
+                                       for row in rows))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _run_isolated_replay(modules, entries, capability, *, recorded_account=None,
+                         projection_kind=None):
     from pathlib import Path
     import subprocess
     import sys
     from .notice_consolidator_worker import MAX_REPLAY_REQUEST_BYTES, MAX_RESPONSE_BYTES
-    wire = json.dumps({"modules": modules, "entries": entries, "capability": capability},
+    envelope = {"modules": modules, "entries": entries, "capability": capability}
+    if recorded_account is not None:
+        envelope["recorded_account"] = recorded_account
+    if projection_kind is not None:
+        envelope["projection_kind"] = projection_kind
+    wire = json.dumps(envelope,
                       ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     if len(wire) > MAX_REPLAY_REQUEST_BYTES:
         raise ReplayUnavailable("replay_request_limit")
@@ -233,6 +285,43 @@ def _declared_modules(manager, record):
     return tuple((name, snapshot["files"][name + ".py"].decode("utf-8")) for name in declaration)
 
 
+def _declared_producer(record):
+    """One exact producer of the already scope-bound observation.
+
+    An installed provider may declare its transport's producer name when it
+    differs from the descriptor ID. This is not a wildcard, scope selector,
+    or permission to replay another observation. The archive's exact task,
+    scope and complete ordered tape remain mandatory.
+    """
+    import re
+    producer = vars(type(record.service)).get(
+        "health_replay_producer", record.descriptor.id)
+    if (type(producer) is not str
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", producer) is None):
+        raise ReplayUnavailable("replay_producer")
+    return producer
+
+
+def _declared_coordinates(record):
+    """Explicit opt-in to recorded URL coordinates inside the isolated worker."""
+    value = vars(type(record.service)).get("health_replay_recorded_coordinates", False)
+    if type(value) is not bool:
+        raise ReplayUnavailable("replay_coordinates")
+    return value
+
+
+def _declared_inventory_projection(record):
+    value = vars(type(record.service)).get("health_replay_loan_inventory_v1", False)
+    if type(value) is not bool:
+        raise ReplayUnavailable("replay_projection_kind")
+    return value
+
+
+def _valid_digest(value):
+    return (type(value) is str and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+
 def replay_archived_observation(manager, scope, capability, evidence_ref, payload):
     """One exact historical capture, one isolated parser, no live session."""
     unknown = {"outcome": "unknown"}
@@ -240,11 +329,9 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
         checked = project_archived_http_zip(payload, include_binary=True, source_session_ref=evidence_ref)
         with ZipFile(BytesIO(checked)) as archive:
             meta = json.loads(archive.read("index.json"))["health_observation"]
-        baseline = meta.get("business_digest")
         version = meta.get("version")
         if (meta.get("schema") != "cifereca.health-observation/1"
-                or meta.get("capability") != capability or type(baseline) is not str
-                or len(baseline) != 64 or any(c not in "0123456789abcdef" for c in baseline)
+                or meta.get("capability") != capability
                 or type(version) is not str or not version or version == "unknown"):
             return unknown
         with manager.hold_descriptive_lifecycle():
@@ -256,11 +343,36 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
             service = record.service
             replay_version = record.descriptor.version
             modules = _declared_modules(manager, record)
+            producer = _declared_producer(record)
+            coordinates = _declared_coordinates(record)
+            inventory_supported = _declared_inventory_projection(record)
+        inventory = (inventory_supported and capability == "loans"
+                     and meta.get("loan_inventory_digest_v1") is not None)
+        baseline = meta.get("loan_inventory_digest_v1" if inventory else "business_digest")
+        if not _valid_digest(baseline):
+            return unknown
         if type(replay_version) is not str or not replay_version or replay_version == "unknown":
             return unknown
-        tape = CapturedReadTransport(checked, evidence_ref=evidence_ref, producer=scope.provider_id)
+        tape = CapturedReadTransport(checked, evidence_ref=evidence_ref, producer=producer)
         try:
-            actual = _run_isolated_replay(modules, tape.isolated_entries(), capability)
+            if coordinates:
+                account = scope.account_id
+                if type(account) is not str or len(account) > 256:
+                    return unknown
+                if account == "":
+                    # Vault authorizes the exact live primary account before
+                    # invoking replay. The installed descriptor must still
+                    # attest the empty-borrower convention.
+                    from ..providers.base import ProviderDescriptor
+                    if (type(record.descriptor) is not ProviderDescriptor
+                            or not record.descriptor.existing_primary_loan_account_alias):
+                        return unknown
+                options = {"recorded_account": account}
+            else:
+                options = {}
+            if inventory:
+                options["projection_kind"] = "loan_inventory_v1"
+            actual = _run_isolated_replay(modules, tape.isolated_entries(), capability, **options)
         finally:
             tape.close()
         with manager.hold_descriptive_lifecycle():
@@ -268,9 +380,18 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
             if (current is not record or current.service is not service or not current.enabled
                     or current.state not in ("ready", "degraded")
                     or current.descriptor.version != replay_version
-                    or _declared_modules(manager, current) != modules):
+                    or _declared_modules(manager, current) != modules
+                    or _declared_producer(current) != producer
+                    or _declared_coordinates(current) != coordinates
+                    or _declared_inventory_projection(current) != inventory_supported):
                 return unknown
-        return {"outcome": "equal" if actual["digest"] == baseline else "different",
+        equal = actual["digest"] == baseline
+        if inventory:
+            return {"outcome": "inventory_equal" if equal else "inventory_different",
+                    "projection": "loan_inventory_v1",
+                    "observed_version": version, "replay_version": replay_version,
+                    "rows": actual["rows"]}
+        return {"outcome": "equal" if equal else "different",
                 "observed_version": version, "replay_version": replay_version,
                 "rows": actual["rows"], "empty_attested": actual["rows"] == 0}
     except Exception:
