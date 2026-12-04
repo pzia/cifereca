@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from cifereca import http_trace
+from cifereca.core import provider_health_replay as replay_module
 from cifereca.core.provider_health_replay import (
     loan_snapshot_digest, loan_inventory_digest_v1, projection_digest,
     replay_archived_observation, _run_isolated_replay, ReplayUnavailable,
@@ -56,21 +57,11 @@ def test_enrichment_changes_only_historical_digest():
     assert loan_inventory_digest_v1(inventory("Author", partial=True), a) is None
 
 
-@pytest.mark.parametrize("kind,declared,scope_account,expected", (
-    ("inventory", True, "linked", "inventory_equal"),
-    ("different", True, "linked", "inventory_different"),
-    ("legacy", True, "linked", "unknown"),
-    ("invalid", True, "linked", "unknown"),
-    ("inventory", False, "linked", "unknown"),
-    ("inventory", True, "other", "unknown"),
-    ("inventory", True, "", "inventory_equal"),
-    ("inventory", True, "primary", "inventory_equal"),
-))
-def test_exact_archived_digest_selection(monkeypatch, kind, declared, scope_account, expected):
+@pytest.fixture
+def published_paris(monkeypatch):
     root = ROOT
     monkeypatch.syspath_prepend(str(root))
     plugin = importlib.import_module("cifereca_paris").PLUGIN
-    monkeypatch.setattr(type(plugin), "health_replay_loan_inventory_v1", declared)
     provider = plugin.descriptor.id
     manifest = load_manifest(root / "cifereca-plugin.json")
     descriptor = next(d for d in manifest.plugins if d.type == "provider.library")
@@ -89,6 +80,27 @@ def test_exact_archived_digest_selection(monkeypatch, kind, declared, scope_acco
     )
     assert descriptor.id != provider
     assert provider == "paris"
+    return manager, library, record, plugin
+
+
+@pytest.mark.parametrize("kind,declared,scope_account,expected,mutation", (
+    ("inventory", True, "linked", "inventory_equal", None),
+    ("different", True, "linked", "inventory_different", None),
+    ("legacy", True, "linked", "unknown", None),
+    ("invalid", True, "linked", "unknown", None),
+    ("inventory", False, "linked", "unknown", None),
+    ("inventory", True, "other", "unknown", None),
+    ("inventory", True, "", "inventory_equal", None),
+    ("inventory", True, "primary", "inventory_equal", None),
+    ("inventory", True, "", "unknown", "epoch"),
+    ("inventory", True, "", "unknown", "publication"),
+    ("inventory", True, "", "unknown", "disabled"),
+    ("inventory", True, "", "unknown", "registry"),
+))
+def test_exact_archived_digest_selection(monkeypatch, published_paris, kind, declared, scope_account, expected, mutation):
+    manager, library, record, plugin = published_paris
+    descriptor = record.descriptor
+    monkeypatch.setattr(type(plugin), "health_replay_loan_inventory_v1", declared)
     recorded_account = "linked" if scope_account == "other" else scope_account
     monkeypatch.setattr(http_trace, "_trace_active", lambda: True)
     capture = http_trace.HTTPTraceCapture()
@@ -115,13 +127,63 @@ def test_exact_archived_digest_selection(monkeypatch, kind, declared, scope_acco
     elif kind == "invalid":
         meta["loan_inventory_digest_v1"] = "invalid"
     snapshot["health_observation"] = meta
+    worker_receipts = []
+    if mutation is not None:
+        real_worker = replay_module._run_isolated_replay
+
+        def worker(*args, **kwargs):
+            result = real_worker(*args, **kwargs)
+            worker_receipts.append(result)
+            if mutation == "epoch":
+                library._source_context_epoch = 1
+            elif mutation == "publication":
+                old = library._attached_direct_providers["paris"]
+                library._attached_direct_providers["paris"] = tuple(list(old))
+                assert library._attached_direct_providers["paris"] is not old
+            elif mutation == "disabled":
+                record.enabled = False
+            elif mutation == "registry":
+                library.registry.maybe_get = lambda key: None
+            return result
+
+        monkeypatch.setattr(replay_module, "_run_isolated_replay", worker)
     result = replay_archived_observation(manager, CaptureScope("paris", "i", scope_account, "owner"),
                                          "loans", ref, http_trace.build_http_trace_zip(snapshot), library=library)
+    if mutation is not None:
+        assert worker_receipts == [{"digest": meta["loan_inventory_digest_v1"], "rows": 1}]
     if expected == "unknown":
         assert result == {"outcome": "unknown"}
     else:
         assert result == {"outcome":expected, "projection":"loan_inventory_v1",
                           "observed_version":"1", "replay_version":descriptor.version, "rows":1}
+
+
+def test_published_source_preserves_business_identity_and_rejects_revocation(monkeypatch, published_paris):
+    from cifereca.core import provider_health_source
+
+    manager, library, record, _ = published_paris
+    snapshot = replay_module.snapshot_published_provider_source(manager, library, "paris")
+    assert snapshot is not None
+    assert snapshot["provider_id"] == "paris"
+    assert snapshot["plugin_id"] == record.descriptor.id == "provider.paris"
+    assert snapshot["version"] == record.descriptor.version
+    assert snapshot["files"]["cifereca-plugin.json"] == (ROOT / "cifereca-plugin.json").read_bytes()
+    assert set(name + ".py" for name in MODULES) <= snapshot["files"].keys()
+    assert replay_module.snapshot_published_provider_source(manager, library, "provider.paris") is None
+
+    actual_snapshot = provider_health_source.snapshot_provider_source
+    calls = []
+
+    def revoked(manager_arg, plugin_id):
+        result = actual_snapshot(manager_arg, plugin_id)
+        calls.append(plugin_id)
+        assert result is not None
+        library._provider_plugin_ids.pop("paris")
+        return result
+
+    monkeypatch.setattr(provider_health_source, "snapshot_provider_source", revoked)
+    assert replay_module.snapshot_published_provider_source(manager, library, "paris") is None
+    assert calls == ["provider.paris"]
 
 
 @pytest.mark.parametrize("operation", ("open('/etc/passwd').read()", "import socket"))
