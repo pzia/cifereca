@@ -1536,6 +1536,84 @@ def main() -> int:
     # matched desktop. Native 760/1366 control probes independently cover
     # geometry, focus, exact row binding and provenance.
     preference_receipt = {}
+    # Only closed labels are eligible for the public receipt. Preserve
+    # actual counters per session, including calls to the other profile.
+    preference_io_phases = ("strict_before_handler", "strict_handler",
+                            "strict_deferred", "reversal_before_handler",
+                            "reversal_handler", "reversal_deferred")
+
+    def preference_changed(before, after):
+        changed = []
+        if before[0] != after[0]:
+            changed.append("local_search")
+        for index, name in enumerate(("provider_search", "holdings", "borrow")):
+            if any(a[index] != b[index] for a, b in zip(after[1], before[1])):
+                changed.append(name)
+        if before[2] != after[2]:
+            changed.append("http")
+        return changed
+
+    def observe_preference_toggle(original, owner, contribution, strict):
+        prefix = "strict" if strict else "reversal"
+        # Capture both boundaries of the actual GTK signal handler, not
+        # merely the return of XTEST which queues events asynchronously.
+        before = preference_counts()
+        diagnostics = result.setdefault("p0_2311_io_phases", {})
+        diagnostics[prefix + "_before_handler"] = preference_changed(
+            preference_receipt["keyboard_counts"], before)
+        preference_receipt["io_phase"] = prefix + "_handler"
+        try:
+            return original(owner, contribution, strict)
+        finally:
+            after = preference_counts()
+            diagnostics[prefix + "_handler"] = preference_changed(before, after)
+            preference_receipt["handler_counts"] = after
+            preference_receipt["io_phase"] = prefix + "_deferred"
+
+    def record_preference_admission(category):
+        phase = preference_receipt.get("io_phase")
+        if phase not in preference_io_phases:
+            return
+        admitted = result.setdefault("p0_2311_io_admissions", {}).setdefault(phase, [])
+        if category not in admitted:
+            admitted.append(category)
+
+    def install_preference_observers(loader):
+        from unittest.mock import patch
+        from cifereca.gui import search_personalization_contribution as module
+        original_toggle = module.apply_strict_toggle
+        original_load = loader.load
+        original_submit = window.runner.submit
+
+        def observed_toggle(owner, contribution, strict):
+            if owner is window and "keyboard_counts" in preference_receipt:
+                return observe_preference_toggle(original_toggle, owner, contribution, strict)
+            return original_toggle(owner, contribution, strict)
+
+        def observed_load(url, callback, **kwargs):
+            # Observe a potential remote admission, not a network request.
+            # Only fixture URLs are inspected; do not retain their values.
+            if (type(url) is str and url.startswith("https://covers.example.test/prefs-")
+                    and kwargs.get("cache_only", False) is not True):
+                if kwargs.get("force", False) or not loader._path(url).is_file():
+                    record_preference_admission("cold_network_enabled_cover")
+                else:
+                    record_preference_admission("warm_network_enabled_cover")
+            return original_load(url, callback, **kwargs)
+
+        def observed_submit(*args, **kwargs):
+            if kwargs.get("kind") == "holdings":
+                record_preference_admission("holdings_task")
+            return original_submit(*args, **kwargs)
+
+        patches = (
+            patch.object(module, "apply_strict_toggle", new=observed_toggle),
+            patch.object(loader, "load", new=observed_load),
+            patch.object(window.runner, "submit", new=observed_submit),
+        )
+        for observer in patches:
+            observer.start()
+        preference_receipt["observers"] = patches
 
     def begin_personalization_receipt():
         result["p0_2311_stage"] = "fixture_setup"
@@ -1584,6 +1662,7 @@ def main() -> int:
                                   mock_client=mock_client, requests=requests,
                                   deadline=monotonic() + 8,
                                   initial_search=paris["camille"].search_calls)
+        install_preference_observers(loader)
         result["p0_2311_stage"] = "submit"
         paris["camille"].personalization_fixture = True
         window.search_controls.set_state(QueryState(text="Serpentine"), notify=False)
@@ -1651,6 +1730,8 @@ def main() -> int:
             assert not loader._path(url).exists()
         result["p0_2311_stage"] = "strict_keyboard"
         preference_receipt["counts"] = preference_counts()
+        preference_receipt["keyboard_counts"] = preference_receipt["counts"]
+        preference_receipt["io_phase"] = "strict_before_handler"
         contribution = preference_receipt["contribution"]
         assert contribution.button.grab_focus()
         assert contribution.button.has_focus()
@@ -1665,9 +1746,14 @@ def main() -> int:
         assert len(preference_keys()) == 1
         assert preference_keys() == preference_receipt["keys"][:1]
         assert window.search_page.selection.get_selected_item() is None
-        assert preference_counts() == preference_receipt["counts"]
+        now = preference_counts()
+        result["p0_2311_io_phases"]["strict_deferred"] = preference_changed(
+            preference_receipt["handler_counts"], now)
+        assert now == preference_receipt["counts"]
         assert preference_loader_idle()
         result["p0_2311_stage"] = "reversal_keyboard"
+        preference_receipt["keyboard_counts"] = now
+        preference_receipt["io_phase"] = "reversal_before_handler"
         assert contribution.button.has_focus()
         device.key("space", True)
         device.key("space", False)
@@ -1682,7 +1768,10 @@ def main() -> int:
         assert tuple(window._remote_search_results) == preference_receipt["source_rows"]
         assert all(current is original for current, original in zip(
             window._remote_search_results, preference_receipt["source_rows"]))
-        assert preference_counts() == preference_receipt["counts"]
+        now = preference_counts()
+        result["p0_2311_io_phases"]["reversal_deferred"] = preference_changed(
+            preference_receipt["handler_counts"], now)
+        assert now == preference_receipt["counts"]
         assert preference_loader_idle()
         assert all(not preference_receipt["loader"]._path(row.thumbnail_url).exists()
                    for row in window._remote_search_results)
@@ -1700,6 +1789,9 @@ def main() -> int:
             "http": after[2] - before[2],
         }
         result["p0_2311_stage"] = "cleanup"
+        preference_receipt["io_phase"] = None
+        for observer in reversed(preference_receipt["observers"]):
+            observer.stop()
         preference_receipt["loader"].client = preference_receipt["original_client"]
         preference_receipt["mock_client"].close()
         preference_receipt["capability"].stop()

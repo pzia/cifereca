@@ -870,6 +870,28 @@ _SEARCH_PREFERENCES_COUNTERS = frozenset({
 })
 
 
+_SEARCH_PREFERENCES_IO_PHASES = frozenset({
+    "strict_before_handler", "strict_handler", "strict_deferred",
+    "reversal_before_handler", "reversal_handler", "reversal_deferred",
+})
+_SEARCH_PREFERENCES_ADMISSIONS = frozenset({
+    "cold_network_enabled_cover", "warm_network_enabled_cover", "holdings_task",
+})
+
+
+def _closed_search_preference_phases(value, allowed_values):
+    if (type(value) is not dict or not value
+            or not set(value).issubset(_SEARCH_PREFERENCES_IO_PHASES)):
+        return None
+    for categories in value.values():
+        if (type(categories) is not list or len(categories) > len(allowed_values)
+                or any(type(category) is not str or category not in allowed_values
+                       for category in categories)
+                or len(set(categories)) != len(categories)):
+            return None
+    return {phase: sorted(categories) for phase, categories in value.items()}
+
+
 def _search_preferences_receipt(source: Path, scenario: str, code: int) -> dict:
     """Closed #2311 synthetic receipt; never export private report content."""
     if scenario != "search-filter-1366":
@@ -894,6 +916,16 @@ def _search_preferences_receipt(source: Path, scenario: str, code: int) -> dict:
             return {}
         if code != 0:
             result = {"search_preferences_last_stage": stage}
+            for private_key, public_key, allowed_values in (
+                ("p0_2311_io_phases", "search_preferences_io_phases",
+                 _SEARCH_PREFERENCES_COUNTERS),
+                ("p0_2311_io_admissions", "search_preferences_io_admissions",
+                 _SEARCH_PREFERENCES_ADMISSIONS),
+            ):
+                observed = _closed_search_preference_phases(
+                    data.get(private_key), allowed_values)
+                if observed is not None:
+                    result[public_key] = observed
             kind = data.get("p0_2311_failure_kind")
             if type(kind) is str and kind in _SEARCH_PREFERENCES_FAILURES:
                 result["search_preferences_failure_kind"] = kind

@@ -1532,6 +1532,25 @@ class SearchPreferencesReceiptTest(unittest.TestCase):
             self.assertEqual(result["search_preferences_probe_line"], line)
             self.assertEqual(result["search_preferences_failure_kind"], "assertion")
             self.assertNotIn("PRIVATE", repr(result))
+            phases = {"strict_before_handler": [], "strict_handler": [],
+                      "strict_deferred": ["http", "holdings"]}
+            admissions = {"strict_handler": ["cold_network_enabled_cover"],
+                          "strict_deferred": ["holdings_task"]}
+            report.write_text(json.dumps({**data, "p0_2311_io_phases": phases,
+                                           "p0_2311_io_admissions": admissions}))
+            result = module.safe_summary(source)["results"][0]
+            self.assertEqual(result["search_preferences_io_phases"],
+                             {key: sorted(value) for key, value in phases.items()})
+            self.assertEqual(result["search_preferences_io_admissions"], admissions)
+            for invalid in ({"PRIVATE": ["http"]}, {"strict_handler": ["PRIVATE"]},
+                            {"strict_handler": [True]}, {"strict_handler": ["http", "http"]},
+                            {"strict_handler": "http"}, {"strict_handler": [1]}):
+                report.write_text(json.dumps({**data, "p0_2311_io_phases": invalid,
+                                               "p0_2311_io_admissions": invalid}))
+                result = module.safe_summary(source)["results"][0]
+                self.assertNotIn("search_preferences_io_phases", result)
+                self.assertNotIn("search_preferences_io_admissions", result)
+                self.assertNotIn("PRIVATE", repr(result))
             for invalid in (True, str(line), 10**9):
                 report.write_text(json.dumps({**data, "p0_2311_probe_line": invalid,
                                                "p0_2311_failure_kind": "PRIVATE"}))
