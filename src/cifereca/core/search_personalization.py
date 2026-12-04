@@ -72,7 +72,14 @@ def preference_evidence(row: dict[str, Any], prefs: IdentityPreferences) -> Sear
     if type(target) is int and 0 <= target < 18:
         ranges = attested_age_ranges(row)
         outcomes = {part.contains(target) for part in ranges}
-        age = ("unknown" if not outcomes else "conflict" if len(outcomes) > 1
+        # Different bounds of the same kind are contradictory even when
+        # this particular target lies in their overlap. Keep the existing
+        # Notice C abstention semantics; never infer an intersection.
+        by_kind = {}
+        for part in ranges:
+            by_kind.setdefault(part.age_kind, set()).add((part.age_min, part.age_max))
+        conflict = len(outcomes) > 1 or any(len(bounds) > 1 for bounds in by_kind.values())
+        age = ("unknown" if not outcomes else "conflict" if conflict
                else "match" if True in outcomes else "incompatible")
     return SearchPreferenceEvidence(language, age, rank, bonus)
 

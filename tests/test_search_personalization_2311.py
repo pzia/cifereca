@@ -63,3 +63,45 @@ def test_wrong_edition_proof_never_matches():
     projected = projection((item,), strict=True)
     assert projected.rows == ()
     assert projected.evidence[0].age == "unknown"
+
+
+def test_same_kind_overlapping_bounds_remain_conflicting():
+    item = row("overlap", "fr", [(8, 12), (9, 14)])
+    projected = projection((item,), strict=True)
+    assert projected.evidence[0].age == "conflict"
+    assert projected.rows == ()
+    assert projection((item,)).rows == (item,)
+
+
+def test_sealed_c_contradictions_and_forged_language_remain_distinct(tmp_path):
+    from contextlib import closing
+    from copy import deepcopy
+    from cifereca.storage import Storage
+    from cifereca.core.notice_c_cover_index import persist_exact_public_search_cover
+    from cifereca.core.notice_c_known_projection import merge_public_notice_c_known_rows
+    from cifereca.core.notice_c_public_search import search_public_notice_c
+    from cifereca.gui.search_personalization_view import primary_c_preference_packet
+    from tests.test_core_p0_4530_public_age_c import original, project
+    from tests.test_core_p0_6366_public_c_sqlite_source_search import persist
+
+    remote = original()
+    remote.metadata["bibliography_evidence"]["youth_age"]["ranges"].append(
+        {"age_min": 8, "age_max": 15, "age_kind": "publisher",
+         "source_label": "8–15 ans"})
+    with closing(Storage(tmp_path / "conflicting-c.sqlite")) as db:
+        source = persist(db, project(remote), at=100)
+        persist_exact_public_search_cover(db, source)
+        item, = merge_public_notice_c_known_rows(
+            [], search_public_notice_c(db, "Même titre", now=100), identity_id="a",
+        )
+        packet = primary_c_preference_packet(item, "a")
+        assert projection((packet,)).evidence[0].age == "conflict"
+        assert projection((packet,), strict=True).rows == ()
+        altered = {**item, "metadata": deepcopy(item["metadata"])}
+        altered["metadata"]["languages"] = ["fr"]
+        forged = primary_c_preference_packet(altered, "a")
+        assert projection((forged,)).evidence[0].language == "unknown"
+        assert projection((primary_c_preference_packet(item, "b"),)).evidence[0].age == "unknown"
+        altered["metadata"]["bibliography_evidence"]["youth_age"]["ranges"][0]["age_min"] = 1
+        assert projection((primary_c_preference_packet(altered, "a"),)).evidence[0].age == "unknown"
+        assert db.entitlements() == db.acquisitions() == db.placements() == []

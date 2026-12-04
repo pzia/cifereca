@@ -11,6 +11,45 @@ from ..core.consultation_scope import ConsultationKind
 from ..identities.models import IdentityPreferences
 
 
+def primary_c_preference_packet(original, identity_id):
+    """Only sealed, exact-source C facts whose mirrors remain identical.
+
+    Deliberately keep contradictory source age ranges for the classifier,
+    not as eligible filter ranges. No alternative source facts are merged.
+    """
+    from ..core.notice_c_known_projection import known_public_primary_facts
+    from ..core.public_search_projection import (
+        PublicLanguageObservation, declared_public_language_observation,
+    )
+    from .search_known_public_c_age import _qualified_primary_age, _same_native
+    packet = {"metadata": {}}
+    if (type(original.get("identity_id")) is not str
+            or original["identity_id"] != identity_id):
+        return packet
+    hit = known_public_primary_facts(original)
+    if hit is None:
+        return packet
+    packet.update(provider_id=hit.provider_id, item_id=hit.record_id)
+    meta = original["metadata"]
+    evidence = meta.get("bibliography_evidence")
+    if type(evidence) is not dict:
+        return packet
+    language = hit.language_observation
+    if type(language) is PublicLanguageObservation:
+        declared = declared_public_language_observation(
+            meta, provider_id=hit.provider_id, scenario=language.scope,
+        )
+        if declared is not None and _same_native(declared.wire(), language.wire()):
+            packet["metadata"]["languages"] = list(declared.languages)
+    age = _qualified_primary_age(hit.age_observation, hit)
+    if (age is not None and _same_native(evidence.get("youth_age"), age.wire())
+            and _same_native(meta.get("youth_age_ranges", []), age.filter_ranges())):
+        # Keep bounds and kinds from the validated observation, including
+        # disagreements, for the preference classifier only.
+        packet["youth_age_ranges"] = age.wire()["ranges"]
+    return packet
+
+
 def personalize_visible_rows(window, rows, objects):
     # No plugin runtime or control has been mounted yet: preserve all legacy
     # ordering, including the historic linguistic ranking, at zero evidence cost.
@@ -48,11 +87,10 @@ def personalize_visible_rows(window, rows, objects):
             # Unknown evidence is still retained in preferred mode.
             packet = {}
         else:
-            packet = dict(original)
             if original.get("source") == "notice_c_public":
-                # Never borrow an age from an alternate edition's C metadata.
-                from .search_known_public_c_age import primary_known_public_c_ages
-                packet["youth_age_ranges"] = primary_known_public_c_ages(original)
+                packet = primary_c_preference_packet(original, current[2])
+            else:
+                packet = dict(original)
         packets.append(packet)
         views[id(packet)] = view
     projected = project_loaded_preferences(
@@ -69,5 +107,10 @@ def personalize_visible_rows(window, rows, objects):
     if contribution.strict:
         caption += " · filtre strict actif"
     contribution.label.set_label(caption)
-    contribution.button.set_sensitive(True)
+    # Do not offer a first strict activation if the loaded cohort carries
+    # no usable evidence. Keep an already-active toggle reversible even
+    # when a later facet change or progressive batch produces zero matches.
+    contribution.button.set_sensitive(
+        contribution.strict or language_known > 0 or age_known > 0
+    )
     return [views[id(packet)] for packet in projected.rows]
