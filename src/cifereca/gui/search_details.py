@@ -255,9 +255,11 @@ def _search_selected(self: SearchDetailHost, row: BookListItem | None) -> None:
                 show = Gtk.Button(label="Disponibilités / téléchargement")
                 show.connect(
                     "clicked",
-                    lambda _b, notice=candidate, key=expected_key, ctx=context: (
+                    lambda _b, notice=candidate, key=expected_key, ctx=context, raw=item: (
                         self._load_known_detail(notice)
-                        if self._search_detail_context_current(key, ctx) else None
+                        if (self._search_detail_context_current(key, ctx)
+                            and self._search_local_objects.get(key) is raw
+                            and key not in self.search_objects) else None
                     ),
                 )
                 actions.append(show)
@@ -339,9 +341,14 @@ def _search_selected(self: SearchDetailHost, row: BookListItem | None) -> None:
     )
 
     def epochs_current() -> bool:
+        # A progressive batch can replace a DTO without changing its ID or
+        # any epoch. The worker may finish, but its old result must not
+        # paint a new occurrence or emit a stale error.
         return (not getattr(self, "_closed", False)
                 and self.service is holdings_core
                 and request_scope.current(holdings_core)
+                and self.search_objects.get(row.key) is item
+                and row.key not in self._search_local_objects
                 and source_epochs == (
             getattr(self.service, "_account_context_epoch", None),
             getattr(self.service, "_source_context_epoch", None),
@@ -554,6 +561,7 @@ def _load_known_detail(self: SearchDetailHost, item):
     # holdings request, even if the selected list key stays unchanged.
     self._search_detail_request_generation += 1
     selected = self._selected_search_id
+    known_source = getattr(self, "_search_local_objects", {}).get(selected)
     context = self._search_detail_request_context()
     holdings_core = self.service
     holdings_query = self._last_search_query
@@ -573,6 +581,9 @@ def _load_known_detail(self: SearchDetailHost, item):
         return (not getattr(self, "_closed", False)
                 and self.service is holdings_core
                 and request_scope.current(holdings_core)
+                and (known_source is None or (
+                    self._search_local_objects.get(selected) is known_source
+                    and selected not in self.search_objects))
                 and source_epochs == (
             getattr(self.service, "_account_context_epoch", None),
             getattr(self.service, "_source_context_epoch", None),

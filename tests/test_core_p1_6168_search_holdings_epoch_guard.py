@@ -222,3 +222,45 @@ def test_epoch_guard_is_worker_only_not_authority_on_loan_or_entitlement():
         assert "self._apply_search_detail(" in code
         assert "borrow(" not in code
         assert "acquire(" not in code
+
+
+@pytest.mark.parametrize("change", ["equal", "edition", "removed", "collision"])
+def test_remote_holdings_delivery_requires_original_registry_occurrence(change):
+    from dataclasses import replace
+    owner, row, source, requests, commands, shown = host()
+    controller("_search_selected")(owner, row)
+    _label, work, done, error = requests[0][0]
+    returned = work()
+    if change == "equal":
+        owner.search_objects[row.key] = replace(source)
+    elif change == "edition":
+        owner.search_objects[row.key] = replace(source, record_id="other-edition")
+    elif change == "removed":
+        del owner.search_objects[row.key]
+    else:
+        owner._search_local_objects[row.key] = {"key": row.key}
+    done(returned)
+    error(RuntimeError("obsolete"))
+    assert shown == []
+    assert len(commands) == 1
+
+
+@pytest.mark.parametrize("change", ["equal", "removed", "collision"])
+def test_known_holdings_delivery_requires_original_registry_occurrence(change):
+    owner, row, source, requests, commands, shown = host()
+    owner.search_objects = {}
+    owner._selected_search_id = row.key
+    raw = {"key": row.key}
+    owner._search_local_objects[row.key] = raw
+    controller("_load_known_detail")(owner, source)
+    _label, work, done = requests[0][0]
+    returned = work()
+    if change == "equal":
+        owner._search_local_objects[row.key] = dict(raw)
+    elif change == "removed":
+        del owner._search_local_objects[row.key]
+    else:
+        owner.search_objects[row.key] = source
+    done(returned)
+    assert shown == []
+    assert len(commands) == 1
