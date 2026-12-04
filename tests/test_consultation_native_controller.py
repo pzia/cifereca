@@ -206,6 +206,7 @@ def test_native_search_holdings_callbacks_reject_replaced_source():
     selection.set_autoselect(False)
     selection.set_can_unselect(True)
     owner.search_page.selection = selection
+    owner.search_page.detail.empty = lambda *_: None
     owner._search_mode = "global"
     row = BookListItem(fake_row.key, first.title, "", "", "", None)
     row._canonical_search_source = first

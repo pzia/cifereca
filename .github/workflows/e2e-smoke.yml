@@ -235,9 +235,6 @@ jobs:
           from tests.test_consultation_document_card_selection import test_native_gtk_card_choice_is_single_use_and_rejects_aba
           test_native_gtk_card_choice_is_single_use_and_rejects_aba()
           print("CONSULTATION_NATIVE_SELECTION: PASS (no skip)")
-          from tests.test_consultation_native_controller import test_native_search_holdings_callbacks_reject_replaced_source
-          test_native_search_holdings_callbacks_reject_replaced_source()
-          print("SEARCH_NATIVE_HOLDINGS_OCCURRENCE: PASS (no skip)")
           PY
           PYTHONPATH=src "$PY" -m pytest -v tests/test_consultation_batch_send.py
           PYTHONPATH=src dbus-run-session -- xvfb-run -a "$PY" - <<'PY'
@@ -246,7 +243,7 @@ jobs:
           class RequireNative:
               def pytest_sessionfinish(self, session, exitstatus):
                   reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-                  if reporter is None or reporter.stats.get("skipped") or len(reporter.stats.get("passed", [])) != 6:
+                  if reporter is None or reporter.stats.get("skipped") or len(reporter.stats.get("passed", [])) != 7:
                       session.exitstatus = 1
 
           raise SystemExit(pytest.main([
