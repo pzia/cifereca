@@ -855,6 +855,73 @@ def _completed_cover_metrics(source: Path, scenario: str) -> dict:
         return {}
 
 
+# Fixed synthetic Search milestones, no provider/profile values.
+_SEARCH_PREFERENCES_STAGES = frozenset({
+    "legacy_scenario", "fixture_setup", "capability", "transport", "submit",
+    "wait_results", "admitted_results", "wait_holdings", "cool_cache",
+    "strict_keyboard", "strict_check", "reversal_keyboard", "reversal_check",
+    "cleanup", "complete",
+})
+_SEARCH_PREFERENCES_FAILURES = frozenset({
+    "assertion", "attribute", "type", "runtime", "other",
+})
+_SEARCH_PREFERENCES_COUNTERS = frozenset({
+    "local_search", "provider_search", "holdings", "borrow", "http",
+})
+
+
+def _search_preferences_receipt(source: Path, scenario: str, code: int) -> dict:
+    """Closed #2311 synthetic receipt; never export private report content."""
+    if scenario != "search-filter-1366":
+        return {}
+    root = source.resolve().parent / scenario
+    nested = root / scenario
+    report = nested / "screen.json"
+    try:
+        if any(path.is_symlink() for path in (root, nested, report)):
+            return {}
+        if not report.is_file() or report.stat().st_size > MAX_BYTES:
+            return {}
+        with report.open("rb") as handle:
+            raw = handle.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            return {}
+        data = json.loads(raw)
+        if type(data) is not dict:
+            return {}
+        stage = data.get("p0_2311_stage")
+        if type(stage) is not str or stage not in _SEARCH_PREFERENCES_STAGES:
+            return {}
+        if code != 0:
+            result = {"search_preferences_last_stage": stage}
+            kind = data.get("p0_2311_failure_kind")
+            if type(kind) is str and kind in _SEARCH_PREFERENCES_FAILURES:
+                result["search_preferences_failure_kind"] = kind
+            line = data.get("p0_2311_probe_line")
+            if type(line) is int:
+                tree = ast.parse((ROOT / "e2e" / "search_filter_probe.py").read_text(
+                    encoding="utf-8"))
+                # Traceback line is an assertion/call/executable source line,
+                # not an arbitrary number or arbitrary file path.
+                allowed = {n.lineno for n in ast.walk(tree)
+                           if isinstance(n, (ast.stmt, ast.Call, ast.expr))}
+                if line in allowed:
+                    result["search_preferences_probe_line"] = line
+            return result
+        checks = data.get("checks")
+        counts = data.get("p0_2311_zero_io")
+        if (stage == "complete" and data.get("status") == "PASS"
+                and type(checks) is dict
+                and checks.get("P0_2311_mainwindow_cache_only") is True
+                and type(counts) is dict and set(counts) == _SEARCH_PREFERENCES_COUNTERS
+                and all(type(value) is int and value == 0 for value in counts.values())):
+            return {"search_preferences_mainwindow_cache_only": True,
+                    "search_preferences_zero_io": dict(counts)}
+    except (OSError, ValueError, UnicodeError, RecursionError, SyntaxError):
+        pass
+    return {}
+
+
 def safe_summary(source: Path) -> dict:
     # Fail closed for symlinks, invalid JSON, unreasonable sizes or fields.
     if source.is_symlink() or not source.is_file() or source.stat().st_size > MAX_BYTES:
@@ -932,6 +999,7 @@ def safe_summary(source: Path) -> dict:
             row.update(_native_abort_diagnosis(source, scenario, code))
         else:
             row.update(_completed_cover_metrics(source, scenario))
+        row.update(_search_preferences_receipt(source, scenario, code))
         rows.append(row)
     return {"schema": "cifereca-e2e-public-verdict/v1", "results": rows}
 

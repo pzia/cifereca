@@ -1508,3 +1508,62 @@ def test_narrow_failure_exports_only_bounded_native_geometry():
             assert "PRIVATE" not in repr(read(bad))
         source.write_text(json.dumps([{"scenario": scenario, "returncode": 0}]))
         assert "book_detail_narrow_geometry" not in read(valid)
+
+
+class SearchPreferencesReceiptTest(unittest.TestCase):
+    def test_closed_failure_and_positive_receipt(self):
+        import ast
+        module = _module()
+        tree = ast.parse((ROOT / "e2e/search_filter_probe.py").read_text(encoding="utf-8"))
+        line = next(node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scenario = "search-filter-1366"
+            report = root / scenario / scenario / "screen.json"
+            report.parent.mkdir(parents=True)
+            source = root / "summary.json"
+            source.write_text(json.dumps([{"scenario": scenario, "returncode": 1}]))
+            data = {"p0_2311_stage": "strict_check",
+                    "p0_2311_probe_line": line, "p0_2311_failure_kind": "assertion",
+                    "error": "PRIVATE_TOKEN", "traceback": "PRIVATE_PATH"}
+            report.write_text(json.dumps(data))
+            result = module.safe_summary(source)["results"][0]
+            self.assertEqual(result["search_preferences_last_stage"], "strict_check")
+            self.assertEqual(result["search_preferences_probe_line"], line)
+            self.assertEqual(result["search_preferences_failure_kind"], "assertion")
+            self.assertNotIn("PRIVATE", repr(result))
+            for invalid in (True, str(line), 10**9):
+                report.write_text(json.dumps({**data, "p0_2311_probe_line": invalid,
+                                               "p0_2311_failure_kind": "PRIVATE"}))
+                result = module.safe_summary(source)["results"][0]
+                self.assertNotIn("search_preferences_probe_line", result)
+                self.assertNotIn("search_preferences_failure_kind", result)
+            report.write_text(json.dumps({**data, "p0_2311_stage": "PRIVATE"}))
+            self.assertNotIn("search_preferences_last_stage",
+                             module.safe_summary(source)["results"][0])
+            counts = dict.fromkeys(("local_search", "provider_search", "holdings", "borrow", "http"), 0)
+            valid = {"p0_2311_stage": "complete", "status": "PASS",
+                     "checks": {"P0_2311_mainwindow_cache_only": True},
+                     "p0_2311_zero_io": counts, "error": "PRIVATE"}
+            source.write_text(json.dumps([{"scenario": scenario, "returncode": 0}]))
+            report.write_text(json.dumps(valid))
+            result = module.safe_summary(source)["results"][0]
+            self.assertIs(result["search_preferences_mainwindow_cache_only"], True)
+            self.assertEqual(result["search_preferences_zero_io"], counts)
+            self.assertNotIn("PRIVATE", repr(result))
+            for invalid_counts in ({**counts, "http": 1}, {**counts, "http": False},
+                                   {**counts, "secret": 0}, {}):
+                report.write_text(json.dumps({**valid, "p0_2311_zero_io": invalid_counts}))
+                self.assertNotIn("search_preferences_mainwindow_cache_only",
+                                 module.safe_summary(source)["results"][0])
+            source.write_text(json.dumps([{"scenario": scenario, "returncode": 1}]))
+            report.write_text(json.dumps(valid))
+            self.assertNotIn("search_preferences_mainwindow_cache_only",
+                             module.safe_summary(source)["results"][0])
+            source.write_text(json.dumps([{"scenario": scenario, "returncode": 0}]))
+            report.unlink()
+            target = root / "private.json"
+            target.write_text(json.dumps(valid))
+            report.symlink_to(target)
+            self.assertNotIn("search_preferences_mainwindow_cache_only",
+                             module.safe_summary(source)["results"][0])
