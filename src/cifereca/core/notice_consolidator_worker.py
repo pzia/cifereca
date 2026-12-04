@@ -146,6 +146,54 @@ def projection_digest(rows):
 MAX_REPLAY_REQUEST_BYTES = 12 * 1024 * 1024
 
 
+def _load_brotli_decoder():
+    """Optional system decoder, loaded before the existing seccomp boundary."""
+    name = ctypes.util.find_library("brotlidec")
+    if not name:
+        raise ValueError("replay_encoding")
+    lib = ctypes.CDLL(name)
+    lib.BrotliDecoderCreateInstance.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    lib.BrotliDecoderCreateInstance.restype = ctypes.c_void_p
+    lib.BrotliDecoderDestroyInstance.argtypes = (ctypes.c_void_p,)
+    lib.BrotliDecoderDestroyInstance.restype = None
+    ptr = ctypes.POINTER(ctypes.c_uint8)
+    size_ptr = ctypes.POINTER(ctypes.c_size_t)
+    lib.BrotliDecoderDecompressStream.argtypes = (
+        ctypes.c_void_p, size_ptr, ctypes.POINTER(ptr),
+        size_ptr, ctypes.POINTER(ptr), size_ptr)
+    lib.BrotliDecoderDecompressStream.restype = ctypes.c_int
+    return lib
+
+
+def _decode_brotli(lib, body, limit):
+    """Fixed output buffer; exact stream completion, no trailing bytes."""
+    if type(body) is not bytes or not 0 < len(body) <= 4 * 1024 * 1024:
+        raise ValueError("replay_encoding")
+    if type(limit) is not int or not 0 <= limit <= 4 * 1024 * 1024:
+        raise ValueError("replay_body_limit")
+    ptr = ctypes.POINTER(ctypes.c_uint8)
+    incoming = (ctypes.c_uint8 * len(body)).from_buffer_copy(body)
+    outgoing = (ctypes.c_uint8 * (limit + 1))()
+    next_in, next_out = ctypes.cast(incoming, ptr), ctypes.cast(outgoing, ptr)
+    available_in = ctypes.c_size_t(len(body))
+    available_out = ctypes.c_size_t(limit + 1)
+    total = ctypes.c_size_t(0)
+    state = lib.BrotliDecoderCreateInstance(None, None, None)
+    if not state:
+        raise ValueError("replay_encoding")
+    try:
+        # SUCCESS is 1. NEEDS_MORE_INPUT/OUTPUT and ERROR all fail closed.
+        result = lib.BrotliDecoderDecompressStream(
+            state, ctypes.byref(available_in), ctypes.byref(next_in),
+            ctypes.byref(available_out), ctypes.byref(next_out), ctypes.byref(total))
+        if (result != 1 or available_in.value != 0 or total.value > limit
+                or total.value != limit + 1 - available_out.value):
+            raise ValueError("replay_encoding")
+        return bytes(outgoing[:total.value])
+    finally:
+        lib.BrotliDecoderDestroyInstance(state)
+
+
 def _execute_replay(envelope):
     """Load declared pure modules only after the same kernel confinement."""
     import base64
@@ -196,7 +244,13 @@ def _execute_replay(envelope):
         sources.append((module, source))
     tape = []
     total = 0
-    for method, url, status, content_type, encoded in entries:
+    for row in entries:
+        if type(row) is not list or len(row) not in (5, 6):
+            raise ValueError("replay_entry")
+        method, url, status, content_type, encoded = row[:5]
+        encoding = row[5] if len(row) == 6 else "identity"
+        if encoding not in ("identity", "br") or (len(row) == 6 and encoding != "br"):
+            raise ValueError("replay_encoding")
         if (method not in ("GET", "HEAD") or type(url) is not str
                 or type(status) is not int or not 100 <= status <= 599
                 or type(content_type) is not str or len(content_type) > 1024):
@@ -209,7 +263,7 @@ def _execute_replay(envelope):
         charset = match.group(1).lower() if match else "utf-8"
         if charset not in ("utf-8", "us-ascii", "ascii", "iso-8859-1", "windows-1252"):
             raise ValueError("replay_encoding")
-        tape.append((method, url, status, content_type, charset, body))
+        tape.append((method, url, status, content_type, charset, body, encoding))
 
     def restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
         if level or name not in allowed:
@@ -231,7 +285,20 @@ def _execute_replay(envelope):
         return types.SimpleNamespace(status_code=status, content=body,
                                      headers={"content-type": content_type}, encoding=charset)
 
+    # Only the existing confined worker receives compressed bodies. The
+    # native library is loaded before seccomp, decoding occurs after it.
+    decoder = _load_brotli_decoder() if any(row[6] == "br" for row in tape) else None
     _confine()
+    decoded = []
+    remaining = 4 * 1024 * 1024
+    for method, url, status, content_type, charset, body, encoding in tape:
+        if encoding == "br":
+            body = _decode_brotli(decoder, body, remaining)
+        if len(body) > remaining:
+            raise ValueError("replay_body_limit")
+        remaining -= len(body)
+        decoded.append((method, url, status, content_type, charset, body))
+    tape = decoded
     for module, source in sources:
         sys.modules[module.__name__] = module
         module.__dict__["__builtins__"] = namespace
