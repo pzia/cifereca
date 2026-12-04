@@ -61,13 +61,24 @@ def remote_preference_packet(original, item):
     """
     from ..models import SearchResult
     from ..core.notice_c_public_age import verified_same_call_public_age
+    from ..core.public_search_projection import declared_public_language_observation
     if type(item) is not SearchResult:
         return {}
     if (original.get("provider_id") != item.source_provider
             or original.get("item_id") != item.record_id):
         return {}
     packet = dict(original)
+    # These presentation-only keys are issued here, not accepted from a
+    # supplier's serialized result.
+    for field in ("_preference_language_source", "_preference_age_source",
+                  "_preference_age_revision"):
+        packet.pop(field, None)
     if item.source_credential == "__public__" and item.source_collection == "public_catalog":
+        language = declared_public_language_observation(
+            item.metadata, provider_id=item.source_provider, scenario=item.scenario,
+        )
+        if language is not None:
+            packet["_preference_language_source"] = language.source_field
         # The public DTO's serialized mirror deliberately omits native age.
         # Only the actual admitted object can supply the missing observation.
         age = verified_same_call_public_age(item)
@@ -188,6 +199,7 @@ def preference_provenance(packet, evidence):
     """Bounded, plain-text description of the same edition's evidence."""
     from ..core.attested_age_filter import attested_age_ranges
     from ..core.search_personalization import _language_tags
+    from ..core.public_search_projection import _public_bibliographic_text
     import re
     states = {"match": "compatible", "incompatible": "incompatible",
               "unknown": "inconnu", "conflict": "contradictoire"}
@@ -218,7 +230,14 @@ def preference_provenance(packet, evidence):
                 bounds = f"≥ {value.age_min}"
             else:
                 bounds = f"{value.age_min}–{value.age_max}"
-            labels.append(kinds[value.age_kind] + " " + bounds + " ans")
+            label = kinds[value.age_kind] + " " + bounds + " ans"
+            # Retain the publisher's original wording, not an inferred
+            # range. Reuse the public scalar policy before any GTK display.
+            if _public_bibliographic_text(value.source_label, required=True, limit=120):
+                label += " (« " + value.source_label + " »)"
+            labels.append(label)
+        if len(ranges) > 4:
+            labels.append(f"+{len(ranges) - 4} tranches attestées")
         source = coordinate(packet.get("_preference_age_source"))
         revision = coordinate(packet.get("_preference_age_revision"))
         parts.append("Âge " + states[evidence.age] +

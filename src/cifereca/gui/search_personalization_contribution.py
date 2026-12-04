@@ -80,6 +80,7 @@ def reset_personalization(window, contribution):
     if getattr(window, "_search_personalization_contribution", None) is not contribution:
         return
     window._search_personalization_witness = None
+    contribution._cache_only_receipt = None
     contribution.strict = False
     if contribution.button.get_active():
         contribution.button.set_active(False)

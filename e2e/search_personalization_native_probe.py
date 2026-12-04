@@ -6,6 +6,8 @@ projection, GTK focus/activation and selection model on two physical screens.
 from __future__ import annotations
 
 import argparse
+import os
+from tempfile import TemporaryDirectory
 from time import monotonic, perf_counter
 from statistics import median
 from types import SimpleNamespace as NS
@@ -16,13 +18,64 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, Gdk, Gio, GLib
 
 from cifereca.core.consultation_scope import ConsultationKind, ConsultationScope
-from cifereca.gui.book_widgets import BookListItem
+from cifereca.gui.book_widgets import BookListItem, BookListCell
+from cifereca.gui.cover_loader import CoverLoader
+from cifereca.gui.master_detail import MasterDetailPage, _same_book_row_presentation
 from cifereca.gui.search_personalization_contribution import (
     mount_personalization, begin_personalization, admit_personalization,
 )
 from cifereca.gui.search_personalization_view import personalize_visible_rows
 from cifereca.identities.models import IdentityPreferences
 from cifereca.plugin_api.search_preferences import SEARCH_PREFERENCES_CAPABILITY
+
+
+class Owner(NS):
+    """Weak-referenceable fixture for the actual recycled cell registry."""
+
+
+def verify_cache_only_cells(owner, store, context):
+    """Real GTK binding through N3; cold synthetic HTTP must never enqueue."""
+    import httpx
+    requests = []
+    with TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+        loader = CoverLoader(max_workers=1)
+        original = loader.client
+        def handler(request):
+            requests.append(request.url)
+            return httpx.Response(503)
+        loader.client = httpx.Client(transport=httpx.MockTransport(handler))
+        original.close()
+        owner.covers = loader
+        cell = BookListCell(owner)
+        try:
+            for index in range(store.get_n_items()):
+                row = store.get_item(index)
+                assert row._search_preferences_cache_only is True
+                # A cold distinct URL on each occurrence, including the
+                # rows made visible again by explicit strict reversal.
+                row.thumbnail_url = f"https://covers.example.test/strict-{index}.png"
+                assert not loader._path(row.thumbnail_url).exists()
+                cell.bind(row)
+                assert not loader._queued and not loader._callbacks
+                assert MasterDetailPage.priority_public_document(None, row) is None
+                # Exercise a thumbnail notification after materialization.
+                row.set_thumbnail_url(row.thumbnail_url + "?new=1")
+                assert not loader._queued and not loader._callbacks
+                while context.pending():
+                    context.iteration(False)
+                assert requests == []
+                cell.unbind()
+            assert requests == []
+        finally:
+            cell.unbind()
+            loader.close()
+            del owner.covers
+    # Equal metadata and key cannot keep the previously network-enabled row.
+    old, new = BookListItem("same", "Notice"), BookListItem("same", "Notice")
+    new._search_preferences_cache_only = True
+    assert not _same_book_row_presentation(old, new)
+    assert not _same_book_row_presentation(new, old)
+    print("SEARCH_PREFERENCES_COLD_BIND HTTP=0")
 
 
 def main():
@@ -61,7 +114,7 @@ def main():
     manager = NS(registry_generation=1, candidates=lambda category: [candidate])
     service = NS(current_identity=NS(identity_id="a", preferences=IdentityPreferences(
         reading_languages=("fr",), search_target_age=9)))
-    owner = NS(plugin_manager=manager, service=service, search_page=page, _search_generation=1)
+    owner = Owner(plugin_manager=manager, service=service, search_page=page, _search_generation=1)
     witness = (service, 1, "a", 1, 1, ConsultationScope(ConsultationKind.PROFILE, "a"), frozenset({"a"}))
     selections = []
     page.selection.connect("notify::selected-item",
@@ -104,13 +157,16 @@ def main():
         assert page.selection.get_selected_item() is None
         assert all(item is None for item in selections)
         assert "1/3 occurrences" in contribution.label.get_label()
+        assert "éditeur 8–12 ans (« 8–12 »)" in store.get_item(0).meta
+        verify_cache_only_cells(owner, store, context)
         assert button.activate()
         assert not contribution.strict and store.get_n_items() == 3
         assert page.selection.get_selected_item() is None
+        verify_cache_only_cells(owner, store, context)
         # Same actual UI projection with representative loaded batches.
         # Informational timings only: no new perf threshold or provider I/O.
         for count in (1000, 10000):
-            batch = [NS(key=str(i)) for i in range(count)]
+            batch = [NS(key=str(i), meta="") for i in range(count)]
             mapping = {row.key: objects["match" if i % 2 else "unknown"]
                        for i, row in enumerate(batch)}
             timings = []

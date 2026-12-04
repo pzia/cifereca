@@ -40,6 +40,11 @@ def _same_book_row_presentation(old: BookListItem, new: BookListItem) -> bool:
     # content. Compare ordinary book fields too, for *every* surface.
     if old_revision != new_revision:
         return False
+    # Cache policy is part of the binding contract, not just row text.
+    # An equal source key must not retain an earlier network-enabled cell.
+    if ((getattr(old, "_search_preferences_cache_only", False) is True)
+            != (getattr(new, "_search_preferences_cache_only", False) is True)):
+        return False
     if not all(
         getattr(old, field, None) == getattr(new, field, None)
         for field in _BOOK_ROW_VISIBLE_FIELDS
@@ -295,6 +300,10 @@ class MasterDetailPage(Gtk.Box):
 
     def priority_public_document(self, row):
         """Reuse the exact live public C occurrence, not a displayed title."""
+        if getattr(row, "_search_preferences_cache_only", False) is True:
+            # A strict reprojection is not an implicit request to accelerate
+            # supplier work. Explicit detail selection keeps its own guards.
+            return None
         from ..core.notice_c_cover_index import is_canonical_cover_document
         from .search_document_cover_bridge import search_document_is_current
         from .search_known_public_c_guard import known_public_c_cell_current
