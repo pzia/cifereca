@@ -460,3 +460,28 @@ def test_dirty_unselected_search_rebinds_without_walking_old_native_model():
     assert store.items == [new] and store.splice_count == 1
     assert selection.get_selected_item() is None
     assert perf[-1][0] == "list.replace"
+
+
+@pytest.mark.parametrize("replacement", ["new", "same", "removed", "added"])
+def test_search_source_without_cover_packet_controls_fast_append(replacement):
+    equal, show = production_methods()
+    old, new = BookRow(), BookRow()
+    old._public_row_content = new._public_row_content = ("search", old.key)
+    source = object()
+    if replacement != "added":
+        old._canonical_search_source = source
+    if replacement != "removed":
+        new._canonical_search_source = source if replacement == "same" else object()
+    page, store, selection, perf, _, _ = page_with(old)
+    notifications = []
+    selection.changed = lambda: notifications.append(selection.get_selected_item())
+    assert equal(old, new) is (replacement == "same")
+    show(page, [new, BookRow("exact:2")])
+    if replacement == "same":
+        assert store.items[0] is old
+        assert not notifications
+        assert perf[-1][0] == "list.append-fast"
+    else:
+        assert store.items[0] is new
+        assert notifications == [None, new]
+        assert perf[-1][0] == "list.replace"

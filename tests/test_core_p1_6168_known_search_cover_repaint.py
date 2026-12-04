@@ -192,3 +192,55 @@ def test_selected_private_holdings_url_does_not_repaint_known_list():
     ))
     assert gtk_row.changes == []
     assert not hasattr(window, "_search_cover_bridge")
+
+
+def test_retained_known_row_in_extended_search_shares_exact_cover():
+    from cifereca.gui.search_detail_cover_reuse import cached_exact_selected_search_cover
+    from tests.test_search_results_view import _book
+
+    window, gtk_row, notice, library = actual()
+    window._search_mode = "global"
+    publisher()(window, notice, detail(notice))
+    assert gtk_row.thumbnail_url == COVER
+    assert cached_exact_selected_search_cover(window, notice) == COVER
+    host_window = search_host()
+    host_window._identity_context_generation, host_window._search_generation = CONTEXT[:2]
+    host_window.service._account_context_epoch, host_window.service._source_context_epoch = CONTEXT[2:]
+    host_window._search_local_objects = {library["key"]: deepcopy(library)}
+    host_window._search_cover_bridge = window._search_cover_bridge
+
+    class CaptureRow(Row):
+        def __init__(self, key, title, author, meta, source, thumbnail, **options):
+            super().__init__(key, title, author, meta, source, thumbnail, **options)
+            self.thumbnail_url = thumbnail
+
+    host_window._render_search_results.__func__.__globals__["BookListItem"] = CaptureRow
+    remote = _book("other-provider")
+    host_window._remote_search_results = [remote]
+    host_window._populate_search([remote], announce=False)
+    rows = host_window.search_page.show_rows.call_args.args[0]
+    assert len(rows) == 2
+    assert next(r for r in rows if r.key == library["key"]).thumbnail_url == COVER
+    assert library["thumbnail_url"] is None and notice.thumbnail_url is None
+
+
+@pytest.mark.parametrize("mode", ["local", "global"])
+def test_collision_of_known_and_remote_registries_refuses_cover(mode):
+    from cifereca.gui.search_detail_cover_reuse import cached_exact_selected_search_cover
+
+    window, gtk_row, notice, _ = actual()
+    publisher()(window, notice, detail(notice))
+    assert cached_exact_selected_search_cover(window, notice) == COVER
+    window._search_mode = mode
+    window.search_objects[gtk_row.key] = notice
+    assert cached_exact_selected_search_cover(window, notice) is None
+    gtk_row.changes.clear()
+    publisher()(window, notice, detail(notice))
+    assert gtk_row.changes == []
+
+
+def test_explicit_background_row_cannot_publish_known_cover_in_extended_mode():
+    window, gtk_row, notice, _ = actual()
+    window._search_mode = "global"
+    publisher()(window, notice, detail(notice), row=gtk_row)
+    assert gtk_row.changes == []

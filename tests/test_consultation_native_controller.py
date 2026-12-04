@@ -185,3 +185,73 @@ def test_native_search_controller_preserves_foreign_occurrences_and_revokes_card
     assert selection.get_selected_item() is card
     assert len(local) == 2
     assert tuple(objects) == ("b", "c")
+
+
+def test_native_search_holdings_callbacks_reject_replaced_source():
+    """Real GTK selection and production controller; supplier and panel are ports."""
+    from dataclasses import replace
+    gi = pytest.importorskip("gi")
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk, Gio, Gdk, GLib
+    if not Gtk.init_check() or Gdk.Display.get_default() is None:
+        pytest.skip("native GTK display unavailable")
+    from cifereca.gui.master_detail import BookListItem
+    from cifereca.gui.search_details import _search_selected
+    from tests.test_core_p1_6168_search_holdings_epoch_guard import host
+    from tests.test_core_p1_3104_search_detail_cover_live_row import detail
+
+    owner, fake_row, first, requests, commands, shown = host()
+    store = Gio.ListStore.new(BookListItem)
+    selection = Gtk.SingleSelection.new(store)
+    selection.set_autoselect(False)
+    selection.set_can_unselect(True)
+    owner.search_page.selection = selection
+    owner.search_page.detail.empty = lambda *_: None
+    owner._search_mode = "global"
+    row = BookListItem(fake_row.key, first.title, "", "", "", None)
+    row._canonical_search_source = first
+    store.append(row)
+    selection.connect("notify::selected-item",
+                      lambda *_: _search_selected(owner, selection.get_selected_item()))
+    selection.set_selected(0)
+    assert len(requests) == 1
+    _, work, old_done, old_error = requests[0][0]
+    old_value = work()
+    assert len(commands) == 1
+
+    # Simulate the registry publication before its GTK replacement, without
+    # a selection notification or a changed account/query generation.
+    second = replace(first, record_id="other-edition")
+    owner.search_objects[row.key] = second
+    assert selection.get_selected_item() is row
+    old_done(old_value)
+    old_error(RuntimeError("old failure"))
+    assert shown == []
+
+    # Real native deselect/splice/reselect issues a fresh request.
+    selection.set_selected(0xFFFFFFFF)
+    fresh = BookListItem(row.key, second.title, "", "", "", None)
+    fresh._canonical_search_source = second
+    store.splice(0, 1, [fresh])
+    selection.set_selected(0)
+    assert selection.get_selected_item() is fresh
+    assert len(requests) == 2
+    _, _, new_done, new_error = requests[-1][0]
+    delivered = []
+    def reverse_delivery():
+        new_done(detail(second))
+        old_done(old_value)
+        old_error(RuntimeError("late failure"))
+        delivered.append(True)
+        return GLib.SOURCE_REMOVE
+    GLib.idle_add(reverse_delivery)
+    context = GLib.MainContext.default()
+    for _ in range(100):
+        if delivered:
+            break
+        context.iteration(False)
+    assert delivered == [True]
+    assert len(shown) == 1 and shown[0][0] == "ok"
+    assert shown[0][1][1] is second
+    new_error(RuntimeError("current failure"))
+    assert shown[-1][0] == "error" and shown[-1][1][1] is second
