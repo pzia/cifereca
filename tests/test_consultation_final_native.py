@@ -88,10 +88,11 @@ def test_named_group_refresh_after_opening_sync(tmp_path, members):
 
 
 def native_timing():
+    import gc
     import json
     import math
     from statistics import median
-    from time import perf_counter, sleep
+    from time import perf_counter, process_time, sleep
 
     import gi
     gi.require_version("Gtk", "4.0")
@@ -128,7 +129,19 @@ def native_timing():
     frame_ms = {mode: [] for mode in modes}
     render_ms = {mode: [] for mode in modes}
     reads = []
-    faults = []
+    samples = []
+    gc_totals = [0, 0.0]
+    gc_started = None
+
+    def observe_gc(phase, _info):
+        nonlocal gc_started
+        if phase == "start":
+            gc_started = perf_counter()
+        elif phase == "stop" and gc_started is not None:
+            gc_totals[0] += 1
+            gc_totals[1] += (perf_counter() - gc_started) * 1000
+            gc_started = None
+
     window = Gtk.Window()
     window.set_default_size(1366, 768)
     window.covers = None
@@ -184,6 +197,8 @@ def native_timing():
         frames = []
         clock = window.get_frame_clock()
         assert clock is not None
+        before_gc = tuple(gc_totals)
+        cpu_started = process_time()
         started = perf_counter()
 
         def after_paint(_clock):
@@ -194,8 +209,14 @@ def native_timing():
         try:
             action()
             synchronous_ms = (perf_counter() - started) * 1000
+            synchronous_cpu_ms = (process_time() - cpu_started) * 1000
+            sync_gc = (gc_totals[0] - before_gc[0], gc_totals[1] - before_gc[1])
             until(lambda: bool(frames))
-            return synchronous_ms, frames[0]
+            return synchronous_ms, frames[0], {
+                "sync_cpu_ms": round(synchronous_cpu_ms, 3),
+                "sync_gc_count": sync_gc[0], "sync_gc_ms": round(sync_gc[1], 3),
+                "frame_wait_ms": round(frames[0] - synchronous_ms, 3),
+            }
         finally:
             clock.disconnect(handler)
 
@@ -208,6 +229,7 @@ def native_timing():
         window._library_loaded_generation = 1
         window._library_entries_cache = list(snapshots[mode])
 
+    gc.callbacks.append(observe_gc)
     try:
         window.present()
         until(lambda: window.get_mapped() and window.get_frame_clock() is not None)
@@ -216,14 +238,14 @@ def native_timing():
             order = modes[round_index % 3:] + modes[:round_index % 3]
             if round_index % 2:
                 order = tuple(reversed(order))
-            for mode in order:
+            for position, mode in enumerate(order):
                 if window.view_stack.get_visible_child_name() != "dashboard":
                     paint_from(lambda: show_route(window, "dashboard", Gtk=Gtk),
                                window.view_stack.get_child_by_name("dashboard"))
                 select_scope(mode)
                 # Same precondition every sample: clear old native rows while hidden.
                 window.library_page.clear_rows()
-                elapsed, frame = paint_from(
+                elapsed, frame, diagnostics = paint_from(
                     lambda: show_route(window, "library", Gtk=Gtk),
                     window.library_page,
                 )
@@ -232,8 +254,13 @@ def native_timing():
                 if round_index >= warmup:
                     render_ms[mode].append(elapsed)
                     frame_ms[mode].append(frame)
+                    samples.append({
+                        "round": round_index - warmup, "position": position, "mode": mode,
+                        "sync_ms": round(elapsed, 3), "frame_ms": round(frame, 3),
+                        **diagnostics,
+                    })
         assert reads == []
-        assert not faults
+        assert len(samples) == repeats * len(modes)
         assert all(len(frame_ms[mode]) == repeats for mode in modes)
 
         def stats(values):
@@ -249,6 +276,11 @@ def native_timing():
             "warmup_per_mode": warmup, "cache": "warm", "reads": len(reads),
             "modes": result, "synthetic": True,
         }, sort_keys=True), flush=True)
+        # Publish every measured sample, including the slowest; no exclusions,
+        # GC forcing/disabling, threshold change, or retry inside the probe.
+        print("CONSULTATION_GTK_SAMPLES: " + json.dumps({
+            "schema": "cifereca-consultation-samples/1", "samples": samples,
+        }, separators=(",", ":"), sort_keys=True), flush=True)
         # Predeclared test-specific budget, not a relaxation of any existing
         # product gate: at most one nominal 60 Hz frame or 25% relative overhead.
         base = result["profile"]["route_to_after_paint"]["p95_ms"]
@@ -258,6 +290,7 @@ def native_timing():
                 f"{mode}: p95 exceeds paired baseline budget {limit:.3f} ms"
             )
     finally:
+        gc.callbacks.remove(observe_gc)
         window.destroy()
 
 
