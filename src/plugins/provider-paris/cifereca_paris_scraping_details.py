@@ -66,6 +66,10 @@ def normalize_item_detail(docbase: str, record_id: str, payload: dict[str, Any])
         status, label = "unavailable", "Prêt numérique non proposé dans cette réponse Paris"
     elif any(h.status == "available" for h in basis) or item_holding.get("Availability") == 1 or item_holding.get("CanLoan") is True:
         status, label = "available", item_holding.get("HoldingLabel") or "Disponible"
+        # #8660: explicit PNB lending evidence is more precise than generic stock.
+        # Preserve qualified supplier prose and never infer personal eligibility.
+        if docbase.upper() == "DILICOM" and item_holding.get("CanLoan") is True and label == "Disponible":
+            label = "Empruntable"
     elif any(h.status == "borrowed" for h in basis):
         status, label = "borrowed", item_holding.get("HoldingLabel") or "Emprunté"
     elif basis and all(h.status == "non-loanable" for h in basis):
