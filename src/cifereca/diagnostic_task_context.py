@@ -110,11 +110,11 @@ def arm_loan_inventory_trace(reference: str) -> None:
     scope = _CURRENT.get()
     if scope is None or scope.reference != reference:
         return
-    if scope.loan_read_armed or scope.loan_read_used:
+    if scope.loan_read_armed or scope.loan_read_used or scope.loan_read_invalid:
         scope.loan_read_invalid = True
         scope.loan_read_ref = None
-    else:
-        scope.loan_read_armed = True
+    # Even a refused rearm must be consumed fail-closed by finish.
+    scope.loan_read_armed = True
 
 
 @contextmanager
@@ -151,7 +151,9 @@ def finish_loan_inventory_trace(reference: str):
     if scope is None or scope.reference != reference:
         return False, None
     if not scope.loan_read_armed:
-        return False, None
+        # A consumed or invalid child cannot revert to the task-wide
+        # reference on a repeated finish.
+        return (True, None) if scope.loan_read_used or scope.loan_read_invalid else (False, None)
     scope.loan_read_armed = False
     if scope.loan_read_invalid:
         return True, None

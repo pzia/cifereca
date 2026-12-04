@@ -93,3 +93,27 @@ def test_empty_requires_exact_primary_descriptor_and_unique_owner():
     account.is_primary = True
     object.__setattr__(descriptor, "existing_primary_loan_account_alias", None)
     assert not authorize("ui.page.diagnostics", exact)
+
+
+def test_consumed_child_cannot_fallback_on_repeated_finish():
+    with diagnostic_task_scope():
+        parent = diagnostic_task_reference()
+        arm_loan_inventory_trace(parent)
+        with loan_inventory_trace_scope():
+            child = diagnostic_task_reference()
+        assert finish_loan_inventory_trace(parent) == (True, child)
+        assert finish_loan_inventory_trace(parent) == (True, None)
+
+
+def test_refused_rearm_cannot_fallback_to_parent():
+    with diagnostic_task_scope():
+        parent = diagnostic_task_reference()
+        arm_loan_inventory_trace(parent)
+        with loan_inventory_trace_scope():
+            child = diagnostic_task_reference()
+        assert finish_loan_inventory_trace(parent) == (True, child)
+        arm_loan_inventory_trace(parent)
+        with loan_inventory_trace_scope():
+            assert diagnostic_task_reference() == parent
+        assert finish_loan_inventory_trace(parent) == (True, None)
+        assert finish_loan_inventory_trace(parent) == (True, None)
