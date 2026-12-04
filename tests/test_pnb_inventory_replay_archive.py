@@ -1,5 +1,8 @@
 """Separate archive inventory proof: no enriched equality or implicit fallback."""
-from contextlib import nullcontext
+import importlib
+from threading import RLock
+from cifereca.plugins.manager import PluginManager, _RuntimeRecord, InstalledPackage
+from cifereca.plugins.manifest import load_manifest
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -10,7 +13,6 @@ import httpx
 import pytest
 
 from cifereca import http_trace
-from cifereca.core import provider_health_source
 from cifereca.core.provider_health_replay import (
     loan_snapshot_digest, loan_inventory_digest_v1, projection_digest,
     replay_archived_observation, _run_isolated_replay, ReplayUnavailable,
@@ -61,20 +63,33 @@ def test_enrichment_changes_only_historical_digest():
     ("invalid", True, "linked", "unknown"),
     ("inventory", False, "linked", "unknown"),
     ("inventory", True, "other", "unknown"),
+    ("inventory", True, "", "inventory_equal"),
+    ("inventory", True, "primary", "inventory_equal"),
 ))
 def test_exact_archived_digest_selection(monkeypatch, kind, declared, scope_account, expected):
-    class Plugin:
-        health_replay_modules = MODULES
-        health_replay_producer = "provider.paris"
-        health_replay_recorded_coordinates = True
-        health_replay_loan_inventory_v1 = declared
-
-    source = {name + ".py": (ROOT / (name + ".py")).read_bytes() for name in MODULES}
-    monkeypatch.setattr(provider_health_source, "snapshot_provider_source",
-                        lambda manager, provider_id: {"version": "2", "files": source})
-    record = SimpleNamespace(descriptor=SimpleNamespace(id="paris", type="provider.library", version="2"),
-                             enabled=True, state="ready", service=Plugin())
-    manager = SimpleNamespace(_records={"paris": record}, hold_descriptive_lifecycle=nullcontext)
+    root = ROOT
+    monkeypatch.syspath_prepend(str(root))
+    plugin = importlib.import_module("cifereca_paris").PLUGIN
+    monkeypatch.setattr(type(plugin), "health_replay_loan_inventory_v1", declared)
+    provider = plugin.descriptor.id
+    manifest = load_manifest(root / "cifereca-plugin.json")
+    descriptor = next(d for d in manifest.plugins if d.type == "provider.library")
+    package = InstalledPackage(manifest, root, "test")
+    record = _RuntimeRecord(descriptor, package, True, descriptor.priority,
+                            state="ready", service=plugin)
+    manager = object.__new__(PluginManager)
+    manager._lifecycle_lock = RLock()
+    manager._records = {descriptor.id: record}
+    library = SimpleNamespace(
+        _source_context_lock=RLock(), _plugin_manager=manager,
+        _direct_provider_manager=manager, _virtual_collection_closed=False,
+        _attached_direct_providers={provider: (descriptor.id, plugin, "multiple")},
+        _provider_plugin_ids={provider: descriptor.id},
+        registry=SimpleNamespace(maybe_get=lambda key: plugin if key == provider else None),
+    )
+    assert descriptor.id != provider
+    assert provider == "paris"
+    recorded_account = "linked" if scope_account == "other" else scope_account
     monkeypatch.setattr(http_trace, "_trace_active", lambda: True)
     capture = http_trace.HTTPTraceCapture()
     with diagnostic_task_scope():
@@ -82,7 +97,7 @@ def test_exact_archived_digest_selection(monkeypatch, kind, declared, scope_acco
         for branch, rows in (("DILICOM", [{"Id":"loan", "RecordId":"book", "Title":"Title"}]),
                              ("SYRACUSE", [])):
             url = BASE + "?" + urlencode({"serviceCode":branch, "token":"1796300000000",
-                "userUniqueIdentifier":"linked", "timestamp":"1796300000000"})
+                "userUniqueIdentifier":recorded_account, "timestamp":"1796300000000"})
             exchange = capture.begin(httpx.Request("GET", url), "provider.paris")
             exchange.finish_body("request", "complete")
             exchange.response(httpx.Response(200, headers={"content-type":"application/json"}))
@@ -101,12 +116,12 @@ def test_exact_archived_digest_selection(monkeypatch, kind, declared, scope_acco
         meta["loan_inventory_digest_v1"] = "invalid"
     snapshot["health_observation"] = meta
     result = replay_archived_observation(manager, CaptureScope("paris", "i", scope_account, "owner"),
-                                         "loans", ref, http_trace.build_http_trace_zip(snapshot))
+                                         "loans", ref, http_trace.build_http_trace_zip(snapshot), library=library)
     if expected == "unknown":
         assert result == {"outcome": "unknown"}
     else:
         assert result == {"outcome":expected, "projection":"loan_inventory_v1",
-                          "observed_version":"1", "replay_version":"2", "rows":1}
+                          "observed_version":"1", "replay_version":descriptor.version, "rows":1}
 
 
 @pytest.mark.parametrize("operation", ("open('/etc/passwd').read()", "import socket"))

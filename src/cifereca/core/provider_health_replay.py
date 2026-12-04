@@ -322,7 +322,71 @@ def _valid_digest(value):
             and all(c in "0123456789abcdef" for c in value))
 
 
-def replay_archived_observation(manager, scope, capability, evidence_ref, payload):
+def _published_provider_binding(manager, library, provider_id):
+    """Resolve the exact published direct adapter, not an inferred manifest ID.
+
+    Caller holds the manager lifecycle guard. Do not wait on a concurrent
+    source publication while holding it, and never invoke a provider getter.
+    """
+    from inspect import getattr_static
+    from ..providers.base import ProviderDescriptor
+    from .source_context import source_context_epoch
+
+    if type(provider_id) is not str or not provider_id:
+        raise ReplayUnavailable("replay_provider_binding")
+    lock = library._source_context_lock
+    if not lock.acquire(blocking=False):
+        raise ReplayUnavailable("replay_provider_binding")
+    try:
+        entry = library._attached_direct_providers.get(provider_id)
+        if (library._plugin_manager is not manager
+                or library._direct_provider_manager is not manager
+                or library._virtual_collection_closed
+                or type(entry) is not tuple or len(entry) != 3):
+            raise ReplayUnavailable("replay_provider_binding")
+        plugin_id, service, _ = entry
+        if (type(plugin_id) is not str or not plugin_id
+                or library._provider_plugin_ids.get(provider_id) != plugin_id
+                or library.registry.maybe_get(provider_id) is not service):
+            raise ReplayUnavailable("replay_provider_binding")
+        record = manager._records.get(plugin_id)
+        if (record is None or record.service is not service
+                or record.descriptor.id != plugin_id
+                or record.descriptor.type != "provider.library"
+                or record.enabled is not True or record.state != "ready"):
+            raise ReplayUnavailable("replay_provider_binding")
+        descriptor = getattr_static(service, "descriptor", None)
+        if type(descriptor) is not ProviderDescriptor or descriptor.id != provider_id:
+            raise ReplayUnavailable("replay_provider_binding")
+        return (record, entry, descriptor, record.descriptor,
+                getattr(record, "package", None), source_context_epoch(library))
+    finally:
+        lock.release()
+
+
+def _same_published_binding(before, after):
+    return (before[-1] == after[-1]
+            and all(a is b for a, b in zip(before[:-1], after[:-1])))
+
+
+def snapshot_published_provider_source(manager, library, provider_id):
+    """Export the current package with both identities, never a guessed alias."""
+    from .provider_health_source import snapshot_provider_source
+    try:
+        with manager.hold_descriptive_lifecycle():
+            binding = _published_provider_binding(manager, library, provider_id)
+            plugin_id = binding[3].id
+            snapshot = snapshot_provider_source(manager, plugin_id)
+            if (snapshot is None or snapshot["version"] != binding[3].version
+                    or not _same_published_binding(
+                        binding, _published_provider_binding(manager, library, provider_id))):
+                return None
+            return {**snapshot, "provider_id": provider_id, "plugin_id": plugin_id}
+    except Exception:
+        return None
+
+
+def replay_archived_observation(manager, scope, capability, evidence_ref, payload, *, library):
     """One exact historical capture, one isolated parser, no live session."""
     unknown = {"outcome": "unknown"}
     try:
@@ -335,11 +399,8 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
                 or type(version) is not str or not version or version == "unknown"):
             return unknown
         with manager.hold_descriptive_lifecycle():
-            record = manager._records.get(scope.provider_id)
-            if (record is None or record.descriptor.type != "provider.library"
-                    or record.descriptor.id != scope.provider_id or not record.enabled
-                    or record.state not in ("ready", "degraded")):
-                return unknown
+            binding = _published_provider_binding(manager, library, scope.provider_id)
+            record, _, provider_descriptor, _, _, _ = binding
             service = record.service
             replay_version = record.descriptor.version
             modules = _declared_modules(manager, record)
@@ -363,9 +424,8 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
                     # Vault authorizes the exact live primary account before
                     # invoking replay. The installed descriptor must still
                     # attest the empty-borrower convention.
-                    from ..providers.base import ProviderDescriptor
-                    if (type(record.descriptor) is not ProviderDescriptor
-                            or not record.descriptor.existing_primary_loan_account_alias):
+                    alias = provider_descriptor.existing_primary_loan_account_alias
+                    if type(alias) is not str or not alias:
                         return unknown
                 options = {"recorded_account": account}
             else:
@@ -376,9 +436,10 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
         finally:
             tape.close()
         with manager.hold_descriptive_lifecycle():
-            current = manager._records.get(scope.provider_id)
-            if (current is not record or current.service is not service or not current.enabled
-                    or current.state not in ("ready", "degraded")
+            after = _published_provider_binding(manager, library, scope.provider_id)
+            current = after[0]
+            if (not _same_published_binding(binding, after)
+                    or current.service is not service
                     or current.descriptor.version != replay_version
                     or _declared_modules(manager, current) != modules
                     or _declared_producer(current) != producer
