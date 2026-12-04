@@ -18,6 +18,87 @@ from ..models import ItemDetail, SearchResult
 from .search_cover_bridge import SearchCoverBridge
 
 
+def exact_search_occurrence(window: Any, item: SearchResult, key: str) -> str | None:
+    """Classify a live occurrence by exclusive registry membership."""
+    mode = getattr(window, "_search_mode", None)
+    if (getattr(window, "_closed", False) or type(item) is not SearchResult
+            or type(key) is not str or not key or mode not in ("global", "local")):
+        return None
+    known = getattr(window, "_search_local_objects", {})
+    remote = getattr(window, "search_objects", {})
+    if type(known) is not dict or type(remote) is not dict:
+        return None
+    if key in known and key in remote:
+        return None
+    if key in remote:
+        return "remote" if mode == "global" and remote[key] is item else None
+    if key not in known:
+        return None
+    raw = known[key]
+    if (type(raw) is not dict or raw.get("key") != key
+            or raw.get("_consultation_foreign") is True
+            or raw.get("_exact_local_cover_evidence") is not None):
+        return None
+    identity_id = getattr(
+        getattr(getattr(window, "service", None), "current_identity", None),
+        "identity_id", None,
+    )
+    from ..core.known_catalog_provenance import known_catalog_search_result
+    qualified = known_catalog_search_result(raw, identity_id=identity_id)
+    if qualified is None or any(
+        getattr(qualified, field) != getattr(item, field)
+        for field in ("id", "source_provider", "source_credential", "record_id",
+                      "docbase", "medium", "source_collection", "source_account_id",
+                      "revision_id")
+    ):
+        return None
+    return "known"
+
+
+def known_search_list_cover(window: Any, raw: dict) -> str | None:
+    """Project the same exact known cover in local and extended Search."""
+    if raw.get("_exact_local_cover_evidence") is not None or raw.get("source") == "notice_c_public":
+        return None
+    cover = raw.get("thumbnail_url")
+    bridge = getattr(window, "_search_cover_bridge", None)
+    if not isinstance(bridge, SearchCoverBridge) or raw.get("_consultation_foreign") is True:
+        return cover
+    service = window.service
+    identity_id = getattr(getattr(service, "current_identity", None), "identity_id", None)
+    from ..core.known_catalog_provenance import known_catalog_search_result
+    item = known_catalog_search_result(raw, identity_id=identity_id)
+    if item is None or exact_search_occurrence(window, item, raw.get("key")) != "known":
+        return cover
+    resolved = bridge.selected_url(
+        item, identity_id=identity_id,
+        context=(
+            getattr(window, "_identity_context_generation", None),
+            getattr(window, "_search_generation", None),
+            getattr(service, "_account_context_epoch", None),
+            getattr(service, "_source_context_epoch", None),
+        ),
+    )
+    return resolved if resolved is not None else cover
+
+
+def attach_known_local_cover(window, row, item):
+    """Preserve the exact Core local packet across both Search modes."""
+    from cifereca.core.local_cover_evidence import VerifiedLocalCoverEvidence
+    proof = item.get("_exact_local_cover_evidence")
+    owner = getattr(
+        getattr(window.service, "current_identity", None),
+        "identity_id", None,
+    )
+    if (type(proof) is VerifiedLocalCoverEvidence
+            and proof.scope.identity_id == owner
+            and proof.scope.identity_id == item.get("identity_id")
+            and proof.scope.source_key == item.get("key")
+            and proof.scope.artifact_id == item.get("artifact_id")
+            and proof.scope.placement_id == item.get("placement_id")):
+        row._cover_local_evidence = proof
+        row._cover_document_ref = proof.scope
+
+
 def cached_exact_selected_search_cover(window: Any, item: SearchResult) -> str | None:
     """Only reuse a live *same-notice* N2 decision for a selected Search row."""
     if type(item) is not SearchResult:
@@ -37,35 +118,7 @@ def cached_exact_selected_search_cover(window: Any, item: SearchResult) -> str |
     key = getattr(row, "key", None)
     if type(key) is not str or not key:
         return None
-    mode = getattr(window, "_search_mode", None)
-    if mode == "global":
-        sources = getattr(window, "search_objects", None)
-        if type(sources) is not dict or sources.get(key) is not item:
-            return None
-    elif mode == "local":
-        sources = getattr(window, "_search_local_objects", None)
-        if type(sources) is not dict:
-            return None
-        raw = sources.get(key)
-        if type(raw) is not dict:
-            return None
-        # The known-catalogue v2 gate binds the returned item to the actual
-        # local row's identity/provider/credential/edition/collection/account.
-        from ..core.known_catalog_provenance import known_catalog_search_result
-        qualified = known_catalog_search_result(raw, identity_id=identity_id)
-        if (qualified is None or (
-            qualified.id, qualified.source_provider, qualified.source_credential,
-            qualified.record_id, qualified.docbase, qualified.medium,
-            qualified.source_collection, qualified.source_account_id,
-            qualified.revision_id,
-        ) != (
-            item.id, item.source_provider, item.source_credential,
-            item.record_id, item.docbase, item.medium,
-            item.source_collection, item.source_account_id,
-            item.revision_id,
-        )):
-            return None
-    else:
+    if exact_search_occurrence(window, item, key) is None:
         return None
 
     return bridge.selected_url(

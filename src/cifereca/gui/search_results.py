@@ -205,44 +205,8 @@ def _render_search_results(self) -> int:
             media_format = str(item.get("media_format") or "").casefold()
             content_type = "audiobook" if media_format in audio_formats else "ebook"
             provider = str(item.get("provider_id") or "local")
-            cover_url = item.get("thumbnail_url")
-            # The selected *known catalogue v2* notice may have acquired a
-            # safe holdings image after this local Search list was built.
-            # Reuse N2 only after Core requalifies the exact same source under
-            # the captured reading identity; no title/ISBN/legacy-row join.
-            bridge = getattr(self, "_search_cover_bridge", None)
-            if bridge is not None and item.get("_consultation_foreign") is not True:
-                from cifereca.gui.search_cover_bridge import SearchCoverBridge
-                from cifereca.core.known_catalog_provenance import (
-                    known_catalog_search_result,
-                )
-                identity_id = getattr(
-                    getattr(self.service, "current_identity", None),
-                    "identity_id", None,
-                )
-                if isinstance(bridge, SearchCoverBridge):
-                    exact_notice = known_catalog_search_result(
-                        item, identity_id=identity_id,
-                    )
-                    if exact_notice is not None:
-                        resolved_uri = bridge.selected_url(
-                            exact_notice, identity_id=identity_id,
-                            context=(
-                                getattr(self, "_identity_context_generation", None),
-                                getattr(self, "_search_generation", None),
-                                getattr(self.service, "_account_context_epoch", None),
-                                getattr(self.service, "_source_context_epoch", None),
-                            ),
-                        )
-                        if resolved_uri is not None:
-                            cover_url = resolved_uri
-            # A Core-local packet (valid or rejected) must NEVER cause the
-            # visible row to fall back to an unqualified descriptive URL.
-            # The normal BookListCell resolves valid packets through N2;
-            # the invalid ones simply have no cover. No-packet historical
-            # public results retain their legacy URL presentation.
-            if item.get("_exact_local_cover_evidence") is not None:
-                cover_url = None
+            from cifereca.gui.search_detail_cover_reuse import known_search_list_cover
+            cover_url = known_search_list_cover(self, item)
             is_c = item.get("source") == "notice_c_public"
             if is_c:
                 # The C row already carries a persisted exact, public N2
@@ -301,20 +265,8 @@ def _render_search_results(self) -> int:
             # not let a catalogue notice or another identity borrow N2.
             # Import inside this method: headless adapters replay its AST
             # without module imports or GTK runtime.
-            from cifereca.core.local_cover_evidence import VerifiedLocalCoverEvidence
-            proof = item.get("_exact_local_cover_evidence")
-            owner = getattr(
-                getattr(self.service, "current_identity", None),
-                "identity_id", None,
-            )
-            if (type(proof) is VerifiedLocalCoverEvidence
-                    and proof.scope.identity_id == owner
-                    and proof.scope.identity_id == item.get("identity_id")
-                    and proof.scope.source_key == item.get("key")
-                    and proof.scope.artifact_id == item.get("artifact_id")
-                    and proof.scope.placement_id == item.get("placement_id")):
-                view_row._cover_local_evidence = proof
-                view_row._cover_document_ref = proof.scope
+            from cifereca.gui.search_detail_cover_reuse import attach_known_local_cover
+            attach_known_local_cover(self, view_row, item)
             local_rows.append(view_row)
         self._attach_row_facets(local_rows, self._search_local_objects, self.search_controls)
         for row in local_rows:
@@ -474,9 +426,13 @@ def _render_search_results(self) -> int:
         exact_known = _exact_known_catalogue_scope(known)
         if not known.get("local") and exact_known in remote_exact:
             continue
-        ui_rows.append(BookListItem(str(known["key"]), str(known.get("title") or "Sans titre"), str(known.get("author") or ""),
+        from cifereca.gui.search_detail_cover_reuse import known_search_list_cover, attach_known_local_cover
+        view = BookListItem(str(known["key"]), str(known.get("title") or "Sans titre"), str(known.get("author") or ""),
             local_match_explanation(known, state.text, field=state.field),
-            self.service.provider_display_name(str(known.get("provider_id") or "local")), known.get("thumbnail_url")))
+            self.service.provider_display_name(str(known.get("provider_id") or "local")),
+            known_search_list_cover(self, known))
+        attach_known_local_cover(self, view, known)
+        ui_rows.append(view)
     remote_rows = list(zip(
         _remote_result_row_keys(self._remote_search_results),
         self._remote_search_results,
