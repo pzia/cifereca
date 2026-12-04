@@ -420,6 +420,38 @@ def native_timing(*, diagnostic=None):
                 print("CONSULTATION_LIFETIME_GC: " + json.dumps({
                     "scenario": diagnostic, "events": events[i:i+48],
                 }, separators=(",", ":"), sort_keys=True), flush=True)
+            # The weak registry is an observer, never pruned by the test.
+            # Teardown must release old wrappers even with natural GC only.
+            assert all(v["registry"] <= v["setup"] - v["teardown"]
+                       for v in lifetime_samples), "retired GTK cells still registered"
+            if diagnostic == "rebuild":
+                assert all(v["cells"]["old_alive"] == 0 for v in lifetime_samples), (
+                    "retired native cell wrappers survive three rebuild cycles"
+                )
+            # Isolate the two permanent child signal closures. Retain the
+            # children deliberately while releasing their parent cell, and
+            # verify live dispatch, unbind revocation and dead-parent no-op.
+            from cifereca.gui.book_widgets import BookListCell
+            from weakref import ref
+            cell = BookListCell(window)
+            badge, action = cell.badge_label, cell.action_button
+            called = []
+            cell._source_callback = lambda _: called.append("source")
+            cell._action_callback = lambda _: called.append("action")
+            assert badge.emit("activate-link", "source")
+            action.emit("clicked")
+            assert called == ["source", "action"]
+            cell.unbind()
+            assert badge.emit("activate-link", "source")
+            action.emit("clicked")
+            assert called == ["source", "action"]
+            weak_cell = ref(cell)
+            del cell
+            assert weak_cell() is None, "child signal retained released cell"
+            assert badge.emit("activate-link", "source")
+            action.emit("clicked")
+            assert called == ["source", "action"]
+            print("CONSULTATION_CELL_LIFETIME: PASS " + diagnostic, flush=True)
             return
         for mode in ("ensemble", "group"):
             assert result[mode]["route_to_after_paint"]["p95_ms"] <= limit, (
