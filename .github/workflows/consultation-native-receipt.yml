@@ -1,0 +1,36 @@
+name: Consultation native receipt
+
+on:
+  pull_request:
+    paths:
+      - 'tests/test_consultation_final_native.py'
+      - '.github/workflows/consultation-native-receipt.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: consultation-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Consultation GTK paired timing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install existing GTK test runtime
+        run: bash scripts/ci-install-gtk-e2e-runtime.sh
+      - name: Prepare isolated Python
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/consultation-venv"
+          "$RUNNER_TEMP/consultation-venv/bin/python" -m pip install --disable-pip-version-check "pytest>=8,<10" "httpx>=0.28.1,<0.29" "packaging>=24,<26"
+      - name: Require 40 native samples per mode without skips
+        env:
+          PYTHONPATH: src
+          GDK_BACKEND: x11
+        run: |
+          set -euo pipefail
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24' "$RUNNER_TEMP/consultation-venv/bin/python" -m tests.test_consultation_final_native
