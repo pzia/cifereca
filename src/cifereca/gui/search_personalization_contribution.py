@@ -5,9 +5,7 @@ evidence, filter state and widgets; the plugin never receives search results.
 """
 from dataclasses import dataclass
 
-PLUGIN_ID = "ui.search.preferences"
-PACKAGE_ID = "org.cifereca.ui.search.preferences"
-CAPABILITY = "ui.search.preferences/1"
+from ..plugin_api.search_preferences import SEARCH_PREFERENCES_CAPABILITY as CAPABILITY
 
 
 @dataclass(eq=False)
@@ -16,20 +14,20 @@ class SearchPersonalizationContribution:
     label: object
     manager: object
     strict: bool = False
+    registry_generation: int | None = None
 
 
 def contribution_enabled(manager):
     candidates = getattr(manager, "candidates", None)
     if not callable(candidates):
         return False
-    return any(
-        item.state == "ready" and item.enabled is True
-        and item.descriptor.id == PLUGIN_ID
-        and item.descriptor.package_id == PACKAGE_ID
-        and item.descriptor.entrypoint is None
-        and CAPABILITY in item.descriptor.capabilities
-        for item in candidates("meta.bundle")
-    )
+    # Resolve by the public capability, not a package/plugin brand or ID.
+    # Ambiguous declarations do not select a winner implicitly.
+    qualified = [item for item in candidates("meta.bundle")
+                 if item.state == "ready" and item.enabled is True
+                 and item.descriptor.entrypoint is None
+                 and CAPABILITY in item.descriptor.capabilities]
+    return len(qualified) == 1
 
 
 def mount_personalization(window, page, Gtk):
@@ -63,6 +61,7 @@ def mount_personalization(window, page, Gtk):
 def reset_personalization(window, contribution):
     if getattr(window, "_search_personalization_contribution", None) is not contribution:
         return
+    window._search_personalization_witness = None
     contribution.strict = False
     if contribution.button.get_active():
         contribution.button.set_active(False)
@@ -84,6 +83,7 @@ def begin_personalization(window):
             or witness[5].kind is not ConsultationKind.PROFILE
             or not contribution_enabled(contribution.manager)):
         return None
+    contribution.registry_generation = getattr(contribution.manager, "registry_generation", None)
     return (witness, window._search_generation, contribution)
 
 
@@ -96,6 +96,7 @@ def admit_personalization(window, receipt):
     if (getattr(window, "_search_personalization_contribution", None) is contribution
             and generation == getattr(window, "_search_generation", None)
             and _same_library_scope(witness, _library_scope(window))
+            and contribution.registry_generation == getattr(contribution.manager, "registry_generation", None)
             and contribution_enabled(contribution.manager)):
         window._search_personalization_witness = receipt
 
@@ -104,6 +105,7 @@ def personalization_current(window, contribution):
     if (getattr(window, "_closed", False)
             or getattr(window, "_search_personalization_contribution", None) is not contribution
             or getattr(window, "plugin_manager", None) is not contribution.manager
+            or contribution.registry_generation != getattr(contribution.manager, "registry_generation", None)
             or not contribution_enabled(contribution.manager)):
         return False
     receipt = getattr(window, "_search_personalization_witness", None)

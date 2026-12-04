@@ -15,7 +15,7 @@
       "display_name": "Personnalisation de Recherche",
       "description": "Contribution déclarative locale à Recherche générale. Aucune page ni transmission de préférences.",
       "capabilities": [
-        "ui.search.preferences/1"
+        "ui.search.preferences.v1"
       ],
       "enabled_by_default": true
     }

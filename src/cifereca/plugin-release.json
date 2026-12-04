@@ -109,6 +109,10 @@
     "org.cifereca.ui.page.home": {
       "version": "1.0.17",
       "name": "Accueil"
+    },
+    "org.cifereca.ui.search.preferences": {
+      "version": "1.0.0",
+      "name": "Personnalisation de Recherche"
     }
   }
 }
