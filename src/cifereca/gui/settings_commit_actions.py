@@ -76,6 +76,9 @@ def bind_settings_commit(self, *, page_lifetime, settings_state,
                 field = editor.get(source_key)
                 if field is not None:
                     row[source_key] = field.get_text()
+            age_field = editor.get("search_target_age")
+            if age_field is not None:
+                row["search_target_age"] = age_field.get_text()
             row["prefer_vo"] = editor["prefer_vo"].get_active()
             identities.append(row)
         accounts = []

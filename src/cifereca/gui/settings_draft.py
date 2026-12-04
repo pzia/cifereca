@@ -225,6 +225,21 @@ def build_settings_draft(config, values, *, descriptors, public_ids,
         languages = [part.strip().lower() for part in editor['languages'].split(',') if part.strip()]
         if not languages:
             languages = ['fr']
+        # Old/headless editors omit the optional field: preserve the prior
+        # valid value for this exact stable identity, never the active profile.
+        from ..identities.models import IdentityPreferences
+        target_age = IdentityPreferences.from_value(prior_identity.get('preferences')).search_target_age
+        if 'search_target_age' in editor:
+            raw_age = editor['search_target_age']
+            if type(raw_age) is not str:
+                raise SettingsValidationError('Âge cible de recherche invalide.')
+            raw_age = raw_age.strip()
+            if raw_age == '':
+                target_age = None
+            elif not re.fullmatch('[0-9]{1,2}', raw_age) or int(raw_age) >= 18:
+                raise SettingsValidationError('Âge cible : indiquez un entier de 0 à 17, ou laissez vide.')
+            else:
+                target_age = int(raw_age)
         saved_identities.append({
             **({'primary_paris_connection_id': selected} if selected else {}),
             **({
@@ -238,6 +253,7 @@ def build_settings_draft(config, values, *, descriptors, public_ids,
             'preferences': {
                 'prefer_original_language': editor['prefer_vo'],
                 'reading_languages': languages,
+                **({'search_target_age': target_age} if target_age is not None else {}),
             },
         })
     if not saved_identities:
