@@ -73,9 +73,10 @@ def rebuild_plugin_pages(window, *, Gtk, Pango, clear_box, resolve_pages) -> Non
         contributed = list(fallback)
     # Management pages remain reachable to recover from broken/disabled UI.
     contributed += [p for p in fallback if p.route in {"plugins", "settings", "readers", "public_catalogue"} and all(x.route != p.route for x in contributed)]
-    # Retired product route: older installed UI plugins cannot resurrect it.
-    # Filter before invoking an untrusted factory to prevent bookings I/O.
-    resolved = [page for page in resolve_pages(contributed) if page.route != "bookings"]
+    # Retired product routes cannot be resurrected by installed plugins.
+    # Reject before any factory, widget, lifecycle or navigation registration.
+    resolved = [page for page in resolve_pages(contributed)
+                if page.route not in {"bookings", "youth"}]
     if not is_current():
         return
     window._pages = {}
@@ -162,6 +163,8 @@ def rebuild_plugin_pages(window, *, Gtk, Pango, clear_box, resolve_pages) -> Non
         if route in window._pages and controls is not None:
             controls.set_state(state)
     if is_current() and window._pages:
+        if previous == "youth" and "search" in window._pages:
+            previous = "search"
         window.navigate(previous if previous in window._pages else next(iter(window._pages)))
 
 

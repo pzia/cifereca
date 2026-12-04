@@ -308,9 +308,10 @@ def compact_source_text(item):
 
 
 class OverviewController:
-    def __init__(self,host,render,identity_broker=None):
+    def __init__(self,host,render,identity_broker=None,render_capacity=None):
         self.host=host;self.render=render;self.identity_broker=identity_broker;self.closed=False
         self._refresh_generation = 0
+        self.render_capacity = render_capacity
         self.unsubscribe=host.subscribe_identity_overview(self.refresh)
         try:self.refresh()
         except Exception:
@@ -330,6 +331,18 @@ class OverviewController:
 
         def display_with_capacity(rows):
             if not current():
+                return
+            read_scope = getattr(self.host, "consultation_loan_capacity", None)
+            if self.render_capacity is not None and callable(read_scope):
+                try:
+                    capacity = read_scope()
+                except Exception:
+                    capacity = None
+                if not current():
+                    return
+                self.render_capacity(capacity)
+                if current():
+                    self.render(rows)
                 return
             # Profile selection is a single-owner fact. During A→B handoff,
             # a contradictory snapshot must not read *both* profiles' loans.
@@ -425,6 +438,19 @@ def build_page(host,controllers,public_providers=PUBLIC_PROVIDERS,identity_broke
     quick=Gtk.Button.new_from_icon_name('view-refresh-symbolic');quick.set_tooltip_text('Synchronisation rapide')
     deep=Gtk.Button.new_from_icon_name('system-search-symbolic');deep.set_tooltip_text('Vérifier toute la bibliothèque')
     header.append(quick);header.append(deep);outer.append(header)
+    capacity_panel=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4)
+    capacity_summary=Gtk.Label(xalign=0,wrap=True)
+    capacity_panel.append(capacity_summary)
+    capacity_details=Gtk.Expander(label="Ventilation des prêts numériques")
+    capacity_text=Gtk.Label(xalign=0,wrap=True)
+    capacity_details.set_child(capacity_text);capacity_panel.append(capacity_details)
+    scoped_capacity=callable(getattr(host,"consultation_loan_capacity",None))
+    capacity_panel.set_visible(scoped_capacity);outer.append(capacity_panel)
+    def render_capacity(view):
+        from cifereca.plugin_api import consultation_capacity_lines
+        summary,details=consultation_capacity_lines(view)
+        capacity_summary.set_label(summary)
+        capacity_text.set_label("\n".join(details));capacity_details.set_visible(bool(details))
     # Two compact identity panels per row, with comparison data above the fold.
     grid=Gtk.FlowBox();grid.set_selection_mode(Gtk.SelectionMode.NONE);grid.set_homogeneous(True)
     grid.set_min_children_per_line(2);grid.set_max_children_per_line(2);grid.set_column_spacing(12);grid.set_row_spacing(12);outer.append(grid)
@@ -575,7 +601,7 @@ def build_page(host,controllers,public_providers=PUBLIC_PROVIDERS,identity_broke
             # Only the selected Core profile gets the availability panel.
             # The other identity cards remain overview-only, not an Ensemble
             # aggregation. A local preference never becomes provider quota.
-            if row.get("selected") is True:
+            if not scoped_capacity and row.get("selected") is True:
                 remaining_area = plain_section(box, 'Prêts numériques — disponibles')
                 for sentence in digital_loan_availability_lines(
                     row.get("digital_loan_availability", ()), identity_id=iid,
@@ -657,7 +683,7 @@ def build_page(host,controllers,public_providers=PUBLIC_PROVIDERS,identity_broke
             box.append(secondary)
             grid.insert(box,-1)
 
-    controller=OverviewController(host,render,identity_broker=identity_broker);controllers.append(controller)
+    controller=OverviewController(host,render,identity_broker=identity_broker,render_capacity=render_capacity);controllers.append(controller)
     quick.connect('clicked',lambda button:controller.synchronize(False,button))
     deep.connect('clicked',lambda button:controller.synchronize(True,button))
     rooted=[False]

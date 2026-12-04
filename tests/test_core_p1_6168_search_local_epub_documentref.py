@@ -111,9 +111,18 @@ def test_search_never_registers_all_offscreen_sources_to_n2():
         Path(__file__).resolve().parents[1] /
         "src/cifereca/gui/search_results.py"
     ).read_text(encoding="utf-8")
-    start = source.index("def _render_search_results(")
-    block = source[start:source.index("def ", start + 4)]
-    assert "view_row._cover_document_ref = proof.scope" in block
-    assert "document_covers.register(" not in block
-    assert "local_cover_adapter.register(" not in block
-    assert "from cifereca.core.local_cover_evidence import VerifiedLocalCoverEvidence" in block
+    import ast
+    root = Path(__file__).resolve().parents[1] / "src/cifereca/gui"
+    helpers = (root / "search_detail_cover_reuse.py").read_text(encoding="utf-8")
+    def function(text, name):
+        return ast.unparse(next(n for n in ast.parse(text).body
+                                if isinstance(n, ast.FunctionDef) and n.name == name))
+    block = function(source, "_render_search_results")
+    attach = function(helpers, "attach_known_local_cover")
+    assert "attach_known_local_cover(self, view_row, item)" in block
+    assert "attach_known_local_cover(self, view, known)" in block
+    assert "row._cover_document_ref = proof.scope" in attach
+    assert "from cifereca.core.local_cover_evidence import VerifiedLocalCoverEvidence" in attach
+    for code in (block, attach, function(helpers, "known_search_list_cover")):
+        assert "document_covers.register(" not in code
+        assert "local_cover_adapter.register(" not in code

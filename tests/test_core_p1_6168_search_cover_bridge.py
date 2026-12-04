@@ -202,7 +202,13 @@ def test_search_result_renderer_consumes_exact_cache_after_legacy_fast_path():
     assert "bridge.selected_url(" in source
     assert "identity_id=identity_id" in source
     assert 'cover_url = resolved_uri' in source
-    assert 'ui_rows.append(BookListItem(' in source
+    # The retained known row is now built and scoped before append.
+    assert "known_search_list_cover(self, known)" in source
+    assert "attach_known_local_cover(self, view, known)" in source
+    assert "ui_rows.append(view)" in source
+    reuse = (ROOT / "search_detail_cover_reuse.py").read_text(encoding="utf-8")
+    assert "bridge.selected_url(" in reuse
+    assert "exact_search_occurrence(window, item, raw.get(" in reuse
     detail_src = (ROOT / "search_details.py").read_text(encoding="utf-8")
     node = next(n for n in ast.parse(detail_src).body
                 if isinstance(n, ast.FunctionDef)

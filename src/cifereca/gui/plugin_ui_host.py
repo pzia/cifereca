@@ -394,6 +394,9 @@ class _UiHost:
     def import_acsm(self):
         if self._window_alive():
             self.window.choose_acsm()
+    def consultation_loan_capacity(self):
+        from .consultation_capacity_host import read_capacity_for_window
+        return read_capacity_for_window(self.window)
     def identity_overview(self) -> list[dict[str, Any]]:
         if not self._window_alive():
             return []

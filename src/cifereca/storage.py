@@ -2315,6 +2315,29 @@ class Storage:
             except Exception:
                 return default
 
+    def cache_peek(self, namespace: str, key: str) -> tuple[Any, int] | None:
+        """Non-mutating cache read with the exact payload's local write timestamp.
+
+        Expiry is a veto, never an opportunity to delete. stored_at is not
+        a provider observation timestamp or an inventory-completeness proof.
+        """
+        now = int(time.time())
+        with self._lock, self._connect() as db:
+            row = db.execute(
+                "SELECT payload, stored_at, expires_at FROM cache WHERE namespace=? AND cache_key=?",
+                (namespace, key),
+            ).fetchone()
+            if row is None:
+                return None
+            payload, stored_at, expires_at = row
+            if (type(stored_at) is not int or type(expires_at) is not int
+                    or not 0 < stored_at <= now <= expires_at):
+                return None
+            try:
+                return json.loads(payload), stored_at
+            except (TypeError, ValueError):
+                return None
+
     def cache_put(self, namespace: str, key: str, value: Any, ttl_seconds: int) -> None:
         now = int(time.time())
         with self._lock, self._connect() as db:

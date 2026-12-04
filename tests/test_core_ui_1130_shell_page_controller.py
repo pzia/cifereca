@@ -418,3 +418,24 @@ def test_custom_plugin_route_cannot_capture_built_in_plugins_widget(monkeypatch)
     assert created == [True]
     assert host._plugin_page_widgets["plugins"] is custom
     assert current in removed
+
+
+def test_retired_youth_page_cannot_be_built_and_old_route_returns_to_search(monkeypatch):
+    calls = []
+
+    def forbidden(_host):
+        calls.append("retired factory")
+        raise AssertionError("retired youth UI must not be built")
+
+    host, _removed, names, navigation, events = _host(
+        monkeypatch, visible="youth",
+        contributions=[_page("youth", priority=100, factory=forbidden),
+                       _page("dashboard"), _page("search"), _page("other")],
+    )
+    _rebuild(host)
+    assert calls == []
+    assert "youth" not in names and "youth" not in host._pages
+    assert "youth" not in host.nav_rows
+    assert "other" in host._pages
+    assert navigation == ["search"]
+    assert not any(event[0] == "diagnostic" for event in events)

@@ -78,6 +78,22 @@ def select_inventory(window, kind, row):
             else ("Inventaire fournisseur", "Non actualisé"),
         )),),
     ))
+    from .consultation_profile_navigation import profile_navigation
+    receipt = object()
+    page._consultation_navigation_receipt = receipt
+    def current():
+        selection = getattr(page, "selection", None)
+        return (getattr(page, "_consultation_navigation_receipt", None) is receipt
+                and _states(window).get(kind) is state
+                and state.get("visible", {}).get(row.key) is item
+                and getattr(selection, "get_selected_item", lambda: None)() is row)
+    action = profile_navigation(window, item.owner, route=kind, current=current)
+    if action is not None and current():
+        from gi.repository import Gtk
+        button = Gtk.Button(label=f"Ouvrir le profil {item.owner} · {item.provider}")
+        button.set_tooltip_text("Quitter la consultation. Choisir ensuite le compte et l’action réelle ; aucun renouvellement ni téléchargement automatique.")
+        button.connect("clicked", action)
+        page.detail.add_actions([button])
 
 
 def refresh_inventory(window, kind, *, control=None, reuse=False):

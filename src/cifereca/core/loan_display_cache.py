@@ -73,12 +73,17 @@ def _cached_loans_for_exact_account(
 
 
 def loan_display_rows(service, identity_id: str) -> tuple[Loan, ...]:
-    """Read only qualified cache rows; no refresh, navigation, or rights grant.
+    """Read qualified descriptive cache hints for existing callers."""
+    return _loan_display_rows(service, identity_id, stamped=False)
 
-    Cache hints are optional. A disconnected/rebound/ambiguous source does not
-    contribute a hint. The caller still requires a matching OriginLink or
-    loan entitlement before attaching these descriptive fields to a book.
-    """
+
+def loan_display_observations(service, identity_id: str) -> tuple[tuple[Loan, int], ...]:
+    """Exact positive cache rows with local storage time; no expired-row delete."""
+    return _loan_display_rows(service, identity_id, stamped=True)
+
+
+def _loan_display_rows(service, identity_id, *, stamped):
+    # Both paths retain the same owner/account/session/connection admission.
     try:
         if type(identity_id) is not str or not identity_id:
             return ()
@@ -144,12 +149,20 @@ def loan_display_rows(service, identity_id: str) -> tuple[Loan, ...]:
 
             if not binding_current():
                 continue
-            cached = service.storage.cache_get("account", _loan_cache_key(account))
+            if stamped:
+                entry = service.storage.cache_peek("account", _loan_cache_key(account))
+                if entry is None:
+                    continue
+                cached, stored_at = entry
+                if type(stored_at) is not int or not 0 < stored_at <= 4102444800:
+                    continue
+            else:
+                cached = service.storage.cache_get("account", _loan_cache_key(account))
             decoded = _cached_loans_for_exact_account(
                 cached, account, descriptor=getattr_static(session, "descriptor", None),
             )
             if decoded is not None and binding_current():
-                rows.extend(decoded)
+                rows.extend((row, stored_at) for row in decoded) if stamped else rows.extend(decoded)
         except Exception:
             continue
     try:

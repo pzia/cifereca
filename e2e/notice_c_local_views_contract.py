@@ -1879,7 +1879,7 @@ epub_metadata._publish_cover(data, "png")
                                                          else "_cover_history_evidence")
                                                 assert getattr(row, field).local_evidence == evidence
 
-                                            def current_cover(variant):
+                                            def mapped_covers(variant):
                                                 if variant == "list":
                                                     covers = [cell.cover for cell in walk(page)
                                                               if isinstance(cell, BookListCell)
@@ -1889,6 +1889,10 @@ epub_metadata._publish_cover(data, "png")
                                                     covers = [cover for cover in walk(page.detail)
                                                               if isinstance(cover, CoverView)
                                                               and cover.get_mapped()]
+                                                return covers
+
+                                            def current_cover(variant):
+                                                covers = mapped_covers(variant)
                                                 return covers[0] if len(covers) == 1 else None
 
                                             def painted(variant, deadline, retired=None):
@@ -1993,8 +1997,15 @@ epub_metadata._publish_cover(data, "png")
 
                                                 def after_late():
                                                     nonlocal explicit_detail
+                                                    if route == "search":
+                                                        report["local_c_stage"] = f"native_epub_exact_search_{variant}_late_aba"
+                                                    covers = mapped_covers(variant)
+                                                    assert len(covers) != 0
+                                                    assert len(covers) == 1
+                                                    assert covers[0] is cover
                                                     assert current_cover(variant) is cover
-                                                    assert cover._request is restored and restored.still_current
+                                                    assert cover._request is restored
+                                                    assert restored.still_current
                                                     assert not retired.still_current
                                                     assert cover.picture.get_paintable() is texture
                                                     assert not cover.placeholder.get_visible()

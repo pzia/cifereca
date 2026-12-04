@@ -5,10 +5,12 @@ from functools import wraps
 from ..diagnostic_task_context import diagnostic_task_scope, diagnostic_task_reference
 
 from .provider_health_projection import Scope, Observation, Outcome
-from .notice_c_public_search_replay import _anonymous_session
 
 
 def _scope(service, session, identity, capability):
+    # Replay imports search orchestration, whose decorators import this module.
+    # Resolve the shared admission predicate only when a read is observed.
+    from .notice_c_public_search_replay import _anonymous_session
     provider = getattr(session, "provider_id", None)
     identity_id = getattr(identity, "identity_id", None)
     if not provider or not identity_id or service._provider_enabled_for_identity(provider, identity_id) is not True:
