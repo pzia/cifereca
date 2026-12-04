@@ -132,6 +132,8 @@ def activate_identity(window, identity_id: str) -> None:
         window.refresh_library(False)
         window.refresh_recent()
         route = window.view_stack.get_visible_child_name() if hasattr(window, "view_stack") else None
+        if route == "dashboard":
+            window._render_dashboard()
         if route == "history":
             window.refresh_history(False)
         window._activity_result(f"Identité chargée : {identity.label}")

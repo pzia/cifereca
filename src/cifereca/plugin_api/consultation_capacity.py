@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Protocol, runtime_checkable
 
 
@@ -10,6 +11,7 @@ class DigitalCapacityAccountView:
     label: str
     personal_ceiling: int | None
     observed_loans: int | None
+    cached_at: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,5 +70,9 @@ def consultation_capacity_lines(view: ConsultationCapacityView | None) -> tuple[
     for row in view.accounts:
         limit = "inconnu" if row.personal_ceiling is None else str(row.personal_ceiling)
         loans = "inconnus" if row.observed_loans is None else str(row.observed_loans)
-        detail.append(f"{row.label} · plafond personnel : {limit} · prêts numériques observés : {loans} · couverture {'partielle' if row.observed_loans is not None else 'inconnue'} · date non attestée · reste inconnu")
+        date = "date non attestée"
+        if type(row.cached_at) is int and 0 < row.cached_at <= 4102444800:
+            saved = datetime.fromtimestamp(row.cached_at, timezone.utc).strftime("%d/%m/%Y %H:%M UTC")
+            date = f"cache local enregistré le {saved} · date fournisseur non attestée"
+        detail.append(f"{row.label} · plafond personnel : {limit} · prêts numériques observés : {loans} · couverture {'partielle' if row.observed_loans is not None else 'inconnue'} · {date} · reste inconnu")
     return summary, tuple(detail)

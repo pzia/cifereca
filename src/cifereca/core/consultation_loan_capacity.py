@@ -24,6 +24,7 @@ class DigitalCapacityObservation:
     # Exact upstream backend, loan ID, record ID (not title/ISBN/SHA).
     # None = unavailable. Empty is not evidence of zero live loans.
     positive_keys: frozenset[tuple[str, str, str | None]] | None = field(default=None, repr=False)
+    cached_at: int | None = None  # exact local payload storage time, NOT provider observation
 
     def __post_init__(self):
         if (not all(_token(x) for x in (self.owner, self.provider, self.credential))
@@ -36,6 +37,8 @@ class DigitalCapacityObservation:
                             or not _token(key[0]) or not _token(key[1])
                             or (key[2] is not None and not _token(key[2], empty=True))
                             for key in self.positive_keys)))
+                or (self.cached_at is not None and (type(self.cached_at) is not int
+                    or not 0 < self.cached_at <= 4102444800 or not self.positive_keys))
                 or (self.borrower is None and
                     (self.personal_ceiling is not None or self.positive_keys is not None))):
             raise ValueError("invalid_digital_capacity_observation")
@@ -49,6 +52,7 @@ class DigitalAccountSubtotal:
     borrower: str = field(repr=False)
     personal_ceiling: int | None
     observed_loans: int | None
+    cached_at: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,9 +108,11 @@ def aggregate_digital_capacity(*, members, observations, unavailable_profiles=fr
         for row in rows:
             if row.positive_keys:
                 keys.update(row.positive_keys)
+        dates = {row.cached_at for row in rows if row.positive_keys}
         accounts.append(DigitalAccountSubtotal(
             frozenset(row.owner for row in rows), provider, credential, borrower,
             ceiling, len(keys) if keys else None,
+            next(iter(dates)) if len(dates) == 1 else None,
         ))
     ceilings = [row.personal_ceiling for row in accounts if row.personal_ceiling is not None]
     counts = [row.observed_loans for row in accounts if row.observed_loans is not None]

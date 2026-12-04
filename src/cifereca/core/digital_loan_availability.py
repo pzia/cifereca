@@ -83,7 +83,7 @@ def _personal_limit(configured, descriptor, account):
     return _ceiling(raw, lower=spec.min_value, upper=spec.max_value)
 
 
-def digital_loan_availability(service, identity_id: str) -> tuple[DigitalLoanAvailability, ...]:
+def digital_loan_availability(service, identity_id: str, *, include_observed: bool = True) -> tuple[DigitalLoanAvailability, ...]:
     """Current profile only; enumerate exact configured connections then borrowers.
 
     The display has only UNKNOWN cases until a durable typed, fresh, complete
@@ -252,7 +252,7 @@ def digital_loan_availability(service, identity_id: str) -> tuple[DigitalLoanAva
             except ValueError:
                 scope = None
             observed = None
-            if scope is not None:
+            if scope is not None and include_observed:
                 active = {
                     loan.id for loan in cache
                     if type(loan) is Loan and loan.medium == "digital"
