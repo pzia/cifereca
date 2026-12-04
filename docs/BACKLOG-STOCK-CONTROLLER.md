@@ -41,3 +41,81 @@ de revue automatique. En cas d'interruption, réconcilier le dernier run
 identifié avant de relancer. La reprise native du curseur demeure
 idempotente. Le plafond de campagne reste celui de la variable
 BACKLOG_DELEGATED_AUTHORITY, modifiée uniquement par le propriétaire.
+
+
+## Candidat : ordonnanceur nocturne autonome
+
+Réception de la cohorte historique : #8564/7403581251 (8/8 purgés).
+Le chemin ci-dessous est **inactif tant que le propriétaire n'a pas activé
+`BACKLOG_NIGHTLY_ENABLED=true` après qualification**. Ne pas configurer le
+switch pour un essai non reçu. Aucun PAT, droit Actions supplémentaire,
+dispatch récursif, nouveau workflow ou writer de corpus.
+
+- Le tick existant H:24 UTC est une opportunité, pas une garantie. L'horloge
+  réelle du runner, convertie avec Europe/Paris (DST), autorise le départ
+  entre 03:00 inclus et 05:40 exclu, afin de réserver 20 minutes à un lot.
+  La cible est la première opportunité à partir de 03h locale (normalement
+  03h24). Un tick retardé hors fenêtre ne mute rien.
+- Le job `nightly` acquiert le même groupe `backlog-compaction`. Lorsque
+  le switch est actif, les anciens jobs mutateurs directs sont exclus,
+  y compris fermeture FLUX et dispatch ; le FLUX nominal rattrape par
+  curseur. Les audits manuels en lecture seule restent disponibles.
+  Un seul job enchaîne FLUX, revues de purge FLUX, au plus une campagne
+  STOCK, puis revues de purge STOCK. Au plus trois lots délégués par tick
+  et 12 min de départs ; la limite native de 300 requêtes par lot (360
+  pour FLUX V2), les réserves, le quota réel et les gardes restent intacts.
+  La mesure en log est le nombre de requêtes REST du port, distinct des
+  opérations Git et du quota partagé. Aucun délai imposé au milieu d'un
+  writer natif ; une interruption laisse un état réconciliable.
+- Les plans nocturnes sont des commentaires propriétaires immuables sur
+  #8564 clos, association OWNER et login/ID exacts. L'événement schedule
+  reste authentique : aucune fabrication de `workflow_dispatch` ni
+  d'identité pzia. L'autorisation permanente existante (modes, limites,
+  switches) est revérifiée pour chaque commande. Un plan ne modifie pas
+  l'autorité. Le code est épinglé à main, et main est revérifié.
+- Un nouveau commentaire de plan contient deux lignes, le préfixe
+  `BACKLOG-NIGHTLY-PLAN v1` puis un JSON exact. Forme (exemple non
+  opérationnel, empreintes fictives) :
+
+```json
+{"main_sha":"<main exact>","predecessor":null,"commands":[{"mode":"stock-cycle","main_sha":"<main exact>","request":{"cutoff":"2026-12-01T00:00:00Z","category":"diffuse","predecessor":"<campagne terminale>","approvals":[{"number":123,"manifest_sha256":"<empreinte native>","public_and_inactive":true}]}}]}
+```
+
+  Pour un plan ultérieur, `predecessor` du plan = SHA Git exact de
+  `staging/backlog/nightly-cursor-v1` (distinct du prédécesseur STOCK).
+  Les commandes réutilisent les enveloppes des racines existantes, dans
+  l'ordre flow-purge, stock-cycle, stock-purge ; max 20 purges distinctes
+  et une campagne STOCK sous limites permanentes. Ne pas préparer une
+  purge avant son DONE/staging/revue exacte. Une campagne et sa purge
+  peuvent être deux plans successifs. Le plan le plus récent est retenu ;
+  pas de retour à un plan ancien, pas de balayage des anciennes racines
+  de dispatch. Les agents habilités peuvent publier ce plan par leur
+  connecteur propriétaire ; cela n'élargit pas les droits de celui-ci.
+- Le curseur de file contient le numéro/empreinte du plan, son main, son
+  index, la phase, le nombre d'essais et le dernier reçu borné. Chaque
+  changement est sous bail exact, relu. Les journaux natifs et les deux
+  curseurs FLUX/STOCK restent les preuves de corpus. Un reçu perdu après
+  mutation laisse `running` : pas de rejeu automatique incertain.
+  Un nouveau plan explicitement relié au curseur permet de reprendre
+  après réconciliation. Aucun saut d'une file non terminée sur même main.
+- Seules les dérives de pagination/observation du garde avant writer
+  peuvent être différées, au plus trois tentatives espacées par les ticks.
+  Le quota insuffisant reporte sans commencer de lot. Toute autre erreur,
+  référence entrante réelle, stagnation ou reçu incertain arrête la file.
+  Ne pas relâcher la double observation ; la sérialisation des writers
+  n'empêche pas les autres agents de modifier des tickets ouverts.
+- Un main avancé rend le plan inopérant. L'agent réconcilie la progression,
+  les reçus et les empreintes documentaires et republie un plan exact sur
+  le nouveau main, sans commande locale. Ne pas réécrire les anciennes
+  revues ou purger sur main périmé. Aucun rebind automatique n'est admis.
+
+### Réception nécessaire avant exploitation
+
+CI synthétique : DST et heures creuses, contexte et provenance, limites
+et liaison des commandes, ordre, bail/cursor, perte de reçu, progression
+et déféré borné. Ensuite, réception réelle du tick et du canal plan
+propriétaire, puis pilote nominatif explicitement autorisé et observation
+des états durables. Garder les anciennes commandes comme repli propriétaire
+seulement après désactivation du nouveau switch. Une file bloquée exige une
+revue, pas un retry automatique. La supervision horaire reste distincte
+et en lecture seule ; pas de nouvelle admission STOCK dans cette PR.
