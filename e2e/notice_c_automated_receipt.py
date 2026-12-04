@@ -113,6 +113,8 @@ def closed_local_c_failure(report, sha):
         "epub_qualified_fallback", "catalogue_http_fallback", "postcommit_rebind",
         "preview_decode_repair", "native_epub_foreign", "native_epub_exact_setup",
         "native_epub_exact_search", "native_epub_exact_history",
+        "native_epub_exact_search_list_late_aba",
+        "native_epub_exact_search_detail_late_aba",
         "cold_project", "offline_project",
     }
     routes = ("library", "recent", "search", "loans", "history", "recommendations")
