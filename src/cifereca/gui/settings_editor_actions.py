@@ -240,6 +240,7 @@ def build_settings_editors(self, *, box, descriptors, public_ids,
             identities_container=identities_container, Gtk=Gtk, Adw=Adw,
         )
         identity_editors.append(editor)
+        editor["search_target_age"].connect("changed", lambda *_: mark_settings_dirty("accounts"))
         directory_row = editor["directory"]
         adept_row = editor["adept_profile"]
         choose_directory.connect(

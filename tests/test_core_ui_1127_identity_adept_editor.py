@@ -79,6 +79,7 @@ def test_existing_identity_preserves_exact_rows_order_and_readonly_id():
         "Nom du répertoire bibliothèque",
         "Langues de lecture (ordre, séparées par des virgules)",
         "Préférer la langue originale",
+        "Âge cible de recherche (facultatif, 0–17)",
         "Connexion Paris principale (ID de source)",
         "Fournisseur de prêt ADEPT (ID de plugin)",
         "Connexion de prêt ADEPT (ID de source)",
@@ -91,10 +92,11 @@ def test_existing_identity_preserves_exact_rows_order_and_readonly_id():
     assert editor["directory"].text == "MesLivres"
     assert editor["languages"].text == "fr, en"
     assert editor["prefer_vo"].active is True
+    assert editor["search_target_age"].text == ""
     assert editor["adept_profile"].text == "alice-profile"
     assert editor["primary_paris_connection_id"].text == ""
-    assert group.children[5].title.startswith("Connexion Paris principale")
-    assert group.children[9].subtitle == "État local ADEPT"
+    assert group.children[6].title.startswith("Connexion Paris principale")
+    assert group.children[10].subtitle == "État local ADEPT"
     assert directory.icon == "folder-open-symbolic"
     assert directory in editor["directory"].suffixes
     assert adept in editor["adept_profile"].suffixes
@@ -111,7 +113,7 @@ def test_unsaved_identity_remains_editable_and_not_automatically_bound():
     assert editor["languages"].text == "fr"
     assert editor["prefer_vo"].active is False
     assert editor["adept_profile"].text == ""
-    assert group.children[0].children[9].subtitle == "À configurer"
+    assert group.children[0].children[10].subtitle == "À configurer"
 
 
 def test_adept_status_is_only_rendered_not_inferred_or_refreshed():
@@ -121,8 +123,8 @@ def test_adept_status_is_only_rendered_not_inferred_or_refreshed():
         adept_profile="locally-bound-profile", normal_subtitle=text,
     )
     assert editor["adept_profile"].text == "locally-bound-profile"
-    assert container.children[0].children[9].subtitle == text
-    assert "sans test Adobe" in container.children[0].children[9].tooltip
+    assert container.children[0].children[10].subtitle == text
+    assert "sans test Adobe" in container.children[0].children[10].tooltip
 
 
 def test_builder_does_not_connect_callbacks_mutate_input_or_persist():
@@ -155,3 +157,9 @@ def test_window_keeps_unique_identity_ids_exact_bindings_and_callback_ownership(
     assert "Contrôle ADEPT non exécuté · " in body
     assert "SettingsCommitController(" in body
     assert "settings_committer.submit(" in body
+
+
+def test_search_target_age_is_optional_and_exact_per_profile():
+    for value, expected in ((0, "0"), (12, "12"), (None, ""), (True, ""), (18, ""), ("9", "")):
+        (editor, _, _, _), _container = _build({"id": "alice", "preferences": {"search_target_age": value}})
+        assert editor["search_target_age"].text == expected
