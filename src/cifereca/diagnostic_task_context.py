@@ -15,6 +15,10 @@ class _Scope:
     reference: str | None = None
     business_failed: bool = False
     business_cancelled: bool = False
+    loan_read_armed: bool = False
+    loan_read_used: bool = False
+    loan_read_ref: str | None = None
+    loan_read_invalid: bool = False
 
 
 _CURRENT: ContextVar[_Scope | None] = ContextVar('diagnostic_task', default=None)
@@ -99,6 +103,61 @@ def diagnostic_task_business_result(
                 scope.business_cancelled = True
             elif "partial" in statuses:
                 scope.business_failed = True
+
+
+def arm_loan_inventory_trace(reference: str) -> None:
+    """Core arms one existing loan read in this task, never another operation."""
+    scope = _CURRENT.get()
+    if scope is None or scope.reference != reference:
+        return
+    if scope.loan_read_armed or scope.loan_read_used or scope.loan_read_invalid:
+        scope.loan_read_invalid = True
+        scope.loan_read_ref = None
+    # Even a refused rearm must be consumed fail-closed by finish.
+    scope.loan_read_armed = True
+
+
+@contextmanager
+def loan_inventory_trace_scope():
+    """Optional provider boundary around the complete inventory read only.
+
+    No new network, authority or trace activation. Child correlation is
+    allocated before any exchange; enrichment remains on the parent task.
+    """
+    parent = _CURRENT.get()
+    if parent is None or not parent.loan_read_armed:
+        yield
+        return
+    if parent.loan_read_used or parent.loan_read_invalid:
+        parent.loan_read_invalid = True
+        parent.loan_read_ref = None
+        yield
+        return
+    parent.loan_read_used = True
+    with diagnostic_task_scope():
+        reference = diagnostic_task_reference()
+        try:
+            yield
+        except BaseException:
+            parent.loan_read_invalid = True
+            raise
+        else:
+            parent.loan_read_ref = reference
+
+
+def finish_loan_inventory_trace(reference: str):
+    """Return (used, child reference); invalid/duplicate is never a fallback."""
+    scope = _CURRENT.get()
+    if scope is None or scope.reference != reference:
+        return False, None
+    if not scope.loan_read_armed:
+        # A consumed or invalid child cannot revert to the task-wide
+        # reference on a repeated finish.
+        return (True, None) if scope.loan_read_used or scope.loan_read_invalid else (False, None)
+    scope.loan_read_armed = False
+    if scope.loan_read_invalid:
+        return True, None
+    return scope.loan_read_used, scope.loan_read_ref
 
 
 def numilog_task_reference() -> str | None:

@@ -58,7 +58,8 @@ def recipe_options(service):
                 continue
             scope = _scope(account)
             if (not all(type(v) is str and v for v in (
-                    scope.provider_id, scope.instance_id, scope.account_id, scope.identity_id))
+                    scope.provider_id, scope.instance_id, scope.identity_id))
+                    or type(scope.account_id) is not str
                     or scope.identity_id != identity
                     or not authorize("ui.page.diagnostics", scope)):
                 continue

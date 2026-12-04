@@ -7,6 +7,12 @@ Imports are restricted to reviewed pure standard-library modules and the
 declared modules. No session, broker, network or filesystem is available.
 Rows for loans: (loan_id, resource_id, title, author or empty string).
 An empty tuple attests empty only after the parser validates completeness.
+Optional literal class flag health_replay_loan_inventory_v1 selects a separate
+versioned archived inventory digest for loans (loan_id, resource_id, title,
+medium); a parser receives projection_kind="loan_inventory_v1" only then.
+The result is inventory_equal/inventory_different, never business equality.
+Historical archives retain their original contract. Optional exact recorded
+coordinates and producer declarations are independently admitted by Core.
 """
 from typing import Protocol, Callable, Mapping
 

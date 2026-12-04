@@ -22,6 +22,7 @@ from cifereca_paris_trace import (
     public_book_id, public_content_type, public_http_status, public_site,
 )
 from cifereca_paris_normalize import normalize_history, normalize_item_detail, normalize_loan, normalize_search_result
+from cifereca_paris_scraping_loans import LoanEnvelopeError, inspect_loan_rows
 from cifereca_paris_bibliography import project_search_response_facets
 
 # A selected public HTTPS supplier must not fill memory with an unbounded
@@ -235,33 +236,12 @@ class ParisClient(ParisCatalogueOperations, ParisPnbOperations, ParisTransportOp
             if data.get("success") is not True:
                 # Preserve the existing structured upstream-error contract.
                 self._json(r, f"loans {provider}")
-            # A malformed/partial ListLoans response is NOT evidence of zero
-            # loans. Preserve earlier rights instead of silently dropping rows.
-            envelope = data.get("d")
-            if type(envelope) is not dict or "Loans" not in envelope:
-                raise ParisError("paris_loans_inventory_shape_invalid")
-            rows = envelope["Loans"]
-            if type(rows) is not list or any(type(row) is not dict for row in rows):
-                raise ParisError("paris_loans_inventory_shape_invalid")
-            # The active-loan list is authoritative only after the actual
-            # read finishes. Do not promote an explicitly unfinished page to
-            # complete rights coverage (including an empty first page).
-            # This reader has no attested continuation protocol: refuse the
-            # branch instead of guessing another URL or replaying a request.
-            for paging in (data, envelope):
-                unfinished = any(
-                    key in paging and paging[key] is not None
-                    and paging[key] is not False
-                    for key in ("HasMore", "HasMorePages")
-                ) or any(
-                    key in paging and paging[key] not in (None, "", 0)
-                    for key in ("NextPage", "Next", "ContinuationToken")
-                )
-                total = paging.get("TotalCount")
-                if (unfinished or ("TotalCount" in paging and (
-                        type(total) is not int or total < 0 or total != len(rows)))):
-                    raise ParisLoanListError("paris_loans_pagination_incomplete",
-                                             status=r.status_code)
+            try:
+                rows = inspect_loan_rows(data)
+            except LoanEnvelopeError as exc:
+                if str(exc) == "paris_loans_pagination_incomplete":
+                    raise ParisLoanListError(str(exc), status=r.status_code) from None
+                raise ParisError(str(exc)) from None
             return [normalize_loan(row, provider) for row in rows]
         return self._timed("API", f"loans {provider}", work)
 

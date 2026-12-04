@@ -12,7 +12,8 @@ from urllib.parse import urljoin
 
 import httpx
 from cifereca.plugin_api import HTTPX_TRANSPORT
-from biblioaccess_observations import MAX_ACSM_BYTES, inspect_acsm_structure
+from cifereca.plugin_api import optional_admission_current
+from biblioaccess_scraping_delivery import MAX_ACSM_BYTES, inspect_acsm_structure
 from biblioaccess_delivery_url import (
     classify_loan_delivery, allowed_delivery_redirect,
 )
@@ -31,13 +32,7 @@ def stage_loan_acsm(
     requested re-download, and the caller's source session owns the identity.
     """
     def require_admission():
-        if admission_current is None:
-            return  # existing explicit download_digital ABI
-        try:
-            accepted = callable(admission_current) and admission_current() is True
-        except Exception:
-            accepted = False
-        if not accepted:
+        if not optional_admission_current(admission_current):
             raise ACSMDeliveryError("biblioaccess_acsm_admission_revoked")
 
     require_admission()

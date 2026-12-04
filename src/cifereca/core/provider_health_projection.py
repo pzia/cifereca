@@ -35,6 +35,7 @@ class Observation:
     evidence_ref: str
     capture_id: str | None = None
     business_digest: str | None = None
+    loan_inventory_digest_v1: str | None = None
 
 
 class PassiveHealth:
@@ -117,7 +118,7 @@ class PassiveHealth:
         if not scope.provider or not scope.capability:
             raise ValueError("invalid scope")
         if any((scope.instance, scope.account, scope.identity)) and not all(
-                (scope.instance, scope.account, scope.identity)):
+                (scope.instance, scope.identity)):
             raise ValueError("partial scope")
         if not isinstance(observation.outcome, Outcome) or not all(
                 type(v) is str and 0 < len(v) <= 256
@@ -128,6 +129,11 @@ class PassiveHealth:
         if digest is not None and (type(digest) is not str or len(digest) != 64
                                    or any(c not in "0123456789abcdef" for c in digest)):
             raise ValueError("invalid business digest")
+        inventory_digest = observation.loan_inventory_digest_v1
+        if inventory_digest is not None and (scope.capability != "loans"
+                or type(inventory_digest) is not str or len(inventory_digest) != 64
+                or any(c not in "0123456789abcdef" for c in inventory_digest)):
+            raise ValueError("invalid inventory digest")
         if observation.capture_id is not None:
             raise ValueError('capture must be linked separately')
         if scope not in self._rows:

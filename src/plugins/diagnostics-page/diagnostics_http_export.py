@@ -752,6 +752,8 @@ class ProviderEvidenceArchive:
                 message = {
                     "equal": "Rejeu conforme à la référence métier initiale.",
                     "different": "Écart métier au rejeu ; cause non établie.",
+                    "inventory_equal": "Inventaire descriptif conforme (identifiants, titres, supports) ; enrichissement non comparé.",
+                    "inventory_different": "Écart d’inventaire descriptif ; cause non établie, enrichissement non comparé.",
                 }.get(outcome, "Rejeu non qualifiable : preuve ou parseur insuffisant.")
             except Exception:
                 message = "Rejeu refusé ou annulé."
