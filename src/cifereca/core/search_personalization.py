@@ -34,16 +34,29 @@ class SearchPreferenceProjection:
 
 
 def _language_tags(raw: object) -> tuple[str, ...]:
+    # The historic ranking accepts structured codes as well as strings.
+    # Only the closed field vocabulary is eligible; do not stringify or
+    # infer from arbitrary dict values, labels or supplier objects.
     values = raw if type(raw) in (tuple, list) else (raw,)
     if len(values) > 32:
         return ()
     out = []
     for value in values:
-        if type(value) is str and len(value) <= 64:
-            tag = normalize_language_tag(value)
+        if type(value) is dict:
+            if len(value) > 16 or any(type(key) is not str for key in value):
+                continue
+            candidates = tuple(value[key] for key in ("code", "id", "value", "name") if key in value)
+        else:
+            candidates = (value,)
+        for candidate in candidates:
+            if type(candidate) is not str or len(candidate) > 64 or not candidate.isascii():
+                continue
+            tag = normalize_language_tag(candidate)
             if tag:
                 primary = tag.split("-", 1)[0]
-                if primary not in out:
+                # Undetermined, unspecified multiple languages and no
+                # linguistic content cannot attest a preferred language.
+                if primary not in ("und", "mul", "zxx", "mis") and primary not in out:
                     out.append(primary)
     return tuple(out)
 

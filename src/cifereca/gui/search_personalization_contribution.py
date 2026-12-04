@@ -38,7 +38,7 @@ def mount_personalization(window, page, Gtk):
         return
     bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     button = Gtk.CheckButton(label="Préférences : filtre strict")
-    button.set_tooltip_text("Masquer seulement sur demande les résultats sans correspondance attestée ; décocher pour tous les retrouver.")
+    button.set_tooltip_text("Masquer seulement sur demande les résultats sans correspondance attestée ; décocher pour tous les retrouver. La sélection est effacée pour ne pas relancer les disponibilités.")
     button.set_sensitive(False)
     label = Gtk.Label(label="Préférences : lancez une recherche", xalign=0)
     label.set_wrap(True)
@@ -51,11 +51,29 @@ def mount_personalization(window, page, Gtk):
     def toggle(_button):
         if not personalization_current(window, contribution):
             return
-        contribution.strict = button.get_active() is True
-        window._render_search_results()
-        window._sync_search_detail_after_results()
+        apply_strict_toggle(window, contribution, button.get_active() is True)
 
     button.connect("toggled", toggle)
+
+
+def apply_strict_toggle(window, contribution, strict):
+    """Clear native selection before replacement; never reselect a notice.
+
+    The legacy selection callback may request remote holdings even for a
+    previously selected row. A preference toggle is not a detail request.
+    The existing render pipeline still owns all action/cover receipts.
+    """
+    if not personalization_current(window, contribution):
+        return
+    page = window.search_page
+    page.selection.set_selected(0xFFFFFFFF)
+    # Native selection notifications may synchronously invalidate this owner.
+    if not personalization_current(window, contribution) or window.search_page is not page:
+        return
+    contribution.strict = strict is True
+    window._render_search_results()
+    if personalization_current(window, contribution) and window.search_page is page:
+        window._sync_search_detail_after_results()
 
 
 def reset_personalization(window, contribution):

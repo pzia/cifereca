@@ -105,3 +105,13 @@ def test_sealed_c_contradictions_and_forged_language_remain_distinct(tmp_path):
         altered["metadata"]["bibliography_evidence"]["youth_age"]["ranges"][0]["age_min"] = 1
         assert projection((primary_c_preference_packet(altered, "a"),)).evidence[0].age == "unknown"
         assert db.entitlements() == db.acquisitions() == db.placements() == []
+
+
+def test_structured_language_codes_and_indeterminate_values():
+    known = row("known", {"code": "fr-FR"}, [(8, 12)])
+    unknown = row("unknown", ["und", "mul", "zxx", "mis"], [(8, 12)])
+    unrelated = row("unrelated", {"description": "fr"}, [(8, 12)])
+    result = projection((unknown, unrelated, known))
+    assert result.rows[0] is known
+    assert [e.language for e in result.evidence] == ["unknown", "unknown", "match"]
+    assert projection((unknown, unrelated, known), strict=True).rows == (known,)

@@ -101,12 +101,26 @@ def personalize_visible_rows(window, rows, objects):
     age_known = sum(e.age in ("match", "incompatible") for e in projected.evidence)
     age_conflicts = sum(e.age == "conflict" for e in projected.evidence)
     language_known = sum(e.language in ("match", "incompatible") for e in projected.evidence)
-    caption = f"{projected.shown}/{projected.total} résultats · langues attestées {language_known}/{projected.total}"
+    language_unknown = sum(e.language == "unknown" for e in projected.evidence)
+    language_incompatible = sum(e.language == "incompatible" for e in projected.evidence)
+    age_unknown = sum(e.age == "unknown" for e in projected.evidence)
+    age_incompatible = sum(e.age == "incompatible" for e in projected.evidence)
+    # Counts are source occurrences before documentary card grouping.
+    # The existing page count continues to describe visible cards.
+    caption = (
+        f"{projected.shown}/{projected.total} occurrences · langues attestées "
+        f"{language_known}/{projected.total} (inconnues {language_unknown}, "
+        f"incompatibles {language_incompatible})"
+    )
     if prefs.search_target_age is not None:
-        caption += f" · âges attestés {age_known}/{projected.total} · conflits {age_conflicts}"
+        caption += (
+            f" · âges attestés {age_known}/{projected.total} "
+            f"(inconnus {age_unknown}, incompatibles {age_incompatible}, conflits {age_conflicts})"
+        )
     if contribution.strict:
         caption += " · filtre strict actif"
     contribution.label.set_label(caption)
+    contribution.label.set_tooltip_text("Couverture du lot chargé avant regroupement des cartes. Les preuves proviennent de chaque notice exacte ; aucune preuve des autres éditions n’est transférée. Les détails conservent les sources existantes.")
     # Do not offer a first strict activation if the loaded cohort carries
     # no usable evidence. Keep an already-active toggle reversible even
     # when a later facet change or progressive batch produces zero matches.

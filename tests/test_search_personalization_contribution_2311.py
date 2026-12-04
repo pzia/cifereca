@@ -109,3 +109,36 @@ def test_bounded_search_port_passes_real_window_not_proxy(monkeypatch):
     assert port.begin_search_personalization() is token
     port.admit_search_personalization(token)
     assert calls == [("begin", window), ("admit", window, token)]
+
+
+def test_strict_toggle_clears_selection_before_render_without_reselecting(monkeypatch):
+    from cifereca.gui import search_personalization_contribution as module
+    events = []
+    selection = NS(set_selected=lambda index: events.append(("selection", index)))
+    page = NS(selection=selection)
+    contribution = NS(strict=False)
+    window = NS(search_page=page,
+                _render_search_results=lambda: events.append(("render", contribution.strict)),
+                _sync_search_detail_after_results=lambda: events.append(("sync",)))
+    monkeypatch.setattr(module, "personalization_current", lambda owner, value: True)
+    module.apply_strict_toggle(window, contribution, True)
+    module.apply_strict_toggle(window, contribution, False)
+    assert events == [
+        ("selection", 0xFFFFFFFF), ("render", True), ("sync",),
+        ("selection", 0xFFFFFFFF), ("render", False), ("sync",),
+    ]
+
+
+def test_strict_toggle_aborts_after_synchronous_owner_revocation(monkeypatch):
+    from cifereca.gui import search_personalization_contribution as module
+    live = [True]
+    contribution = NS(strict=False)
+    def retire(_index):
+        live[0] = False
+    def forbidden():
+        raise AssertionError("retired owner must not render")
+    window = NS(search_page=NS(selection=NS(set_selected=retire)),
+                _render_search_results=forbidden, _sync_search_detail_after_results=forbidden)
+    monkeypatch.setattr(module, "personalization_current", lambda owner, value: live[0])
+    module.apply_strict_toggle(window, contribution, True)
+    assert contribution.strict is False
