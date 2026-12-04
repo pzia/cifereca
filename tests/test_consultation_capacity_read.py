@@ -60,3 +60,28 @@ def test_epoch_change_discards_projection():
 
     state.config.provider_accounts = change
     assert read(state, Scope(Kind.ALL)) is None
+
+
+def test_other_profile_reads_exact_cache_not_navigation_snapshot(monkeypatch):
+    a = account("paris", "a", "")
+    b = account("bnf", "b", "reader", identity="bob")
+    state = runtime([a, b], [configured("paris", "a"), configured("bnf", "b", "bob")],
+                    [spec("paris"), spec("bnf")], [active_loan(a, "live")])
+    state.identities = [NS(identity_id="alice"), NS(identity_id="bob")]
+    state.current_identity = state.identities[0]
+    calls = []
+    def cache(service, owner):
+        assert service is state
+        calls.append(owner)
+        return (active_loan(b, "cached"), active_loan(b, "cached"),
+                active_loan(b, "physical", medium="physical"), active_loan(a, "foreign"))
+    monkeypatch.setattr("cifereca.core.consultation_capacity_read.loan_display_rows", cache)
+    result = read(state, Scope(Kind.ALL))
+    assert calls == ["bob"] and result.observed_loans == 2
+    assert result.observation_accounts == 2 and result.attested_remaining is None
+    calls.clear()
+    assert read(state, Scope(Kind.PROFILE, "bob")).observed_loans == 1
+    assert calls == ["bob"]
+    monkeypatch.setattr("cifereca.core.consultation_capacity_read.loan_display_rows", lambda *_: ())
+    assert read(state, Scope(Kind.ALL)).observed_loans == 1
+    assert read(state, Scope(Kind.PROFILE, "bob")).observed_loans is None

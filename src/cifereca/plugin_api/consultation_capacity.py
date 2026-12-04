@@ -51,6 +51,12 @@ def consultation_capacity_lines(view: ConsultationCapacityView | None) -> tuple[
         f"({view.ceiling_accounts}/{len(view.accounts)} comptes) · "
         f"prêts actifs observés : {observed} · reste inconnu"
     )
+    if (view.unavailable_profiles or view.unresolved_connections
+            or view.ceiling_accounts != len(view.accounts)
+            or view.observation_accounts != len(view.accounts)):
+        summary += " · sous-totaux, couverture incomplète"
+    else:
+        summary += " · exhaustivité non attestée"
     detail = [
         f"Couverture {'partielle' if view.observation_accounts else 'inconnue'} : "
         f"{view.observation_accounts}/{len(view.accounts)} comptes résolus avec prêts observés ; "
@@ -62,5 +68,5 @@ def consultation_capacity_lines(view: ConsultationCapacityView | None) -> tuple[
     for row in view.accounts:
         limit = "inconnu" if row.personal_ceiling is None else str(row.personal_ceiling)
         loans = "inconnus" if row.observed_loans is None else str(row.observed_loans)
-        detail.append(f"{row.label} · plafond personnel : {limit} · prêts numériques observés : {loans} · reste inconnu")
+        detail.append(f"{row.label} · plafond personnel : {limit} · prêts numériques observés : {loans} · couverture {'partielle' if row.observed_loans is not None else 'inconnue'} · date non attestée · reste inconnu")
     return summary, tuple(detail)

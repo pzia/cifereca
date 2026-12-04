@@ -11,6 +11,7 @@ from ..providers.base import ProviderDescriptor
 from .consultation_scope import ConsultationKind, ConsultationScope, resolve_consultation_members
 from .consultation_loan_capacity import DigitalCapacityObservation, aggregate_digital_capacity
 from .digital_loan_availability import digital_loan_availability
+from .loan_display_cache import loan_display_rows
 from .source_context import source_context_epoch
 
 
@@ -67,6 +68,9 @@ def read_consultation_loan_capacity(service, scope: ConsultationScope):
                 or type(loans) not in (list, tuple) or len(loans) > 10000):
             return None
         descriptors, accounts, loans = tuple(descriptors), tuple(accounts), tuple(loans)
+        # last_loans is a navigation-dependent projection, not the global
+        # inventory. Other owners must use the existing exact, local cache.
+        active_owner = getattr(getattr(service, "current_identity", None), "identity_id", None)
         observations = []
         unavailable = set()
         for owner in sorted(members):
@@ -102,7 +106,15 @@ def read_consultation_loan_capacity(service, scope: ConsultationScope):
                     continue
                 scoped.append((row, bound))
             keys = [set() for _ in scoped]
-            for loan in loans:
+            # Never merge a stale cached row with the current live snapshot.
+            # The cache reader enforces current owner/session/connection
+            # binding and never falls back to provider I/O.
+            owner_loans = (loan_display_rows(service, owner)
+                           if active_owner is not None and owner != active_owner and scoped
+                           else loans)
+            if type(owner_loans) not in (tuple, list) or len(owner_loans) > 10000:
+                owner_loans = ()
+            for loan in owner_loans:
                 if (type(loan) is not Loan or loan.medium != "digital" or loan.state != "active"
                         or type(loan.provider) is not str or not loan.provider
                         or type(loan.record_id) not in (str, type(None))):
@@ -117,7 +129,8 @@ def read_consultation_loan_capacity(service, scope: ConsultationScope):
                 ))
             if source_context_epoch(service) != epoch:
                 return None
-        if _members(service, scope) != members or source_context_epoch(service) != epoch:
+        if (_members(service, scope) != members or source_context_epoch(service) != epoch
+                or getattr(getattr(service, "current_identity", None), "identity_id", None) != active_owner):
             return None
         return aggregate_digital_capacity(
             members=members, observations=observations,

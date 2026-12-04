@@ -254,6 +254,24 @@ jobs:
           ], plugins=[RequireNative()]))
           PY
 
+      - name: Verify native digital capacity on both Home paths
+        if: matrix.shard == 0 && steps.select.outputs.count != '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
+          PYTHONPATH=src dbus-run-session -- xvfb-run -a -s "-screen 0 1920x1080x24" "$PY" - <<'PY'
+          import pytest
+
+          class RequireCapacity:
+              def pytest_sessionfinish(self, session, exitstatus):
+                  reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+                  if reporter is None or reporter.stats.get("skipped") or len(reporter.stats.get("passed", [])) != 6:
+                      session.exitstatus = 1
+
+          raise SystemExit(pytest.main(["-v", "tests/test_consultation_capacity_native.py"], plugins=[RequireCapacity()]))
+          PY
+
       - name: Replay impacted GTK/XTEST scenarios
         if: steps.select.outputs.count != '0'
         shell: bash
