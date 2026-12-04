@@ -41,12 +41,15 @@ def primary_c_preference_packet(original, identity_id):
         )
         if declared is not None and _same_native(declared.wire(), language.wire()):
             packet["metadata"]["languages"] = list(declared.languages)
+            packet["_preference_language_source"] = declared.source_field
     age = _qualified_primary_age(hit.age_observation, hit)
     if (age is not None and _same_native(evidence.get("youth_age"), age.wire())
             and _same_native(meta.get("youth_age_ranges", []), age.filter_ranges())):
         # Keep bounds and kinds from the validated observation, including
         # disagreements, for the preference classifier only.
         packet["youth_age_ranges"] = age.wire()["ranges"]
+        packet["_preference_age_source"] = age.source_field
+        packet["_preference_age_revision"] = age.source_revision
     return packet
 
 
@@ -70,6 +73,8 @@ def remote_preference_packet(original, item):
         age = verified_same_call_public_age(item)
         if age is not None:
             packet["youth_age_ranges"] = age.wire()["ranges"]
+            packet["_preference_age_source"] = age.source_field
+            packet["_preference_age_revision"] = age.source_revision
         elif (item.metadata or {}).get("search_provenance") != "known_catalog_stale":
             packet["youth_age_ranges"] = ()
     return packet
@@ -160,4 +165,64 @@ def personalize_visible_rows(window, rows, objects):
     contribution.button.set_sensitive(
         contribution.strict or language_known > 0 or age_known > 0
     )
+    # Once the user toggles strict on, both this filtered cohort and the
+    # reversal retain the same cache-only policy until a new admitted search.
+    # Row-local policy survives delayed GTK materialization (unlike a global
+    # flag around a synchronous render) and never affects another view.
+    if contribution.strict:
+        contribution._cache_only_receipt = admitted
+    cache_only = getattr(contribution, "_cache_only_receipt", None) is admitted
+    for packet, evidence in zip(packets, projected.evidence):
+        view = views[id(packet)]
+        view._search_preferences_cache_only = cache_only
+        if hasattr(view, "meta"):
+            base = getattr(view, "_search_preferences_base_meta", view.meta)
+            view._search_preferences_base_meta = base
+            view.meta = " · ".join(part for part in (
+                base, preference_provenance(packet, evidence),
+            ) if part)
     return [views[id(packet)] for packet in projected.rows]
+
+
+def preference_provenance(packet, evidence):
+    """Bounded, plain-text description of the same edition's evidence."""
+    from ..core.attested_age_filter import attested_age_ranges
+    from ..core.search_personalization import _language_tags
+    import re
+    states = {"match": "compatible", "incompatible": "incompatible",
+              "unknown": "inconnu", "conflict": "contradictoire"}
+    kinds = {"publisher": "éditeur", "interest": "intérêt",
+             "reading": "lecture", "recommended": "recommandé"}
+    def coordinate(value):
+        return value if (type(value) is str and len(value) <= 160
+                         and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", value)
+                         and ".." not in value) else ""
+    parts = []
+    meta = packet.get("metadata")
+    meta = meta if type(meta) is dict else {}
+    if evidence.language in states:
+        tags = tuple(dict.fromkeys(code for key in
+            ("language", "languages", "lang", "dc_language", "dc:language")
+            for code in _language_tags(meta.get(key))))
+        source = coordinate(packet.get("_preference_language_source"))
+        parts.append("Langue " + states[evidence.language] +
+                     ((" : " + ", ".join(tags[:8])) if tags else "") +
+                     ((" (" + source + ")") if source else ""))
+    if evidence.age in states:
+        ranges = attested_age_ranges(packet) if evidence.age != "unknown" else ()
+        labels = []
+        for value in ranges[:4]:
+            if value.age_min is None:
+                bounds = f"≤ {value.age_max}"
+            elif value.age_max is None:
+                bounds = f"≥ {value.age_min}"
+            else:
+                bounds = f"{value.age_min}–{value.age_max}"
+            labels.append(kinds[value.age_kind] + " " + bounds + " ans")
+        source = coordinate(packet.get("_preference_age_source"))
+        revision = coordinate(packet.get("_preference_age_revision"))
+        parts.append("Âge " + states[evidence.age] +
+                     ((" : " + "; ".join(labels)) if labels else "") +
+                     ((" (" + source + ")") if source else "") +
+                     ((" rév. " + revision) if revision else ""))
+    return " · ".join(parts)

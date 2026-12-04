@@ -525,6 +525,7 @@ class CoverLoader:
         *,
         priority: int = 10,
         force: bool = False,
+        cache_only: bool = False,
     ) -> CoverRequest:
         holder = _Callback(callback)
         request = CoverRequest(holder)
@@ -595,6 +596,12 @@ class CoverLoader:
                 self._maybe_report()
                 return request
             self.invalidate(path)
+
+        if cache_only:
+            # No queue insertion, subscriber registration or HTTP retry on
+            # a cold cache-only read, even when force is requested.
+            callback(None)
+            return request
 
         now = time.monotonic()
         with self._lock:
@@ -693,7 +700,7 @@ class CoverLoader:
             if math.isfinite(elapsed) and elapsed >= 0:
                 self._preview_recent[outcome].append(elapsed)
 
-    def load_preview(self, url, callback, *, width, height, priority=10, force=False):
+    def load_preview(self, url, callback, *, width, height, priority=10, force=False, cache_only=False):
         holder = _Callback(callback)
         request = CoverRequest(holder)
 
@@ -775,6 +782,7 @@ class CoverLoader:
 
         request._source_request = self.load(
             url, source_ready, priority=priority, force=force,
+            **({"cache_only": True} if cache_only else {}),
         )
         return request
 

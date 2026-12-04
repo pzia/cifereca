@@ -82,7 +82,12 @@ def main():
         render()
         shell.present()
         deadline = monotonic() + 5
-        while not button.get_mapped() and monotonic() < deadline:
+        # Mapping can precede the first GTK allocation. Keep all geometry
+        # assertions, but wait for an actual frame/allocation, bounded by 5s.
+        while monotonic() < deadline and not (
+            button.get_mapped() and button.get_width() > 0
+            and contribution.label.get_width() > 0 and shell.get_width() > 0
+        ):
             context.iteration(False)
         assert button.get_mapped() and button.get_sensitive()
         assert button.get_width() > 0 and contribution.label.get_width() > 0
