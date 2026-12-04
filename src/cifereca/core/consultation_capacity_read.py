@@ -24,6 +24,25 @@ def _members(service, scope):
     return resolve_consultation_members(scope, real_profile_ids=roster, groups=groups)
 
 
+def _no_lender_configured(service, owner, descriptors):
+    """Absence only from a valid configuration and exact non-lender descriptors."""
+    configured = service.config.provider_accounts()
+    if type(configured) is not list or len(configured) > 128:
+        return False
+    for entry in configured:
+        if type(entry) is not dict or type(entry.get("identity_id")) is not str:
+            return False
+        if entry["identity_id"] != owner:
+            continue
+        provider = entry.get("provider")
+        if type(provider) is not str or not provider:
+            return False
+        found = [d for d in descriptors if type(d) is ProviderDescriptor and d.id == provider]
+        if len(found) != 1 or found[0].capabilities.loans is not False:
+            return False
+    return True
+
+
 def read_consultation_loan_capacity(service, scope: ConsultationScope):
     """Return a subtotal for a pinned local scope, or None on invalidation.
 
@@ -55,7 +74,8 @@ def read_consultation_loan_capacity(service, scope: ConsultationScope):
             if not rows:
                 # The old producer cannot distinguish empty configuration
                 # from unavailable configuration. Do not invent a zero.
-                unavailable.add(owner)
+                if not _no_lender_configured(service, owner, descriptors):
+                    unavailable.add(owner)
                 continue
             scoped = []
             for row in rows:

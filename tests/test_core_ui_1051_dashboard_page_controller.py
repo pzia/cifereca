@@ -47,7 +47,7 @@ class ActionBar(Widget):
 
 
 GTK = NS(
-    ScrolledWindow=Widget, Box=Widget, Label=Widget, FlowBox=Widget,
+    ScrolledWindow=Widget, Box=Widget, Label=Widget, FlowBox=Widget, Expander=Widget,
     PolicyType=NS(NEVER="never", AUTOMATIC="auto"),
     Orientation=NS(VERTICAL="vertical", HORIZONTAL="horizontal"),
     Align=NS(END="end"),
@@ -78,12 +78,12 @@ def _render():
         window, Gtk=GTK, add_css=css, AdaptiveActionBar=ActionBar,
     )
     outer = scroll.child
-    heading, subtitle, status, cards = outer.children
+    heading, subtitle, status, capacity, cards = outer.children
     title, actions = heading.children
     refresh, deep = actions.children
     return NS(
         window=window, events=events, styled=styled, scroll=scroll, outer=outer,
-        heading=heading, subtitle=subtitle, status=status, cards=cards,
+        heading=heading, subtitle=subtitle, status=status, capacity=capacity, cards=cards,
         title=title, actions=actions, refresh=refresh, deep=deep,
     )
 
@@ -224,3 +224,13 @@ def test_labels_are_not_interpolated_from_private_identity_data():
         ui.status.options["label"],
     ]
     assert all("@" not in label for label in labels)
+
+
+def test_capacity_panel_is_above_cards_and_details_are_expandable():
+    ui = _render()
+    summary, expander = ui.capacity.children
+    assert ui.window.dashboard_capacity_summary is summary
+    assert ui.window.dashboard_capacity_details is expander
+    assert expander.child is ui.window.dashboard_capacity_detail_text
+    assert expander.options["label"] == "Ventilation des prêts numériques"
+    assert ui.outer.children[-2] is ui.capacity

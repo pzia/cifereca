@@ -93,6 +93,16 @@ def render_dashboard(window, *, Gtk, add_css) -> None:
     cards = window.service.dashboard_state()
     if not is_current():
         return
+    capacity_panel = getattr(window, "dashboard_capacity_summary", None)
+    if capacity_panel is not None:
+        from .consultation_capacity_host import read_capacity_for_window
+        from ..plugin_api.consultation_capacity import consultation_capacity_lines
+        summary, details = consultation_capacity_lines(read_capacity_for_window(window))
+        if not is_current():
+            return
+        capacity_panel.set_label(summary)
+        window.dashboard_capacity_detail_text.set_label("\n".join(details))
+        window.dashboard_capacity_details.set_visible(bool(details))
     # A transient contradictory selection cannot make the fallback inspect
     # loans for multiple profiles. Keep the ordinary overview visible.
     selected = [
@@ -155,7 +165,7 @@ def render_dashboard(window, *, Gtk, add_css) -> None:
         # Native fallback for a disabled/uninstalled Home plugin. Use the
         # SAME public identity broker and presentation projection, with a
         # pinned profile ID. Never ask a provider for loan inventory on render.
-        if card.get("selected") is True:
+        if capacity_panel is None and card.get("selected") is True:
             from ..brokers import IdentityBrokerImpl
             if selected_id is None:
                 availability = ()
