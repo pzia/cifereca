@@ -193,7 +193,19 @@ def test_workflow_same_jobs_guarded_nominal_and_read_only_inventory():
     chunks = re.split(r'^  ([a-z][a-z-]+):\n', workflow.split('jobs:\n', 1)[1], flags=re.M)
     jobs = dict(zip(chunks[1::2], chunks[2::2]))
     assert set(jobs) == {'audit', 'stock-preview-scheduled', 'reconcile', 'flow',
-                         'flow-compact', 'delegation-probe', 'delegated'}
+                         'flow-compact', 'delegation-probe', 'delegated', 'nightly', 'nightly-probe'}
+    for name in ('nightly', 'nightly-probe'):
+        assert "github.event_name == 'schedule'" in jobs[name]
+        assert 'group: backlog-compaction\n      cancel-in-progress: false' in jobs[name]
+        assert 'persist-credentials: false' in jobs[name]
+    assert 'permissions:\n      contents: read\n      issues: read' in jobs['nightly-probe']
+    assert 'python3 -m scripts.backlog_nightly --probe' in jobs['nightly-probe']
+    assert 'contents: write' not in jobs['nightly-probe'] and 'issues: write' not in jobs['nightly-probe']
+    assert "vars.BACKLOG_NIGHTLY_ENABLED != 'true'" in jobs['nightly-probe']
+    assert "vars.BACKLOG_NIGHTLY_PROBE_ENABLED != 'true'" in jobs['nightly']
+    for name in ('stock-preview-scheduled', 'reconcile', 'flow-compact', 'delegated'):
+        assert "vars.BACKLOG_NIGHTLY_ENABLED != 'true'" in jobs[name]
+        assert "vars.BACKLOG_NIGHTLY_PROBE_ENABLED != 'true'" in jobs[name]
     probe = jobs['delegation-probe']
     assert 'permissions:\n      contents: read\n      issues: read' in probe
     assert '"mode":"reference-inventory"' in probe

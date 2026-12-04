@@ -70,6 +70,7 @@ jobs:
 
   stock-preview-scheduled:
     if: >-
+      vars.BACKLOG_NIGHTLY_ENABLED != 'true' && vars.BACKLOG_NIGHTLY_PROBE_ENABLED != 'true' &&
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 && (github.event_name == 'schedule' || github.event_name == 'push') &&
       vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
@@ -100,6 +101,7 @@ jobs:
 
   reconcile:
     if: >-
+      vars.BACKLOG_NIGHTLY_ENABLED != 'true' && vars.BACKLOG_NIGHTLY_PROBE_ENABLED != 'true' &&
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 && github.event_name == 'workflow_dispatch' &&
       github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
@@ -178,6 +180,7 @@ jobs:
   flow-compact:
     # Named V1 is historical; nominal V2 requires the repository policy and switches.
     if: >-
+      vars.BACKLOG_NIGHTLY_ENABLED != 'true' && vars.BACKLOG_NIGHTLY_PROBE_ENABLED != 'true' &&
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 &&
       vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
@@ -275,6 +278,7 @@ jobs:
 
   delegated:
     if: >-
+      vars.BACKLOG_NIGHTLY_ENABLED != 'true' && vars.BACKLOG_NIGHTLY_PROBE_ENABLED != 'true' &&
       github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
       github.run_attempt == 1 &&
       github.actor == 'pzia' && github.actor == github.triggering_actor &&
@@ -328,3 +332,84 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m scripts.backlog_delegation "$MODE"
+
+  nightly:
+    # Single host, enabled only by a separate owner repository setting.
+    # H:24 ticks are best effort; the pinned Python host checks Paris wall time.
+    if: >-
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && github.event_name == 'schedule' &&
+      vars.BACKLOG_NIGHTLY_ENABLED == 'true' && vars.BACKLOG_NIGHTLY_PROBE_ENABLED != 'true' &&
+      vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
+      vars.BACKLOG_FLOW_COMPACTION_ENABLED == 'true' &&
+      vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
+      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true'
+    concurrency:
+      group: backlog-compaction
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Run bounded nightly FLUX then reviewed STOCK queue
+        env:
+          BACKLOG_NIGHTLY_ENABLED: ${{ vars.BACKLOG_NIGHTLY_ENABLED }}
+          BACKLOG_NIGHTLY_PROBE_ENABLED: ${{ vars.BACKLOG_NIGHTLY_PROBE_ENABLED }}
+          BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
+          BACKLOG_FLOW_COMPACTION_ENABLED: ${{ vars.BACKLOG_FLOW_COMPACTION_ENABLED }}
+          BACKLOG_FLOW_APPROVALS: ${{ vars.BACKLOG_FLOW_APPROVALS }}
+          BACKLOG_DELEGATED_AUTHORITY: ${{ vars.BACKLOG_DELEGATED_AUTHORITY }}
+          BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
+          BACKLOG_FLOW_PURGE_ENABLED: ${{ vars.BACKLOG_FLOW_PURGE_ENABLED }}
+          BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
+          BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
+          BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -m scripts.backlog_nightly
+
+  nightly-probe:
+    # Separate qualification switch: no issue or Git mutation capability.
+    if: >-
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && github.event_name == 'schedule' &&
+      vars.BACKLOG_NIGHTLY_PROBE_ENABLED == 'true' && vars.BACKLOG_NIGHTLY_ENABLED != 'true' &&
+      vars.BACKLOG_FLOW_CURSOR_ENABLED == 'true' &&
+      vars.BACKLOG_FLOW_COMPACTION_ENABLED == 'true' &&
+      vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
+      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true'
+    concurrency:
+      group: backlog-compaction
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Qualify actual schedule and immutable owner channel (read-only)
+        env:
+          BACKLOG_NIGHTLY_ENABLED: ${{ vars.BACKLOG_NIGHTLY_ENABLED }}
+          BACKLOG_NIGHTLY_PROBE_ENABLED: ${{ vars.BACKLOG_NIGHTLY_PROBE_ENABLED }}
+          BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
+          BACKLOG_FLOW_COMPACTION_ENABLED: ${{ vars.BACKLOG_FLOW_COMPACTION_ENABLED }}
+          BACKLOG_FLOW_APPROVALS: ${{ vars.BACKLOG_FLOW_APPROVALS }}
+          BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
+          BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -m scripts.backlog_nightly --probe
