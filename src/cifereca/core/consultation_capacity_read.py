@@ -11,7 +11,7 @@ from ..providers.base import ProviderDescriptor
 from .consultation_scope import ConsultationKind, ConsultationScope, resolve_consultation_members
 from .consultation_loan_capacity import DigitalCapacityObservation, aggregate_digital_capacity
 from .digital_loan_availability import digital_loan_availability
-from .loan_display_cache import loan_display_rows
+from .loan_display_cache import loan_display_observations
 from .source_context import source_context_epoch
 
 
@@ -74,7 +74,7 @@ def read_consultation_loan_capacity(service, scope: ConsultationScope):
         observations = []
         unavailable = set()
         for owner in sorted(members):
-            rows = digital_loan_availability(service, owner)
+            rows = digital_loan_availability(service, owner, include_observed=False)
             if not rows:
                 # The old producer cannot distinguish empty configuration
                 # from unavailable configuration. Do not invent a zero.
@@ -106,26 +106,38 @@ def read_consultation_loan_capacity(service, scope: ConsultationScope):
                     continue
                 scoped.append((row, bound))
             keys = [set() for _ in scoped]
-            # Never merge a stale cached row with the current live snapshot.
-            # The cache reader enforces current owner/session/connection
-            # binding and never falls back to provider I/O.
-            owner_loans = (loan_display_rows(service, owner)
+            stamps = [set() for _ in scoped]
+            # Index only exact candidate coordinates; the canonical matcher
+            # still validates every selected row and overlapping aliases veto.
+            by_scope = {}
+            for i, (_, bound) in enumerate(scoped):
+                for borrower in {bound.account_id, bound.primary_account_alias} - {None}:
+                    coords = (bound.identity_id, bound.provider_id, bound.credential_id, borrower)
+                    by_scope.setdefault(coords, []).append(i)
+            # Foreign owners use the exact non-mutating cache reader. The
+            # active snapshot is not replaced or given an invented date.
+            owner_loans = (loan_display_observations(service, owner)
                            if active_owner is not None and owner != active_owner and scoped
-                           else loans)
+                           else tuple((loan, None) for loan in loans))
             if type(owner_loans) not in (tuple, list) or len(owner_loans) > 10000:
                 owner_loans = ()
-            for loan in owner_loans:
+            for loan, stamp in owner_loans:
                 if (type(loan) is not Loan or loan.medium != "digital" or loan.state != "active"
                         or type(loan.provider) is not str or not loan.provider
                         or type(loan.record_id) not in (str, type(None))):
                     continue
-                matches = [i for i, (_, bound) in enumerate(scoped) if _loan_matches_scope(loan, bound)]
+                coords = (loan.identity_id, loan.source_provider, loan.source_credential, loan.source_account_id)
+                if any(type(part) is not str for part in coords):
+                    continue
+                matches = [i for i in by_scope.get(coords, ()) if _loan_matches_scope(loan, scoped[i][1])]
                 if len(matches) == 1:
                     keys[matches[0]].add((loan.provider, loan.id, loan.record_id))
-            for (row, _), positive in zip(scoped, keys):
+                    stamps[matches[0]].add(stamp)
+            for (row, _), positive, dates in zip(scoped, keys, stamps):
                 observations.append(DigitalCapacityObservation(
                     owner, row.provider_id, row.credential_id, row.borrower_id,
                     row.personal_ceiling, frozenset(positive) if positive else None,
+                    next(iter(dates)) if len(dates) == 1 else None,
                 ))
             if source_context_epoch(service) != epoch:
                 return None

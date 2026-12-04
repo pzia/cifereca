@@ -58,7 +58,7 @@ def consultation_capacity_view(service, *, kind, key=None):
             label = (" / ".join(profiles[o] for o in sorted(row.owners))
                      + " · " + names.get(row.provider, "Fournisseur")
                      + f" · Connexion {connection_numbers[coords]} · " + borrower)
-            accounts.append(DigitalCapacityAccountView(label, row.personal_ceiling, row.observed_loans))
+            accounts.append(DigitalCapacityAccountView(label, row.personal_ceiling, row.observed_loans, row.cached_at))
         if source_context_epoch(service) != epoch:
             return None
         # The UI host additionally fences scope generations, including ABA.

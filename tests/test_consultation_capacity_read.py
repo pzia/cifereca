@@ -73,15 +73,16 @@ def test_other_profile_reads_exact_cache_not_navigation_snapshot(monkeypatch):
     def cache(service, owner):
         assert service is state
         calls.append(owner)
-        return (active_loan(b, "cached"), active_loan(b, "cached"),
-                active_loan(b, "physical", medium="physical"), active_loan(a, "foreign"))
-    monkeypatch.setattr("cifereca.core.consultation_capacity_read.loan_display_rows", cache)
+        return tuple((loan, 1796385600) for loan in (active_loan(b, "cached"), active_loan(b, "cached"),
+                active_loan(b, "physical", medium="physical"), active_loan(a, "foreign")))
+    monkeypatch.setattr("cifereca.core.consultation_capacity_read.loan_display_observations", cache)
     result = read(state, Scope(Kind.ALL))
     assert calls == ["bob"] and result.observed_loans == 2
     assert result.observation_accounts == 2 and result.attested_remaining is None
+    assert {row.cached_at for row in result.accounts} == {None, 1796385600}
     calls.clear()
     assert read(state, Scope(Kind.PROFILE, "bob")).observed_loans == 1
     assert calls == ["bob"]
-    monkeypatch.setattr("cifereca.core.consultation_capacity_read.loan_display_rows", lambda *_: ())
+    monkeypatch.setattr("cifereca.core.consultation_capacity_read.loan_display_observations", lambda *_: ())
     assert read(state, Scope(Kind.ALL)).observed_loans == 1
     assert read(state, Scope(Kind.PROFILE, "bob")).observed_loans is None

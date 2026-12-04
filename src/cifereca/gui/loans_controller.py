@@ -501,14 +501,22 @@ def refresh_loans(self, force: bool = True, control: Gtk.Widget | None = None) -
 
 def _loans_refreshed(self, rows):
     from cifereca.gui.consultation_inventory import aggregate_inventory_active
+
+    def refresh_visible_home():
+        stack = getattr(self, "view_stack", None)
+        if (not getattr(self, "_closed", False) and stack is not None
+                and stack.get_visible_child_name() == "dashboard"):
+            self._render_dashboard()
     if aggregate_inventory_active(self):
         # A previously admitted real-profile GET may complete, but it must
         # not repopulate the aggregate detail with an actionable loan.
         self._displayed_loan = None
         self._populate_loans(rows)
+        refresh_visible_home()
         return
     displayed=getattr(self, '_displayed_loan', None)
     self._populate_loans(rows)
+    refresh_visible_home()
     if displayed:
         # A weak (id, provider, credential, account) lookup could rebind an
         # open detail after refresh to another backend, record or medium.
