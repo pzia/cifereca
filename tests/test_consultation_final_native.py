@@ -87,7 +87,100 @@ def test_named_group_refresh_after_opening_sync(tmp_path, members):
         service.close()
 
 
-def native_timing():
+class _LifetimeProbe:
+    """Diagnostic only: bounded Python-wrapper weak references, no forced GC.
+
+    Native setup/teardown counts are separate from Python wrapper liveness.
+    A dead Python wrapper does not establish that its GObject was finalized.
+    """
+
+    def __init__(self, page):
+        import gc
+        import weakref
+        self.gc = gc
+        self.ref = weakref.ref
+        self.page = page
+        self.phase = "outside"
+        self.cycle = -1
+        self.events = []
+        self.rows = []
+        self.cells = []
+        self.sampled_cells = 0
+        self.setup = self.teardown = self.bind = self.unbind = 0
+        self.started = None
+        self.handlers = [
+            page.factory.connect_after("setup", self.on_setup),
+            page.factory.connect_after("bind", self.on_bind),
+            page.factory.connect_after("unbind", self.on_unbind),
+            page.factory.connect_after("teardown", self.on_teardown),
+        ]
+        gc.callbacks.append(self.on_gc)
+
+    def on_setup(self, _factory, item):
+        self.setup += 1
+        cell = item.get_child()
+        if cell is not None and self.sampled_cells < 4:
+            self.cells.append((self.cycle, self.ref(cell)))
+            self.sampled_cells += 1
+
+    def on_bind(self, *_args):
+        self.bind += 1
+
+    def on_unbind(self, *_args):
+        self.unbind += 1
+
+    def on_teardown(self, *_args):
+        self.teardown += 1
+
+    def on_gc(self, phase, info):
+        from time import perf_counter
+        if phase == "start":
+            self.started = (perf_counter(), self.cycle, self.phase)
+        elif phase == "stop" and self.started is not None:
+            start, cycle, stage = self.started
+            self.started = None
+            self.events.append({
+                "cycle": cycle, "phase": stage,
+                "generation": info["generation"],
+                "collected": info["collected"], "uncollectable": info["uncollectable"],
+                "ms": round((perf_counter() - start) * 1000, 3),
+            })
+
+    def begin(self, cycle):
+        self.cycle = cycle
+        self.sampled_cells = 0
+        self.phase = "dashboard"
+
+    def snapshot(self):
+        count = self.page.store.get_n_items()
+        for index in sorted({0, count // 2, count - 1}):
+            if 0 <= index < count:
+                self.rows.append((self.cycle, self.ref(self.page.store.get_item(index))))
+        def counts(refs):
+            return {
+                "sampled": len(refs),
+                "alive": sum(ref() is not None for _, ref in refs),
+                "old_alive": sum(cycle <= self.cycle - 3 and ref() is not None
+                                 for cycle, ref in refs),
+            }
+        registry = getattr(self.page.window, "_canonical_cover_widgets", {})
+        return {
+            "cycle": self.cycle, "rows": counts(self.rows), "cells": counts(self.cells),
+            "setup": self.setup, "teardown": self.teardown,
+            "bind": self.bind, "unbind": self.unbind,
+            "registry": len(registry),
+            "bound_cells": len(self.page._notice_priority_cells),
+            "gc_count": list(self.gc.get_count()),
+            "gc_stats": self.gc.get_stats(),
+        }
+
+    def close(self):
+        self.gc.callbacks.remove(self.on_gc)
+        for handler in self.handlers:
+            self.page.factory.disconnect(handler)
+
+
+def native_timing(*, diagnostic=None):
     import gc
     import json
     import math
@@ -110,6 +203,7 @@ def native_timing():
     count = 240
     repeats = 40
     warmup = 4
+    assert diagnostic in (None, "rebuild", "reuse")
     modes = ("profile", "ensemble", "group")
     baseline = [
         {"key": f"book-{i}", "title": f"Livre {i:04d}", "author": "Auteur",
@@ -174,6 +268,8 @@ def native_timing():
     window.view_stack.add_named(Gtk.Label(label="Accueil"), "dashboard")
     window.view_stack.add_named(window.library_page, "library")
     window.set_child(window.view_stack)
+    lifetime = _LifetimeProbe(window.library_page) if diagnostic else None
+    lifetime_samples = []
 
     def render(entries):
         render_library(
@@ -208,6 +304,8 @@ def native_timing():
         handler = clock.connect("after-paint", after_paint)
         try:
             action()
+            if lifetime is not None:
+                lifetime.phase = "frame_wait" if lifetime.phase == "render" else lifetime.phase
             synchronous_ms = (perf_counter() - started) * 1000
             synchronous_cpu_ms = (process_time() - cpu_started) * 1000
             sync_gc = (gc_totals[0] - before_gc[0], gc_totals[1] - before_gc[1])
@@ -239,18 +337,35 @@ def native_timing():
             if round_index % 2:
                 order = tuple(reversed(order))
             for position, mode in enumerate(order):
+                if lifetime is not None:
+                    lifetime.begin(round_index * 3 + position)
                 if window.view_stack.get_visible_child_name() != "dashboard":
                     paint_from(lambda: show_route(window, "dashboard", Gtk=Gtk),
                                window.view_stack.get_child_by_name("dashboard"))
+                if lifetime is not None:
+                    lifetime.phase = "scope"
                 select_scope(mode)
-                # Same precondition every sample: clear old native rows while hidden.
-                window.library_page.clear_rows()
+                # The historical gate always clears. The separate diagnostic
+                # control leaves existing rows to the real model reuse logic.
+                if lifetime is not None:
+                    lifetime.phase = "clear"
+                if diagnostic != "reuse":
+                    window.library_page.clear_rows()
+                if lifetime is not None:
+                    lifetime.phase = "render"
                 elapsed, frame, diagnostics = paint_from(
                     lambda: show_route(window, "library", Gtk=Gtk),
                     window.library_page,
                 )
                 assert window.library_page.store.get_n_items() == count
                 assert window.library_page.listview.get_mapped()
+                if lifetime is not None:
+                    lifetime.phase = "snapshot"
+                    life = lifetime.snapshot()
+                    life.update({"round": round_index - warmup, "position": position,
+                                 "mode": mode, "sync_ms": round(elapsed, 3),
+                                 "frame_ms": round(frame, 3)})
+                    lifetime_samples.append(life)
                 if round_index >= warmup:
                     render_ms[mode].append(elapsed)
                     frame_ms[mode].append(frame)
@@ -285,14 +400,40 @@ def native_timing():
         # product gate: at most one nominal 60 Hz frame or 25% relative overhead.
         base = result["profile"]["route_to_after_paint"]["p95_ms"]
         limit = max(base + 1000 / 60, base * 1.25)
+        if lifetime is not None:
+            lifetime.phase = "report"
+            # Diagnostic cases never replace the original gate. Publish all
+            # observations, including warmup and pauses outside the route.
+            print("CONSULTATION_LIFETIME_META: " + json.dumps({
+                "scenario": diagnostic, "gc_threshold": gc.get_threshold(),
+                "sample_count": len(lifetime_samples), "event_count": len(lifetime.events),
+                "gate_limit_ms": limit,
+                "would_pass": all(result[m]["route_to_after_paint"]["p95_ms"] <= limit
+                                  for m in ("ensemble", "group")),
+            }, sort_keys=True), flush=True)
+            for i in range(0, len(lifetime_samples), 12):
+                print("CONSULTATION_LIFETIME_SAMPLES: " + json.dumps({
+                    "scenario": diagnostic, "samples": lifetime_samples[i:i+12],
+                }, separators=(",", ":"), sort_keys=True), flush=True)
+            events = list(lifetime.events)
+            for i in range(0, len(events), 48):
+                print("CONSULTATION_LIFETIME_GC: " + json.dumps({
+                    "scenario": diagnostic, "events": events[i:i+48],
+                }, separators=(",", ":"), sort_keys=True), flush=True)
+            return
         for mode in ("ensemble", "group"):
             assert result[mode]["route_to_after_paint"]["p95_ms"] <= limit, (
                 f"{mode}: p95 exceeds paired baseline budget {limit:.3f} ms"
             )
     finally:
         gc.callbacks.remove(observe_gc)
+        if lifetime is not None:
+            lifetime.close()
         window.destroy()
 
 
 if __name__ == "__main__":
-    native_timing()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--diagnostic", choices=("rebuild", "reuse"))
+    native_timing(diagnostic=parser.parse_args().diagnostic)

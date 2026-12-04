@@ -23,6 +23,7 @@ jobs:
       - name: Install existing GTK test runtime
         run: bash scripts/ci-install-gtk-e2e-runtime.sh
       - name: Prepare isolated Python
+        id: prepare
         run: |
           set -euo pipefail
           /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/consultation-venv"
@@ -34,3 +35,17 @@ jobs:
         run: |
           set -euo pipefail
           dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24' "$RUNNER_TEMP/consultation-venv/bin/python" -m tests.test_consultation_final_native
+      - name: Diagnose reconstruction and cached model reuse (independent processes)
+        if: ${{ !cancelled() && always() && steps.prepare.outcome == 'success' }}
+        env:
+          PYTHONPATH: src
+          GDK_BACKEND: x11
+        run: |
+          # Run both observations even when the unchanged gate above fails.
+          # The gate's failure remains a job failure; no retry or substitution.
+          set -uo pipefail
+          status=0
+          for scenario in rebuild reuse; do
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24' "$RUNNER_TEMP/consultation-venv/bin/python" -m tests.test_consultation_final_native --diagnostic "$scenario" || status=1
+          done
+          exit "$status"
