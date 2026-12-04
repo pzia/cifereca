@@ -95,6 +95,14 @@ class SearchRunPort:
         from .consultation_search import capture_consultation_search
         return capture_consultation_search(self._window)
 
+    def begin_search_personalization(self):
+        from .search_personalization_contribution import begin_personalization
+        return begin_personalization(self._window)
+
+    def admit_search_personalization(self, receipt):
+        from .search_personalization_contribution import admit_personalization
+        admit_personalization(self._window, receipt)
+
     def __getattr__(self, name: str) -> Any:
         if name not in SEARCH_RUN_CAPABILITIES:
             raise AttributeError(name)

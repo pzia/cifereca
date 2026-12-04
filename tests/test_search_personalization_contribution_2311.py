@@ -45,3 +45,67 @@ def test_source_package_uses_public_canonical_capability_and_inventory(tmp_path)
     archive = build_plugin_zip(package, tmp_path / "dist")
     with ZipFile(archive) as zipped:
         assert any(name.endswith("cifereca-plugin.json") for name in zipped.namelist())
+
+
+def test_real_bundle_install_disable_enable_revokes_registry_receipt(tmp_path):
+    from cifereca.plugins import PackageStore, PluginStateStore
+    from cifereca.plugins.manager import PluginManager
+    from cifereca.gui.search_personalization_contribution import (
+        SearchPersonalizationContribution, personalization_current,
+    )
+    from cifereca.core.consultation_scope import ConsultationKind, ConsultationScope
+    from unittest.mock import patch
+
+    root = Path(__file__).resolve().parents[1]
+    archive = build_plugin_zip(root / "src/plugins/search-preferences", tmp_path / "dist")
+    manager = PluginManager(
+        package_store=PackageStore(tmp_path / "packages"),
+        state_store=PluginStateStore(tmp_path / "state.json"),
+    )
+    try:
+        manager.install(archive)
+        assert contribution_enabled(manager)
+        candidate, = [status for status in manager.candidates("meta.bundle")
+                      if CAPABILITY in status.descriptor.capabilities]
+        assert manager.service(candidate.descriptor.id) is None
+        contribution = SearchPersonalizationContribution(None, None, manager)
+        contribution.registry_generation = manager.registry_generation
+        scope = ConsultationScope(ConsultationKind.PROFILE, "A")
+        service = object()
+        witness = (service, 1, "A", 2, 3, scope, frozenset({"A"}))
+        window = NS(plugin_manager=manager, _search_generation=7,
+                    _search_personalization_contribution=contribution,
+                    _search_personalization_witness=(witness, 7, contribution))
+        with patch("cifereca.gui.library_refresh._library_scope", return_value=witness):
+            assert personalization_current(window, contribution)
+            initial = manager.registry_generation
+            manager.set_enabled(candidate.descriptor.id, False)
+            assert manager.registry_generation > initial
+            assert not contribution_enabled(manager)
+            assert not personalization_current(window, contribution)
+            disabled = manager.registry_generation
+            manager.set_enabled(candidate.descriptor.id, True)
+            assert manager.registry_generation > disabled
+            assert contribution_enabled(manager)
+            assert not personalization_current(window, contribution)
+    finally:
+        manager.close()
+
+
+def test_bounded_search_port_passes_real_window_not_proxy(monkeypatch):
+    from cifereca.gui.search_host_port import SearchRunPort
+    from cifereca.gui import search_personalization_contribution as module
+    window = NS()
+    port = SearchRunPort(window)
+    token = object()
+    calls = []
+    def begin(owner):
+        calls.append(("begin", owner))
+        return token
+    def admit(owner, receipt):
+        calls.append(("admit", owner, receipt))
+    monkeypatch.setattr(module, "begin_personalization", begin)
+    monkeypatch.setattr(module, "admit_personalization", admit)
+    assert port.begin_search_personalization() is token
+    port.admit_search_personalization(token)
+    assert calls == [("begin", window), ("admit", window, token)]

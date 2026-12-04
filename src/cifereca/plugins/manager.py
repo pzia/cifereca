@@ -469,7 +469,21 @@ class PluginManager:
     def _category_signatures(self) -> dict[str, tuple[object, ...]]:
         grouped: dict[str, list[object]] = {}
         for plugin_id, record in sorted(self._records.items()):
-            if record.service is None or not record.enabled or record.state not in {"ready", "degraded"}:
+            if not record.enabled or record.state not in {"ready", "degraded"}:
+                continue
+            if record.service is None:
+                # A ready inert bundle can contribute a declared capability
+                # without an executable service. Its disable/enable/replacement
+                # must still revoke category and registry publication receipts.
+                if (record.descriptor.type != "meta.bundle"
+                        or record.descriptor.entrypoint is not None
+                        or record.state != "ready"):
+                    continue
+                grouped.setdefault(record.descriptor.type, []).append((
+                    plugin_id, record.descriptor.version,
+                    tuple(record.descriptor.capabilities), record.state,
+                    record.descriptor.package_id, record.descriptor.package_version,
+                ))
                 continue
             grouped.setdefault(record.descriptor.type, []).append((
                 plugin_id, record.descriptor.version, tuple(record.descriptor.capabilities),
