@@ -18,9 +18,14 @@ def personalize_visible_rows(window, rows, objects):
     if contribution is None:
         return rows
     from .library_refresh import _library_scope, _same_library_scope
-    from .search_personalization_contribution import SearchPersonalizationContribution
+    from .search_personalization_contribution import (
+        SearchPersonalizationContribution, personalization_current, reset_personalization,
+    )
 
     if type(contribution) is not SearchPersonalizationContribution:
+        return rows
+    if not personalization_current(window, contribution):
+        reset_personalization(window, contribution)
         return rows
     identity = getattr(window.service, "current_identity", None)
     prefs = getattr(identity, "preferences", None)
@@ -55,4 +60,14 @@ def personalize_visible_rows(window, rows, objects):
         preferences=prefs, enabled=True, admitted_generation=token,
         current_generation=contribution, strict=contribution.strict,
     )
+    age_known = sum(e.age in ("match", "incompatible") for e in projected.evidence)
+    age_conflicts = sum(e.age == "conflict" for e in projected.evidence)
+    language_known = sum(e.language in ("match", "incompatible") for e in projected.evidence)
+    caption = f"{projected.shown}/{projected.total} résultats · langues attestées {language_known}/{projected.total}"
+    if prefs.search_target_age is not None:
+        caption += f" · âges attestés {age_known}/{projected.total} · conflits {age_conflicts}"
+    if contribution.strict:
+        caption += " · filtre strict actif"
+    contribution.label.set_label(caption)
+    contribution.button.set_sensitive(True)
     return [views[id(packet)] for packet in projected.rows]

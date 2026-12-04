@@ -1,0 +1,23 @@
+{
+  "manifest": 1,
+  "package": {
+    "id": "org.cifereca.ui.search.preferences",
+    "version": "1.0.0",
+    "name": "Personnalisation de Recherche",
+    "publisher": "cifereca",
+    "plugin_api": ">=1,<2"
+  },
+  "plugins": [
+    {
+      "id": "ui.search.preferences",
+      "type": "meta.bundle",
+      "version": "1.0.0",
+      "display_name": "Personnalisation de Recherche",
+      "description": "Contribution déclarative locale à Recherche générale. Aucune page ni transmission de préférences.",
+      "capabilities": [
+        "ui.search.preferences/1"
+      ],
+      "enabled_by_default": true
+    }
+  ]
+}
