@@ -3,6 +3,7 @@
 The package contributes a capability only. Core retains all personal values,
 evidence, filter state and widgets; the plugin never receives search results.
 """
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 from ..plugin_api.search_preferences import SEARCH_PREFERENCES_CAPABILITY as CAPABILITY
@@ -66,14 +67,20 @@ def apply_strict_toggle(window, contribution, strict):
     if not personalization_current(window, contribution):
         return
     page = window.search_page
-    page.selection.set_selected(0xFFFFFFFF)
-    # Native selection notifications may synchronously invalidate this owner.
-    if not personalization_current(window, contribution) or window.search_page is not page:
-        return
-    contribution.strict = strict is True
-    window._render_search_results()
-    if personalization_current(window, contribution) and window.search_page is page:
-        window._sync_search_detail_after_results()
+    # Synchronous GTK notifications can still see the previous rows.
+    # Guard before deselection; the projected rows retain their existing
+    # cache-only policy for delayed materialization after this scope.
+    loader = getattr(window, "covers", None)
+    transition = getattr(loader, "cache_only_transition", None)
+    with (transition() if callable(transition) else nullcontext()):
+        page.selection.set_selected(0xFFFFFFFF)
+        # Native selection notifications may synchronously invalidate this owner.
+        if not personalization_current(window, contribution) or window.search_page is not page:
+            return
+        contribution.strict = strict is True
+        window._render_search_results()
+        if personalization_current(window, contribution) and window.search_page is page:
+            window._sync_search_detail_after_results()
 
 
 def reset_personalization(window, contribution):

@@ -1058,6 +1058,9 @@ class DocumentCoverService:
         documentary 'missing'. For complete, attested public canonical C,
         a direct exact HTTP 404/410 may qualify a bounded alternative.
         """
+        # Capture the synchronous UI restriction for the entire N2 read.
+        # A cache miss is not a supplier absence even on delayed delivery.
+        cache_only = cache_only or getattr(self.loader, "cache_only_active", False) is True
         if type(document) is not CoverDocumentScope:
             raise TypeError("expected exact DocumentRef")
         document = CoverDecisionCache._snapshot_scope(document)

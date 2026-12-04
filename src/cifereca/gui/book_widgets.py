@@ -206,6 +206,9 @@ class CoverView(Gtk.Overlay):
         if variant not in ("list", "detail"):
             raise ValueError("invalid cover variant")
 
+        # Keep the transition policy in the binding closure, including a
+        # delayed N2 source revision or a single decode retry.
+        cache_only = cache_only or getattr(service.loader, "cache_only_active", False) is True
         self.reset()
         self._loader = service.loader
         self._priority = priority
@@ -321,6 +324,7 @@ class CoverView(Gtk.Overlay):
         on_texture_applied: Callable[[str, Path], None] | None = None,
         cache_only: bool = False,
     ) -> None:
+        cache_only = cache_only or getattr(loader, "cache_only_active", False) is True
         # A rapid GTK list rebuild can rebind the same URL before the
         # asynchronous cache/preview callback reaches the main loop.
         # Resetting here invalidates that callback's generation repeatedly,

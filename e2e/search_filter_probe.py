@@ -1594,7 +1594,8 @@ def main() -> int:
             # Observe a potential remote admission, not a network request.
             # Only fixture URLs are inspected; do not retain their values.
             if (type(url) is str and url.startswith("https://covers.example.test/prefs-")
-                    and kwargs.get("cache_only", False) is not True):
+                    and kwargs.get("cache_only", False) is not True
+                    and not loader.cache_only_active):
                 if kwargs.get("force", False) or not loader._path(url).is_file():
                     record_preference_admission("cold_network_enabled_cover")
                 else:

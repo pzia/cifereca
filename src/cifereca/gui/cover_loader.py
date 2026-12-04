@@ -14,6 +14,7 @@ import stat
 import tempfile
 import queue
 import threading
+from contextlib import contextmanager
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,6 +122,8 @@ class CoverLoader:
     ):
         self.base_url = base_url.rstrip("/")
         self.diagnostics = diagnostics
+        # One synchronous UI reprojection, one loader, one calling thread.
+        self._cache_only_scope = threading.local()
         self.root = cache_dir() / f"covers-{CACHE_SCHEMA}"
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_workers = max(2, int(max_workers))
@@ -518,6 +521,24 @@ class CoverLoader:
                 return 0.0
             return max(0.0, self._http_missing_until.get(url, 0.0) - time.monotonic())
 
+    @property
+    def cache_only_active(self) -> bool:
+        return getattr(getattr(self, "_cache_only_scope", None), "active", False) is True
+
+    @contextmanager
+    def cache_only_transition(self):
+        """Suppress new remote admissions in one synchronous caller scope.
+
+        Nested scopes and exceptions restore the prior state.
+        Existing workers and other callers keep their original authority.
+        """
+        previous = self.cache_only_active
+        self._cache_only_scope.active = True
+        try:
+            yield
+        finally:
+            self._cache_only_scope.active = previous
+
     def load(
         self,
         url: str | None,
@@ -527,6 +548,7 @@ class CoverLoader:
         force: bool = False,
         cache_only: bool = False,
     ) -> CoverRequest:
+        cache_only = cache_only or self.cache_only_active
         holder = _Callback(callback)
         request = CoverRequest(holder)
         if not url:
@@ -701,6 +723,7 @@ class CoverLoader:
                 self._preview_recent[outcome].append(elapsed)
 
     def load_preview(self, url, callback, *, width, height, priority=10, force=False, cache_only=False):
+        cache_only = cache_only or self.cache_only_active
         holder = _Callback(callback)
         request = CoverRequest(holder)
 
