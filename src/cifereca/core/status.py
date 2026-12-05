@@ -77,9 +77,12 @@ class CoreStatus:
     def _commands_available(self):
         return not self._closed
 
-    def request_recipe(self, option, *, confirmed=False):
+    def request_recipe(self, option, *, confirmed=False, current=None):
         """Trusted Core command for a separately confirmed, exact recipe."""
-        return self._recipes.request(option, confirmed=confirmed, current=self._commands_current)
+        def admitted():
+            return self._commands_current() and (current is None or current() is True)
+
+        return self._recipes.request(option, confirmed=confirmed, current=admitted)
 
     def set_periodic_recipe(self, option, *, enabled, confirmed=False):
         """Trusted Core command. Consent is session-only and off at restart."""

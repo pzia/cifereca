@@ -304,7 +304,7 @@ class PluginSelectionTests(unittest.TestCase):
 
     def test_repository_graph_has_no_retired_youth_packages(self):
         graph, audited = selector.dependency_graph(ROOT)
-        self.assertEqual(audited, {"baen", "browser-recorder", "constellations", "diagnostics-page", "ebooksgratuits", "epub_optimizer", "home-page", "literary-criticism", "maintenance-derived-variants", "maintenance-library-audit", "maintenance-library-organizer", "maintenance-local-origin", "maintenance-page", "metadata-age-standard", "provider-biblioaccess", "provider-bnf-catalogue", "provider-bnf-pret", "provider-gallica", "provider-gutenberg", "provider-kobo", "provider-numilog", "provider-paris", "provider-reference", "recommendations", "runtime-kobo-adept", "search-preferences", "storage-usb", "transport-http"})
+        self.assertEqual(audited, {"baen", "browser-recorder", "constellations", "diagnostics-page", "ebooksgratuits", "epub_optimizer", "home-page", "literary-criticism", "maintenance-derived-variants", "maintenance-library-audit", "maintenance-library-organizer", "maintenance-local-origin", "maintenance-page", "metadata-age-standard", "provider-biblioaccess", "provider-bnf-catalogue", "provider-bnf-pret", "provider-gallica", "provider-gutenberg", "provider-kobo", "provider-numilog", "provider-paris", "provider-reference", "recommendations", "runtime-kobo-adept", "search-preferences", "status-page", "storage-usb", "transport-http"})
         self.assertFalse(any(name.startswith("youth-") for name in graph))
         self.assertTrue({"transport-http", "baen", "ebooksgratuits"} <= set(graph))
 
@@ -312,7 +312,7 @@ class PluginSelectionTests(unittest.TestCase):
         # Specific package proved independent. Any newly discovered consumer
         # must trigger an explicit graph audit before maintaining this scope.
         graph, audited = selector.dependency_graph(ROOT)
-        self.assertEqual(audited, {"baen", "browser-recorder", "constellations", "diagnostics-page", "ebooksgratuits", "epub_optimizer", "home-page", "literary-criticism", "maintenance-derived-variants", "maintenance-library-audit", "maintenance-library-organizer", "maintenance-local-origin", "maintenance-page", "metadata-age-standard", "provider-biblioaccess", "provider-bnf-catalogue", "provider-bnf-pret", "provider-gallica", "provider-gutenberg", "provider-kobo", "provider-numilog", "provider-paris", "provider-reference", "recommendations", "runtime-kobo-adept", "search-preferences", "storage-usb", "transport-http"})
+        self.assertEqual(audited, {"baen", "browser-recorder", "constellations", "diagnostics-page", "ebooksgratuits", "epub_optimizer", "home-page", "literary-criticism", "maintenance-derived-variants", "maintenance-library-audit", "maintenance-library-organizer", "maintenance-local-origin", "maintenance-page", "metadata-age-standard", "provider-biblioaccess", "provider-bnf-catalogue", "provider-bnf-pret", "provider-gallica", "provider-gutenberg", "provider-kobo", "provider-numilog", "provider-paris", "provider-reference", "recommendations", "runtime-kobo-adept", "search-preferences", "status-page", "storage-usb", "transport-http"})
         self.assertEqual(
             selector.affected_packages({"literary-criticism"}, graph),
             ["literary-criticism"],

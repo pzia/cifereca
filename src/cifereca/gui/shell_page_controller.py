@@ -93,10 +93,14 @@ def rebuild_plugin_pages(window, *, Gtk, Pango, clear_box, resolve_pages) -> Non
                 and page.icon_name == "application-x-addon-symbolic"
                 and page.group == "configuration" and page.priority <= 0
             )
+            page_host = host
+            if page.route == "status":
+                page_host = window._UiHost(window)
+                page_host._status_page = True
             widget = (
                 retained_plugins
                 if core_plugins_route and retained_plugins is not None
-                else page.factory(host)
+                else page.factory(page_host)
             )
             if not is_current():
                 return

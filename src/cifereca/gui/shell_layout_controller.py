@@ -22,6 +22,13 @@ def add_nav_row(window, route: str, label: str, icon_name: str, *, Gtk) -> None:
     text = Gtk.Label(label=label, xalign=0)
     text.set_hexpand(True)
     line.append(text)
+    if route == "status":
+        indicator = Gtk.Image.new_from_icon_name("media-record-symbolic")
+        indicator.set_pixel_size(8)
+        indicator.set_tooltip_text("Nouvelles transitions de santé fournisseur")
+        indicator.set_visible(False)
+        line.append(indicator)
+        row._status_indicator = indicator
     row.set_child(line)
     window.nav_list.append(row)
     window.nav_rows[route] = row

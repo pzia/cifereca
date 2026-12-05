@@ -1,0 +1,30 @@
+{
+  "manifest": 1,
+  "package": {
+    "id": "org.cifereca.ui.page.status",
+    "version": "0.1.0",
+    "name": "Cifereca Status",
+    "publisher": "cifereca",
+    "plugin_api": ">=1.4.1,<2"
+  },
+  "plugins": [
+    {
+      "id": "ui.page.status",
+      "type": "ui.page",
+      "entrypoint": "cifereca_status_page:PLUGIN",
+      "display_name": "Status",
+      "description": "État des capacités et dernières observations par portée.",
+      "priority": 80,
+      "instantiation": "singleton_public",
+      "enabled_by_default": true,
+      "version": "0.1.0",
+      "help_text": "Affiche les observations Status du Core pour le profil courant et permet une vérification explicite. L’ouverture de la page ne déclenche aucune requête fournisseur.",
+      "capabilities": ["ui.page"],
+      "requires": [],
+      "recommends": [],
+      "system_requires": [],
+      "requires_brokers": ["status", "tasks"],
+      "requires_contracts": []
+    }
+  ]
+}

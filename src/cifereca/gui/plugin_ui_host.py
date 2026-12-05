@@ -19,6 +19,7 @@ class _UiHost:
     def __init__(self, window: "MainWindow", action_context=None) -> None:
         self.window = window
         self._action_context = action_context
+        self._status_page = False
         self._performance_generation = getattr(window, "_shell_page_rebuild_token", None)
     def _window_alive(self) -> bool:
         return not getattr(self.window, "_closed", False)
@@ -107,6 +108,17 @@ class _UiHost:
         opener = getattr(page, "focus_plugin", None)
         if callable(opener):
             opener(plugin_id)
+    def has_route(self, route: str) -> bool:
+        return self._window_alive() and route in getattr(self.window, "_pages", {})
+
+    def confirm_status_recipe(self, option, view, completed) -> bool:
+        if not self._status_page or not self._window_alive():
+            return False
+        if getattr(self.window, "_shell_page_rebuild_token", None) is not self._performance_generation:
+            return False
+        from .status_page_actions import confirm_recipe
+        return confirm_recipe(self, option, view, completed)
+
     def navigate(self, route: str) -> None:
         if self._window_alive():
             self.window.navigate(route)
