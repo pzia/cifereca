@@ -31,6 +31,36 @@ def _headers(value):
         raise ReplayUnavailable("replay_metadata") from None
 
 
+def _task_coverage_complete(index, evidence_ref):
+    """Legacy archives retain their zero-global-omission rule.
+
+    A new, explicitly scoped receipt is emitted only by the live capture
+    producer and preserved in the authenticated vault archive. It cannot
+    certify omissions within the task or reconstruct an old receipt.
+    """
+    omitted = index.get("omitted_exchanges")
+    if type(omitted) is not int or omitted < 0:
+        return False
+    if "task_coverage" not in index:
+        return omitted == 0
+    coverage = index["task_coverage"]
+    if (type(coverage) is not dict or set(coverage) != {
+            "schema", "task_ref", "capture_session_ref", "omissions_at_open",
+            "omissions_at_close", "recorded_exchanges", "trace_continuous"}):
+        return False
+    import re
+    session = coverage["capture_session_ref"]
+    opening, closing = coverage["omissions_at_open"], coverage["omissions_at_close"]
+    count = coverage["recorded_exchanges"]
+    return (coverage["schema"] == "cifereca.http-task-coverage/1"
+            and coverage["task_ref"] == evidence_ref
+            and type(session) is str and re.fullmatch(r"[a-f0-9]{32}", session) is not None
+            and coverage["trace_continuous"] is True
+            and type(opening) is int and type(closing) is int
+            and 0 <= opening == closing <= omitted
+            and type(count) is int and count == len(index["exchanges"]))
+
+
 class CapturedReadTransport(httpx.BaseTransport):
     """One exact ordered tape, no substitutions or unrecorded HTTP calls."""
 
@@ -45,7 +75,7 @@ class CapturedReadTransport(httpx.BaseTransport):
                                                 source_session_ref=evidence_ref)
             with ZipFile(BytesIO(checked)) as archive:
                 index = json.loads(archive.read("index.json"))
-                if not index["exchanges"] or index.get("omitted_exchanges") != 0:
+                if not index["exchanges"] or not _task_coverage_complete(index, evidence_ref):
                     raise ReplayUnavailable("replay_incomplete")
                 entries = []
                 for entry in index["exchanges"]:

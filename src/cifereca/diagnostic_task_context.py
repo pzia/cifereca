@@ -37,6 +37,15 @@ def diagnostic_task_reference() -> str | None:
     return scope.reference
 
 
+def diagnostic_task_has_scope() -> bool:
+    return _CURRENT.get() is not None
+
+
+def diagnostic_task_existing_reference() -> str | None:
+    scope = _CURRENT.get()
+    return scope.reference if scope is not None else None
+
+
 def diagnostic_task_business_result(
     result: object, *, operation_kind: str | None = None,
 ) -> None:
@@ -170,6 +179,13 @@ def diagnostic_task_scope():
     scope = _Scope()
     token = _CURRENT.set(scope)
     outcome = 'success'
+    capture, window = None, None
+    try:
+        from .http_trace import HTTP_TRACE
+        capture = HTTP_TRACE
+        window = capture.begin_task_window()
+    except Exception:
+        pass  # Optional observation must not break a business operation.
     try:
         yield
     except BaseException as exc:
@@ -186,6 +202,11 @@ def diagnostic_task_scope():
                     outcome = 'cancelled'
                 elif scope.business_failed:
                     outcome = 'failed'
+            if outcome == 'success' and window is not None:
+                try:
+                    capture.finish_task_window(scope.reference, window)
+                except Exception:
+                    pass
             try:
                 level = (logging.ERROR if outcome == 'failed' else
                          logging.WARNING if outcome == 'cancelled' else logging.INFO)
