@@ -77,6 +77,8 @@ def test_direct_summary_five_public_notices_no_navigation_or_rights():
     _layout('<div aria-hidden=" true ">' + _title("/1409/Catalog/Book/1/x", "Titre") + '</div>'),
     _layout(_title("/1409/Catalog/Book/1/x", "Voir la fiche")),
     _layout(_title("/1409/Catalog/Book/1/x", "<b>Titre</b>")),
+    _layout(_title("/1409/Catalog/Book/101/titre", "Titre 101")
+            + '<a href="/1409/Catalog/Book/101/titre"><img src="/1409/Covers/first.png" src="/1409/Covers/other.png"></a>'),
     _title("/1409/Catalog/Book/1/x", "Hors résultat"),
     _layout('<a href="/1409/Catalog/Book/1/x">Hors titre</a>'),
     '<main id="body">' + _title("/1409/Catalog/Book/1/x", "Hors colonne") + '</main>',
@@ -156,3 +158,82 @@ def test_native_zero_refuses_unqualified_or_contradictory_evidence(body):
     url = search_summary_url("roman")
     assert not summary_attests_zero(url, body)
     assert not extract_summary_catalogue_links(url, body).book_ids
+
+
+
+@pytest.mark.parametrize("image,href,expected", [
+    ("https://couverture.numilog.com/9781234567890_GRANDE.jpg", "/1409/Catalog/Book/101/titre",
+     "https://couverture.numilog.com/9781234567890_GRANDE.jpg"),
+    ("/1409/Covers/first.png", "/1409/Catalog/Book/101/titre",
+     "https://www.biblioaccess.com/1409/Covers/first.png"),
+    ("/1717/Covers/first.png", "/1409/Catalog/Book/101/titre", None),
+    ("/1409/Covers/fi\u200brst.png", "/1409/Catalog/Book/101/titre", None),
+    ("/1409/Covers/fïrst.png", "/1409/Catalog/Book/101/titre", None),
+    ("https://couverture.numilog.com/9781234567890_GRANDE.jpg?token=private", "/1409/Catalog/Book/101/titre", None),
+    ("https://couverture.numilog.com/9781234567890_GRANDE.jpg", "/1409/Catalog/Book/101/other", None),
+    ("https://couverture.numilog.com/9781234567890_GRANDE.jpg", "/1717/Catalog/Book/101/titre", None),
+])
+@pytest.mark.parametrize("redirect", [False, True])
+def test_catalogue_cover_exact_anchor_without_detail_get(tmp_path, image, href, expected, redirect):
+    from types import SimpleNamespace
+    from cifereca.storage import Storage
+    from cifereca.core.search_orchestration import _public_rows_from_response, _mirror_remote_results
+    from cifereca.core.notice_c_cover_index import read_consolidated_notice_cover
+
+    calls = []
+    title = "/1409/Catalog/Book/101/titre"
+    body = _layout(_title(title, "Titre 101") + f'<a href="{href}"><img src="{image}"></a>')
+    def handler(request):
+        calls.append(request)
+        if redirect and request.url.path.endswith("SearchResultSummary"):
+            return httpx.Response(302, headers={"location": "/1409/Catalog/Search?query=roman"})
+        return httpx.Response(200, headers={"content-type": "text/html"}, text=body)
+    session, _ = _session(handler)
+    db = Storage(tmp_path / "cover.sqlite")
+    try:
+        session.connect()
+        response = session.search_with_response_facets("roman")
+        raw, = response.results
+        assert raw.thumbnail_url == expected
+        row, = _public_rows_from_response(response, session)
+        assert row.thumbnail_url == expected
+        assert _mirror_remote_results(SimpleNamespace(storage=db), [row], identity_id="alice",
+                                      require_public_cover_witness=True) == 1
+        snapshot = read_consolidated_notice_cover(db, row._core_notice_canonical_cover_document_ref)
+        assert tuple(c.url for c in snapshot.candidates) == ((expected,) if expected else ())
+        from cifereca.core.notice_c_public_search import search_public_notice_c
+        from cifereca.core.notice_c_known_projection import merge_public_notice_c_known_rows
+        known, = merge_public_notice_c_known_rows(
+            [], search_public_notice_c(db, "Titre 101"), identity_id="bob")
+        assert known["_cover_document_ref"] == row._core_notice_canonical_cover_document_ref
+        assert known["identity_id"] == "bob"
+        assert len(calls) == (2 if redirect else 1)
+        # A successfully observed Search page is not a partial response;
+        # neither Search nor a direct positive summary proves completeness.
+        assert response.partial is (not redirect)
+        assert response.catalogue_complete is False
+        assert response.terminal_empty is False
+        assert db.entitlements() == [] and db.acquisitions() == []
+    finally:
+        session.close()
+        db.close()
+
+
+
+@pytest.mark.parametrize("extra,expected", [
+    ("", None),
+    ('<a href="/1409/Catalog/Book/101/titre"><img hidden src="/1409/Covers/first.png"></a>', None),
+    ('<div style="opacity:0"><a href="/1409/Catalog/Book/101/titre"><img src="/1409/Covers/first.png"></a></div>', None),
+    ('<a href="/1409/Catalog/Book/101/titre"><img src="/1409/Covers/first.png"><img src="/1409/Covers/other.png"></a>', None),
+    ('<a href="/1409/Catalog/Book/101/titre"><img src="/1409/Covers/first.png"></a>'
+     '<a href="/1409/Catalog/Book/101/other"><img src="/1409/Covers/other.png"></a>', None),
+    ('<a href="/1409/Catalog/Book/101/titre"><img src="/1409/Covers/first.png"></a>'
+     '<a href="/1409/Catalog/Book/101/titre"><img src="/1409/Covers/first.png"></a>',
+     "https://www.biblioaccess.com/1409/Covers/first.png"),
+])
+def test_summary_cover_ambiguity_or_absence_preserves_public_title(extra, expected):
+    observation = extract_summary_catalogue_links(search_summary_url("roman"),
+        _layout(extra + _title("/1409/Catalog/Book/101/titre", "Titre 101")))
+    assert observation.book_ids == ("101",)
+    assert dict(observation.book_images) == ({"101": expected} if expected else {})
+    assert observation.completeness == "partial"

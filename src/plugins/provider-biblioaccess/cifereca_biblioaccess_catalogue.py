@@ -95,6 +95,7 @@ class LaRochelleCatalogueSession(ProviderSession):
         ]
         names = dict(observation.book_titles)
         links = dict(observation.book_urls)
+        images = dict(observation.book_images)
         return [
             SearchResult(
                 id="biblioaccess:1409:book:" + book_id,
@@ -103,7 +104,7 @@ class LaRochelleCatalogueSession(ProviderSession):
                 title=names.get(book_id) or ("Notice " + book_id),
                 author=None, type="Livre numérique", format=None,
                 publisher=None, published_at=None, description=None,
-                thumbnail_url=None, friendly_url=links.get(book_id),
+                thumbnail_url=images.get(book_id), friendly_url=links.get(book_id),
                 scenario="BIBLIOACCESS_PUBLIC",
                 source_provider=self.provider_id, source_credential=self.credential_id,
                 source_collection="public_catalog",

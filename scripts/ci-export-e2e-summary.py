@@ -799,6 +799,11 @@ def _completed_cover_metrics(source: Path, scenario: str) -> dict:
         if all(data["checks"].get("P0_3104_retained_private_series_real_gtk_" + phase) is True
                for phase in ("cold", "offline")):
             evidence["notice_c_private_series_cold_offline"] = True
+        # #8666: publish only the exact, completed native witness; no URLs,
+        # titles, coordinates, screenshots or generic PASS inference.
+        if all(data["checks"].get("P1_8666_real_remote_supplier_covers_" + phase) is True
+               for phase in ("cold", "restart")):
+            evidence["notice_c_8666_remote_supplier_covers_cold_restart"] = True
         # #3684: export only a closed receipt, not geometry, labels,
         # focus widget names or the private per-route report.
         routes = {"library", "recent", "search", "loans", "history", "recommendations"}

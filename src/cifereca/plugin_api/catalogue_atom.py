@@ -27,6 +27,7 @@ class AtomLink:
 class AtomCatalogueFeed:
     entries: tuple[ET.Element, ...]
     links: tuple[AtomLink, ...]
+    xml_base: str | None = None
 
 
 def parse_atom_catalogue(content: bytes) -> AtomCatalogueFeed:
@@ -44,4 +45,5 @@ def parse_atom_catalogue(content: bytes) -> AtomCatalogueFeed:
         href=node.get("href", ""), rel=node.get("rel", ""),
         media_type=node.get("type", ""), title=node.get("title", ""),
     ) for node in root.findall(_ATOM + "link"))
-    return AtomCatalogueFeed(tuple(root.findall(_ATOM + "entry")), links)
+    return AtomCatalogueFeed(tuple(root.findall(_ATOM + "entry")), links,
+                             root.get("{http://www.w3.org/XML/1998/namespace}base"))

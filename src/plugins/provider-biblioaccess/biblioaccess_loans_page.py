@@ -12,7 +12,7 @@ from html.parser import HTMLParser
 import re
 from urllib.parse import urljoin, urlsplit
 
-from biblioaccess_scraping_coordinates import book_id_from_url
+from biblioaccess_scraping_coordinates import book_id_from_url, public_numilog_cover_url
 from biblioaccess_delivery_url import classify_loan_delivery
 
 MY_LOANS_URL = "https://www.biblioaccess.com/1409/Catalog/MyLoans"
@@ -48,11 +48,7 @@ def _public_same_tenant_cover(src: object) -> str | None:
         # #8154: observed MyLoans Book anchors use this public Numilog CDN.
         # Admit only the documented image family, not arbitrary CDN paths.
         if parsed.netloc == "couverture.numilog.com":
-            if (src.startswith("https://") and parsed.scheme == "https"
-                    and not parsed.query and not parsed.fragment
-                    and re.fullmatch(r"/[A-Za-z0-9_-]{1,128}_GRANDE\.jpg", parsed.path)):
-                return uri
-            return None
+            return public_numilog_cover_url(src)
         if (len(uri) > 1024 or parsed.scheme != "https"
                 or parsed.hostname != "www.biblioaccess.com"
                 or parsed.username is not None or parsed.password is not None

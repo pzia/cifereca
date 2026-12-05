@@ -7,8 +7,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from html.parser import HTMLParser
 import re
+from unicodedata import category
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
-from biblioaccess_scraping_coordinates import BOOK_HOST, TENANT, _BOOK_PATH, _parts, book_id_from_url
+from biblioaccess_scraping_coordinates import (
+    BOOK_HOST, TENANT, _BOOK_PATH, _parts, book_id_from_url, public_catalogue_cover_url,
+)
 
 MAX_HTML_BYTES = 2_000_000
 MAX_PAGE_INDEX = 100
@@ -87,6 +90,7 @@ class CatalogueLinks:
     # Short text attached to same-tenant Book anchors on the search page.
     # Not an authoritative notice; detail parsing remains separate.
     book_titles: tuple[tuple[str, str], ...] = ()
+    book_images: tuple[tuple[str, str], ...] = ()
 
 
 def _summary_hidden(tag, values):
@@ -133,6 +137,9 @@ class _Links(HTMLParser):
         # a durable bibliographic observation or a trusted pager.
         self._catalogue_stack = []
         self._catalogue_depth_exceeded = False
+        self._cover_anchor = None
+        self._cover_images = {}
+        self._cover_refused = False
         self._book_anchor = None
         self._book_anchor_text = []
         self.next_page_url = None
@@ -262,8 +269,90 @@ class _Links(HTMLParser):
             if len(self._catalogue_stack) >= 128:
                 self._catalogue_depth_exceeded = True
                 return True
-            self._catalogue_stack.append((tag, bool(hidden), _summary_role(tag, values)))
+            cover_hidden = (hidden or _summary_hidden(tag, values)
+                            or bool(self._catalogue_stack and self._catalogue_stack[-1][3]))
+            self._catalogue_stack.append((tag, bool(hidden), _summary_role(tag, values),
+                                          bool(cover_hidden)))
         return bool(hidden)
+
+    def _cover_start(self, tag, attrs, hidden):
+        """Observe only a direct image in a visible exact Book anchor."""
+        values = dict(attrs)
+        stack = self._catalogue_stack
+        if tag == "base":
+            # Never resolve an image against an unqualified alternate base.
+            self._cover_refused = True
+        if tag == "a":
+            if self._cover_anchor is not None:
+                # Malformed nested anchor: no image association.
+                self._cover_refused = True
+                self._cover_anchor = None
+                return
+            if (hidden or not stack or stack[-1][3]
+                    or self.summary_positive and (
+                        not any(x[2] == "main" for x in stack)
+                        or not any(x[2] == "zero_column" for x in stack))):
+                return
+            href = values.get("href")
+            if (type(href) is not str or not href
+                    or any(ch.isspace() or category(ch) in {"Cc", "Cf", "Cs"}
+                           or ch == "\\" for ch in href)):
+                return
+            try:
+                if any(p in {".", ".."} for p in urlsplit(href).path.split("/")):
+                    return
+                link = urljoin(self.page_url, href)
+            except ValueError:
+                return
+            ident = book_id_from_url(link)
+            if ident is not None:
+                self._cover_anchor = (ident, link, len(stack), [])
+            return
+        if self._cover_anchor is None:
+            return
+        ident, link, depth, images = self._cover_anchor
+        if (tag == "img" and len(stack) == depth and stack[-1][0] == "a"
+                and not stack[-1][3] and not _summary_hidden(tag, values)):
+            repeated = len(values) != len(attrs)
+            if hidden and not repeated:
+                return
+            image = (None if repeated else
+                     public_catalogue_cover_url(self.page_url, values.get("src")))
+            if len(images) < 8:
+                images.append(image)
+            else:
+                self._cover_refused = True
+        elif tag not in {"img", "br"} and len(stack) > depth and images:
+            # Nested markup is not the observed direct-image shape.
+            if len(images) < 8:
+                images.append(None)
+            else:
+                self._cover_refused = True
+
+    def _cover_end(self, tag):
+        if self._cover_anchor is None:
+            return
+        ident, link, depth, images = self._cover_anchor
+        stack = self._catalogue_stack
+        if tag != "a":
+            return
+        self._cover_anchor = None
+        if not stack or len(stack) != depth or stack[-1][0] != "a" or not images:
+            return
+        value = (link, images[0]) if None not in images and len(set(images)) == 1 else None
+        if ident not in self._cover_images and len(self._cover_images) >= 300:
+            self._cover_refused = True
+            return
+        previous = self._cover_images.setdefault(ident, value)
+        if previous != value:
+            self._cover_images[ident] = None
+
+    def observed_images(self):
+        if self._cover_refused:
+            return ()
+        return tuple((ident, fact[1]) for ident, fact in self._cover_images.items()
+                     if fact is not None and ident in self.book_titles
+                     and self.book_urls.get(ident) == fact[0])
 
     def handle_starttag(self, tag, attrs):
         if self.summary_query is not None:
@@ -273,7 +362,9 @@ class _Links(HTMLParser):
             # Native title anchors have text only, not a nested CTA/template.
             self._book_anchor = None
             self._book_anchor_text = []
-        if self._catalogue_start(tag, attrs) or tag != "a":
+        hidden = self._catalogue_start(tag, attrs)
+        self._cover_start(tag, attrs, hidden)
+        if hidden or tag != "a":
             return
         if self.summary_positive and (len(self._catalogue_stack) < 2
                 or self._catalogue_stack[-2][2] != "title"
@@ -345,6 +436,7 @@ class _Links(HTMLParser):
             return
         if self._catalogue_depth_exceeded:
             return
+        self._cover_end(tag)
         hidden = bool(self._catalogue_stack and self._catalogue_stack[-1][1])
         if (self._catalogue_stack and self._catalogue_stack[-1][0] == tag):
             self._catalogue_stack.pop()
@@ -392,7 +484,8 @@ def extract_catalogue_links(page_url: str, html: str) -> CatalogueLinks:
         return CatalogueLinks((), None)
     return CatalogueLinks(tuple(parser.book_ids), parser.next_page_url,
                           book_urls=tuple(parser.book_urls.items()),
-                          book_titles=tuple(parser.book_titles.items()))
+                          book_titles=tuple(parser.book_titles.items()),
+                          book_images=parser.observed_images())
 
 
 def extract_summary_catalogue_links(request_url: str, html: str) -> CatalogueLinks:
@@ -433,7 +526,8 @@ def extract_summary_catalogue_links(request_url: str, html: str) -> CatalogueLin
     ids = tuple(ident for ident in parser.book_ids if ident in parser.book_titles)
     return CatalogueLinks(ids, None,
                           book_urls=tuple((ident, parser.book_urls[ident]) for ident in ids),
-                          book_titles=tuple((ident, parser.book_titles[ident]) for ident in ids))
+                          book_titles=tuple((ident, parser.book_titles[ident]) for ident in ids),
+                          book_images=parser.observed_images())
 
 
 def summary_attests_zero(request_url: str, html: str) -> bool:
