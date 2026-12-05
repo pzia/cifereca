@@ -96,6 +96,7 @@ def published_paris(monkeypatch):
     ("inventory", True, "", "unknown", "publication"),
     ("inventory", True, "", "unknown", "disabled"),
     ("inventory", True, "", "unknown", "registry"),
+    ("inventory", True, "", "unknown", "capabilities"),
 ))
 def test_exact_archived_digest_selection(monkeypatch, published_paris, kind, declared, scope_account, expected, mutation):
     manager, library, record, plugin = published_paris
@@ -144,6 +145,8 @@ def test_exact_archived_digest_selection(monkeypatch, published_paris, kind, dec
                 record.enabled = False
             elif mutation == "registry":
                 library.registry.maybe_get = lambda key: None
+            elif mutation == "capabilities":
+                monkeypatch.setattr(type(plugin), "health_replay_capabilities", ("rights",))
             return result
 
         monkeypatch.setattr(replay_module, "_run_isolated_replay", worker)
@@ -153,8 +156,13 @@ def test_exact_archived_digest_selection(monkeypatch, published_paris, kind, dec
         assert worker_receipts == [{"digest": meta["loan_inventory_digest_v1"], "rows": 1}]
     if expected == "unknown":
         assert result["outcome"] == "unknown"
-        assert result["reason"] in {"replay_baseline", "replay_worker", "replay_context_changed",
-                                    "replay_provider_binding"}
+        assert set(result) == {"outcome", "reason"}
+        if mutation is not None:
+            assert result["reason"] == "replay_context_changed"
+        elif kind == "invalid":
+            assert result["reason"] in {"replay_invalid", "replay_baseline"}
+        else:
+            assert result["reason"] == "replay_worker"
     else:
         assert result == {"outcome":expected, "projection":"loan_inventory_v1",
                           "observed_version":"1", "replay_version":descriptor.version, "rows":1}
