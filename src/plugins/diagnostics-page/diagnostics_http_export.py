@@ -3,6 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from dataclasses import dataclass
+import hmac
+import json
+import logging
+import secrets
+
 
 
 @dataclass(frozen=True, repr=False)
@@ -550,6 +555,88 @@ _REPLAY_OUTCOMES = {"equal": "Conforme", "inventory_equal": "Inventaire conforme
                     "unknown": "Non qualifiable"}
 
 
+_RECEIPT_LOG = logging.getLogger("cifereca.plugin.ui.page.diagnostics")
+_RECEIPT_ERRORS = frozenset({
+    "cancelled", "vault_trace_incomplete", "vault_trace_inactive",
+    "vault_scope_denied", "vault_confirmation_required", "vault_archive_rollback_failed",
+    "vault_key_unavailable", "vault_limit", "vault_activation_expired",
+    "vault_invalid", "vault_archive_pending", "vault_unsafe_file",
+})
+
+
+def _receipt_error(exc):
+    try:
+        code = str(exc)
+        return code if code in _RECEIPT_ERRORS else "other"
+    except Exception:
+        return "other"
+
+
+class _ProviderReceiptJournal:
+    """Page-local pseudonyms; no persistent identifiers or new logging sink."""
+
+    def __init__(self):
+        self._key = None
+
+    def _alias(self, parts):
+        if self._key is None:
+            self._key = secrets.token_bytes(32)
+        data = json.dumps(parts, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        return hmac.digest(self._key, data.encode("ascii"), "sha256").hex()[:32]
+
+    def begin(self, stage, scope, generation, token=None):
+        try:
+            binding = (scope.provider_id, scope.instance_id, scope.account_id,
+                       scope.identity_id, generation)
+            context = {"schema": "cifereca.provider-ui-receipt/1",
+                       "operation": secrets.token_hex(16), "stage": stage,
+                       "scope_ref": self._alias(("scope", binding))}
+            if token is not None:
+                capability = token.capability if token.capability in _RECIPE_LABELS else "other"
+                context["capability"] = capability
+                context["proof_ref"] = self._alias(("proof", binding, token.capability,
+                                                     token.evidence_ref))
+                if token.capture_id:
+                    context["archive_ref"] = self._alias(("archive", binding,
+                                                           token.capability, token.evidence_ref,
+                                                           token.capture_id))
+            def emit(state, result=None, *, error=None, count=None, capability=None,
+                     archive_id=None):
+                try:
+                    record = dict(context, state=state)
+                    if result in {"submitted", "submit_failed", "committed", "unconfirmed",
+                                  "refused", "completed", "empty", "current", "changed",
+                                  "selected", "not_selected", "cancelled", "restored",
+                                  *_RECIPE_OUTCOMES, *_REPLAY_OUTCOMES}:
+                        record["result"] = result
+                    if error in _RECEIPT_ERRORS or error == "other":
+                        record["reason"] = error
+                    if type(count) is int and 0 <= count <= 10000:
+                        record["rows"] = count
+                    if capability in _RECIPE_LABELS:
+                        record["capability"] = capability
+                    if archive_id and token is not None:
+                        record["archive_ref"] = self._alias(("archive", binding,
+                            token.capability, token.evidence_ref, archive_id))
+                    _RECEIPT_LOG.info("provider_ui_receipt %s", json.dumps(
+                        record, ensure_ascii=True, separators=(",", ":")))
+                except Exception:
+                    pass  # Observation must never change a business outcome.
+            return emit
+        except Exception:
+            return lambda *args, **kwargs: None
+
+
+def _receipt_for(controller, stage, scope, generation, token=None):
+    try:
+        journal = getattr(controller, "receipt_journal", None)
+        if journal is None:
+            journal = controller.receipt_journal = _ProviderReceiptJournal()
+        return journal.begin(stage, scope, generation, token)
+    except Exception:
+        return lambda *args, **kwargs: None
+
+
 def _token_matches_option(token, option):
     return (option is not None and token.scope == option["scope"]
             and token.generation == option["generation"])
@@ -589,6 +676,7 @@ class ProviderEvidenceArchive:
         self.handle = None
         self.tokens = {}
         self.replay_receipts = {}
+        self.receipt_journal = _ProviderReceiptJournal()
         self.rows = gtk.ComboBoxText()
         self.status = gtk.Label(label="Preuves fournisseurs de l’identité active", xalign=0, wrap=True)
         self.reload = gtk.Button(label="Actualiser les observations fournisseurs")
@@ -600,7 +688,8 @@ class ProviderEvidenceArchive:
                 "provider_health_recipe_options", "run_provider_health_recipe")):
             self.recipe = ProviderRecipeControls(container, broker=broker, tasks=tasks,
                 current=current, gtk=gtk, glib=glib, after=self.refresh,
-                restore=getattr(vault, "restore_provider_health_history", None))
+                restore=getattr(vault, "restore_provider_health_history", None),
+                receipt_journal=self.receipt_journal)
         self.summary = gtk.Label(label="", xalign=0, wrap=True)
         if self.recipe is not None:
             container.append(self.summary)
@@ -788,6 +877,7 @@ class ProviderEvidenceArchive:
         if (token is None or token.capture_id or not self.consent.get_active()
                 or not self._valid(token)):
             return
+        emit = _receipt_for(self, "archive", token.scope, token.generation, token)
         self.consent.set_active(False)
         self._invalidate_exports()
         def execute(control):
@@ -800,8 +890,10 @@ class ProviderEvidenceArchive:
             self.handle = self.tasks.submit(execute, label="Archivage de preuve fournisseur",
                                             kind="diagnostics")
         except Exception:
+            emit("terminal", "submit_failed")
             self.status.set_label("Archivage indisponible.")
             return
+        emit("start", "submitted")
         self._controls()
         self.status.set_label("Archivage local chiffré en cours…")
         def completed(handle):
@@ -811,22 +903,30 @@ class ProviderEvidenceArchive:
                 if type(result) is str and result:
                     capture_id = result
                 message = "Archivage non confirmé."
+                emit("terminal", "committed" if capture_id else "unconfirmed",
+                     archive_id=capture_id)
             except Exception as exc:
+                emit("terminal", "refused", error=_receipt_error(exc))
                 message = _archive_refusal_message(exc)
             def deliver():
                 if self.closed or not self.current() or self.handle is not handle:
+                    emit("delivery", "changed")
                     return False
                 self.handle = None
                 if capture_id is None:
                     self.refresh(selection=token)
+                    emit("delivery", "current" if self._selected() == token and self._valid(token)
+                         else "changed")
                     self.status.set_label(message)
                 else:
                     archived = ScopedHTTPArchive(capture_id, token.scope, token.capability,
                                                  token.evidence_ref, token.generation)
                     self.refresh(selection=archived)
                     if self._selected() == archived and self._valid(archived):
+                        emit("delivery", "selected", archive_id=capture_id)
                         self.status.set_label("Preuve archivée et sélectionnée. Autoriser le rejeu local pour la comparer.")
                     else:
+                        emit("delivery", "not_selected", archive_id=capture_id)
                         self.status.set_label("Archivage terminé ; preuve non sélectionnable dans le contexte actuel.")
                 return False
             self.glib.idle_add(deliver)
@@ -837,6 +937,7 @@ class ProviderEvidenceArchive:
         if (token is None or not token.capture_id or self.replay_consent is None
                 or not self.replay_consent.get_active() or not self._valid(token)):
             return
+        emit = _receipt_for(self, "replay", token.scope, token.generation, token)
         self.replay_consent.set_active(False)
         self._invalidate_exports()
 
@@ -851,8 +952,10 @@ class ProviderEvidenceArchive:
             self.handle = self.tasks.submit(execute, label="Rejeu local de preuve fournisseur",
                                             kind="diagnostics")
         except Exception:
+            emit("terminal", "submit_failed")
             self.status.set_label("Rejeu indisponible.")
             return
+        emit("start", "submitted")
         self._controls()
         self.status.set_label("Rejeu local en cours, sans requête fournisseur…")
 
@@ -873,11 +976,16 @@ class ProviderEvidenceArchive:
                     count = result.get("rows")
                     if type(count) is int and 0 <= count <= 10000:
                         message += f" {count} ligne(s) comparée(s)."
-            except Exception:
+                emit("terminal", outcome if outcome in _REPLAY_OUTCOMES else "unknown",
+                     count=result.get("rows") if outcome in _REPLAY_OUTCOMES and outcome != "unknown" else None)
+            except Exception as exc:
+                outcome = "unknown"
+                emit("terminal", "refused", error=_receipt_error(exc))
                 message = "Rejeu refusé ou annulé."
 
             def deliver():
                 if self.closed or not self.current() or self.handle is not handle:
+                    emit("delivery", "changed")
                     return False
                 self.handle = None
                 valid = self._valid(token) and self._selected() == token
@@ -888,6 +996,7 @@ class ProviderEvidenceArchive:
                         self.refresh()
                 self._controls()
                 self._refresh_summary()
+                emit("delivery", "current" if valid else "changed")
                 self.status.set_label(message if valid else "Contexte de rejeu modifié.")
                 return False
             self.glib.idle_add(deliver)
@@ -910,7 +1019,9 @@ class ProviderEvidenceArchive:
 
 class ProviderRecipeControls:
     """Explicit, single-account recipe; never starts work on refresh."""
-    def __init__(self, container, *, broker, tasks, current, gtk, glib, after, restore=None):
+    def __init__(self, container, *, broker, tasks, current, gtk, glib, after, restore=None,
+                 receipt_journal=None):
+        self.receipt_journal = receipt_journal or _ProviderReceiptJournal()
         self.broker, self.tasks, self.current = broker, tasks, current
         self.glib, self.after = glib, after
         self.restore = restore if callable(restore) else None
@@ -1019,6 +1130,7 @@ class ProviderRecipeControls:
         elif option["enabled"] is not True or not self.consent.get_active():
             return
         scope, generation = option["scope"], option["generation"]
+        emit = _receipt_for(self, "restore" if restore else "recipe", scope, generation)
         self.last_result = None
         self.consent.set_active(False)
         if self.restore_consent is not None:
@@ -1036,8 +1148,10 @@ class ProviderRecipeControls:
                 label="Restauration historique locale" if restore else "Recette fournisseur en lecture seule",
                 kind="diagnostics")
         except Exception:
+            emit("terminal", "submit_failed")
             self.status.set_label("Recette indisponible.")
             return
+        emit("start", "submitted")
         self._controls()
         self.status.set_label("Restauration locale en cours…" if restore else "Recette en cours…")
         if self.on_selection is not None:
@@ -1059,10 +1173,22 @@ class ProviderRecipeControls:
                                + "\n".join(f'{_RECIPE_LABELS.get(row["capability"], row["capability"])} : '
                                            f'{_RECIPE_OUTCOMES.get(row["outcome"], row["outcome"])} ({row["reason"]})'
                                            for row in rows)) if rows else "Recette annulée."
-            except Exception:
+                if restore:
+                    emit("terminal", "restored" if type(rows) is int else "unconfirmed",
+                         count=rows if type(rows) is int else None)
+                else:
+                    if receipt is not None:
+                        for capability, outcome in receipt[2].items():
+                            emit("capability", outcome if outcome in _RECIPE_OUTCOMES else "unknown",
+                                 capability=capability)
+                    emit("terminal", "completed" if receipt is not None else "empty")
+            except Exception as exc:
+                receipt = None
+                emit("terminal", "refused", error=_receipt_error(exc))
                 message = "Recette indisponible."
             def deliver():
                 if self.closed or not self.current() or self.handle is not handle:
+                    emit("delivery", "changed")
                     return False
                 self.handle = None
                 try:
@@ -1075,6 +1201,7 @@ class ProviderRecipeControls:
                 same = (valid and option_now is not None and option_now["scope"] == scope
                         and option_now["generation"] == generation)
                 self.last_result = receipt if same else None
+                emit("delivery", "current" if same else "changed")
                 self.status.set_label(message if same else "Contexte de recette modifié.")
                 self.after()
                 return False
