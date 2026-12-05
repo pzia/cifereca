@@ -247,3 +247,158 @@ def test_plan_rejects_scope_change_during_composition(tmp_path, monkeypatch):
     with pytest.raises(VaultError, match="agent_dossier_stale"):
         _prepare_plan(tmp_path, is_current=lambda: live[0])
     assert not list(tmp_path.iterdir())
+
+
+def test_installed_dossier_uses_selected_build_identity_and_public_kit(tmp_path, monkeypatch):
+    from cifereca import startup_revision
+    from cifereca.core import capture_devkit
+    from cifereca.core.agent_dossier import prepare_installed_agent_dossier
+
+    identity = {"status": "unavailable", "commit_sha": None, "build_version": "fixture"}
+    kit = {"plugin-dev-kit/manifest.json": b'{"git_revision":"unknown"}',
+           "plugin-dev-kit/contracts/models.py": b"fixture public API"}
+    monkeypatch.setattr(startup_revision, "build_identity", lambda: identity)
+    monkeypatch.setattr(capture_devkit, "core_contract_kit", lambda: kit)
+    plan = prepare_installed_agent_dossier(("versions", "contracts"),
+        destination=tmp_path / "agents.zip", is_current=lambda: True)
+    review = plan.review()
+    rows = {row["id"]: row for row in review["manifest"]["sections"]}
+    assert rows["versions"]["coverage"] == "partial"
+    assert rows["contracts"]["coverage"] == "available"
+    assert _publish_plan(plan, review) == review["bytes"]
+    with ZipFile(tmp_path / "agents.zip") as archive:
+        assert json.loads(archive.read("sections/versions/build-identity.json")) == identity
+        for name, body in kit.items():
+            assert archive.read("sections/contracts/" + name) == body
+
+
+def test_installed_dossier_never_calls_unselected_producer(tmp_path, monkeypatch):
+    from cifereca import startup_revision
+    from cifereca.core import capture_devkit
+    from cifereca.core.agent_dossier import prepare_installed_agent_dossier
+
+    def forbidden():
+        pytest.fail("unselected producer called")
+
+    monkeypatch.setattr(capture_devkit, "core_contract_kit", forbidden)
+    monkeypatch.setattr(startup_revision, "build_identity", lambda: {"status": "known"})
+    plan = prepare_installed_agent_dossier(("versions",), destination=tmp_path / "agents.zip",
+                                           is_current=lambda: True)
+    assert plan.review()["manifest"]["sections"][0]["coverage"] == "available"
+    monkeypatch.setattr(startup_revision, "build_identity", forbidden)
+    with pytest.raises(VaultError, match="agent_dossier_invalid"):
+        prepare_installed_agent_dossier(("versions", "journal"), destination=tmp_path / "agents.zip",
+                                        is_current=lambda: True)
+    assert not list(tmp_path.iterdir())
+
+
+def test_installed_dossier_kit_failure_is_explicit(tmp_path, monkeypatch):
+    from cifereca.core import capture_devkit
+    from cifereca.core.agent_dossier import prepare_installed_agent_dossier
+
+    def unavailable():
+        raise VaultError("core_kit_unavailable")
+
+    monkeypatch.setattr(capture_devkit, "core_contract_kit", unavailable)
+    plan = prepare_installed_agent_dossier(("contracts",), destination=tmp_path / "agents.zip",
+                                           is_current=lambda: True)
+    assert plan.review()["manifest"]["sections"] == [
+        {"id": "contracts", "coverage": "unavailable", "members": []},
+    ]
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("answer", ["matching", "wrong", "eof"])
+def test_installed_dossier_cli_requires_exact_fresh_review(tmp_path, monkeypatch, capsys, answer):
+    from cifereca import startup_revision
+    from cifereca.core.agent_dossier import export_installed_agent_dossier_cli
+
+    monkeypatch.setattr(startup_revision, "build_identity", lambda: {"status": "known"})
+    dest = tmp_path / "agents.zip"
+    seen = []
+
+    def confirm(_prompt):
+        review = json.loads(capsys.readouterr().out)
+        seen.append(review)
+        assert review["destination"] == str(dest)
+        assert not dest.exists()
+        if answer == "eof":
+            raise EOFError
+        return review["review_id"] if answer == "matching" else "wrong"
+
+    monkeypatch.setattr("builtins.input", confirm)
+    result = export_installed_agent_dossier_cli(("versions",), dest)
+    final = json.loads(capsys.readouterr().out)
+    if answer == "matching":
+        assert result == 0 and final["status"] == "exported"
+        assert sha256(dest.read_bytes()).hexdigest() == seen[0]["sha256"] == final["sha256"]
+    else:
+        assert result == 2 and final["status"] == "cancelled"
+        assert not dest.exists()
+
+
+def test_installed_dossier_real_build_identity(tmp_path):
+    from cifereca.startup_revision import build_identity
+    from cifereca.core.agent_dossier import prepare_installed_agent_dossier
+
+    expected = build_identity()
+    plan = prepare_installed_agent_dossier(("versions",), destination=tmp_path / "agents.zip",
+                                           is_current=lambda: True)
+    review = plan.review()
+    _publish_plan(plan, review)
+    with ZipFile(tmp_path / "agents.zip") as archive:
+        assert json.loads(archive.read("sections/versions/build-identity.json")) == expected
+
+
+def test_installed_dossier_real_core_kit(tmp_path):
+    from cifereca.core.agent_dossier import prepare_installed_agent_dossier
+
+    plan = prepare_installed_agent_dossier(("contracts",), destination=tmp_path / "agents.zip",
+                                           is_current=lambda: True)
+    review = plan.review()
+    assert review["manifest"]["sections"][0]["coverage"] == "available"
+    _publish_plan(plan, review)
+    with ZipFile(tmp_path / "agents.zip") as archive:
+        prefix = "sections/contracts/"
+        manifest = json.loads(archive.read(prefix + "plugin-dev-kit/manifest.json"))
+        assert manifest["files"]
+        for row in manifest["files"]:
+            assert sha256(archive.read(prefix + row["path"])).hexdigest() == row["sha256"]
+
+
+def test_installed_dossier_cli_relative_destination(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+    from cifereca.core.agent_dossier import export_installed_agent_dossier_cli
+
+    monkeypatch.chdir(tmp_path)
+
+    def confirm(_prompt):
+        review = json.loads(capsys.readouterr().out)
+        assert review["destination"] == str(tmp_path / "agents.zip")
+        return review["review_id"]
+
+    monkeypatch.setattr("builtins.input", confirm)
+    assert export_installed_agent_dossier_cli(("versions",), Path("agents.zip")) == 0
+    assert (tmp_path / "agents.zip").is_file()
+
+
+def test_installed_dossier_cli_route_before_core_startup(tmp_path, monkeypatch, capsys):
+    from cifereca import cli, startup_revision
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Core runtime or unselected producer called")
+
+    monkeypatch.setattr(cli.CiferecaCore, "open", forbidden)
+    monkeypatch.setattr(startup_revision, "build_identity", forbidden)
+    args = ["agent-dossier", "--section", "versions", "--output", str(tmp_path / "agents.zip")]
+    assert cli.main(["--account", "fixture", *args]) == 2
+    assert not list(tmp_path.iterdir())
+    capsys.readouterr()
+    monkeypatch.setattr(startup_revision, "build_identity", lambda: {"status": "known"})
+
+    def confirm(_prompt):
+        return json.loads(capsys.readouterr().out)["review_id"]
+
+    monkeypatch.setattr("builtins.input", confirm)
+    assert cli.main(args) == 0
+    assert (tmp_path / "agents.zip").is_file()

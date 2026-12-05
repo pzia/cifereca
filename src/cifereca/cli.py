@@ -47,6 +47,10 @@ def main(argv: list[str] | None = None) -> int:
     doctor = sub.add_parser("doctor", help="Diagnostic technique consolidé, expurgé et copiable")
     doctor.add_argument("--verbose", action="store_true")
     doctor.add_argument("--json", action="store_true")
+    dossier = sub.add_parser("agent-dossier", help="Export privé des versions et contrats Core installés")
+    dossier.add_argument("--section", action="append", choices=("versions", "contracts"), required=True,
+                         help="Section explicitement sélectionnée (option répétable)")
+    dossier.add_argument("--output", type=Path, required=True, metavar="ZIP")
     sub.add_parser("loans")
     sub.add_parser("history")
     s = sub.add_parser("search")
@@ -167,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
     packages = psub.add_parser("packages", help="Liste les packages/versions installés")
     deps_repair = psub.add_parser("deps-repair", help="Résout les dépendances Python des plugins actifs dans le venv Core")
     a = p.parse_args(argv)
+    if a.cmd == "agent-dossier":
+        if a.username is not None or a.account is not None:
+            print('{"status":"failed","code":"agent_dossier_invalid_scope"}')
+            return 2
+        from .core.agent_dossier import export_installed_agent_dossier_cli
+        return export_installed_agent_dossier_cli(tuple(a.section), a.output)
     if a.cmd == "adept-diagnostic":
         from .core.adept_local_diagnostic import diagnose_local_adept, failed_report
         filters = (a.identity, a.provider, a.credential, a.account_id)

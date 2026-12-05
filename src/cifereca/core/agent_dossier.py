@@ -204,3 +204,81 @@ def prepare_agent_dossier(
     payload = compose_agent_dossier(selected, sections, max_bytes=max_bytes)
     _require_current(is_current)
     return _AgentDossierPlan(payload, destination, max_bytes, is_current)
+
+
+_INSTALLED_SECTIONS = frozenset({"versions", "contracts"})
+_INSTALLED_MAX_BYTES = 2 * 1024 * 1024
+
+
+def prepare_installed_agent_dossier(
+    selected: tuple[str, ...], *, destination: Path, is_current,
+) -> _AgentDossierPlan:
+    """Use only explicitly selected, installed Core metadata and public kit.
+
+    No runtime, profile, journal or capture access. Coverage refers to these
+    producers only; unknown build provenance is partial, not a known SHA.
+    The public kit already documents its own omissions and source authority.
+    """
+    if (type(selected) is not tuple or not selected
+            or any(type(name) is not str or name not in _INSTALLED_SECTIONS
+                   for name in selected) or len(set(selected)) != len(selected)):
+        raise VaultError("agent_dossier_invalid")
+    if (not isinstance(destination, Path) or not destination.is_absolute()
+            or destination.suffix.lower() != ".zip" or ".." in destination.parts):
+        raise VaultError("private_zip_destination")
+    sections = {}
+    for name in selected:
+        _require_current(is_current)
+        if name == "versions":
+            from ..startup_revision import build_identity
+
+            identity = build_identity()
+            sections[name] = (
+                "available" if identity["status"] == "known" else "partial",
+                {"build-identity.json": json.dumps(identity, ensure_ascii=False,
+                    sort_keys=True, allow_nan=False).encode("utf-8")},
+            )
+        else:
+            from .capture_devkit import core_contract_kit
+
+            try:
+                kit = core_contract_kit()
+            except VaultError:
+                sections[name] = ("unavailable", {})
+            else:
+                sections[name] = ("available", kit)
+    return prepare_agent_dossier(selected, sections, destination=destination,
+                                 max_bytes=_INSTALLED_MAX_BYTES, is_current=is_current)
+
+
+def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: Path) -> int:
+    """Review a local installed-metadata export and obtain fresh confirmation."""
+    plan = None
+    active = True
+    try:
+        destination = destination.absolute()
+        plan = prepare_installed_agent_dossier(
+            selected, destination=destination, is_current=lambda: active,
+        )
+        review = plan.review()
+        print(json.dumps(review, ensure_ascii=True, sort_keys=True, indent=2))
+        # The random review ID binds the response to this invocation, even
+        # if a previous dossier happened to have identical archive bytes.
+        if input("Confirmer en saisissant le review_id affiché (sinon annulation) : ") != review["review_id"]:
+            print('{"status":"cancelled"}')
+            return 2
+        size = plan.publish(review_id=review["review_id"],
+                            destination=review["destination"],
+                            sha256_hex=review["sha256"], confirmed=True)
+        print(json.dumps({"status": "exported", "bytes": size, "sha256": review["sha256"]}))
+        return 0
+    except (EOFError, KeyboardInterrupt):
+        print('\n{"status":"cancelled"}')
+        return 2
+    except (VaultError, OSError, ValueError, KeyError, TypeError):
+        print('{"status":"failed","code":"agent_dossier_export_failed"}')
+        return 2
+    finally:
+        active = False
+        if plan is not None:
+            plan.revoke()
