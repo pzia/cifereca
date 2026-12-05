@@ -1295,6 +1295,10 @@ def main():
 
             def received():
                 report["checks"]["P0_7100_real_guided_" + key] = True
+                def labels_contain(fragment):
+                    return any(fragment in node.get_text() for node in walk(outer)
+                               if isinstance(node, Gtk.Label) and node.get_visible())
+
                 if args.guided_only == "derived" and key == "derived_list":
                     following, = (node for node in walk(outer)
                                   if isinstance(node, Gtk.Button)
@@ -1302,10 +1306,6 @@ def main():
                     simulation, = (node for node in walk(outer)
                                    if isinstance(node, Gtk.Button)
                                    and node.get_label() == "Confirmer la simulation sans écriture")
-
-                    def labels_contain(fragment):
-                        return any(fragment in node.get_text() for node in walk(outer)
-                                   if isinstance(node, Gtk.Label) and node.get_visible())
 
                     assert labels_contain("16 reçu(s)") and following.get_sensitive()
                     assert not simulation.get_sensitive()
@@ -1379,12 +1379,32 @@ def main():
                                    if isinstance(node, Gtk.Label) and node.get_visible())
                         assert durable_counts() == before and fixture_evidence() == evidence
                         report["checks"]["P0_3176_native_organizer_cancel"] = True
-                        button.emit("clicked")
-                        assert not button.get_sensitive()
+                        review_filter, = (node for node in walk(outer)
+                                          if isinstance(node, Gtk.ComboBoxText)
+                                          and node.get_name() == "organizer-review-view")
+                        review_filter.set_active_id("keeper")
+                        assert review_filter.get_active_id() == "keeper"
+                        # Actual XTEST keyboard activation of the preview.
+                        assert button.grab_focus()
+                        device[0].key("space", True)
+                        device[0].key("space", False)
+
+                        def filtered():
+                            assert page_visible(1)
+                            assert labels_contain("Bilan global SQL")
+                            assert labels_contain("Filtre : Doublons à vérifier")
+                            assert durable_counts() == before and fixture_evidence() == evidence
+                            report["checks"]["P1_8665_organizer_filter_keyboard"] = True
+                            review_filter.set_active_id("rename")
+                            assert not following.get_sensitive()
+                            button.emit("clicked")
+                            until(lambda: button.get_sensitive()
+                                  and labels_contain("Filtre : Renommage / classement à vérifier"), restarted)
 
                         def restarted():
                             assert page_visible(1) and not page_visible(2)
                             report["checks"]["P0_3176_native_organizer_restart"] = True
+                            report["checks"]["P1_8665_organizer_rename_filter"] = True
                             native_dialog_receipt()
 
                         def native_dialog_receipt():
@@ -1395,7 +1415,8 @@ def main():
                                         if isinstance(node, Gtk.Button)
                                         and node.get_label() == "Préparer le plan à blanc")
                             selector, = (node for node in walk(outer)
-                                          if isinstance(node, Gtk.ComboBoxText))
+                                          if isinstance(node, Gtk.ComboBoxText)
+                                          and node.get_name() == "organizer-simulation-scope")
                             native, = (node for node in walk(window[0]._tools_box)
                                        if isinstance(node, Gtk.Button)
                                        and node.get_label() == "Confirmer l’opération…")
@@ -1542,8 +1563,8 @@ def main():
 
                             find_candidate()
 
-                        until(lambda: button.get_sensitive() and page_visible(1),
-                              restarted)
+                        until(lambda: button.get_sensitive()
+                              and labels_contain("Filtre : Doublons à vérifier"), filtered)
                     else:
                         step(index + 1)
 

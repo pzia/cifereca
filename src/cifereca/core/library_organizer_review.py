@@ -7,13 +7,15 @@ Audio bundles are held as units and never expanded into rename suggestions.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import re
 
 from ..filename_suffixes import split_filename_suffix
 from .canonical_placement_inventory import read_canonical_placement_inventory
+from .library_organizer_inventory import VIEWS, project_organizer_inventory
+from .library_organizer_trace import organizer_failure, organizer_trace
 from .canonical_keeper_review import review_canonical_keeper
 from .canonical_keeper_bulk_preview import preview_keeper_bulk
 from .canonical_dedup_exclusions import ordinary_dedup_path_excluded
@@ -84,6 +86,7 @@ class OrganizerCursor:
     scope: OrganizerScope
     stamp: tuple
     offset: int
+    view: str = "all"
 
 
 def admit_organizer_review(service):
@@ -409,11 +412,13 @@ def _group(scope, group):
     report = {"status": group.status, "reason": group.reason,
               "copies": len(group.placements), "files": (), "keeper": None,
               "documentary_nature": "unverified", "category_advice": "Non classés",
+              "physical_verified": False,
               "category_evidence": None, "relocation_proposed": False}
     local_rename = _single_local_rename(scope, group)
-    if ((group.status not in ("unique", "candidate_review") and not local_rename)
-            or not 1 <= len(group.placements) <= _MAX_COPIES):
+    if group.status not in ("unique", "candidate_review") and not local_rename:
         return report, None
+    if not 1 <= len(group.placements) <= _MAX_COPIES:
+        return {**report, "status": "blocked", "reason": "physical_budget"}, None
     if local_rename:
         report.update(status="unique", reason="single_registered_local_placement")
     snapshot = _placement_facts(scope, group)
@@ -439,6 +444,7 @@ def _group(scope, group):
             named[row[0]] = verified_path
     if _placement_facts(scope, group) != snapshot:
         return {**report, "status": "blocked", "reason": "scope_changed"}, None
+    report["physical_verified"] = len(named) == len(rows)
     categories = {file["category_advice"] for file in files}
     if len(categories) == 1 and None not in categories and len(named) == len(rows):
         report["category_advice"] = next(iter(categories))
@@ -457,16 +463,19 @@ def _group(scope, group):
     return {**report, "files": tuple(files)}, review
 
 
-def run_organizer_review(service, scope, *, cursor=None):
-    """At most four groups; retain a DB/WAL stamp across independent pages.
+@organizer_trace("review", scope_arg=1)
+def run_organizer_review(service, scope, *, cursor=None, view="all", cancelled=None):
+    """Bounded SQL projection and at most four physically reviewed groups.
 
-    No provider, scan writer, directory creation, plan.run, unlink, or execute
-    path exists. A page is a point-in-time observation, never consent.
+    The exact filter is part of the cursor even at offset zero. All advice
+    remains page-local; a global SQL count is not a physical admission.
     """
     if type(scope) is not OrganizerScope or scope.service is not service:
         return None
+    def stopped():
+        return cancelled is not None and cancelled() is not False
     try:
-        if not scope.bound():
+        if stopped() or not scope.bound():
             return None
         stamp = sqlite_source_stamp(scope.database)
         if stamp is None:
@@ -475,46 +484,63 @@ def run_organizer_review(service, scope, *, cursor=None):
         if cursor is not None:
             if (type(cursor) is not OrganizerCursor or cursor.scope is not scope
                     or cursor.stamp != stamp or type(cursor.offset) is not int
-                    or not 0 < cursor.offset < 5000 or cursor.offset % _PAGE):
+                    or not 0 <= cursor.offset < 5000 or cursor.offset % _PAGE
+                    or (view != "all" and view != cursor.view)):
                 return None
-            offset = cursor.offset
+            offset, view = cursor.offset, cursor.view
+        if type(view) is not str or view not in VIEWS:
+            return None
         inventory = read_canonical_placement_inventory(scope.storage, identity_id=scope.identity)
-        if inventory.status not in ("reviewed", "partial"):
+        projected = project_organizer_inventory(
+            inventory, view=view, local_rename=lambda g: _single_local_rename(scope, g),
+            max_copies=_MAX_COPIES, cancelled=stopped)
+        if projected is None:
+            return None
+        summary, groups = projected
+        if offset and offset >= len(groups):
             return None
         reports, reviews = [], []
-        for group in inventory.groups[offset:offset+_PAGE]:
-            if not scope.bound():
+        for group in groups[offset:offset+_PAGE]:
+            if stopped() or not scope.bound():
                 return None
             report, review = _group(scope, group)
             reports.append(report)
             if review is not None:
                 reviews.append(review)
         advice = preview_keeper_bulk(tuple(reviews), identity_id=scope.identity)
-        if not scope.bound() or sqlite_source_stamp(scope.database) != stamp:
+        if stopped() or not scope.bound() or sqlite_source_stamp(scope.database) != stamp:
             return None
+        summary = replace(summary, page_group_count=len(reports),
+                          page_examined_groups=sum(bool(g["files"]) for g in reports),
+                          page_verified_groups=sum(g.get("physical_verified", False) for g in reports),
+                          page_rename_advice=sum(g["copies"] == 1 and any(
+                              f["reason"] == "rename_advice_only" or f.get("classified_path_advice")
+                              for f in g["files"]) for g in reports),
+                          page_keeper_advice=len(advice.eligible))
         following = offset + _PAGE
         return {"groups": tuple(reports), "inventory_status": inventory.status,
                 "placement_count": inventory.placement_count, "group_count": len(inventory.groups),
-                "page": offset//_PAGE+1,
-                # Private proof: advice selection must refer to the exact
-                # scope and SQLite snapshot that were reviewed.
-                "review_anchor": OrganizerCursor(scope, stamp, offset),
-                "next_cursor": OrganizerCursor(scope, stamp, following)
-                if following < len(inventory.groups) else None,
+                "summary": summary, "page": offset//_PAGE+1,
+                "review_anchor": OrganizerCursor(scope, stamp, offset, view),
+                "next_cursor": OrganizerCursor(scope, stamp, following, view)
+                if following < len(groups) else None,
                 "keeper_advice": advice, "keeper_reviews": tuple(reviews),
                 "mutation_authorized": False,
                 "classification_attested": False, "inventory_physical_complete": False}
     except Exception:
+        organizer_failure("review")
         return None
 
 
-def select_organizer_keeper_advice(scope, result, *, confirmed=False):
+def select_organizer_keeper_advice(scope, result, *, confirmed=False, cancelled=None):
     """Explicit selection of reviewed ADVICE only; never a mutation plan."""
     if (confirmed is not True or type(scope) is not OrganizerScope
             or not scope.bound() or type(result) is not dict
             or result.get("mutation_authorized") is not False):
         return None
     try:
+        if cancelled is not None and cancelled() is not False:
+            return None
         anchor = result.get("review_anchor")
         if (type(anchor) is not OrganizerCursor or anchor.scope is not scope
                 or sqlite_source_stamp(scope.database) != anchor.stamp):
@@ -531,7 +557,8 @@ def select_organizer_keeper_advice(scope, result, *, confirmed=False):
         eligible = {choice.artifact_id for choice in original.eligible}
         for review in reviews:
             if review.artifact_id in eligible:
-                if (not scope.bound()
+                if ((cancelled is not None and cancelled() is not False)
+                        or not scope.bound()
                         or sqlite_source_stamp(scope.database) != anchor.stamp
                         or review_canonical_keeper(
                             scope.storage, library_root=scope.root,
@@ -539,8 +566,8 @@ def select_organizer_keeper_advice(scope, result, *, confirmed=False):
                         ) != review):
                     return None
         selected = preview_keeper_bulk(reviews, identity_id=scope.identity, accept_all=True)
-        return (selected if scope.bound()
-                and sqlite_source_stamp(scope.database) == anchor.stamp else None)
+        return (selected if (cancelled is None or cancelled() is False)
+                and scope.bound() and sqlite_source_stamp(scope.database) == anchor.stamp else None)
     except Exception:
         # Advice selection is read-only. A failed SQLite/physical recheck or
         # a revoked/malformed private preview must never escape to CoreUI.

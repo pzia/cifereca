@@ -4,6 +4,9 @@ from __future__ import annotations
 from ..core.library_organizer_review import (
     admit_organizer_review, run_organizer_review, select_organizer_keeper_advice,
 )
+from threading import Event
+
+from ..plugin_api.organizer_presentation import ORGANIZER_VIEWS, organizer_summary_lines
 from ..storage import Storage
 from ..task_queue import TaskPriority
 
@@ -39,7 +42,7 @@ _REASONS = {
 
 def _display(result, selected=0):
     if type(result) is not dict or type(result.get("groups")) is not tuple:
-        return "Revue indisponible ou contexte modifié. Aucun constat d’absence."
+        return "Revue indisponible ou contexte modifié. Relancer explicitement la revue. Aucun constat d’absence."
     advice = result["keeper_advice"]
     lines = [
         f"Page {result['page']} · {result['placement_count']} placements SQL · {result['group_count']} groupes",
@@ -47,6 +50,9 @@ def _display(result, selected=0):
         "Les dossiers actuels sont conservés. Aucun déplacement ni retrait.",
         f"{len(advice.eligible)} avis keeper présélectionnables sur cette page · {selected} sélectionnés",
     ]
+    lines.extend(organizer_summary_lines(result.get("summary"), _REASONS))
+    if result.get("summary") is not None and result["summary"].placement_count is None:
+        return "\n".join(organizer_summary_lines(result["summary"], _REASONS))
     for number, group in enumerate(result["groups"], 1):
         lines.extend(("", f"Groupe {number} · {group['copies']} copie(s) · "
                       + _REASONS.get(group["reason"], "Revue nécessaire")))
@@ -69,10 +75,11 @@ def _display(result, selected=0):
                 lines.append("  " + _REASONS[file["classified_path_reason"]])
         if group["keeper"]:
             lines.append("Copie recommandée à conserver : " + group["keeper"])
-    if not result["groups"]:
+    if not result["groups"] and result.get("summary") is None:
         lines.append("Aucun groupe enregistré dans cette page de l’inventaire SQL.")
-    lines.extend(("", "« Tout accepter (avis) » ne sélectionne que des recommandations, "
-                  "sans effet sur les fichiers, droits ou provenances."))
+    if advice.eligible:
+        lines.extend(("", "« Tout accepter (avis) » ne sélectionne que des recommandations, "
+                      "sans effet sur les fichiers, droits ou provenances."))
     return "\n".join(lines)
 
 
@@ -90,6 +97,11 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
     row.add_suffix(start)
     group.add(row)
     box.append(group)
+    view = Gtk.ComboBoxText()
+    for key, label in ORGANIZER_VIEWS:
+        view.append(key, label)
+    view.set_active_id("candidates")
+    box.append(view)
     actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     following = Gtk.Button(label="Page suivante")
     accept = Gtk.Button(label="Tout accepter (avis)")
@@ -97,6 +109,9 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
     accept.set_sensitive(False)
     actions.append(following)
     actions.append(accept)
+    cancel = Gtk.Button(label="Annuler")
+    cancel.set_sensitive(False)
+    actions.append(cancel)
     box.append(actions)
     detail = Gtk.Label(xalign=0)
     detail.set_wrap(True)
@@ -105,7 +120,7 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
     box.append(detail)
 
     busy = False
-    scope = page = route = generation = None
+    scope = page = route = generation = stop = None
 
     def alive():
         return (not getattr(window, "_closed", False) and start.get_root() is not None
@@ -121,9 +136,11 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
         start.set_sensitive(True)
         accept.set_sensitive(False)
         following.set_sensitive(False)
+        view.set_sensitive(True)
+        cancel.set_sensitive(False)
 
     def run(button, *, restart):
-        nonlocal scope, page, route, generation, busy
+        nonlocal scope, page, route, generation, busy, stop
         if busy or getattr(window, "_closed", False) or button.get_root() is None:
             return
         if restart:
@@ -140,11 +157,15 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
             reset()
             return
         admitted = scope
+        selected_view = view.get_active_id() if restart else cursor.view
+        stop = Event()
+        cancellation = stop
         page = None
         busy = True
         delivered = False
-        for control in (start, following, accept):
+        for control in (start, following, accept, view):
             control.set_sensitive(False)
+        cancel.set_sensitive(True)
         detail.set_visible(True)
         detail.set_text("Revue locale en cours…")
 
@@ -154,6 +175,12 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
                 return
             delivered = True
             busy = False
+            if cancellation.is_set():
+                if start.get_root() is not None:
+                    reset()
+                    detail.set_visible(True)
+                    detail.set_text("Revue annulée. Relancer explicitement.")
+                return
             if not alive() or scope is not admitted:
                 if start.get_root() is not None:
                     reset()
@@ -161,13 +188,16 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
             page = value if type(value) is dict else None
             detail.set_text(_display(page))
             start.set_sensitive(True)
+            view.set_sensitive(True)
+            cancel.set_sensitive(page is not None)
             following.set_sensitive(page is not None and page["next_cursor"] is not None)
             accept.set_sensitive(page is not None and bool(page["keeper_advice"].eligible))
 
         try:
             window.runner.submit(
                 "Revue d’organisation locale…",
-                lambda: run_organizer_review(service, admitted, cursor=cursor),
+                lambda: run_organizer_review(service, admitted, cursor=cursor,
+                    view=selected_view, cancelled=cancellation.is_set),
                 done, lambda _exc: done(None), control=start,
                 priority=TaskPriority.MAINTENANCE, kind="maintenance-plan", origin="user",
             )
@@ -175,16 +205,70 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
             done(None)
 
     def choose_all(_button):
+        nonlocal busy, stop
         if busy or not alive() or page is None:
             if not busy and start.get_root() is not None:
                 reset()
             return
-        selected = select_organizer_keeper_advice(scope, page, confirmed=True)
-        if selected is not None and alive():
-            detail.set_text(_display(page, len(selected.preselected)))
+        admitted, report = scope, page
+        stop = cancellation = Event()
+        busy = True
+        delivered = False
+        for control in (start, following, accept, view):
+            control.set_sensitive(False)
+        cancel.set_sensitive(True)
+
+        def done(selected):
+            nonlocal busy, delivered
+            if delivered:
+                return
+            delivered = True
+            busy = False
+            if cancellation.is_set() or not alive() or scope is not admitted or page is not report:
+                if start.get_root() is not None:
+                    reset()
+                return
+            start.set_sensitive(True)
+            view.set_sensitive(True)
+            if selected is None:
+                reset()
+                detail.set_visible(True)
+                detail.set_text("Avis révoqués : relancer explicitement la revue.")
+                return
+            detail.set_text(_display(report, len(selected.preselected)))
+            # TaskRunner releases its control before delivering done().
             accept.set_sensitive(False)
+            following.set_sensitive(False)
+            cancel.set_sensitive(True)
+
+        try:
+            window.runner.submit(
+                "Vérification des avis de conservation…",
+                lambda: select_organizer_keeper_advice(
+                    admitted, report, confirmed=True, cancelled=cancellation.is_set),
+                done, lambda _exc: done(None), control=accept,
+                priority=TaskPriority.MAINTENANCE, kind="maintenance-plan", origin="user",
+            )
+        except Exception:
+            done(None)
+
+    def cancel_review(_button):
+        if stop is not None:
+            stop.set()
+        cancel.set_sensitive(False)
+        if busy:
+            detail.set_text("Arrêt demandé…")
+        else:
+            reset()
 
     start.connect("clicked", lambda b: run(b, restart=True))
     following.connect("clicked", lambda b: run(b, restart=False))
     accept.connect("clicked", choose_all)
+    cancel.connect("clicked", cancel_review)
+
+    def filter_changed(_widget):
+        if page is not None or busy:
+            cancel_review(None)
+
+    view.connect("changed", filter_changed)
     return True

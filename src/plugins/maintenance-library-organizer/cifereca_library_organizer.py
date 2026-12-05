@@ -2,6 +2,7 @@
 from cifereca.plugin_api import MaintenanceToolInfo, MaintenancePlan, MaintenanceResult
 from cifereca.plugin_api.guided_maintenance import GuidedMaintenanceView
 from cifereca.plugin_api.library_organizer import OrganizerPageAdvice
+from cifereca.plugin_api.organizer_presentation import ORGANIZER_VIEWS, organizer_summary_lines
 
 _REASONS = {
     "single_registered_placement": "Un seul placement enregistré",
@@ -35,13 +36,16 @@ _REASONS = {
 
 def display(page):
     if type(page) is not OrganizerPageAdvice or page.mutation_authorized is not False:
-        return "Revue indisponible ou contexte modifié. Aucun constat d’absence."
+        return "Revue indisponible ou contexte modifié. Relancer explicitement la revue. Aucun constat d’absence."
     lines = [
         f"Page {page.page} · {page.placement_count} placements SQL · {page.group_count} groupes",
         "Aperçu partiel du nommage et des catégories déclarées dans l’OPF ; aucun classement exécuté.",
         "Les dossiers actuels sont conservés. Aucun déplacement ni retrait.",
         f"{page.eligible} avis keeper présélectionnables sur cette page · {page.selected} sélectionnés",
     ]
+    lines.extend(organizer_summary_lines(page.summary, _REASONS))
+    if page.summary is not None and page.summary.placement_count is None:
+        return "\n".join(organizer_summary_lines(page.summary, _REASONS))
     for index, group in enumerate(page.groups, 1):
         lines.extend(("", f"Groupe {index} · {group.copies} copie(s) · " +
                       _REASONS.get(group.reason, "Revue nécessaire")))
@@ -60,10 +64,11 @@ def display(page):
                 lines.append("  " + _REASONS[file.classified_reason])
         if group.keeper:
             lines.append("Copie recommandée à conserver : " + group.keeper)
-    if not page.groups:
+    if not page.groups and page.summary is None:
         lines.append("Aucun groupe enregistré dans cette page de l’inventaire SQL.")
-    lines.extend(("", "« Tout accepter (avis) » ne sélectionne que des recommandations, "
-                  "sans effet sur les fichiers, droits ou provenances."))
+    if page.eligible:
+        lines.extend(("", "« Tout accepter (avis) » ne sélectionne que des recommandations, "
+                      "sans effet sur les fichiers, droits ou provenances."))
     if page.dry_run_state:
         lines.extend(("", "Simulation confirmée — aucune exécution."
                       if page.dry_run_state == "confirmed" else
@@ -117,22 +122,28 @@ class GuidedOrganizer:
                 # Never leak private broker errors to the tool row.
                 pass
 
-    def request(self, action, *, group_index=None, rename_only=False):
+    def request(self, action, *, group_index=None, rename_only=False, view=None):
         if (self.busy or not self.current() or type(rename_only) is not bool
+                or (view is not None and (action != "preview"
+                    or type(view) is not str or view not in dict(ORGANIZER_VIEWS)))
                 or (rename_only and (action != "prepare" or group_index is not None))
                 or (group_index is not None and (action != "prepare"
                     or type(group_index) is not int or group_index < 0))):
             return False
         page = self.page
         if action == "preview":
-            operation = lambda: self.broker.preview(identity_id=self.identity_id, confirmed=True)
+            operation = lambda: self.broker.preview(
+                identity_id=self.identity_id, confirmed=True,
+                **({} if view is None else {"view": view, "cancelled": stop.is_set}))
         elif (action == "next" and page is not None and page.has_more
               and not page.selected and not page.dry_run_state):
             # A selected keeper set or prepared dry-run belongs to this exact
             # page. Going to another page would silently discard its review
             # and its confirmation token. Require explicit revise/cancel or a
             # new preview, never an implicit cross-page confirmation.
-            operation = lambda: self.broker.next_page(token=page.token, confirmed=True)
+            operation = lambda: self.broker.next_page(
+                token=page.token, confirmed=True,
+                **({"cancelled": stop.is_set} if page.summary is not None else {}))
         elif action == "select" and page is not None and page.eligible and not page.selected and not page.dry_run_state:
             operation = lambda: self.broker.select_all_advice(token=page.token, confirmed=True)
         elif action == "prepare" and can_prepare(page) and callable(getattr(self.broker, "prepare_dry_run", None)):
@@ -288,6 +299,12 @@ class OrganizerPlugin:
         row.add_suffix(start)
         group.add(row)
         outer.append(group)
+        review_view = Gtk.ComboBoxText()
+        review_view.set_name("organizer-review-view")
+        for key, label in ORGANIZER_VIEWS:
+            review_view.append(key, label)
+        review_view.set_active_id("candidates")
+        outer.append(review_view)
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         following, accept = Gtk.Button(label="Page suivante"), Gtk.Button(label="Tout accepter (avis)")
         cancel = Gtk.Button(label="Annuler")
@@ -301,6 +318,7 @@ class OrganizerPlugin:
         simulation = Gtk.Button(label="Préparer le plan à blanc")
         simulation.set_sensitive(False)
         simulation_scope = Gtk.ComboBoxText()
+        simulation_scope.set_name("organizer-simulation-scope")
         simulation_scope.append("all", "Tous les groupes de cette page")
         simulation_scope.set_active_id("all")
         simulation_scope.set_sensitive(False)
@@ -317,6 +335,8 @@ class OrganizerPlugin:
 
         def render(page, busy):
             start.set_sensitive(not busy)
+            review_view.set_sensitive(not busy and not (
+                page is not None and (page.selected or page.dry_run_state)))
             following.set_sensitive(not busy and page is not None and page.has_more
                                     and not page.selected and not page.dry_run_state)
             accept.set_sensitive(not busy and page is not None and bool(page.eligible) and not page.selected and not page.dry_run_state)
@@ -328,9 +348,9 @@ class OrganizerPlugin:
                        for group in page.groups for f in group.files):
                     simulation_scope.append("rename-only", "Renommages sans collision observée (page)")
                 for index, group in enumerate(page.groups):
-                    if (group.keeper or any(
+                    if (group.keeper or (group.copies == 1 and any(
                             f.reason == "rename_advice_only" or f.classified_path
-                            for f in group.files)):
+                            for f in group.files))):
                         simulation_scope.append(str(index), f"Groupe {index + 1}")
             simulation_scope.set_active_id(
                 "rename-only" if page is not None and page.dry_run_rename_only
@@ -353,7 +373,16 @@ class OrganizerPlugin:
             )
 
         controller = self.controller(host, render)
-        start.connect("clicked", lambda _b: controller.request("preview"))
+
+        def filter_changed(_widget):
+            # A different filter is a different review, not a way to reuse
+            # old advice. The button explicitly starts the new snapshot.
+            if controller.page is not None or controller.busy:
+                controller.cancel()
+
+        review_view.connect("changed", filter_changed)
+        start.connect("clicked", lambda _b: controller.request(
+            "preview", view=review_view.get_active_id()))
         following.connect("clicked", lambda _b: controller.request("next"))
         accept.connect("clicked", lambda _b: controller.request("select"))
         def simulate(_button):

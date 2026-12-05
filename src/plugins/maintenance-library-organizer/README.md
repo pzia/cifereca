@@ -41,3 +41,24 @@ et des références actives pour le parcours complet (rangement, keeper,
 lots et reprise explicite), sans lever le gel destructif. La recette
 ci-dessus concerne un renommage isolé sur fixtures, pas une migration
 de bibliothèque réelle ni une preuve de nettoyage autorisé.
+
+
+### Bilan et accès aux candidats (#8665)
+
+Le filtre par défaut « Candidats à vérifier » utilise le même inventaire
+canonique SQL par profil (5 000 placements maximum). Les vues nommage/
+classement, doublons, blocages et tous les groupes partagent les motifs
+exclusifs et les compteurs réconciliés. Le statut SQL partiel ne signifie
+pas une troncature : les groupes bloqués restent comptés. Un inventaire
+indisponible ou au-delà du budget ne donne pas un total nul attesté.
+
+Seuls quatre groupes du filtre sont examinés par page, selon les budgets
+physiques existants. Un candidat SQL n'est pas un avis keeper, un plan ni
+une permission. Les compteurs physiques concernent exclusivement la page
+affichée ; le reste demeure inconnu. Modifier le filtre révoque l'avis
+précédent ; relancer explicitement la prévisualisation. Une modification
+du contexte ou de l'empreinte DB/WAL exige également une nouvelle revue.
+L'annulation signale la révocation sans attendre les vérifications en cours.
+Les diagnostics locaux de provenance/intégrité et la reprise de retraits
+en attente ne valent pas autorisation d'adoption ou de réparation.
+Aucun nouveau writer, aucun droit ou garde globale modifiés.

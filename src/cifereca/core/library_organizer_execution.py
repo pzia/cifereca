@@ -118,7 +118,7 @@ def execute_reviewed_rename(scope, page, accepted, *, shared_lock, confirmed=Fal
                     return stopped({"status": "blocked", "changed": 0})
                 anchor = replace(accepted.anchor, stamp=stamp)
                 current_page = run_organizer_review(
-                    scope.service, scope, cursor=anchor if anchor.offset else None)
+                    scope.service, scope, cursor=anchor)
                 current_plan = prepare_organizer_dry_run(
                     scope, current_page, confirmed=True,
                     group_index=accepted.group_index, rename_only=accepted.rename_only)

@@ -11,6 +11,7 @@ from .library_organizer_review import (
     select_organizer_keeper_advice,
 )
 from .library_sqlite_freshness import sqlite_source_stamp
+from .library_organizer_trace import organizer_failure, organizer_trace
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -57,8 +58,9 @@ def _mark_conflicted_page_destinations(entries, groups):
         else e for e in entries)
 
 
+@organizer_trace("prepare", scope_arg=0)
 def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=None,
-                              rename_only=False):
+                              rename_only=False, cancelled=None):
     """Fresh explicit page selection. No filesystem or SQLite changes.
 
     Only the existing naming broker can supply a rename proposal.
@@ -73,13 +75,16 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
                 (type(group_index) is not int or not 0 <= group_index < 4))):
         return None
     try:
+        if cancelled is not None and cancelled() is not False:
+            return None
         anchor = report.get("review_anchor")
         if (type(anchor) is not OrganizerCursor or anchor.scope is not scope
                 or sqlite_source_stamp(scope.database) != anchor.stamp
-                or report.get("mutation_authorized") is not False):
+                or report.get("mutation_authorized") is not False
+                or report.get("inventory_status") not in ("reviewed", "partial")):
             return None
         fresh = run_organizer_review(scope.service, scope,
-                                     cursor=anchor if anchor.offset else None)
+                                     cursor=anchor, cancelled=cancelled)
         if fresh != report:
             return None
         if group_index is not None and group_index >= len(fresh["groups"]):
@@ -87,12 +92,15 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
         from ..artifact_runtime import LibraryMaintenanceBrokerImpl
         from ..plugin_api import LibraryMutationRequest
         broker = LibraryMaintenanceBrokerImpl(scope.service)
-        selected = select_organizer_keeper_advice(scope, fresh, confirmed=True)
+        selected = select_organizer_keeper_advice(scope, fresh, confirmed=True,
+                                                  cancelled=cancelled)
         if selected is None or selected.executable is not False:
             return None
         entries = []
         rename_alternatives = {}
         for group in fresh["groups"]:
+            if cancelled is not None and cancelled() is not False:
+                return None
             for file in group["files"]:
                 current, name = file["current"], file["proposed_name"]
                 layout = file.get("classified_path_advice")
@@ -139,7 +147,7 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
         entries = _mark_conflicted_page_destinations(entries, fresh["groups"])
         if (not scope.bound() or sqlite_source_stamp(scope.database) != anchor.stamp
                 or run_organizer_review(scope.service, scope,
-                                        cursor=anchor if anchor.offset else None) != fresh):
+                                        cursor=anchor, cancelled=cancelled) != fresh):
             return None
         # Resolve an ordinal against the freshly revalidated page, not a
         # path or identifier provided by the caller. Detect collisions on
@@ -176,10 +184,12 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
         return OrganizerDryRunPlan(scope, anchor, entries, group_index=group_index,
                                    rename_only=rename_only, excluded_count=excluded_count)
     except Exception:
+        organizer_failure("prepare")
         return None
 
 
-def confirm_organizer_dry_run(scope, report, plan, *, confirmed=False):
+@organizer_trace("confirm", scope_arg=0)
+def confirm_organizer_dry_run(scope, report, plan, *, confirmed=False, cancelled=None):
     """Confirm the displayed dry-run only after fresh exact re-evaluation."""
     if (confirmed is not True or type(plan) is not OrganizerDryRunPlan
             or plan.scope is not scope or plan.confirmed is not False
@@ -187,7 +197,7 @@ def confirm_organizer_dry_run(scope, report, plan, *, confirmed=False):
         return None
     fresh = prepare_organizer_dry_run(
         scope, report, confirmed=True, group_index=plan.group_index,
-        rename_only=plan.rename_only)
+        rename_only=plan.rename_only, cancelled=cancelled)
     if fresh is None or fresh != plan:
         return None
     return OrganizerDryRunPlan(scope, fresh.anchor, fresh.entries, confirmed=True,
