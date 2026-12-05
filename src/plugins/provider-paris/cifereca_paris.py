@@ -2084,6 +2084,7 @@ class ParisProviderPlugin(ProviderPlugin):
     health_replay_producer = "provider.paris"
     health_replay_recorded_coordinates = True
     health_replay_loan_inventory_v1 = True
+    health_replay_capabilities = ("loans",)
     health_replay_modules = ("cifereca_paris_scraping_loans", "cifereca_paris_health_replay")
 
     def activate(self, context):

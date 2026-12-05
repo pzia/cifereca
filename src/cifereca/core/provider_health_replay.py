@@ -18,6 +18,22 @@ class ReplayUnavailable(RuntimeError):
     """Closed reason; never expose URL, headers or raw capture bytes."""
 
 
+_REPLAY_REFUSALS = frozenset({
+    "replay_metadata", "replay_scope", "replay_incomplete", "replay_encoding",
+    "replay_invalid", "replay_unmatched_request", "replay_body_limit",
+    "replay_request_limit", "replay_worker", "replay_unsupported",
+    "replay_source", "replay_producer", "replay_coordinates",
+    "replay_projection_kind", "replay_provider_binding", "replay_observation",
+    "replay_baseline", "replay_version", "replay_context_changed",
+    "replay_worker_timeout", "replay_internal",
+})
+
+
+def _unknown_replay(reason):
+    return {"outcome": "unknown", "reason":
+            reason if type(reason) is str and reason in _REPLAY_REFUSALS else "replay_internal"}
+
+
 def _headers(value):
     if type(value) is not list:
         raise ReplayUnavailable("replay_metadata")
@@ -280,14 +296,20 @@ def _run_isolated_replay(modules, entries, capability, *, recorded_account=None,
                       ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     if len(wire) > MAX_REPLAY_REQUEST_BYTES:
         raise ReplayUnavailable("replay_request_limit")
-    completed = subprocess.run(
-        [sys.executable, "-I", str(Path(__file__).with_name("notice_consolidator_worker.py")),
-         "--provider-health-replay"], input=wire, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, timeout=5, check=False,
-        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, close_fds=True)
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).with_name("notice_consolidator_worker.py")),
+             "--provider-health-replay"], input=wire, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=5, check=False,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, close_fds=True)
+    except subprocess.TimeoutExpired:
+        raise ReplayUnavailable("replay_worker_timeout") from None
     if completed.returncode or len(completed.stdout) > MAX_RESPONSE_BYTES:
         raise ReplayUnavailable("replay_worker")
-    response = json.loads(completed.stdout)
+    try:
+        response = json.loads(completed.stdout)
+    except (ValueError, UnicodeError):
+        raise ReplayUnavailable("replay_worker") from None
     if type(response) is not dict or set(response) != {"ok", "result"} or response["ok"] is not True:
         raise ReplayUnavailable("replay_worker")
     result = response["result"]
@@ -313,6 +335,20 @@ def _declared_modules(manager, record):
     if snapshot is None or snapshot["version"] != record.descriptor.version:
         raise ReplayUnavailable("replay_source")
     return tuple((name, snapshot["files"][name + ".py"].decode("utf-8")) for name in declaration)
+
+
+def _declared_capabilities(record):
+    """Optional inert declaration; legacy installed parsers keep their ABI."""
+    import re
+    declaration = vars(type(record.service))
+    if "health_replay_capabilities" not in declaration:
+        return None
+    value = declaration["health_replay_capabilities"]
+    if (type(value) is not tuple or not 1 <= len(value) <= 16
+            or any(type(name) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) is None
+                   for name in value) or len(set(value)) != len(value)):
+        raise ReplayUnavailable("replay_unsupported")
+    return value
 
 
 def _declared_producer(record):
@@ -418,21 +454,26 @@ def snapshot_published_provider_source(manager, library, provider_id):
 
 def replay_archived_observation(manager, scope, capability, evidence_ref, payload, *, library):
     """One exact historical capture, one isolated parser, no live session."""
-    unknown = {"outcome": "unknown"}
+    stage = "replay_invalid"
     try:
         checked = project_archived_http_zip(payload, include_binary=True, source_session_ref=evidence_ref)
         with ZipFile(BytesIO(checked)) as archive:
             meta = json.loads(archive.read("index.json"))["health_observation"]
+        stage = "replay_observation"
         version = meta.get("version")
         if (meta.get("schema") != "cifereca.health-observation/1"
                 or meta.get("capability") != capability
                 or type(version) is not str or not version or version == "unknown"):
-            return unknown
+            return _unknown_replay("replay_observation")
+        stage = "replay_provider_binding"
         with manager.hold_descriptive_lifecycle():
             binding = _published_provider_binding(manager, library, scope.provider_id)
             record, _, provider_descriptor, _, _, _ = binding
             service = record.service
             replay_version = record.descriptor.version
+            capabilities = _declared_capabilities(record)
+            if capabilities is not None and capability not in capabilities:
+                return _unknown_replay("replay_unsupported")
             modules = _declared_modules(manager, record)
             producer = _declared_producer(record)
             coordinates = _declared_coordinates(record)
@@ -441,41 +482,46 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
                      and meta.get("loan_inventory_digest_v1") is not None)
         baseline = meta.get("loan_inventory_digest_v1" if inventory else "business_digest")
         if not _valid_digest(baseline):
-            return unknown
+            return _unknown_replay("replay_baseline")
         if type(replay_version) is not str or not replay_version or replay_version == "unknown":
-            return unknown
+            return _unknown_replay("replay_version")
+        stage = "replay_invalid"
         tape = CapturedReadTransport(checked, evidence_ref=evidence_ref, producer=producer)
         try:
             if coordinates:
                 account = scope.account_id
                 if type(account) is not str or len(account) > 256:
-                    return unknown
+                    return _unknown_replay("replay_coordinates")
                 if account == "":
                     # Vault authorizes the exact live primary account before
                     # invoking replay. The installed descriptor must still
                     # attest the empty-borrower convention.
                     alias = provider_descriptor.existing_primary_loan_account_alias
                     if type(alias) is not str or not alias:
-                        return unknown
+                        return _unknown_replay("replay_scope")
                 options = {"recorded_account": account}
             else:
                 options = {}
             if inventory:
                 options["projection_kind"] = "loan_inventory_v1"
+            stage = "replay_worker"
             actual = _run_isolated_replay(modules, tape.isolated_entries(), capability, **options)
         finally:
             tape.close()
+        stage = "replay_context_changed"
         with manager.hold_descriptive_lifecycle():
             after = _published_provider_binding(manager, library, scope.provider_id)
             current = after[0]
             if (not _same_published_binding(binding, after)
                     or current.service is not service
                     or current.descriptor.version != replay_version
+                    or _declared_capabilities(current) != capabilities
                     or _declared_modules(manager, current) != modules
                     or _declared_producer(current) != producer
                     or _declared_coordinates(current) != coordinates
                     or _declared_inventory_projection(current) != inventory_supported):
-                return unknown
+                return _unknown_replay("replay_context_changed")
+        stage = "replay_internal"
         equal = actual["digest"] == baseline
         if inventory:
             return {"outcome": "inventory_equal" if equal else "inventory_different",
@@ -485,5 +531,10 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
         return {"outcome": "equal" if equal else "different",
                 "observed_version": version, "replay_version": replay_version,
                 "rows": actual["rows"], "empty_attested": actual["rows"] == 0}
+    except ReplayUnavailable as exc:
+        # A closed Core code only; arbitrary exception text is never published.
+        if stage == "replay_context_changed":
+            return _unknown_replay(stage)
+        return _unknown_replay(exc.args[0] if len(exc.args) == 1 else None)
     except Exception:
-        return unknown
+        return _unknown_replay(stage)

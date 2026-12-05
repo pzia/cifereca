@@ -1075,6 +1075,7 @@ class LaRochellePlugin(ProviderPlugin):
     # Descriptive replay of the exact archived MyLoans read only. The CAS
     # client's HTTP trace producer predates the tenant-specific descriptor.
     health_replay_producer = "provider.biblioaccess"
+    health_replay_capabilities = ("loans",)
     health_replay_modules = (
         "biblioaccess_scraping_coordinates",
         "biblioaccess_delivery_url",

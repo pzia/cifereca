@@ -83,7 +83,8 @@ def test_installed_biblioaccess_replay(monkeypatch, count, producer, extra, inva
         manager, CaptureScope(provider, "i", "a", "owner"), "loans", ref,
         http_trace.build_http_trace_zip(snapshot), library=library)
     if expected == "unknown":
-        assert result == {"outcome": "unknown"}
+        assert result == {"outcome": "unknown", "reason": (
+            "replay_incomplete" if producer != "provider.biblioaccess" else "replay_worker")}
     else:
         assert result == {"outcome": "equal", "observed_version": "test",
                           "replay_version": descriptor.version, "rows": count,

@@ -1,3 +1,5 @@
+import pytest
+
 from cifereca.core.provider_health_projection import PassiveHealth, Scope, Observation, Outcome
 from cifereca.core.capture_vault_service import CoreCaptureVault
 from cifereca.plugin_api.capture_vault import CaptureScope
@@ -322,7 +324,8 @@ def test_multicapability_archive_and_exact_export(tmp_path, monkeypatch):
         vault.close()
 
 
-def test_guarded_archive_and_export_revocation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("account", ["account", ""])
+def test_guarded_archive_and_export_revocation(tmp_path, monkeypatch, account):
     import pytest
     import httpx
     from cifereca import http_trace
@@ -335,8 +338,8 @@ def test_guarded_archive_and_export_revocation(tmp_path, monkeypatch):
     monkeypatch.setattr(http_trace, "_trace_active", lambda: True)
     health = PassiveHealth()
     health.set_enabled(True)
-    scope = Scope("fixture", "instance", "account", "owner", "search")
-    exact = CaptureScope("fixture", "instance", "account", "owner")
+    scope = Scope("fixture", "instance", account, "owner", "search")
+    exact = CaptureScope("fixture", "instance", account, "owner")
     with diagnostic_task_scope():
         ref = diagnostic_task_reference()
         exchange = trace.begin(httpx.Request("GET", "https://example.invalid/read"), "fixture")
@@ -348,7 +351,8 @@ def test_guarded_archive_and_export_revocation(tmp_path, monkeypatch):
         return (not revoked[0] and s == exact and cap == "search" and evidence == ref
                 and token == generation and health.snapshot(scope)[0].capture_id == cid)
     vault = CoreCaptureVault(tmp_path / "vault", tmp_path / "keys",
-                             authorize_scope=lambda *_: True, health=health,
+                             authorize_scope=lambda producer, candidate: producer == "ui.page.diagnostics" and candidate == exact,
+                             health=health,
                              selection_current=selection)
     try:
         port = vault.for_plugin("ui.page.diagnostics")
@@ -403,15 +407,16 @@ def test_guarded_archive_and_export_revocation(tmp_path, monkeypatch):
         vault.close()
 
 
-def test_health_archive_restores_history_not_latest(tmp_path, monkeypatch):
+@pytest.mark.parametrize("account", ["a", ""])
+def test_health_archive_restores_history_not_latest(tmp_path, monkeypatch, account):
     import httpx
     from cifereca import http_trace
     from cifereca.diagnostic_task_context import diagnostic_task_scope, diagnostic_task_reference
     trace = http_trace.HTTPTraceCapture()
     monkeypatch.setattr(http_trace, "HTTP_TRACE", trace)
     monkeypatch.setattr(http_trace, "_trace_active", lambda: True)
-    exact = CaptureScope("fixture", "i", "a", "owner")
-    scope = Scope("fixture", "i", "a", "owner", "search")
+    exact = CaptureScope("fixture", "i", account, "owner")
+    scope = Scope("fixture", "i", account, "owner", "search")
     health = PassiveHealth()
     health.set_enabled(True)
     with diagnostic_task_scope():
@@ -422,7 +427,8 @@ def test_health_archive_restores_history_not_latest(tmp_path, monkeypatch):
     health.observe(scope, observation, lease=health.lease())
     health.retain_book_witnesses(scope, observation, (("db", "book-1"),), lease=health.lease())
     vault = CoreCaptureVault(tmp_path / "vault", tmp_path / "keys",
-                             authorize_scope=lambda producer, scope: True, health=health)
+                             authorize_scope=lambda producer, candidate: producer == "ui.page.diagnostics" and candidate == exact,
+                             health=health)
     try:
         capture = vault.for_plugin("ui.page.diagnostics").archive_search_trace(exact, ref, consented=True)
     finally:
@@ -430,10 +436,16 @@ def test_health_archive_restores_history_not_latest(tmp_path, monkeypatch):
     fresh = PassiveHealth()
     fresh.set_enabled(True)
     vault = CoreCaptureVault(tmp_path / "vault", tmp_path / "keys",
-                             authorize_scope=lambda producer, scope: True, health=fresh,
+                             authorize_scope=lambda producer, candidate: producer == "ui.page.diagnostics" and candidate == exact,
+                             health=fresh,
                              restore_current=lambda scope, generation: generation == (1,))
     try:
         port = vault.for_plugin("ui.page.diagnostics")
+        from cifereca.plugin_api.capture_vault import VaultError
+        for wrong in (CaptureScope("fixture", "i", account, "other"),
+                      CaptureScope("fixture", "i", "linked", "owner")):
+            with pytest.raises(VaultError, match="vault_scope_denied"):
+                port.restore_provider_health_history(wrong, (1,), confirmed=True)
         assert port.restore_provider_health_history(exact, (1,), confirmed=True) == 1
         latest, baseline, anomalies = fresh.snapshot(scope)
         assert latest is None and baseline.capture_id == capture and not anomalies
@@ -441,5 +453,45 @@ def test_health_archive_restores_history_not_latest(tmp_path, monkeypatch):
         assert fresh.book_witnesses(Scope("fixture", "i", "other", "owner", "search")) == ()
         assert fresh.drain_transitions() == ()
         assert port.restore_provider_health_history(exact, (1,), confirmed=True) == 0
+    finally:
+        vault.close()
+
+
+def test_empty_primary_projection_requires_exact_vault_admission(tmp_path):
+    health = PassiveHealth()
+    health.set_enabled(True)
+    exact = CaptureScope("fixture", "i", "", "owner")
+    scope = Scope("fixture", "i", "", "owner", "loans")
+    other = Scope("fixture", "i", "", "other", "loans")
+    lease = health.lease()
+    health.observe(scope, Observation(Outcome.SUCCESS, "1", "now", "ref"), lease=lease)
+    vault = CoreCaptureVault(tmp_path / "vault", tmp_path / "keys",
+                             authorize_scope=lambda producer, candidate:
+                             producer == "ui.page.diagnostics" and candidate == exact)
+    try:
+        port = vault.for_plugin("ui.page.diagnostics")
+        writer = port.begin(exact, "ref", consented=True)
+        writer.save(b"fixture", "completed")
+        args = dict(lease=lease, port=port, consented=True)
+        assert not health.link_capture(scope, "ref", writer.capture_id, **args)
+        assert not health.link_capture(scope, "ref", writer.capture_id, **args,
+                                       empty_primary_scope=("fixture", "i", "", "other"))
+        permit = ("fixture", "i", "", "owner")
+        assert health.link_capture(scope, "ref", writer.capture_id, **args,
+                                   empty_primary_scope=permit)
+        health.observe(other, Observation(Outcome.SUCCESS, "1", "now", "ref"), lease=lease)
+        assert not health.link_capture(scope, "ref", writer.capture_id, **args,
+                                       empty_primary_scope=permit)
+        fresh = PassiveHealth()
+        fresh.set_enabled(True)
+        obs = Observation(Outcome.SUCCESS, "1", "now", "ref", writer.capture_id)
+        rows = ((scope, obs, ()),)
+        assert fresh.restore_history(rows, lease=fresh.lease()) == 0
+        assert fresh.restore_history(((other, obs, ()),), lease=fresh.lease(),
+                                     empty_primary_scope=permit) == 0
+        assert fresh.restore_history(rows, lease=fresh.lease(), empty_primary_scope=permit) == 1
+        assert fresh.snapshot(scope)[0] is None
+        assert fresh.snapshot(scope)[1] == obs
+        assert fresh.snapshot(other)[1] is None
     finally:
         vault.close()
