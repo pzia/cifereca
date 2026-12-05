@@ -247,7 +247,15 @@ def reset(window):
 def context_changed(window, *, defer=False):
     dispatcher = getattr(window, "_page_lifecycle_dispatcher", None)
     if dispatcher is not None and not getattr(window, "_closed", False):
-        dispatcher.context_changed(*_coordinates(window), defer=defer)
+        coordinates = _coordinates(window)
+        changed = coordinates != (dispatcher._identity, dispatcher._account)
+        if changed:
+            from .status_page_actions import set_indicator
+            set_indicator(window, False)
+        dispatcher.context_changed(*coordinates, defer=defer)
+        if changed and getattr(window, "_status_recipe_dialog", None) is not None:
+            from .status_page_actions import dismiss_recipe
+            dismiss_recipe(window)
 
 
 def resume(window):

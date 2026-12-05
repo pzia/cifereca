@@ -20,6 +20,11 @@ def notify_health_transitions(window):
                 or getattr(service, "_account_context_epoch", 0) != epoch
                 or getattr(getattr(service, "current_identity", None), "identity_id", None) != identity):
             return
+        views = getattr(window, "view_stack", None)
+        visible_route = getattr(views, "get_visible_child_name", None)
+        if callable(visible_route) and visible_route() != "status":
+            from .status_page_actions import set_indicator
+            set_indicator(window, True)
         visible = rows[:3]
         message = "Santé fournisseurs : " + " ; ".join(
             f"{scope.provider} — {outcome.value}" for scope, _, outcome, _ in visible)

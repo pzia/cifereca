@@ -1365,6 +1365,8 @@ class PluginManager:
                         raise TypeError("pages() must return UiPageContribution objects")
                     if not isinstance(page.route, str) or not page.route.strip() or not callable(page.factory):
                         raise ValueError("page route and factory are required")
+                    if page.route == "status" and status.descriptor.id != "ui.page.status":
+                        continue
                     if not isinstance(page.title, str) or not isinstance(page.group, str):
                         raise ValueError("page title and group must be strings")
                     pages.append(replace(page, order=int(page.order), priority=status.effective_priority + int(page.priority)))

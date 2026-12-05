@@ -42,6 +42,12 @@ def show_route(window, route: str, *, Gtk, idle_add=None) -> None:
         lifecycle.show(route)
         if not is_current():
             return
+    if route == "status":
+        from .status_page_actions import set_indicator
+        set_indicator(window, False)
+    elif getattr(window, "_status_recipe_dialog", None) is not None:
+        from .status_page_actions import dismiss_recipe
+        dismiss_recipe(window)
     page = window._pages.get(route)
     window.header_subtitle.set_label(page.title if page else "")
     if not is_current():

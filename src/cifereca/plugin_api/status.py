@@ -1,9 +1,10 @@
 """Descriptive Core Status. Evidence carries no business or transfer authority."""
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol, runtime_checkable
+from typing import Callable, Literal, Protocol, runtime_checkable
 
 from .capture_vault import CaptureScope
+from .page_lifecycle import PageViewContext
 
 STATUS_CONTRACT = "cifereca.status/1"
 StatusGeneration = tuple[str, int, int, int, int]
@@ -55,3 +56,12 @@ class StatusBroker(Protocol):
     def snapshot(self, identity_id: str) -> StatusSnapshot | None: ...
     def check_local(self, identity_id: str) -> StatusSnapshot | None: ...
     def recipe_options(self) -> tuple[StatusRecipeOption, ...]: ...
+
+
+@runtime_checkable
+class UiStatusHost(Protocol):
+    """Optional shell navigation and trusted user confirmation."""
+
+    def has_route(self, route: str) -> bool: ...
+    def confirm_status_recipe(self, option: StatusRecipeOption, view: PageViewContext,
+                              completed: Callable[[str], None]) -> bool: ...

@@ -97,7 +97,7 @@ from .acquisition import (
 from .version import MANIFEST_VERSION, PLUGIN_API_VERSION
 from .runtime_status import RUNTIME_STATUS_CONTRACT, RuntimeStatusSnapshot, RuntimeStatusReader
 from .status import (STATUS_CONTRACT, StatusCapability, StatusBroker, StatusRecipeOption,
-                     StatusSnapshot, StatusTransition)
+                     StatusSnapshot, StatusTransition, UiStatusHost)
 from .contracts import (ContractStatus, ContractDefinition, ContractCheck, CONTRACT_REGISTRY, contract_definition, split_contract, capability_name_valid, contract_version_matches, check_service_contract)
 from cifereca.language import normalize_language_tag
 from cifereca.filename_normalization import sanitize_filename_component
@@ -164,7 +164,7 @@ __all__ = [
     "ConsultationCapacityView", "DigitalCapacityAccountView", "ConsultationCapacityReadBroker", "UiConsultationCapacityHost", "consultation_capacity_lines",
     "PLUGIN_API_VERSION", "MANIFEST_VERSION", "PluginContext", "PluginApiError",
     "RUNTIME_STATUS_CONTRACT", "RuntimeStatusSnapshot", "RuntimeStatusReader",
-    "STATUS_CONTRACT", "StatusCapability", "StatusBroker", "StatusRecipeOption", "StatusSnapshot", "StatusTransition",
+    "STATUS_CONTRACT", "StatusCapability", "StatusBroker", "StatusRecipeOption", "StatusSnapshot", "StatusTransition", "UiStatusHost",
     "UserFacingError", "AttentionRequired", "AdeptFulfillmentNotSubmitted", "RuntimeDispatchNotSubmitted", "UnsupportedOperation", "AuthenticationRequired", "ConfigurationRequired", "TemporaryUnavailable", "NotFound", "Conflict", "Cancelled", "BorrowRequestNotSubmitted", "AcquisitionOffer", "AcquisitionPreferences", "AcquisitionOfferSet", "normalize_acquisition_format", "acquisition_offer_formats", "acquisition_offer_preferred_format", "acquisition_offers_metadata", "ArtifactInput",
     "DrmMutationRequest", "DrmMutationResult", "DrmRuntime",
     "StorageTarget", "StorageResult", "USB_STAGE_CAPABILITY", "UsbStorageStageWriter", "CategoryDefinition", "Dependency", "ContractRequirement", "ContractRequirementMode",
