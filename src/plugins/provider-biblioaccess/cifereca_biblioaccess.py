@@ -27,6 +27,7 @@ from cifereca.plugin_api import (
     LoanInventoryScope, LoanInventorySnapshot, LoanBranchCoverage,
     ProviderRightsScope, SourceReference, DownloadCapability,
     ResourceObservation, ResourceSnapshot, DeliveryCandidate,
+    loan_inventory_trace_scope,
 )
 
 PROVIDER_ID = "biblioaccess.la-rochelle"
@@ -520,7 +521,8 @@ class LaRochelleSession(ProviderSession):
             client, accounts = self._http, self._accounts
             epoch = getattr(self, "_epoch", None)
             try:
-                observation = client.read_authenticated_loans()
+                with loan_inventory_trace_scope():
+                    observation = client.read_authenticated_loans()
                 read_done = monotonic()
                 read_at = datetime.now(timezone.utc)
                 observed_at = read_at.isoformat()
