@@ -6,6 +6,8 @@ must bind the resulting bytes and destination to their explicit export review.
 """
 from __future__ import annotations
 
+from dataclasses import asdict
+from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -29,6 +31,7 @@ _README = (
     "Le manifeste indique leur couverture déclarée et les empreintes des fichiers.\n"
     "Une couverture partielle ou indisponible ne prouve pas l'absence de données.\n"
     "Les empreintes vérifient les octets, pas l'identité ni la causalité.\n"
+    "Le journal brut, si sélectionné, est global (toutes les identités), pas filtré par compte.\n"
     "Les données peuvent contenir des credentials : vérifier avant tout partage.\n"
     "Aucun téléchargement, rejeu ou transfert n'est effectué par la composition.\n"
 ).encode("utf-8")
@@ -210,22 +213,7 @@ _INSTALLED_SECTIONS = frozenset({"versions", "contracts"})
 _INSTALLED_MAX_BYTES = 2 * 1024 * 1024
 
 
-def prepare_installed_agent_dossier(
-    selected: tuple[str, ...], *, destination: Path, is_current,
-) -> _AgentDossierPlan:
-    """Use only explicitly selected, installed Core metadata and public kit.
-
-    No runtime, profile, journal or capture access. Coverage refers to these
-    producers only; unknown build provenance is partial, not a known SHA.
-    The public kit already documents its own omissions and source authority.
-    """
-    if (type(selected) is not tuple or not selected
-            or any(type(name) is not str or name not in _INSTALLED_SECTIONS
-                   for name in selected) or len(set(selected)) != len(selected)):
-        raise VaultError("agent_dossier_invalid")
-    if (not isinstance(destination, Path) or not destination.is_absolute()
-            or destination.suffix.lower() != ".zip" or ".." in destination.parts):
-        raise VaultError("private_zip_destination")
+def _installed_sections(selected, is_current):
     sections = {}
     for name in selected:
         _require_current(is_current)
@@ -247,6 +235,26 @@ def prepare_installed_agent_dossier(
                 sections[name] = ("unavailable", {})
             else:
                 sections[name] = ("available", kit)
+    return sections
+
+
+def prepare_installed_agent_dossier(
+    selected: tuple[str, ...], *, destination: Path, is_current,
+) -> _AgentDossierPlan:
+    """Use only explicitly selected, installed Core metadata and public kit.
+
+    No runtime, profile, journal or capture access. Coverage refers to these
+    producers only; unknown build provenance is partial, not a known SHA.
+    The public kit already documents its own omissions and source authority.
+    """
+    if (type(selected) is not tuple or not selected
+            or any(type(name) is not str or name not in _INSTALLED_SECTIONS
+                   for name in selected) or len(set(selected)) != len(selected)):
+        raise VaultError("agent_dossier_invalid")
+    if (not isinstance(destination, Path) or not destination.is_absolute()
+            or destination.suffix.lower() != ".zip" or ".." in destination.parts):
+        raise VaultError("private_zip_destination")
+    sections = _installed_sections(selected, is_current)
     return prepare_agent_dossier(selected, sections, destination=destination,
                                  max_bytes=_INSTALLED_MAX_BYTES, is_current=is_current)
 
@@ -282,3 +290,148 @@ def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: P
         active = False
         if plan is not None:
             plan.revoke()
+
+
+_RUNTIME_SECTIONS = _INSTALLED_SECTIONS | {"context", "journal"}
+_RUNTIME_MAX_BYTES = 16 * 1024 * 1024
+_PRESETS = {
+    "technical": frozenset({"versions", "contracts", "context"}),
+    "investigation": frozenset({"context", "journal", "versions"}),
+    "all": _RUNTIME_SECTIONS,
+}
+
+
+def select_agent_dossier_sections(authorized: tuple[str, ...], *,
+                                  selected=None, preset=None) -> tuple[str, ...]:
+    """Only a trusted caller supplies authorization; presets never grant it."""
+    def valid(names):
+        return (type(names) is tuple
+                and all(type(name) is str and name in _RUNTIME_SECTIONS for name in names)
+                and len(set(names)) == len(names))
+
+    if not valid(authorized) or (selected is None) == (preset is None):
+        raise VaultError("agent_dossier_invalid")
+    allowed = frozenset(authorized)
+    if preset is not None:
+        if type(preset) is not str or preset not in _PRESETS:
+            raise VaultError("agent_dossier_invalid")
+        chosen = allowed & _PRESETS[preset]
+    else:
+        if not valid(selected) or not set(selected) <= allowed:
+            raise VaultError("agent_dossier_invalid")
+        chosen = selected
+    if not chosen:
+        raise VaultError("agent_dossier_invalid")
+    return tuple(sorted(chosen))
+
+
+def _status_snapshot(status, identity_id):
+    from ..plugin_api.status import STATUS_CONTRACT, StatusSnapshot
+
+    try:
+        snapshot = status.snapshot(identity_id)
+    except Exception:
+        raise VaultError("agent_dossier_stale") from None
+    if snapshot is None:
+        return None
+    if (type(snapshot) is not StatusSnapshot or snapshot.schema != STATUS_CONTRACT
+            or snapshot.identity_id != identity_id
+            or type(snapshot.capabilities) is not tuple or len(snapshot.capabilities) > 263
+            or type(snapshot.transitions) is not tuple or len(snapshot.transitions) > 256
+            or type(snapshot.truncated) is not bool
+            or type(snapshot.generation) is not tuple or len(snapshot.generation) != 5
+            or type(snapshot.generation[0]) is not str or not snapshot.generation[0]
+            or any(type(epoch) is not int or epoch < 0 for epoch in snapshot.generation[1:])
+            or any(row.scope is not None and row.scope.identity_id not in ("", identity_id)
+                   for row in (*snapshot.capabilities, *snapshot.transitions))):
+        raise VaultError("agent_dossier_stale")
+    return snapshot
+
+
+def _status_json_value(value):
+    if isinstance(value, datetime) and value.utcoffset() is not None:
+        return value.isoformat()
+    raise TypeError("invalid status value")
+
+
+def _journal_section(diagnostics):
+    # The canonical raw export is global, never an identity/account filter.
+    try:
+        raw = diagnostics.export_raw_journal()
+    except ValueError as exc:
+        if str(exc) in ("journal_empty", "journal_export_limit"):
+            return "unavailable", {}
+        raise VaultError("agent_dossier_journal_invalid") from None
+    if type(raw) is not bytes or not 0 < len(raw) <= 12_000_000:
+        raise VaultError("agent_dossier_journal_invalid")
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise VaultError("agent_dossier_journal_invalid") from None
+    if (type(doc) is not dict or doc.get("format") != "cifereca-raw-journal-events"
+            or type(doc.get("schema_version")) is not int or doc["schema_version"] != 1
+            or doc.get("atomic") is not False or doc.get("coverage") not in ("available", "partial")
+            or type(doc.get("events")) is not list or len(doc["events"]) > 50_000
+            or type(doc.get("rotation_gaps")) is not list
+            or type(doc.get("active_log_missing")) is not bool):
+        raise VaultError("agent_dossier_journal_invalid")
+    # Preserve the producer bytes, including every observed value and gap.
+    coverage = "partial" if doc["rotation_gaps"] or doc["active_log_missing"] else doc["coverage"]
+    return coverage, {"global-retained-journal.json": raw}
+
+
+def prepare_runtime_agent_dossier(
+    *, authorized: tuple[str, ...], destination: Path, is_current,
+    selected=None, preset=None, identity_id=None, identity_wide_authorized=False,
+    global_journal_authorized=False, status=None, diagnostics=None,
+) -> _AgentDossierPlan:
+    """Compose through existing passive Core ports, not a new collector.
+
+    Internal trusted caller must admit the selection before calling, with a
+    monotonic view/authorization guard. Status is identity-wide (not an account
+    view); the raw journal is GLOBAL. Neither grant follows from the other.
+    Presets expand only the explicitly admitted set. No Core startup, active
+    check, capture, replay, history fetch or transfer occurs here.
+    """
+    if (not isinstance(destination, Path) or not destination.is_absolute()
+            or destination.suffix.lower() != ".zip" or ".." in destination.parts):
+        raise VaultError("private_zip_destination")
+    chosen = select_agent_dossier_sections(authorized, selected=selected, preset=preset)
+    if ("context" in chosen and (identity_wide_authorized is not True
+            or type(identity_id) is not str or not identity_id or status is None)):
+        raise VaultError("agent_dossier_invalid_scope")
+    if "journal" in chosen and (global_journal_authorized is not True or diagnostics is None):
+        raise VaultError("agent_dossier_invalid_scope")
+    _require_current(is_current)
+    generation = None
+    sections = {}
+    if "context" in chosen:
+        snapshot = _status_snapshot(status, identity_id)
+        if snapshot is None:
+            sections["context"] = ("unavailable", {})
+        else:
+            generation = snapshot.generation
+            coverage = "partial" if (snapshot.truncated or not snapshot.capabilities
+                    or any(row.coverage == "unverified" for row in snapshot.capabilities)) else "available"
+            sections["context"] = (coverage, {"identity-status.json": json.dumps(
+                asdict(snapshot), default=_status_json_value, ensure_ascii=False,
+                allow_nan=False, sort_keys=True).encode("utf-8")})
+
+    def current():
+        if is_current() is not True:
+            return False
+        if generation is not None:
+            latest = _status_snapshot(status, identity_id)
+            if latest is None or latest.generation != generation:
+                return False
+        return is_current() is True
+
+    # The frozen payload does not follow subsequent observations within the
+    # same authorization generation; their timestamps remain the original ones.
+    _require_current(current)
+    if "journal" in chosen:
+        sections["journal"] = _journal_section(diagnostics)
+    _require_current(current)
+    sections.update(_installed_sections(tuple(name for name in chosen if name in _INSTALLED_SECTIONS), current))
+    return prepare_agent_dossier(chosen, sections, destination=destination,
+                                 max_bytes=_RUNTIME_MAX_BYTES, is_current=current)

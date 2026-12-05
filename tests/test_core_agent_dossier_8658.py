@@ -402,3 +402,242 @@ def test_installed_dossier_cli_route_before_core_startup(tmp_path, monkeypatch, 
     monkeypatch.setattr("builtins.input", confirm)
     assert cli.main(args) == 0
     assert (tmp_path / "agents.zip").is_file()
+
+
+def _status_fixture(identity="fixture-A", epoch=0, *, foreign=False):
+    from datetime import datetime, timezone
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    from cifereca.plugin_api.status import StatusCapability, StatusSnapshot, StatusTransition
+
+    scope = CaptureScope("provider.sample", "instance", "account", "foreign" if foreign else identity)
+    stamp = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    return StatusSnapshot(identity, ("fixture-runtime", epoch, 0, 0, 0), (
+        StatusCapability("search", "provider.health", scope, "unverified", "unverified"),
+    ), (StatusTransition("search", scope, "unknown", "network", stamp),), False)
+
+
+def _journal_fixture(*, partial=False):
+    return json.dumps({"schema_version": 1, "format": "cifereca-raw-journal-events",
+        "atomic": False, "coverage": "partial" if partial else "available",
+        "rotation_gaps": ["rotation_2_missing"] if partial else [],
+        "active_log_missing": False,
+        "events": [{"message": "login=fixture password=secret-test"}]}, ensure_ascii=False).encode()
+
+
+def test_runtime_presets_only_select_authorized_sections():
+    from cifereca.core.agent_dossier import select_agent_dossier_sections
+
+    admitted = ("versions", "context", "journal", "contracts")
+    assert select_agent_dossier_sections(admitted, preset="technical") == ("context", "contracts", "versions")
+    assert select_agent_dossier_sections(admitted, preset="all") == ("context", "contracts", "journal", "versions")
+    assert select_agent_dossier_sections(("versions", "context"), preset="investigation") == ("context", "versions")
+    for kwargs in ({"selected": ("journal",)}, {"selected": ("versions", "versions")},
+                   {"preset": "invalid"}, {"preset": "all", "selected": ("versions",)}, {}):
+        with pytest.raises(VaultError, match="agent_dossier_invalid"):
+            select_agent_dossier_sections(("versions",), **kwargs)
+    with pytest.raises(VaultError, match="agent_dossier_invalid"):
+        select_agent_dossier_sections(("captures",), preset="all")
+
+
+def test_runtime_dossier_frozen_status_and_global_journal(tmp_path):
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    snapshot = _status_fixture()
+    raw = _journal_fixture(partial=True)
+    reads = []
+
+    def read_journal():
+        reads.append("journal")
+        return raw
+
+    plan = prepare_runtime_agent_dossier(authorized=("context", "journal"), preset="all",
+        destination=tmp_path / "agents.zip", is_current=lambda: True,
+        identity_id="fixture-A", identity_wide_authorized=True, global_journal_authorized=True,
+        status=SimpleNamespace(snapshot=lambda identity: snapshot),
+        diagnostics=SimpleNamespace(export_raw_journal=read_journal))
+    review = plan.review()
+    assert "global (toutes les identités)" in review["warning"]
+    rows = {row["id"]: row for row in review["manifest"]["sections"]}
+    assert rows["context"]["coverage"] == rows["journal"]["coverage"] == "partial"
+    _publish_plan(plan, review)
+    with ZipFile(tmp_path / "agents.zip") as archive:
+        assert archive.read("sections/journal/global-retained-journal.json") == raw
+        context = json.loads(archive.read("sections/context/identity-status.json"))
+        assert context["identity_id"] == "fixture-A"
+        assert context["generation"] == list(snapshot.generation)
+        assert context["transitions"][0]["observed_at"] == "2026-12-05T00:00:00+00:00"
+    assert reads == ["journal"]
+
+
+@pytest.mark.parametrize("scope", ["context", "journal"])
+def test_runtime_dossier_refuses_unadmitted_scope_before_read(tmp_path, scope):
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    def forbidden(*_args):
+        pytest.fail("producer called without admission")
+
+    with pytest.raises(VaultError, match="agent_dossier_invalid_scope"):
+        prepare_runtime_agent_dossier(authorized=(scope,), preset="all",
+            destination=tmp_path / "agents.zip", is_current=lambda: True,
+            identity_id="fixture-A", status=SimpleNamespace(snapshot=forbidden),
+            diagnostics=SimpleNamespace(export_raw_journal=forbidden))
+    assert not list(tmp_path.iterdir())
+
+
+def test_runtime_all_does_not_read_unselected_journal(tmp_path):
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    def forbidden():
+        pytest.fail("unselected global journal read")
+
+    plan = prepare_runtime_agent_dossier(authorized=("context",), preset="all",
+        destination=tmp_path / "agents.zip", is_current=lambda: True,
+        identity_id="fixture-A", identity_wide_authorized=True,
+        status=SimpleNamespace(snapshot=lambda identity: _status_fixture()),
+        diagnostics=SimpleNamespace(export_raw_journal=forbidden))
+    assert "journal" in plan.review()["manifest"]["not_selected"]
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("foreign", ["identity", "scope"])
+def test_runtime_status_refuses_foreign_identity(tmp_path, foreign):
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    snapshot = _status_fixture("fixture-B" if foreign == "identity" else "fixture-A", foreign=foreign == "scope")
+    with pytest.raises(VaultError, match="agent_dossier_stale"):
+        prepare_runtime_agent_dossier(authorized=("context",), preset="all",
+            destination=tmp_path / "agents.zip", is_current=lambda: True,
+            identity_id="fixture-A", identity_wide_authorized=True,
+            status=SimpleNamespace(snapshot=lambda identity: snapshot))
+    assert not list(tmp_path.iterdir())
+
+
+def test_runtime_status_generation_rechecked_before_publication(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    epoch = [0]
+    plan = prepare_runtime_agent_dossier(authorized=("context",), preset="all",
+        destination=tmp_path / "agents.zip", is_current=lambda: True,
+        identity_id="fixture-A", identity_wide_authorized=True,
+        status=SimpleNamespace(snapshot=lambda identity: _status_fixture(epoch=epoch[0])))
+    review = plan.review()
+    original = os.fsync
+
+    def change(fd):
+        original(fd)
+        epoch[0] += 2  # A -> B -> A, same identity but different generation.
+
+    monkeypatch.setattr(os, "fsync", change)
+    with pytest.raises(VaultError, match="agent_dossier_stale"):
+        _publish_plan(plan, review)
+    assert not list(tmp_path.iterdir())
+
+
+def test_runtime_revocation_while_reading_journal_prevents_review(tmp_path):
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    live = [True]
+
+    def read():
+        live[0] = False
+        return _journal_fixture()
+
+    with pytest.raises(VaultError, match="agent_dossier_stale"):
+        prepare_runtime_agent_dossier(authorized=("journal",), preset="all",
+            destination=tmp_path / "agents.zip", is_current=lambda: live[0],
+            global_journal_authorized=True, diagnostics=SimpleNamespace(export_raw_journal=read))
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("reason", ["journal_empty", "journal_export_limit"])
+def test_runtime_missing_journal_does_not_claim_empty(tmp_path, reason):
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    def read():
+        raise ValueError(reason)
+
+    plan = prepare_runtime_agent_dossier(authorized=("journal",), preset="all",
+        destination=tmp_path / "agents.zip", is_current=lambda: True,
+        global_journal_authorized=True, diagnostics=SimpleNamespace(export_raw_journal=read))
+    assert plan.review()["manifest"]["sections"] == [{"id": "journal", "coverage": "unavailable", "members": []}]
+
+
+@pytest.mark.parametrize("raw", [b"invalid", b'{"coverage":"available"}', b"x" * 12_000_001])
+def test_runtime_rejects_malformed_or_oversized_raw_journal(tmp_path, raw):
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    with pytest.raises(VaultError, match="agent_dossier_journal_invalid"):
+        prepare_runtime_agent_dossier(authorized=("journal",), preset="all",
+            destination=tmp_path / "agents.zip", is_current=lambda: True,
+            global_journal_authorized=True, diagnostics=SimpleNamespace(export_raw_journal=lambda: raw))
+    assert not list(tmp_path.iterdir())
+
+
+def test_runtime_status_error_is_closed(tmp_path):
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    def fail(_identity):
+        raise RuntimeError("fixture-secret")
+
+    with pytest.raises(VaultError, match="^agent_dossier_stale$"):
+        prepare_runtime_agent_dossier(authorized=("context",), preset="all",
+            destination=tmp_path / "agents.zip", is_current=lambda: True,
+            identity_id="fixture-A", identity_wide_authorized=True,
+            status=SimpleNamespace(snapshot=fail))
+    assert not list(tmp_path.iterdir())
+
+
+def test_runtime_dossier_real_core_ports_and_generation(tmp_path, monkeypatch):
+    from cifereca import paths
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+    from cifereca.core.runtime import CiferecaCore
+    from cifereca.core.source_context import revoke_source_context
+
+    with CiferecaCore.open(config_path=tmp_path / "config.json",
+                           database_path=tmp_path / "state.sqlite",
+                           builtin_ui=False, no_plugins=True, activate_plugins=False) as core:
+        status = core.brokers["status"]
+        diagnostics = core.brokers["diagnostics"]
+        identity = core.library.current_identity.identity_id
+        log = tmp_path / "fixture.log"
+        log.write_text("2026-12-05 09:00:00,000 INFO cifereca login=fixture password=secret-test\n",
+                       encoding="utf-8")
+        monkeypatch.setattr(paths, "log_file", lambda: log)
+        raw = diagnostics.export_raw_journal()
+
+        def forbidden(*_args, **_kwargs):
+            pytest.fail("active check or recipe called")
+
+        monkeypatch.setattr(status, "check_local", forbidden)
+        monkeypatch.setattr(status, "request_recipe", forbidden)
+        args = dict(authorized=("context", "journal"), preset="all", is_current=lambda: True,
+                    identity_id=identity, identity_wide_authorized=True, global_journal_authorized=True,
+                    status=status, diagnostics=diagnostics)
+        dest = tmp_path / "agents.zip"
+        plan = prepare_runtime_agent_dossier(destination=dest, **args)
+        review = plan.review()
+        _publish_plan(plan, review)
+        with ZipFile(dest) as archive:
+            assert archive.read("sections/journal/global-retained-journal.json") == raw
+            view = json.loads(archive.read("sections/context/identity-status.json"))
+            assert view["identity_id"] == identity
+            assert view["schema"] == "cifereca.status/1"
+        stale = tmp_path / "stale.zip"
+        plan = prepare_runtime_agent_dossier(destination=stale, **args)
+        review = plan.review()
+        revoke_source_context(core.library)
+        with pytest.raises(VaultError, match="agent_dossier_stale"):
+            _publish_plan(plan, review)
+        assert not stale.exists()
+        assert not (tmp_path / "capture-vault-v1").exists()
+        assert core.brokers["tasks"]._executor is None
