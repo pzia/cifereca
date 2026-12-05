@@ -539,6 +539,45 @@ def _archive_refusal_message(exc):
     }.get(str(exc), "Archivage refusé ou annulé : preuve, clé ou stockage indisponible.")
 
 
+_RECIPE_LABELS = {"loans": "Prêts", "search": "Recherche", "detail": "Détail",
+                  "pagination": "Pagination", "availability": "Disponibilité",
+                  "personal_library": "Bibliothèque personnelle", "quotas": "Quotas", "rights": "Droits"}
+_RECIPE_OUTCOMES = {"success": "Réussi", "unknown": "Non qualifié",
+                    "attested_empty": "Vide attesté", "auth": "Authentification requise",
+                    "failed": "Échec", "cancelled": "Annulé"}
+_REPLAY_OUTCOMES = {"equal": "Conforme", "inventory_equal": "Inventaire conforme",
+                    "different": "Écart", "inventory_different": "Écart d’inventaire",
+                    "unknown": "Non qualifiable"}
+
+
+def _token_matches_option(token, option):
+    return (option is not None and token.scope == option["scope"]
+            and token.generation == option["generation"])
+
+
+def _recipe_summary(option, receipt, tokens, replays):
+    """Only exact selected scope/generation; no inferred results or authority."""
+    if option is None:
+        return "Choisir un compte de recette pour afficher son bilan."
+    results = receipt[2] if receipt is not None and receipt[:2] == (
+        option["scope"], option["generation"]) else {}
+    selected = tuple(dict.fromkeys(token for token in tokens if _token_matches_option(token, option)))
+    lines = ["Dernière recette de cette page | Archives (enregistrées/disponibles) | Rejeu local"]
+    for capability, label in _RECIPE_LABELS.items():
+        proofs = tuple(token for token in selected if token.capability == capability)
+        archived = tuple(token for token in proofs if token.capture_id)
+        replayed = tuple(_REPLAY_OUTCOMES.get(replays[token], "Non qualifiable")
+                         for token in archived if token in replays)
+        replay = ", ".join(f"{value} ({replayed.count(value)})"
+                           for value in dict.fromkeys(replayed)) if replayed else "Non testé"
+        if replayed and len(replayed) < len(archived):
+            replay += f" ; {len(archived) - len(replayed)} non testé(s)"
+        result = _RECIPE_OUTCOMES.get(results.get(capability), "Non qualifié") if capability in results else "Non testé"
+        archive = f"{len(archived)}/{len(proofs)}" if proofs else "—"
+        lines.append(f"{label} : {result} | {archive} | {replay if archived else '—'}")
+    return "\n".join(lines)
+
+
 class ProviderEvidenceArchive:
     """Separate, explicit private observation selection; no provider requests."""
 
@@ -549,6 +588,7 @@ class ProviderEvidenceArchive:
         self.closed = False
         self.handle = None
         self.tokens = {}
+        self.replay_receipts = {}
         self.rows = gtk.ComboBoxText()
         self.status = gtk.Label(label="Preuves fournisseurs de l’identité active", xalign=0, wrap=True)
         self.reload = gtk.Button(label="Actualiser les observations fournisseurs")
@@ -561,6 +601,10 @@ class ProviderEvidenceArchive:
             self.recipe = ProviderRecipeControls(container, broker=broker, tasks=tasks,
                 current=current, gtk=gtk, glib=glib, after=self.refresh,
                 restore=getattr(vault, "restore_provider_health_history", None))
+        self.summary = gtk.Label(label="", xalign=0, wrap=True)
+        if self.recipe is not None:
+            container.append(self.summary)
+            self.recipe.on_selection = self._recipe_changed
         container.append(gtk.Label(label="2. Archiver une observation (choisir « loans » pour les prêts)",
                                    xalign=0, wrap=True))
         for widget in (self.status, self.reload, self.rows, self.consent, self.save, self.export):
@@ -598,7 +642,33 @@ class ProviderEvidenceArchive:
     def _selected(self):
         if self.closed or not self.current() or self.handle is not None:
             return None
-        return self.tokens.get(self.rows.get_active_id())
+        token = self.tokens.get(self.rows.get_active_id())
+        if self.recipe is not None and token is not None and not _token_matches_option(
+                token, self.recipe._selected()):
+            return None
+        return token
+
+    def _recipe_changed(self):
+        if self.closed or not self.current():
+            return
+        self.replay_receipts.clear()
+        self.consent.set_active(False)
+        if self.replay_consent is not None:
+            self.replay_consent.set_active(False)
+        self._invalidate_exports()
+        self._refresh_summary()
+        self.refresh()
+
+    def _refresh_summary(self):
+        if not hasattr(self, "summary") or self.recipe is None or self.closed or not self.current():
+            return
+        option = self.recipe._selected()
+        tokens = tuple(token for token in self.tokens.values()
+                       if _token_matches_option(token, option) and self._valid(token))
+        self.replay_receipts = {token: outcome for token, outcome in self.replay_receipts.items()
+                                if token in tokens}
+        self.summary.set_label(_recipe_summary(option, self.recipe.last_result, tokens,
+                                               self.replay_receipts))
 
     def _valid(self, token):
         if self.closed or not self.current() or token is None:
@@ -685,7 +755,8 @@ class ProviderEvidenceArchive:
                                      row["account_id"], row["identity_id"])
                 token = ScopedHTTPArchive(row["capture_id"], scope, row["capability"],
                                           row["evidence_ref"], row["generation"])
-                if not self._valid(token):
+                if not self._valid(token) or (self.recipe is not None and
+                        not _token_matches_option(token, self.recipe._selected())):
                     continue
                 key = str(len(self.tokens))
                 self.tokens[key] = token
@@ -697,15 +768,20 @@ class ProviderEvidenceArchive:
             matches = [key for key, token in self.tokens.items() if token == previous]
             if len(matches) == 1:
                 self.rows.set_active_id(matches[0])
+            elif self.recipe is not None and previous is None:
+                loans = [key for key, token in self.tokens.items() if token.capability == "loans"]
+                if len(loans) == 1:
+                    self.rows.set_active_id(loans[0])
             self.status.set_label(
                 f"{len(self.tokens)} preuves privées disponibles ; choisir une observation dans la liste."
-                if self.tokens else "Aucune preuve privée disponible. Activer la surveillance et Trace, puis lancer une recette.")
+                if self.tokens else "Aucune preuve privée pour la sélection. Choisir un compte et lancer sa recette avec Trace.")
 
         except Exception:
             self.tokens.clear()
             self.rows.remove_all()
             self.status.set_label("Observations fournisseurs indisponibles.")
         self._controls()
+        self._refresh_summary()
 
     def _archive(self, *_):
         token = self._selected()
@@ -781,9 +857,12 @@ class ProviderEvidenceArchive:
         self.status.set_label("Rejeu local en cours, sans requête fournisseur…")
 
         def completed(handle):
+            outcome = "unknown"
             try:
                 result = handle.result()
                 outcome = result.get("outcome")
+                if type(outcome) is not str:
+                    outcome = "unknown"
                 message = {
                     "equal": "Rejeu conforme à la référence métier initiale.",
                     "different": "Écart métier au rejeu ; cause non établie.",
@@ -802,7 +881,13 @@ class ProviderEvidenceArchive:
                     return False
                 self.handle = None
                 valid = self._valid(token) and self._selected() == token
+                if hasattr(self, "replay_receipts"):
+                    if valid:
+                        self.replay_receipts[token] = outcome if outcome in _REPLAY_OUTCOMES else "unknown"
+                    else:
+                        self.refresh()
                 self._controls()
+                self._refresh_summary()
                 self.status.set_label(message if valid else "Contexte de rejeu modifié.")
                 return False
             self.glib.idle_add(deliver)
@@ -819,6 +904,7 @@ class ProviderEvidenceArchive:
             self.handle.cancel()
             self.handle = None
         self.tokens.clear()
+        self.replay_receipts.clear()
         self.rows.remove_all()
 
 
@@ -831,6 +917,9 @@ class ProviderRecipeControls:
         self.closed = False
         self.handle = None
         self.options = {}
+        self.last_result = None
+        self.on_selection = None
+        self._refreshing = False
         self.rows = gtk.ComboBoxText()
         self.reload = gtk.Button(label="Actualiser les comptes de recette")
         self.consent = gtk.CheckButton(label="J’autorise les lectures de recette, dont la recherche « livre » (Trace actif).")
@@ -878,11 +967,16 @@ class ProviderRecipeControls:
         if self.restore_consent is not None:
             self.restore_consent.set_active(False)
         self._controls()
+        if not self._refreshing:
+            self.last_result = None
+            if self.on_selection is not None:
+                self.on_selection()
 
     def refresh(self):
         if self.closed or not self.current() or self.handle is not None:
             return
         previous = self._selected()
+        self._refreshing = True
         self.consent.set_active(False)
         if self.restore_consent is not None:
             self.restore_consent.set_active(False)
@@ -907,7 +1001,13 @@ class ProviderRecipeControls:
             self.options.clear()
             self.rows.remove_all()
             self.status.set_label("Impossible de charger les comptes de recette.")
+        finally:
+            self._refreshing = False
         self._controls()
+        if self._selected() != previous:
+            self.last_result = None
+            if getattr(self, "on_selection", None) is not None:
+                self.on_selection()
 
     def _run(self, *_, restore=False):
         option = self._selected()
@@ -919,6 +1019,7 @@ class ProviderRecipeControls:
         elif option["enabled"] is not True or not self.consent.get_active():
             return
         scope, generation = option["scope"], option["generation"]
+        self.last_result = None
         self.consent.set_active(False)
         if self.restore_consent is not None:
             self.restore_consent.set_active(False)
@@ -939,21 +1040,24 @@ class ProviderRecipeControls:
             return
         self._controls()
         self.status.set_label("Restauration locale en cours…" if restore else "Recette en cours…")
+        if self.on_selection is not None:
+            self.on_selection()
 
         def completed(handle):
+            receipt = None
             try:
                 rows = handle.result()
                 if restore:
                     message = (f"{rows} preuve(s) historique(s) restaurée(s) ; état actuel non vérifié."
                                if type(rows) is int else "Restauration annulée.")
                 else:
-                    labels = {"search": "Recherche", "detail": "Détail", "pagination": "Pagination",
-                              "availability": "Disponibilité", "personal_library": "Bibliothèque personnelle",
-                              "loans": "Prêts", "quotas": "Quotas", "rights": "Droits"}
-                    outcomes = {"success": "Réussi", "attested_empty": "Vide attesté", "unknown": "Non qualifié"}
-                    message = ("Recette terminée. Choisir ensuite une observation à archiver.\n"
-                               + "\n".join(f'{labels.get(row["capability"], row["capability"])} : '
-                                           f'{outcomes.get(row["outcome"], row["outcome"])} ({row["reason"]})'
+                    receipt = (scope, generation, {
+                        row["capability"]: row["outcome"] for row in rows
+                        if row["capability"] in _RECIPE_LABELS and type(row["outcome"]) is str
+                    }) if rows else None
+                    message = ("Recette terminée. Consulter le bilan par capacité puis choisir une preuve.\n"
+                               + "\n".join(f'{_RECIPE_LABELS.get(row["capability"], row["capability"])} : '
+                                           f'{_RECIPE_OUTCOMES.get(row["outcome"], row["outcome"])} ({row["reason"]})'
                                            for row in rows)) if rows else "Recette annulée."
             except Exception:
                 message = "Recette indisponible."
@@ -967,7 +1071,11 @@ class ProviderRecipeControls:
                 except Exception:
                     valid = False
                 self.refresh()
-                self.status.set_label(message if valid else "Contexte de recette modifié.")
+                option_now = self._selected()
+                same = (valid and option_now is not None and option_now["scope"] == scope
+                        and option_now["generation"] == generation)
+                self.last_result = receipt if same else None
+                self.status.set_label(message if same else "Contexte de recette modifié.")
                 self.after()
                 return False
             self.glib.idle_add(deliver)
