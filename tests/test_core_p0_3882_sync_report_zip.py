@@ -151,3 +151,43 @@ def test_report_pseudonym_uses_secret_ephemeral_key(tmp_path):
             source_refs.append(json.loads(z.read("manifest.json"))["source_ref"])
     assert len(source_refs[0]) == len(source_refs[1]) == 64
     assert source_refs[0] != source_refs[1]
+
+
+def test_sync_report_preserves_suffixless_destination(tmp_path):
+    path = tmp_path / "report"
+    sync_report.write_sync_report(
+        path, account=ACCOUNT, run_ref="a" * 32, before={}, after={},
+        result={"status": "failed"}, started_at="start", exit_code=2,
+    )
+    assert path.stat().st_mode & 0o777 == 0o600
+    with zipfile.ZipFile(path) as archive:
+        assert set(archive.namelist()) == {
+            "manifest.json", "sync-result.json", "acquisition-audit-before.json",
+            "acquisition-audit-after.json", "events.jsonl", "summary.txt",
+        }
+        assert json.loads(archive.read("manifest.json"))["schema"] == "cifereca.sync-report/1"
+
+
+def test_sync_report_rejects_parent_replaced_after_preflight(tmp_path, monkeypatch):
+    from cifereca import startup_revision
+
+    chosen = tmp_path / "chosen"
+    chosen.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    moved = tmp_path / "moved"
+
+    def swap_parent():
+        chosen.rename(moved)
+        chosen.symlink_to(other, target_is_directory=True)
+        return {"status": "unavailable"}
+
+    monkeypatch.setattr(startup_revision, "build_identity", swap_parent)
+    with pytest.raises(OSError):
+        sync_report.write_sync_report(
+            chosen / "report.zip", account=ACCOUNT, run_ref="a" * 32,
+            before={}, after={}, result={"status": "failed"},
+            started_at="start", exit_code=2,
+        )
+    assert not list(other.iterdir())
+    assert not list(moved.iterdir())

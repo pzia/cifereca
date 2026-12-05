@@ -71,7 +71,9 @@ def _publish_private_zip(destination: Path, write, *, require_safe_parent=False,
     Callers own consent, format and content budgets. The parent stays anchored
     during writing and publication. OS errors are left to the caller's contract.
     """
-    if (not destination.is_absolute() or destination.suffix.lower() != ".zip"
+    # Filename policy belongs to each caller (legacy sync reports may have
+    # no .zip suffix); the public capture writer still requires it.
+    if (not destination.is_absolute() or not destination.name
             or ".." in destination.parts):
         raise ValueError("private_zip_destination")
     folder_fd = None
