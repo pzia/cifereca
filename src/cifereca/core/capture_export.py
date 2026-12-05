@@ -27,6 +27,11 @@ def build_capture_zip(members: dict[str, bytes], *, max_bytes: int,
                 or PurePosixPath(name).is_absolute() or ":" in name
                 or type(body) is not bytes):
             raise VaultError("private_zip_invalid")
+    # ZIP members are files; no member may also be another member's parent.
+    for name in members:
+        parts = name.split("/")
+        if any("/".join(parts[:index]) in members for index in range(1, len(parts))):
+            raise VaultError("private_zip_invalid")
     if sum(map(len, members.values())) > max_bytes * 4:
         raise VaultError("private_zip_limit")
     output = BytesIO()
@@ -59,18 +64,18 @@ def _open_parent(directory: Path):
         raise
 
 
-def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
-                      max_bytes: int, require_safe_parent=False,
-                      before_publish=None) -> int:
-    """Exclusive private local write, only after explicit confirmation."""
-    if confirmed is not True:
-        raise VaultError("private_zip_confirmation_required")
-    destination = Path(destination)
-    if (not destination.is_absolute() or destination.suffix.lower() != ".zip"
+def _publish_private_zip(destination: Path, write, *, require_safe_parent=False,
+                         before_publish=None) -> int:
+    """Publish a ZIP written by a trusted callback, without buffering or replacing it.
+
+    Callers own consent, format and content budgets. The parent stays anchored
+    during writing and publication. OS errors are left to the caller's contract.
+    """
+    # Filename policy belongs to each caller (legacy sync reports may have
+    # no .zip suffix); the public capture writer still requires it.
+    if (not destination.is_absolute() or not destination.name
             or ".." in destination.parts):
-        raise VaultError("private_zip_destination")
-    if type(payload) is not bytes or len(payload) > max_bytes:
-        raise VaultError("private_zip_limit")
+        raise ValueError("private_zip_destination")
     folder_fd = None
     try:
         folder_fd = _open_parent(destination.parent)
@@ -85,9 +90,11 @@ def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
         published = False
         try:
             with os.fdopen(fd, "wb") as stream:
-                stream.write(payload)
+                os.fchmod(stream.fileno(), 0o600)
+                write(stream)
                 stream.flush()
                 os.fsync(stream.fileno())
+                size = os.fstat(stream.fileno()).st_size
             if before_publish is not None:
                 before_publish()
             os.link(temporary, destination.name, src_dir_fd=folder_fd,
@@ -103,7 +110,33 @@ def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
             raise
         finally:
             os.unlink(temporary, dir_fd=folder_fd)
-        return len(payload)
+        return size
+    finally:
+        if folder_fd is not None:
+            os.close(folder_fd)
+
+
+def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
+                      max_bytes: int, require_safe_parent=False,
+                      before_publish=None) -> int:
+    """Exclusive private local write, only after explicit confirmation."""
+    if confirmed is not True:
+        raise VaultError("private_zip_confirmation_required")
+    destination = Path(destination)
+    if (not destination.is_absolute() or destination.suffix.lower() != ".zip"
+            or ".." in destination.parts):
+        raise VaultError("private_zip_destination")
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise VaultError("private_zip_invalid")
+    if type(payload) is bytes and not payload:
+        raise VaultError("private_zip_invalid")
+    if type(payload) is not bytes or len(payload) > max_bytes:
+        raise VaultError("private_zip_limit")
+    try:
+        return _publish_private_zip(
+            destination, lambda stream: stream.write(payload),
+            require_safe_parent=require_safe_parent, before_publish=before_publish,
+        )
     except VaultError:
         raise
     except FileExistsError as exc:
@@ -111,7 +144,3 @@ def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
     except OSError as exc:
         # No path or OS exception text may appear in the UI/diagnostics.
         raise VaultError("private_zip_write_failed") from exc
-    finally:
-        if folder_fd is not None:
-            os.close(folder_fd)
-

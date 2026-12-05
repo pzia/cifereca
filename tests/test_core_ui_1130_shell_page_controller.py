@@ -165,6 +165,27 @@ def test_rebuild_preserves_filters_and_active_route_and_clears_old_widgets(monke
     assert host.nav_rows["settings"].visible is False
 
 
+def test_shell_grants_export_hosts_only_to_status_and_diagnostics(monkeypatch):
+    hosts = {}
+
+    def factory(route):
+        def build(host):
+            hosts[route] = host
+            return Widget()
+        return build
+
+    window, *_ = _host(monkeypatch, contributions=[
+        _page(route, factory=factory(route)) for route in ("search", "status", "diagnostics")
+    ])
+    _rebuild(window)
+
+    assert hosts["status"]._agent_dossier_route == "status"
+    assert hosts["status"]._status_page is True
+    assert hosts["diagnostics"]._agent_dossier_route == "diagnostics"
+    assert hosts["diagnostics"]._status_page is False
+    assert getattr(hosts["search"], "_agent_dossier_route", None) is None
+
+
 def test_broken_or_absent_plugin_pages_use_fallback_without_losing_settings(monkeypatch):
     host, removed, names, navigation, events = _host(
         monkeypatch, broken=True, visible="removed-page",

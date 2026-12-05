@@ -12,9 +12,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import json
 import os
 import re
-import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from .capture_export import _publish_private_zip
 from .diagnostic_journal import _events
 from ..journal_zip_contract import (
     JOURNAL_ZIP_SCHEMA_VERSION, RAW_JOURNAL_FORMAT, RAW_MEMBER,
@@ -103,58 +103,48 @@ def export_daily_journal_zip(
     if not output.parent.is_dir():
         raise ValueError("journal_export_directory_invalid")
 
-    tmp_name = None
+    def write_zip(stream):
+        with ZipFile(stream, mode="w", compression=ZIP_DEFLATED,
+                     compresslevel=6, allowZip64=False) as archive:
+            digest = sha256()
+            written = 0
+            with archive.open(RAW_MEMBER, "w") as raw:
+                encoder = json.JSONEncoder(
+                    ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+                )
+                for fragment in encoder.iterencode(document):
+                    ensure_live()
+                    chunk = fragment.encode("utf-8")
+                    written += len(chunk)
+                    if written > _MAX_JSON_BYTES:
+                        raise ValueError("journal_export_limit")
+                    raw.write(chunk)
+                    digest.update(chunk)
+            manifest = daily_journal_manifest(
+                date_local=day.isoformat(), timezone=zone_label,
+                utc_start=start.isoformat(), utc_end_exclusive=stop.isoformat(),
+                event_count=len(selected), raw_bytes=written,
+                sha256_hex=digest.hexdigest(), coverage=coverage,
+                rotation_gaps=gaps, active_log_missing=active_missing,
+            )
+            archive.writestr(
+                MANIFEST_MEMBER,
+                json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False),
+            )
+            archive.writestr(
+                README_MEMBER,
+                "Cifereca — journal brut du jour (JSON UTF-8).\n"
+                "Les événements proviennent du journal canonique, sans "
+                "masquage ou sélection UI.\n"
+                "L'instantané est non atomique pendant les écritures. "
+                "Voir coverage/rotation_gaps dans manifest.json.\n"
+                "ATTENTION : cet export privé peut contenir des mots de "
+                "passe, tokens, cookies et URLs signées.\n"
+                "Ne pas téléverser automatiquement ; vérifier avant partage.\n",
+            )
+
     try:
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".cifereca-journal-", suffix=".part", dir=output.parent,
-        )
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            with ZipFile(stream, mode="w", compression=ZIP_DEFLATED,
-                         compresslevel=6, allowZip64=False) as archive:
-                digest = sha256()
-                written = 0
-                with archive.open(RAW_MEMBER, "w") as raw:
-                    encoder = json.JSONEncoder(
-                        ensure_ascii=False, allow_nan=False, separators=(",", ":"),
-                    )
-                    for fragment in encoder.iterencode(document):
-                        ensure_live()
-                        chunk = fragment.encode("utf-8")
-                        written += len(chunk)
-                        if written > _MAX_JSON_BYTES:
-                            raise ValueError("journal_export_limit")
-                        raw.write(chunk)
-                        digest.update(chunk)
-                manifest = daily_journal_manifest(
-                    date_local=day.isoformat(), timezone=zone_label,
-                    utc_start=start.isoformat(), utc_end_exclusive=stop.isoformat(),
-                    event_count=len(selected), raw_bytes=written,
-                    sha256_hex=digest.hexdigest(), coverage=coverage,
-                    rotation_gaps=gaps, active_log_missing=active_missing,
-                )
-                archive.writestr(
-                    MANIFEST_MEMBER,
-                    json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False),
-                )
-                archive.writestr(
-                    README_MEMBER,
-                    "Cifereca — journal brut du jour (JSON UTF-8).\n"
-                    "Les événements proviennent du journal canonique, sans "
-                    "masquage ou sélection UI.\n"
-                    "L'instantané est non atomique pendant les écritures. "
-                    "Voir coverage/rotation_gaps dans manifest.json.\n"
-                    "ATTENTION : cet export privé peut contenir des mots de "
-                    "passe, tokens, cookies et URLs signées.\n"
-                    "Ne pas téléverser automatiquement ; vérifier avant partage.\n",
-                )
-            stream.flush()
-            os.fsync(stream.fileno())
-        ensure_live()
-        # Hard-link creation is exclusive and atomic: no existing ZIP or
-        # symlink may be overwritten, even by a simultaneous second click.
-        os.link(tmp_name, output, follow_symlinks=False)
-        return output
-    finally:
-        if tmp_name is not None:
-            Path(tmp_name).unlink(missing_ok=True)
+        _publish_private_zip(output.absolute(), write_zip, before_publish=ensure_live)
+    except FileExistsError as exc:
+        raise FileExistsError("journal_export_destination_exists") from exc
+    return output

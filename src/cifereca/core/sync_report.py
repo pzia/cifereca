@@ -16,8 +16,9 @@ import json
 import os
 import secrets
 from pathlib import Path
-import tempfile
 import zipfile
+
+from .capture_export import _publish_private_zip
 
 _REPORT_SCHEMA = "cifereca.sync-report/1"
 _STATUSES = frozenset({"success", "complete", "partial", "failed", "busy", "skipped", "cancelled"})
@@ -737,20 +738,9 @@ def write_sync_report(
         "events.jsonl": b"".join(_json_bytes(row) for row in events),
         "summary.txt": summary,
     }
-    temp: Path | None = None
-    try:
-        fd, name = tempfile.mkstemp(prefix=".cifereca-report-", suffix=".tmp", dir=parent)
-        temp = Path(name)
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as z:
-                for filename, payload in parts.items():
-                    z.writestr(filename, payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        # Hard-link publish is O_EXCL: never replace even a symlink or race.
-        os.link(temp, target, follow_symlinks=False)
-    finally:
-        if temp is not None:
-            temp.unlink(missing_ok=True)
-        # No already-existing destination is touched if publication failed.
+    def write_zip(stream):
+        with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            for filename, payload in parts.items():
+                z.writestr(filename, payload)
+
+    _publish_private_zip(target, write_zip)

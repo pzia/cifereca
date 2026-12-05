@@ -65,3 +65,16 @@ class UiStatusHost(Protocol):
     def has_route(self, route: str) -> bool: ...
     def confirm_status_recipe(self, option: StatusRecipeOption, view: PageViewContext,
                               completed: Callable[[str], None]) -> bool: ...
+
+
+@runtime_checkable
+class UiAgentDossierHost(Protocol):
+    """Optional UI host extension; the shell owns all scope and ZIP consent.
+
+    Older hosts need not implement it. A page may request the assistant only
+    for its exact visible PageViewContext and dismiss it on invalidation.
+    No producer, destination, selection or confirmation is supplied by plugins.
+    """
+
+    def open_agent_dossier(self, view: PageViewContext) -> bool: ...
+    def dismiss_agent_dossier(self, view: PageViewContext) -> None: ...

@@ -164,3 +164,30 @@ def test_gtk_status_can_read_with_the_previous_host():
     assert page.message.get_text() == "Aucun profil sélectionné."
     assert not scheduled
     assert not any(button.get_visible() for button, _ in page.links)
+
+
+def test_gtk_status_dossier_is_optional_and_user_initiated():
+    _gtk()
+    opened, dismissed, handles = [], [], []
+
+    def submit(work, **_):
+        handle = _Handle(work)
+        handles.append(handle)
+        return handle
+
+    host = SimpleNamespace(open_agent_dossier=lambda view: opened.append(view) or True,
+                           dismiss_agent_dossier=dismissed.append)
+    page = _StatusPage(host, object(), SimpleNamespace(submit=submit))
+    view = PageViewContext("status", "alpha", None, 1, "show", lambda _: True)
+    assert page.dossier is not None and not page.dossier.get_sensitive()
+    assert not opened
+    page._show(view)
+    assert page.dossier.get_sensitive() and not opened
+    page.dossier.emit("clicked")
+    assert opened == [view]
+    page._dispose()
+    assert dismissed == [view] and not page.dossier.get_sensitive()
+    page.dossier.emit("clicked")
+    assert opened == [view]
+    old = _StatusPage(object(), object(), SimpleNamespace(submit=submit))
+    assert old.dossier is None

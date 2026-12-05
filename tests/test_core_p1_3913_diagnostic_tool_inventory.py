@@ -72,7 +72,7 @@ def test_public_cli_entrypoints_and_operator_commands_are_documented():
 def test_operator_diagnostics_and_destructive_commands_have_documented_scope():
     commands, arguments = _strings_from_parser_calls()
     required_commands = {
-        "doctor", "sync", "list", "run", "acquisition-audit",
+        "doctor", "agent-dossier", "sync", "list", "run", "acquisition-audit",
         "statistics", "catalog-list", "acquisition-ledger",
         "acquisition-reconcile",
         "plugin", "diagnose",
@@ -82,7 +82,7 @@ def test_operator_diagnostics_and_destructive_commands_have_documented_scope():
     required_options = {
         "--provider", "--identity", "--credential", "--account-id",
         "--confirm", "--json", "--report", "--verify-files",
-        "--trace-export", "--confirm-trace-export", "--output",
+        "--trace-export", "--confirm-trace-export", "--output", "--section",
     }
     assert required_commands <= commands
     assert "paris-adept" not in commands  # P0 #5842: retired without alias
