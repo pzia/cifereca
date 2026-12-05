@@ -501,3 +501,61 @@ def test_recipe_refresh_reports_result_and_only_retains_exact_selection(mode):
     message = controller.status.set_label.call_args.args[0]
     assert ("Aucun compte" if mode == "empty" else "Impossible" if mode == "error" else "disponible") in message
     controller.consent.set_active.assert_called_once_with(False)
+
+
+@pytest.mark.parametrize("change", ["none", "account", "generation", "identity"])
+def test_recipe_summary_never_merges_another_scope_or_generation(change):
+    from diagnostics_http_export import ScopedHTTPArchive, _recipe_summary
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    scope = CaptureScope("fixture", "i", "a", "owner")
+    option = {"scope": scope, "generation": (1,), "enabled": True}
+    archived = ScopedHTTPArchive("capture", scope, "loans", "ref", (1,))
+    pending = ScopedHTTPArchive(None, scope, "loans", "ref2", (1,))
+    receipt = (scope, (1,), {"loans": "success", "quotas": "unknown"})
+    if change == "account":
+        option["scope"] = CaptureScope("fixture", "i", "b", "owner")
+    elif change == "identity":
+        option["scope"] = CaptureScope("fixture", "i", "a", "other")
+    elif change == "generation":
+        option["generation"] = (2,)
+    summary = _recipe_summary(option, receipt, [archived, pending, archived],
+                              {archived: "inventory_equal"})
+    if change == "none":
+        assert "Prêts : Réussi | 1/2 | Inventaire conforme (1)" in summary
+        assert "Quotas : Non qualifié | — | —" in summary
+    else:
+        assert "Prêts : Non testé | — | —" in summary
+        assert "Inventaire conforme" not in summary
+
+
+def test_recipe_summary_distinguishes_archived_from_replayed():
+    from diagnostics_http_export import ScopedHTTPArchive, _recipe_summary
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    scope = CaptureScope("fixture", "i", "a", "owner")
+    option = {"scope": scope, "generation": (1,)}
+    one = ScopedHTTPArchive("c1", scope, "loans", "r1", (1,))
+    two = ScopedHTTPArchive("c2", scope, "loans", "r2", (1,))
+    assert "Prêts : Non testé | 2/2 | Non testé" in _recipe_summary(option, None, [one, two], {})
+    summary = _recipe_summary(option, None, [one, two], {one: "different"})
+    assert "Prêts : Non testé | 2/2 | Écart (1) ; 1 non testé(s)" in summary
+    assert "Choisir un compte" in _recipe_summary(None, None, [one, two], {one: "equal"})
+
+
+@pytest.mark.parametrize("selection", ["same", "other", "none"])
+def test_proof_selection_is_bound_to_recipe_account(selection):
+    from diagnostics_http_export import ProviderEvidenceArchive, ScopedHTTPArchive
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    token = ScopedHTTPArchive(None, CaptureScope("fixture", "i", "a", "owner"), "loans", "ref", (1,))
+    option = {"scope": token.scope, "generation": token.generation}
+    if selection == "other":
+        option["generation"] = (2,)
+    if selection == "none":
+        option = None
+    controller = ProviderEvidenceArchive.__new__(ProviderEvidenceArchive)
+    controller.closed = False
+    controller.current = lambda: True
+    controller.handle = None
+    controller.tokens = {"0": token}
+    controller.rows = SimpleNamespace(get_active_id=lambda: "0")
+    controller.recipe = SimpleNamespace(_selected=lambda: option)
+    assert controller._selected() == (token if selection == "same" else None)
