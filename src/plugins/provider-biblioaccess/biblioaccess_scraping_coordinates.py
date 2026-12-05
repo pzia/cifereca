@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-from unicodedata import category
 from urllib.parse import unquote, urljoin, urlsplit
 
 BOOK_HOST = "www.biblioaccess.com"
@@ -64,8 +63,8 @@ def public_numilog_cover_url(src: object) -> str | None:
 def public_catalogue_cover_url(page_url: str, src: object) -> str | None:
     """Only observed public image families; resolve against this response."""
     if (type(src) is not str or not 0 < len(src) <= 512
-            or any(ch.isspace() or category(ch) in {"Cc", "Cf", "Cs"}
-                   or ch == "\\" for ch in src)):
+            or not src.isascii()
+            or any(ord(ch) < 33 or ord(ch) == 127 or ch == "\\" for ch in src)):
         return None
     if public_numilog_cover_url(src):
         return src

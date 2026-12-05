@@ -1310,6 +1310,18 @@ def test_completed_six_view_cover_receipt_exports_only_closed_numbers():
                 bad = copy.deepcopy(data)
                 bad["checks"]["P0_3104_retained_private_series_real_gtk_" + phase] = value
                 assert "notice_c_private_series_cold_offline" not in read(bad)
+        assert "notice_c_8666_remote_supplier_covers_cold_restart" not in read(data)
+        for phase in ("cold", "restart"):
+            data["checks"]["P1_8666_real_remote_supplier_covers_" + phase] = True
+        assert read(data)["notice_c_8666_remote_supplier_covers_cold_restart"] is True
+        for phase in ("cold", "restart"):
+            for value in (False, 1, "PRIVATE", None, {}):
+                bad = copy.deepcopy(data)
+                bad["checks"]["P1_8666_real_remote_supplier_covers_" + phase] = value
+                assert "notice_c_8666_remote_supplier_covers_cold_restart" not in read(bad)
+            bad = copy.deepcopy(data)
+            del bad["checks"]["P1_8666_real_remote_supplier_covers_" + phase]
+            assert "notice_c_8666_remote_supplier_covers_cold_restart" not in read(bad)
         assert "notice_c_narrow_six_views_cold_offline" not in read(data)
         for phase_name in ("cold", "offline"):
             data["checks"]["P0_3684_narrow_six_views_" + phase_name] = True
