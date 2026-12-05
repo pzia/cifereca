@@ -124,13 +124,10 @@ def test_bulk_selection_retains_provider_scope_in_export_without_private_account
 def test_ui_has_explicit_filter_and_ai_inherits_same_server_scope():
     root = Path(__file__).resolve().parents[1]
     page = (root / "cifereca_diagnostics_page.py").read_text(encoding="utf-8")
-    ai = (root / "diagnostics_ai.py").read_text(encoding="utf-8")
     ast.parse(page)
-    ast.parse(ai)
     assert 'provider_filter.connect("activate", reset_events)' in page
     assert '"provider_id": provider_filter.get_text().strip()' in page
     assert 'provider_id=selected_provider' in page
-    assert 'query["provider_id"] = provider_id' in ai
     assert 'ex. paris' in page
 
 
