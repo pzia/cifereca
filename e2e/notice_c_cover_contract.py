@@ -489,7 +489,7 @@ def verify_supplier_remote_covers(window, later, capture, report, complete):
     )}
     query = "Témoin"
     urls = (
-        "https://couverture.numilog.com/9781234567890_GRANDE.jpg",
+        "https://couverture.numilog.com/9781234567890_TRESGRANDE.jpg",
         "https://www.gutenberg.org/cache/epub/42/pg42.cover.medium.jpg",
     )
     colors = ((126, 46, 85), (36, 116, 164))
@@ -511,12 +511,17 @@ def verify_supplier_remote_covers(window, later, capture, report, complete):
             sys.path.insert(0, path)
         sessions = []
         db = Storage(filename)
+        service = None
         try:
+            from cifereca.config import Config
+            from cifereca.diagnostics import Diagnostics
+            from cifereca.services import LibraryService
+            from cifereca.core.search_orchestration import capture_search_read_scope
             from biblioaccess_catalogue_http import BiblioAccessCatalogueHTTP
             from cifereca_biblioaccess_catalogue import LaRochelleCatalogueSession
             from cifereca_gutenberg import GutenbergSession
             html = ('<main id="body"><div class="col-lg-9">'
-                    '<a href="/1409/Catalog/Book/101/titre"><img src="' + urls[0] + '"></a>'
+                    '<a href="/1409/Catalog/Book/101/titre"><img class="img-fluid" src="' + urls[0] + '"></a>'
                     '<div class="title"><a href="/1409/Catalog/Book/101/titre">Témoin La Rochelle</a></div>'
                     '</div></main>')
             atom = ('<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
@@ -529,7 +534,9 @@ def verify_supplier_remote_covers(window, later, capture, report, complete):
                 assert request.method == "GET"
                 calls.append(request.url.host)
                 if request.url.host == "www.biblioaccess.com":
-                    assert request.url.path == "/1409/Catalog/SearchResultSummary"
+                    if request.url.path == "/1409/Catalog/SearchResultSummary":
+                        return httpx.Response(302, headers={"location": "/1409/Catalog/Search?" + request.url.query.decode("ascii")})
+                    assert request.url.path == "/1409/Catalog/Search"
                     return httpx.Response(200, headers={"content-type": "text/html"}, text=html)
                 assert request.url.host == "www.gutenberg.org"
                 assert request.url.path.startswith("/ebooks/search.opds/")
@@ -547,28 +554,60 @@ def verify_supplier_remote_covers(window, later, capture, report, complete):
             sessions.append(gb)
             gb.client.close()
             gb.client = httpx.Client(transport=httpx.MockTransport(serve), trust_env=False)
-            rows = []
-            for session, uri in zip(sessions, urls):
+            legacy = GutenbergSession(credential_id="legacy", label="Historical fixture",
+                                      credentials={}, options={"contact": "fixture@example.test"},
+                                      config={}, diagnostics=None)
+            sessions.append(legacy)
+            legacy.client.close()
+            legacy_calls = []
+            def refuse_legacy(request):
+                legacy_calls.append(request.method)
+                raise AssertionError("configured Gutenberg must not be used by documentary search")
+            legacy.client = httpx.Client(transport=httpx.MockTransport(refuse_legacy), trust_env=False)
+            cfg = Config(directory / "search-config.json")
+            cfg.set("library.directory", str(directory / "library"))
+            cfg.set("identities", [{"id": owner, "label": "Fixture reader"}])
+            cfg.set("providers.accounts", [])
+            cfg.upsert_provider_account({"provider": gb.provider_id, "id": "legacy",
+                                         "identity_id": owner, "enabled": True})
+            service = LibraryService(cfg, db, Diagnostics())
+            db.provider_connection_put({"provider_id": gb.provider_id, "credential_id": "legacy",
+                                        "identity_id": owner, "enabled": True})
+            for session in sessions:
                 session.connect()
-                response = session.search_with_response_facets(query, scope="catalog")
-                row, = _public_rows_from_response(response, session)
-                assert row.thumbnail_url == uri
-                assert row.owned is row.downloadable is False
-                assert row.download_url is None
-                assert _mirror_remote_results(NS(storage=db), [row], identity_id=owner,
-                                              require_public_cover_witness=True) == 1
+            service._sessions = {service._session_key(session.provider_id, session.credential_id): session
+                                 for session in (legacy, lr, gb)}
+            status = NS(enabled=True, state="ready", descriptor=NS(id="fixture.public", instantiation="singleton_public"))
+            # Fixture the installed-plugin policy boundary only; search selection,
+            # provider envelopes, durable C and publication are production code.
+            with patch.object(service, "_provider_plugin_status", return_value=status), \
+                 patch.object(service, "_provider_enabled_for_identity", return_value=True):
+                lease = capture_search_read_scope(service, owner)
+                summary, results = service.search_progressive_result_for_scope(
+                    lease, query, scope="all", force=True, on_batch=lambda batch: None,
+                )
+            assert not summary.cancelled and summary.providers_total == summary.result_count == 2
+            assert not legacy_calls
+            assert sorted(calls) == ["www.biblioaccess.com", "www.biblioaccess.com", "www.gutenberg.org"]
+            by_uri = {row.thumbnail_url: row for row in results}
+            rows = [by_uri[uri] for uri in urls]
+            for row, uri in zip(rows, urls):
+                assert row.source_credential == "__public__"
+                assert row.owned is row.downloadable is False and row.download_url is None
                 doc = row._core_notice_canonical_cover_document_ref
                 fact = read_consolidated_notice_cover(db, doc)
                 assert tuple(c.url for c in fact.candidates) == (uri,)
-                rows.append(row)
-            assert calls == ["www.biblioaccess.com", "www.gutenberg.org"]
             assert rows[0]._core_notice_canonical_cover_document_ref != rows[1]._core_notice_canonical_cover_document_ref
             assert db.entitlements() == [] and db.acquisitions() == []
             return tuple(rows)
         finally:
+            if service is not None:
+                service.close()
             for session in sessions:
-                session.close()
-            db.close()
+                if session.connected:
+                    session.close()
+            if service is None:
+                db.close()
             for path in paths:
                 sys.path.remove(path)
 

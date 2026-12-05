@@ -81,3 +81,39 @@ def test_unknown_owner_cannot_be_promoted_by_preference():
         service, rows, NS(identity_id="alice"),
         preferred_credentials={"fixture-a": "unknown"},
     ) == [rows[1]]
+
+
+@pytest.mark.parametrize("owner", ["alice", "bob"])
+@pytest.mark.parametrize("public_first", [False, True])
+@pytest.mark.parametrize("preferred", [None, "legacy"])
+def test_manifest_public_singleton_is_not_a_reader_connection(owner, public_first, preferred):
+    provider = "fixture-a"
+    public = session(provider, "__public__")
+    legacy = session(provider, "legacy")
+    service = NS(storage=Storage({(provider, "legacy"): owner}),
+                 _provider_plugin_status=lambda _: NS(descriptor=NS(instantiation="singleton_public")))
+    rows = [public, legacy] if public_first else [legacy, public]
+    assert choose_search_sessions(service, rows, NS(identity_id="alice"),
+                                  preferred_credentials={provider: preferred}) == [public]
+
+
+@pytest.mark.parametrize("public_owner", [None, "alice", "bob"])
+def test_manifest_public_singleton_does_not_fall_back_to_legacy(public_owner):
+    provider = "fixture-a"
+    public = session(provider, "__public__")
+    legacy = session(provider, "legacy")
+    service = NS(storage=Storage({(provider, "__public__"): public_owner,
+                                  (provider, "legacy"): "alice"}),
+                 _provider_plugin_status=lambda _: NS(descriptor=NS(instantiation="singleton_public")))
+    assert choose_search_sessions(service, [legacy], NS(identity_id="alice")) == []
+    assert choose_search_sessions(service, [legacy, public], NS(identity_id="alice")) == (
+        [public] if public_owner is None else [])
+
+
+def test_multiple_manifest_retains_local_preference_over_ownerless_public():
+    provider = "fixture-a"
+    public = session(provider, "__public__")
+    legacy = session(provider, "legacy")
+    service = NS(storage=Storage({(provider, "legacy"): "alice"}),
+                 _provider_plugin_status=lambda _: NS(descriptor=NS(instantiation="multiple")))
+    assert choose_search_sessions(service, [public, legacy], NS(identity_id="alice")) == [legacy]

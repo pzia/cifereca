@@ -52,10 +52,11 @@ def book_id_from_url(url: str) -> str | None:
     return match.group(1)
 
 
-def public_numilog_cover_url(src: object) -> str | None:
-    """Observed public CDN image family, not a delivery or loan reference."""
+def public_numilog_cover_url(src: object, *, catalogue: bool = False) -> str | None:
+    """Observed public CDN image families; the MyLoans default stays exact."""
+    size = r"(?:GRANDE|TRESGRANDE)" if catalogue else r"GRANDE"
     if type(src) is str and re.fullmatch(
-            r"https://couverture\.numilog\.com/[A-Za-z0-9_-]{1,128}_GRANDE\.jpg", src):
+            r"https://couverture\.numilog\.com/[A-Za-z0-9_-]{1,128}_" + size + r"\.jpg", src):
         return src
     return None
 
@@ -66,7 +67,7 @@ def public_catalogue_cover_url(page_url: str, src: object) -> str | None:
             or not src.isascii()
             or any(ord(ch) < 33 or ord(ch) == 127 or ch == "\\" for ch in src)):
         return None
-    if public_numilog_cover_url(src):
+    if public_numilog_cover_url(src, catalogue=True):
         return src
     try:
         raw = urlsplit(src)
