@@ -27,6 +27,11 @@ def build_capture_zip(members: dict[str, bytes], *, max_bytes: int,
                 or PurePosixPath(name).is_absolute() or ":" in name
                 or type(body) is not bytes):
             raise VaultError("private_zip_invalid")
+    # ZIP members are files; no member may also be another member's parent.
+    for name in members:
+        parts = name.split("/")
+        if any("/".join(parts[:index]) in members for index in range(1, len(parts))):
+            raise VaultError("private_zip_invalid")
     if sum(map(len, members.values())) > max_bytes * 4:
         raise VaultError("private_zip_limit")
     output = BytesIO()
@@ -69,6 +74,10 @@ def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
     if (not destination.is_absolute() or destination.suffix.lower() != ".zip"
             or ".." in destination.parts):
         raise VaultError("private_zip_destination")
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise VaultError("private_zip_invalid")
+    if type(payload) is bytes and not payload:
+        raise VaultError("private_zip_invalid")
     if type(payload) is not bytes or len(payload) > max_bytes:
         raise VaultError("private_zip_limit")
     folder_fd = None
@@ -85,6 +94,7 @@ def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
         published = False
         try:
             with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())

@@ -64,3 +64,45 @@ def test_shared_writer_refuses_intermediate_symlink_and_strict_unsafe_directory(
     finally:
         nested.chmod(0o700)
     assert not list(nested.iterdir())
+
+
+@pytest.mark.parametrize("budget", [True, 1.0, 0, -1, None])
+def test_private_zip_writer_rejects_invalid_budget(tmp_path, budget):
+    with pytest.raises(VaultError, match="private_zip_invalid"):
+        write_capture_zip(tmp_path / "capture.zip", b"x", confirmed=True,
+                          max_bytes=budget)
+    assert not list(tmp_path.iterdir())
+
+
+def test_private_zip_writer_rejects_empty_payload(tmp_path):
+    with pytest.raises(VaultError, match="private_zip_invalid"):
+        write_capture_zip(tmp_path / "capture.zip", b"", confirmed=True, max_bytes=4096)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("names", [("a", "a/b"), ("a/b/c", "a"), ("a/b", "a/b/c")])
+def test_private_zip_rejects_file_directory_collisions(names):
+    with pytest.raises(VaultError, match="private_zip_invalid"):
+        build_capture_zip(dict.fromkeys(names, b"fixture"), max_bytes=4096)
+
+
+def test_private_zip_shared_directory_is_valid_and_deterministic():
+    members = {"a/b": b"one", "a/c": b"two", "ab": b"three"}
+    payload = build_capture_zip(members, max_bytes=4096)
+    assert payload == build_capture_zip(dict(reversed(list(members.items()))), max_bytes=4096)
+    with ZipFile(BytesIO(payload)) as archive:
+        assert {name: archive.read(name) for name in archive.namelist()} == members
+
+
+def test_private_zip_mode_is_exact_under_restrictive_umask(tmp_path):
+    import os
+
+    payload = build_capture_zip({"trace.json": b"fixture"}, max_bytes=4096)
+    destination = tmp_path / "capture.zip"
+    old_mask = os.umask(0o277)
+    try:
+        write_capture_zip(destination, payload, confirmed=True, max_bytes=4096)
+    finally:
+        os.umask(old_mask)
+    assert destination.stat().st_mode & 0o777 == 0o600
+    assert destination.read_bytes() == payload
