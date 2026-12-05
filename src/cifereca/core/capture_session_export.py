@@ -20,6 +20,7 @@ import zipfile
 import zlib
 
 from ..http_trace import _EXCLUDED_STATES, http_body_member
+from .capture_export import _publish_private_zip
 
 _FORMAT = "cifereca-capture-session/1"
 _MAX_HTML_BYTES = 2 * 1024 * 1024
@@ -299,26 +300,18 @@ def export_capture_session(
         f"{secrets.token_hex(6)}.zip"
     )
     destination = parent / filename
-    tmp: Path | None = None
+
+    def write_zip(file):
+        with zipfile.ZipFile(file, mode="w", compression=zipfile.ZIP_DEFLATED,
+                             allowZip64=False) as archive:
+            for member, body in members.items():
+                archive.writestr(member, body)
+
     try:
-        fd, name = tempfile.mkstemp(prefix=".cifereca-capture-",
-                                    suffix=".tmp", dir=parent)
-        tmp = Path(name)
-        with os.fdopen(fd, "wb") as file:
-            os.fchmod(file.fileno(), 0o600)
-            with zipfile.ZipFile(file, mode="w", compression=zipfile.ZIP_DEFLATED,
-                                 allowZip64=False) as archive:
-                for member, body in members.items():
-                    archive.writestr(member, body)
-            file.flush()
-            os.fsync(file.fileno())
-        if destination.is_symlink() or destination.exists():
-            raise FileExistsError("capture_destination_exists")
-        os.link(tmp, destination, follow_symlinks=False)
-        return destination
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+        _publish_private_zip(destination, write_zip)
+    except FileExistsError as exc:
+        raise FileExistsError("capture_destination_exists") from exc
+    return destination
 
 
 

@@ -64,6 +64,56 @@ def _open_parent(directory: Path):
         raise
 
 
+def _publish_private_zip(destination: Path, write, *, require_safe_parent=False,
+                         before_publish=None) -> int:
+    """Publish a ZIP written by a trusted callback, without buffering or replacing it.
+
+    Callers own consent, format and content budgets. The parent stays anchored
+    during writing and publication. OS errors are left to the caller's contract.
+    """
+    if (not destination.is_absolute() or destination.suffix.lower() != ".zip"
+            or ".." in destination.parts):
+        raise ValueError("private_zip_destination")
+    folder_fd = None
+    try:
+        folder_fd = _open_parent(destination.parent)
+        info = os.fstat(folder_fd)
+        if (not stat.S_ISDIR(info.st_mode)
+                or (require_safe_parent and (info.st_uid != os.getuid()
+                                            or stat.S_IMODE(info.st_mode) & 0o022))):
+            raise VaultError("private_zip_destination")
+        temporary = ".cifereca-export-" + secrets.token_hex(16)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW, 0o600, dir_fd=folder_fd)
+        published = False
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                write(stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+                size = os.fstat(stream.fileno()).st_size
+            if before_publish is not None:
+                before_publish()
+            os.link(temporary, destination.name, src_dir_fd=folder_fd,
+                    dst_dir_fd=folder_fd, follow_symlinks=False)
+            published = True
+            os.fsync(folder_fd)
+        except BaseException:
+            if published:
+                try:
+                    os.unlink(destination.name, dir_fd=folder_fd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            os.unlink(temporary, dir_fd=folder_fd)
+        return size
+    finally:
+        if folder_fd is not None:
+            os.close(folder_fd)
+
+
 def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
                       max_bytes: int, require_safe_parent=False,
                       before_publish=None) -> int:
@@ -80,40 +130,11 @@ def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
         raise VaultError("private_zip_invalid")
     if type(payload) is not bytes or len(payload) > max_bytes:
         raise VaultError("private_zip_limit")
-    folder_fd = None
     try:
-        folder_fd = _open_parent(destination.parent)
-        info = os.fstat(folder_fd)
-        if (not stat.S_ISDIR(info.st_mode)
-                or (require_safe_parent and (info.st_uid != os.getuid()
-                                            or stat.S_IMODE(info.st_mode) & 0o022))):
-            raise VaultError("private_zip_destination")
-        temporary = ".cifereca-export-" + secrets.token_hex(16)
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                     | os.O_NOFOLLOW, 0o600, dir_fd=folder_fd)
-        published = False
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if before_publish is not None:
-                before_publish()
-            os.link(temporary, destination.name, src_dir_fd=folder_fd,
-                    dst_dir_fd=folder_fd, follow_symlinks=False)
-            published = True
-            os.fsync(folder_fd)
-        except BaseException:
-            if published:
-                try:
-                    os.unlink(destination.name, dir_fd=folder_fd)
-                except OSError:
-                    pass
-            raise
-        finally:
-            os.unlink(temporary, dir_fd=folder_fd)
-        return len(payload)
+        return _publish_private_zip(
+            destination, lambda stream: stream.write(payload),
+            require_safe_parent=require_safe_parent, before_publish=before_publish,
+        )
     except VaultError:
         raise
     except FileExistsError as exc:
@@ -121,7 +142,3 @@ def write_capture_zip(destination: Path, payload: bytes, *, confirmed=False,
     except OSError as exc:
         # No path or OS exception text may appear in the UI/diagnostics.
         raise VaultError("private_zip_write_failed") from exc
-    finally:
-        if folder_fd is not None:
-            os.close(folder_fd)
-
