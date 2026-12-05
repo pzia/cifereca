@@ -539,3 +539,24 @@ def test_cancelled_queued_organizer_restart_cannot_restore_old_advice(store, tmp
     assert controller.request("preview")
     _finish(tasks)
     assert controller.page.selected == 0 and rows(store) == before
+
+
+def test_filtered_preview_supersedes_exact_previous_page(store, tmp_path):
+    root, _ = setup_copies(store, tmp_path, (
+        "Acquisitions/opaque.pdf", "Livres/Autrice/Autrice - Roman.pdf",
+    ))
+    module, plugin = _plugin(_service(store, root))
+    host, tasks, renders = _host()
+    controller = plugin.controller(host, lambda *args: renders.append(args))
+    assert controller.request("preview", view="keeper")
+    _finish(tasks)
+    old = controller.page
+    assert old.eligible == 1 and old.summary.view == "keeper"
+    assert controller.request("preview", view="rename")
+    assert plugin.broker.select_all_advice(token=old.token, confirmed=True) is None
+    _finish(tasks)
+    assert controller.page.summary.view == "rename" and controller.page.summary.view_count == 0
+    assert not controller.page.eligible and not module.can_prepare(controller.page)
+    display = module.display(controller.page)
+    assert "Aucun groupe SQL dans ce filtre" in display
+    assert "Tout accepter (avis)" not in display

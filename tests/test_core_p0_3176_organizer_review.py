@@ -437,3 +437,26 @@ def test_sql_projection_mixed_1434_654_and_zero_candidates():
     assert summary.status == "over_budget" and summary.group_count is None and not selected
     assert project_organizer_inventory(inventory, view="all", local_rename=local,
                                        max_copies=8, cancelled=lambda: True) is None
+
+
+def test_organizer_journal_correlates_review_and_refusal(store, tmp_path, caplog):
+    import logging
+    root = tmp_path / "library"
+    register(store, "A", "seller", "card-A")
+    _put_epub(store, root, "Acquisitions/log.epub")
+    service = _service(store, root)
+    scope = review.admit_organizer_review(service)
+    caplog.set_level(logging.INFO, logger="cifereca")
+    assert review.run_organizer_review(service, scope, view="rename") is not None
+    assert review.run_organizer_review(service, scope, view="rename",
+                                       cancelled=lambda: True) is None
+    messages = [record.getMessage() for record in caplog.records
+                if "TRACE organizer operation=review" in record.getMessage()]
+    assert len(messages) == 4
+    for start, terminal in zip(messages[::2], messages[1::2]):
+        assert "phase=start" in start and "phase=terminal" in terminal
+        ref = start.split("review_ref=")[1].split()[0]
+        assert "review_ref=" + ref + " " in terminal
+        assert "duration_ms=" in terminal
+    assert "view=rename" in messages[1] and "placements=1" in messages[1]
+    assert "outcome=cancelled" in messages[3]

@@ -11,7 +11,7 @@ from .library_organizer_review import (
     select_organizer_keeper_advice,
 )
 from .library_sqlite_freshness import sqlite_source_stamp
-from .library_organizer_trace import organizer_trace
+from .library_organizer_trace import organizer_failure, organizer_trace
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -184,6 +184,7 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
         return OrganizerDryRunPlan(scope, anchor, entries, group_index=group_index,
                                    rename_only=rename_only, excluded_count=excluded_count)
     except Exception:
+        organizer_failure("prepare")
         return None
 
 

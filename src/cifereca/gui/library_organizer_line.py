@@ -42,7 +42,7 @@ _REASONS = {
 
 def _display(result, selected=0):
     if type(result) is not dict or type(result.get("groups")) is not tuple:
-        return "Revue indisponible ou contexte modifié. Aucun constat d’absence."
+        return "Revue indisponible ou contexte modifié. Relancer explicitement la revue. Aucun constat d’absence."
     advice = result["keeper_advice"]
     lines = [
         f"Page {result['page']} · {result['placement_count']} placements SQL · {result['group_count']} groupes",
@@ -75,7 +75,7 @@ def _display(result, selected=0):
                 lines.append("  " + _REASONS[file["classified_path_reason"]])
         if group["keeper"]:
             lines.append("Copie recommandée à conserver : " + group["keeper"])
-    if not result["groups"]:
+    if not result["groups"] and result.get("summary") is None:
         lines.append("Aucun groupe enregistré dans cette page de l’inventaire SQL.")
     if advice.eligible:
         lines.extend(("", "« Tout accepter (avis) » ne sélectionne que des recommandations, "
@@ -236,6 +236,9 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
                 detail.set_text("Avis révoqués : relancer explicitement la revue.")
                 return
             detail.set_text(_display(report, len(selected.preselected)))
+            # TaskRunner releases its control before delivering done().
+            accept.set_sensitive(False)
+            following.set_sensitive(False)
             cancel.set_sensitive(True)
 
         try:
@@ -262,4 +265,10 @@ def add_library_organizer_line(window, box, *, Gtk, Adw):
     following.connect("clicked", lambda b: run(b, restart=False))
     accept.connect("clicked", choose_all)
     cancel.connect("clicked", cancel_review)
+
+    def filter_changed(_widget):
+        if page is not None or busy:
+            cancel_review(None)
+
+    view.connect("changed", filter_changed)
     return True

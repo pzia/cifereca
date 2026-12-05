@@ -15,7 +15,7 @@ import re
 from ..filename_suffixes import split_filename_suffix
 from .canonical_placement_inventory import read_canonical_placement_inventory
 from .library_organizer_inventory import VIEWS, project_organizer_inventory
-from .library_organizer_trace import organizer_trace
+from .library_organizer_trace import organizer_failure, organizer_trace
 from .canonical_keeper_review import review_canonical_keeper
 from .canonical_keeper_bulk_preview import preview_keeper_bulk
 from .canonical_dedup_exclusions import ordinary_dedup_path_excluded
@@ -528,6 +528,7 @@ def run_organizer_review(service, scope, *, cursor=None, view="all", cancelled=N
                 "mutation_authorized": False,
                 "classification_attested": False, "inventory_physical_complete": False}
     except Exception:
+        organizer_failure("review")
         return None
 
 

@@ -22,6 +22,7 @@ def organizer_summary_lines(summary, reasons):
         f"À vérifier : {summary.rename_candidates} renommage/classement "
         f"(dont {summary.local_rename_candidates} occurrences locales) · "
         f"{summary.keeper_candidates} doublons · {summary.blocked_groups} bloqués",
+        "Couverture SQL complète dans la limite prévue ; les blocages ne sont pas un inventaire tronqué.",
         "Potentiel SQL uniquement ; aucun avis global ni autorisation.",
     ]
     for reason, groups, placements in summary.reasons:
@@ -39,12 +40,13 @@ def organizer_summary_lines(summary, reasons):
     if any(reason == "legacy_source_scope_unbound" for reason, _, _ in summary.reasons):
         lines.append("Provenance historique : diagnostic de portée exact requis ; "
                      "consulter les outils de Provenance disponibles dans Maintenance. "
-                     "Aucune adoption ni récupération automatique.")
+                     "L’adoption exige une paire historique/canonique vérifiée ; "
+                     "si cette preuve ou la capacité manque, le placement reste bloqué.")
     if any(reason in ("catalogue_scope_mismatch", "placement_or_artifact_unverified")
            for reason, _, _ in summary.reasons):
         lines.append("Incohérence ou preuve insuffisante : diagnostic local d’intégrité, "
                      "si disponible ; aucune réparation implicite.")
-    lines.append(f"Filtre : {dict(ORGANIZER_VIEWS)[summary.view]} · {summary.view_count} groupe(s)")
+    lines.append(f"Filtre : {dict(ORGANIZER_VIEWS).get(summary.view, 'inconnu')} · {summary.view_count} groupe(s)")
     lines.append(f"Sur cette page : {summary.page_examined_groups} groupe(s) examinés, "
                  f"{summary.page_verified_groups} vérifiés physiquement · "
                  f"{summary.page_rename_advice} avis nom/classement · "

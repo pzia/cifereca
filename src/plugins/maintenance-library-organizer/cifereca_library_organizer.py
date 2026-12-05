@@ -36,7 +36,7 @@ _REASONS = {
 
 def display(page):
     if type(page) is not OrganizerPageAdvice or page.mutation_authorized is not False:
-        return "Revue indisponible ou contexte modifié. Aucun constat d’absence."
+        return "Revue indisponible ou contexte modifié. Relancer explicitement la revue. Aucun constat d’absence."
     lines = [
         f"Page {page.page} · {page.placement_count} placements SQL · {page.group_count} groupes",
         "Aperçu partiel du nommage et des catégories déclarées dans l’OPF ; aucun classement exécuté.",
@@ -64,7 +64,7 @@ def display(page):
                 lines.append("  " + _REASONS[file.classified_reason])
         if group.keeper:
             lines.append("Copie recommandée à conserver : " + group.keeper)
-    if not page.groups:
+    if not page.groups and page.summary is None:
         lines.append("Aucun groupe enregistré dans cette page de l’inventaire SQL.")
     if page.eligible:
         lines.extend(("", "« Tout accepter (avis) » ne sélectionne que des recommandations, "
@@ -333,7 +333,8 @@ class OrganizerPlugin:
 
         def render(page, busy):
             start.set_sensitive(not busy)
-            review_view.set_sensitive(not busy)
+            review_view.set_sensitive(not busy and not (
+                page is not None and (page.selected or page.dry_run_state)))
             following.set_sensitive(not busy and page is not None and page.has_more
                                     and not page.selected and not page.dry_run_state)
             accept.set_sensitive(not busy and page is not None and bool(page.eligible) and not page.selected and not page.dry_run_state)
@@ -345,9 +346,9 @@ class OrganizerPlugin:
                        for group in page.groups for f in group.files):
                     simulation_scope.append("rename-only", "Renommages sans collision observée (page)")
                 for index, group in enumerate(page.groups):
-                    if (group.keeper or any(
+                    if (group.keeper or (group.copies == 1 and any(
                             f.reason == "rename_advice_only" or f.classified_path
-                            for f in group.files)):
+                            for f in group.files))):
                         simulation_scope.append(str(index), f"Groupe {index + 1}")
             simulation_scope.set_active_id(
                 "rename-only" if page is not None and page.dry_run_rename_only
@@ -370,6 +371,14 @@ class OrganizerPlugin:
             )
 
         controller = self.controller(host, render)
+
+        def filter_changed(_widget):
+            # A different filter is a different review, not a way to reuse
+            # old advice. The button explicitly starts the new snapshot.
+            if controller.page is not None or controller.busy:
+                controller.cancel()
+
+        review_view.connect("changed", filter_changed)
         start.connect("clicked", lambda _b: controller.request(
             "preview", view=review_view.get_active_id()))
         following.connect("clicked", lambda _b: controller.request("next"))
