@@ -16,7 +16,7 @@ contract_tests = ["src/plugins/constellations/tests/test_constellations.py", "si
 failure_tests = ["src/plugins/constellations/tests/test_constellations_malformed_rows_p1.py"]
 gtk_scenarios = ["e2e/constellations_detail_probe.py"]
 data = ["local-library", "specialized-seed"]
-gap = "Moteur réel : identité, nœud isolé, classement et promenades ; chargement du jeu éditorial dans la vraie UI à vérifier"
+gap = "Le moteur exerce l'identité, le nœud isolé, le classement et les promenades. Le chargement du jeu éditorial dans la vraie UI reste à vérifier"
 
 [package.diagnostics-page]
 contract_tests = ["src/plugins/diagnostics-page/tests/test_contract_039.py"]
@@ -48,8 +48,9 @@ gap = "États vide/partiel/erreur identités à recetter"
 [package.literary-criticism]
 contract_tests = ["simulation/tests/test_editorial_http_service.py", "simulation/tests/test_editorial_scenarios.py"]
 failure_tests = ["src/plugins/literary-criticism/tests/test_secure_feed_transport.py", "simulation/tests/test_editorial_scenarios.py"]
+gtk_scenarios = ["simulation/tests/test_editorial_http_service.py"]
 data = ["specialized-seed"]
-gap = "Flux RSS/JSON Feed locaux, déduplication, éditions ambiguës et distinction vide/invalide ; raccordement aux abonnements, au cache applicatif et à GTK à vérifier"
+gap = "Flux RSS/JSON Feed, déduplication, éditions ambiguës et distinction vide/invalide. Le widget GTK exerce le cache réel via une source injectée. Abonnements et démarrage depuis la fenêtre principale à qualifier"
 
 [package.maintenance-library-audit]
 contract_tests = ["src/plugins/maintenance-library-audit/tests/test_contract_039.py"]
@@ -111,7 +112,7 @@ gap = "Affinité, aucune recommandation, données partielles, performance"
 contract_tests = ["src/plugins/status-page/tests/test_status_page.py"]
 gtk_scenarios = ["src/plugins/status-page/tests/test_status_page.py"]
 data = []
-gap = "Page locale : route et brokers ; widgets GTK avec snapshots synthétiques, changement de portée et rejet d'un résultat tardif. Aucun profil dataset ni parcours de la fenêtre complète référencé"
+gap = "Page locale avec témoins de route et de brokers. Les widgets GTK couvrent les snapshots synthétiques, le changement de portée et le rejet d'un résultat tardif. Aucun profil dataset ni parcours de la fenêtre complète référencé"
 
 [package.runtime-kobo-adept]
 contract_tests = ["simulation/tests/test_adept_profile_simulation.py"]
