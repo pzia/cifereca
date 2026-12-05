@@ -164,6 +164,10 @@ def test_native_zero_refuses_unqualified_or_contradictory_evidence(body):
 @pytest.mark.parametrize("image,href,expected", [
     ("https://couverture.numilog.com/9781234567890_GRANDE.jpg", "/1409/Catalog/Book/101/titre",
      "https://couverture.numilog.com/9781234567890_GRANDE.jpg"),
+    ("https://couverture.numilog.com/9781234567890_TRESGRANDE.jpg", "/1409/Catalog/Book/101/titre",
+     "https://couverture.numilog.com/9781234567890_TRESGRANDE.jpg"),
+    ("https://couverture.numilog.com/9781234567890_TRESGRANDE.jpg?token=private", "/1409/Catalog/Book/101/titre", None),
+    ("https://couverture.numilog.com/9781234567890_TRESGRANDE.jpg", "/1409/Catalog/Book/101/other", None),
     ("/1409/Covers/first.png", "/1409/Catalog/Book/101/titre",
      "https://www.biblioaccess.com/1409/Covers/first.png"),
     ("/1717/Covers/first.png", "/1409/Catalog/Book/101/titre", None),
@@ -182,7 +186,7 @@ def test_catalogue_cover_exact_anchor_without_detail_get(tmp_path, image, href, 
 
     calls = []
     title = "/1409/Catalog/Book/101/titre"
-    body = _layout(_title(title, "Titre 101") + f'<a href="{href}"><img src="{image}"></a>')
+    body = _layout(_title(title, "Titre 101") + f'<a href="{href}"><img class="img-fluid" src="{image}"></a>')
     def handler(request):
         calls.append(request)
         if redirect and request.url.path.endswith("SearchResultSummary"):
@@ -237,3 +241,16 @@ def test_summary_cover_ambiguity_or_absence_preserves_public_title(extra, expect
     assert observation.book_ids == ("101",)
     assert dict(observation.book_images) == ({"101": expected} if expected else {})
     assert observation.completeness == "partial"
+
+
+@pytest.mark.parametrize("suffix,accepted", [
+    ("GRANDE.jpg", True), ("TRESGRANDE.jpg", True), ("PETITE.jpg", False),
+    ("TRESGRANDE.jpg?token=x", False), ("TRESGRANDE.jpg#x", False),
+    ("TRESGRANDE.JPG", False), ("TRESGRANDE.jpg/other", False),
+])
+def test_catalogue_extension_never_changes_myloans_default(suffix, accepted):
+    from biblioaccess_scraping_coordinates import public_numilog_cover_url, public_catalogue_cover_url
+
+    uri = "https://couverture.numilog.com/9781234567890_" + suffix
+    assert public_catalogue_cover_url(search_summary_url("roman"), uri) == (uri if accepted else None)
+    assert public_numilog_cover_url(uri) == (uri if suffix == "GRANDE.jpg" else None)

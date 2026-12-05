@@ -363,10 +363,12 @@ class GutenbergSession(ProviderSession):
 
     def _require_contact(self) -> None:
         if not self.contact:
+            _LOG.info("TRACE gutenberg request skipped reason=contact_missing")
             raise ProviderConfigurationError(
                 "Project Gutenberg : configurez une adresse e-mail ou URL de contact pour le User-Agent OPDS."
             )
         if "\r" in self.contact or "\n" in self.contact:
+            _LOG.info("TRACE gutenberg request skipped reason=contact_invalid")
             raise ProviderConfigurationError("Project Gutenberg : contact User-Agent invalide")
 
     def _diagnostic(self, *args: Any, **kwargs: Any) -> None:
@@ -885,10 +887,20 @@ class GutenbergSession(ProviderSession):
         content_types: tuple[str, ...] = (),
     ) -> ProviderSearchResponse:
         """One anonymous descriptive page; the ordinary offer API is unchanged."""
-        if not (self.connected and self.credential_id == "__public__"
-                and type(self.credentials) is dict and not self.credentials
-                and type(self._accounts) is list and not self._accounts
-                and self.opds_search_url == DEFAULT_OPDS_SEARCH_URL):
+        # Closed reasons only: never record a credential, contact, query or URL.
+        reason = None
+        if not self.connected:
+            reason = "not_connected"
+        elif self.credential_id != "__public__":
+            reason = "not_public_singleton"
+        elif type(self.credentials) is not dict or self.credentials:
+            reason = "credentials_present"
+        elif type(self._accounts) is not list or self._accounts:
+            reason = "accounts_present"
+        elif self.opds_search_url != DEFAULT_OPDS_SEARCH_URL:
+            reason = "noncanonical_endpoint"
+        if reason is not None:
+            _LOG.info("TRACE gutenberg documentary search skipped reason=%s", reason)
             return ProviderSearchResponse([], partial=True)
         warnings = []
         self.last_search_warnings = warnings
