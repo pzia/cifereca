@@ -238,14 +238,18 @@ def test_native_organizer_only_runs_on_click_and_rejects_stale_delivery(store, t
     host = NS(service=service, _closed=False, _route_display_token=object(),
               _identity_context_generation=1, action_button=lambda label, _: Button(label),
               runner=NS(submit=lambda *args, **kwargs: tasks.append(args)))
+    class Combo(Button):
+        def append(self, key, label): pass
+        def set_active_id(self, key): self.active = key
+        def get_active_id(self): return self.active
     gtk = NS(Box=lambda **kw: Container(), Orientation=NS(HORIZONTAL=0),
-             Button=Button, Label=Label)
+             Button=Button, Label=Label, ComboBoxText=Combo)
     adw = NS(PreferencesGroup=Container, ActionRow=Container)
     box = Container()
     assert add_library_organizer_line(host, box, Gtk=gtk, Adw=adw)
-    group, actions, detail = box.children
+    group, view, actions, detail = box.children
     start, = group.children[0].children
-    following, accept = actions.children
+    following, accept, cancel = actions.children
     assert not tasks and not detail.visible and not accept.sensitive
     start.click()
     start.click()
@@ -260,8 +264,10 @@ def test_native_organizer_only_runs_on_click_and_rejects_stale_delivery(store, t
     else:
         assert "Copie recommandée" in detail.text and accept.sensitive
         accept.click()
+        assert len(tasks) == 2 and not following.sensitive
+        tasks[1][2](tasks[1][1]())
         assert "1 sélectionnés" in detail.text and not accept.sensitive
-        assert len(tasks) == 1 and not following.sensitive
+        assert not following.sensitive
 
 
 @pytest.mark.parametrize("unavailable", ["sqlite_connection", "profile_binding"])
@@ -343,3 +349,91 @@ def test_single_local_rename_observation_does_not_relax_shared_inventory(store, 
     else:
         assert plan.entries == () and page["groups"][0]["status"] == "blocked"
     assert rows(store) == before and path.is_file()
+
+
+def test_filtered_snapshot_keeps_exact_first_page_and_scope(store, tmp_path):
+    from cifereca.core.library_organizer_plan import prepare_organizer_dry_run
+    root = tmp_path / "library"
+    register(store, "A", "seller", "card-A")
+    for i in range(5):
+        _put_epub(store, root, f"Acquisitions/blocked-{i}.epub",
+                  metadata=META.replace("Roman commun", f"Blocked {i}"))
+    with store._lock, store._connect() as db:
+        db.execute("UPDATE placements SET state='missing' WHERE identity_id='A'")
+    _, pid = _put_epub(store, root, "Acquisitions/old.epub", provider_id="local")
+    service = _service(store, root)
+    scope = review.admit_organizer_review(service)
+    before = rows(store)
+    page = review.run_organizer_review(service, scope, view="rename")
+    assert page is not None
+    summary = page["summary"]
+    assert summary.group_count == summary.placement_count == 6
+    assert summary.rename_candidates == summary.local_rename_candidates == 1
+    assert summary.keeper_candidates == 0 and summary.blocked_groups == 5
+    assert summary.view_count == summary.page_group_count == summary.page_verified_groups == 1
+    assert page["review_anchor"].view == "rename" and page["next_cursor"] is None
+    assert review.run_organizer_review(service, scope, cursor=page["review_anchor"]) == page
+    assert review.run_organizer_review(service, scope, cursor=page["review_anchor"],
+                                       view="keeper") is None
+    plan = prepare_organizer_dry_run(scope, page, confirmed=True)
+    assert plan is not None and plan.executable is False and plan.anchor.view == "rename"
+    assert plan.entries and all(entry.placement_id == pid for entry in plan.entries)
+    empty = review.run_organizer_review(service, scope, view="keeper")
+    assert empty["summary"].view_count == 0 and empty["groups"] == ()
+    assert empty["summary"].group_count == 6 and not empty["keeper_advice"].eligible
+    assert review.run_organizer_review(service, scope, view="rename", cancelled=lambda: True) is None
+    assert rows(store) == before
+
+
+def test_sql_projection_mixed_1434_654_and_zero_candidates():
+    from cifereca.core.canonical_placement_inventory import (
+        CanonicalPlacementInventory as Inventory, CanonicalPlacementInventoryGroup as Group,
+        CanonicalPlacementInventoryRow as Row,
+    )
+    from cifereca.core.library_organizer_inventory import project_organizer_inventory
+    groups = []
+    for i in range(654):
+        copies = 1 if i < 100 else 2 if i < 428 else 3
+        if i < 20 or 100 <= i < 130:
+            status, reason = "blocked", "placement_or_artifact_unverified"
+        elif 20 <= i < 40 or 130 <= i < 160:
+            status, reason = "blocked", "catalogue_scope_mismatch"
+        elif 40 <= i < 60 or 160 <= i < 340:
+            status, reason = "blocked", "placement_recovery_required"
+        elif 60 <= i < 80 or 340 <= i < 570:
+            status, reason = "blocked", "legacy_source_scope_unbound"
+        elif i < 100:
+            status, reason = "unique", "single_registered_placement"
+        else:
+            status, reason = "candidate_review", "physical_and_reference_review_required"
+        local = 60 <= i < 70
+        groups.append(Group(str(i), tuple(Row(
+            f"{i}-{j}", "missing" if reason == "placement_recovery_required" and j == 0
+            else "present", local, reason == "legacy_source_scope_unbound")
+            for j in range(copies)), status, reason))
+    inventory = Inventory("partial", tuple(groups), 1434)
+    local = lambda g: 60 <= int(g.artifact_id) < 70
+    for view, expected in (("all", 654), ("rename", 30), ("keeper", 84),
+                           ("candidates", 114), ("blocked", 540)):
+        summary, selected = project_organizer_inventory(
+            inventory, view=view, local_rename=local, max_copies=8)
+        assert summary.view_count == len(selected) == expected
+        assert summary.group_count == 654 and summary.placement_count == 1434
+        assert sum(g for _, g, _ in summary.reasons) == 654
+        assert sum(p for _, _, p in summary.reasons) == 1434
+        assert summary.rename_candidates == 30 and summary.keeper_candidates == 84
+        assert summary.local_rename_candidates == 10 and summary.blocked_groups == 540
+        assert summary.page_verified_groups == summary.page_keeper_advice == 0
+        if view == "keeper":
+            assert selected[0].artifact_id == "570"
+    from dataclasses import replace
+    zero = Inventory("partial", tuple(replace(g, status="blocked",
+                reason="legacy_source_scope_unbound") for g in groups), 1434)
+    summary, selected = project_organizer_inventory(
+        zero, view="candidates", local_rename=lambda g: False, max_copies=8)
+    assert not selected and summary.blocked_groups == 654 and summary.group_count == 654
+    summary, selected = project_organizer_inventory(
+        Inventory("over_budget"), view="all", local_rename=local, max_copies=8)
+    assert summary.status == "over_budget" and summary.group_count is None and not selected
+    assert project_organizer_inventory(inventory, view="all", local_rename=local,
+                                       max_copies=8, cancelled=lambda: True) is None

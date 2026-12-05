@@ -101,3 +101,29 @@ def test_select_all_rechecks_physical_evidence_even_when_sql_is_unchanged(store,
     assert broker.select_all_advice(token=page.token, confirmed=True) is None
     assert rows(store) == before
     assert keeper.is_file()
+
+
+def test_cancel_signals_without_waiting_for_review_lock(store, tmp_path):
+    from threading import Event, Thread
+    root, _ = setup_copies(store, tmp_path, (
+        "Acquisitions/opaque.pdf", "Livres/Autrice/Autrice - Roman.pdf",
+    ))
+    broker = LibraryOrganizerReadBrokerImpl(_service(store, root))
+    page = broker.preview(identity_id="A", confirmed=True, view="keeper")
+    assert page is not None and page.eligible
+    done = Event()
+    def cancel():
+        broker.cancel(token=page.token)
+        done.set()
+    with broker._lock:
+        thread = Thread(target=cancel, daemon=True)
+        thread.start()
+        assert done.wait(2), "cancel blocked on physical-review lock"
+        assert broker._review_cancel.is_set()
+    thread.join(2)
+    assert broker.select_all_advice(token=page.token, confirmed=True) is None
+    replacement = broker.preview(identity_id="A", confirmed=True, view="keeper")
+    assert replacement is not None and replacement.token != page.token
+    broker.cancel(token=page.token)
+    assert not broker._review_cancel.is_set()
+    assert broker.select_all_advice(token=replacement.token, confirmed=True) is not None

@@ -51,9 +51,28 @@ class LibraryOrganizerReadBrokerImpl:
         self._lock = threading.Lock()
         self._active = None
         self._dry_run = None
+        # A tiny independent gate signals exact-token revocation without
+        # waiting for a worker holding the review/Storage lock.
+        self._cancel_gate = threading.Lock()
+        self._review_cancel = threading.Event()
+        self._cancel_target = None
+
+    def _new_review(self):
+        with self._cancel_gate:
+            self._review_cancel.set()
+            self._review_cancel = threading.Event()
+            self._cancel_target = None
+
+    def _publish_token(self, token):
+        with self._cancel_gate:
+            if self._review_cancel.is_set():
+                return False
+            self._cancel_target = token
+            return True
 
     def _project(self, scope, result, stamp):
         if (type(result) is not dict or result.get("mutation_authorized") is not False
+                or self._review_cancel.is_set()
                 or not scope.bound() or sqlite_source_stamp(scope.database) != stamp):
             return None
         page = OrganizerPageAdvice(
@@ -70,7 +89,10 @@ class LibraryOrganizerReadBrokerImpl:
             eligible=len(result["keeper_advice"].eligible), selected=0,
             has_more=result["next_cursor"] is not None,
             inventory_status=result["inventory_status"],
+            summary=result["summary"],
         )
+        if not self._publish_token(page.token):
+            return None
         self._dry_run = None
         self._active = (scope, result, stamp, page)
         return page
@@ -78,7 +100,7 @@ class LibraryOrganizerReadBrokerImpl:
     def _current(self, token):
         if (type(token) is not str or len(token) != 64
                 or any(ch not in "0123456789abcdef" for ch in token)
-                or self._active is None):
+                or self._active is None or self._review_cancel.is_set()):
             return None
         scope, result, stamp, page = self._active
         if token != page.token:
@@ -87,26 +109,33 @@ class LibraryOrganizerReadBrokerImpl:
             self._dry_run = None
             self._active = None
             return None
-        return self._active
+        return None if self._review_cancel.is_set() else self._active
 
-    def preview(self, *, identity_id, confirmed=False):
+    def preview(self, *, identity_id, confirmed=False, view="all", cancelled=None):
         if confirmed is not True or type(identity_id) is not str:
             return None
         with self._lock:
             self._active = None
             self._dry_run = None
+            self._new_review()
+            def stopped():
+                return self._review_cancel.is_set() or (
+                    cancelled is not None and cancelled() is not False)
             try:
+                if stopped():
+                    return None
                 scope = admit_organizer_review(self._service)
                 if scope is None or scope.identity != identity_id or not scope.bound():
                     return None
                 stamp = sqlite_source_stamp(scope.database)
                 if stamp is None:
                     return None
-                return self._project(scope, run_organizer_review(self._service, scope), stamp)
+                result = run_organizer_review(self._service, scope, view=view, cancelled=stopped)
+                return None if stopped() else self._project(scope, result, stamp)
             except Exception:
                 return None
 
-    def next_page(self, *, token, confirmed=False):
+    def next_page(self, *, token, confirmed=False, cancelled=None):
         if confirmed is not True:
             return None
         with self._lock:
@@ -115,11 +144,15 @@ class LibraryOrganizerReadBrokerImpl:
                 if active is None:
                     return None
                 scope, result, stamp, page = active
-                if not page.has_more:
+                if not page.has_more or page.selected or page.dry_run_state:
                     return None
                 self._active = None
-                return self._project(scope, run_organizer_review(
-                    self._service, scope, cursor=result["next_cursor"]), stamp)
+                def stopped():
+                    return self._review_cancel.is_set() or (
+                        cancelled is not None and cancelled() is not False)
+                fresh = run_organizer_review(
+                    self._service, scope, cursor=result["next_cursor"], cancelled=stopped)
+                return None if stopped() else self._project(scope, fresh, stamp)
             except Exception:
                 self._active = None
                 return None
@@ -149,7 +182,8 @@ class LibraryOrganizerReadBrokerImpl:
                             ) != review):
                         self._active = None
                         return None
-                selected = select_organizer_keeper_advice(scope, result, confirmed=True)
+                selected = select_organizer_keeper_advice(
+                    scope, result, confirmed=True, cancelled=self._review_cancel.is_set)
                 if (selected is None or selected.executable is not False
                         or self._current(token) is None):
                     self._active = None
@@ -174,13 +208,15 @@ class LibraryOrganizerReadBrokerImpl:
                 if confirm:
                     if page.dry_run_state != "prepared" or self._dry_run is None:
                         return None
-                    plan = confirm_organizer_dry_run(scope, report, self._dry_run, confirmed=True)
+                    plan = confirm_organizer_dry_run(
+                        scope, report, self._dry_run, confirmed=True,
+                        cancelled=self._review_cancel.is_set)
                 else:
                     if page.dry_run_state not in ("", "empty"):
                         return None
                     plan = prepare_organizer_dry_run(
                         scope, report, confirmed=True, group_index=group_index,
-                        rename_only=rename_only)
+                        rename_only=rename_only, cancelled=self._review_cancel.is_set)
                 if (plan is None or (not plan.entries and not plan.rename_only)
                         or plan.executable is not False
                         or plan.confirmed is not confirm or self._current(token) is None):
@@ -193,6 +229,9 @@ class LibraryOrganizerReadBrokerImpl:
                     dry_run_excluded=plan.excluded_count,
                     dry_run_entries=tuple(OrganizerDryRunAdvice(
                         e.operation, e.current, e.proposed, e.state) for e in plan.entries))
+                if not self._publish_token(updated.token):
+                    self._active = self._dry_run = None
+                    return None
                 self._dry_run = plan if plan.entries else None
                 self._active = (scope, report, stamp, updated)
                 return updated
@@ -233,6 +272,7 @@ class LibraryOrganizerReadBrokerImpl:
             # Consume only the private handoff; the visible simulation stays
             # read-only and may still be cancelled or revised.
             self._dry_run = None
+            cancellation = self._review_cancel
 
         revoked = False
 
@@ -245,7 +285,7 @@ class LibraryOrganizerReadBrokerImpl:
                 revoked = True
                 return False
             try:
-                if revoked:
+                if revoked or cancellation.is_set():
                     return False
                 expected = stamp if receipt_stamp is None else receipt_stamp
                 active = self._active
@@ -260,7 +300,7 @@ class LibraryOrganizerReadBrokerImpl:
                     valid = False
                 if not valid:
                     revoked = True
-                return valid and not revoked
+                return valid and not revoked and not cancellation.is_set()
             finally:
                 self._lock.release()
 
@@ -280,7 +320,8 @@ class LibraryOrganizerReadBrokerImpl:
                     return None
                 anchor = report["review_anchor"]
                 fresh = run_organizer_review(
-                    scope.service, scope, cursor=anchor if anchor.offset else None)
+                    scope.service, scope, cursor=anchor,
+                    cancelled=self._review_cancel.is_set)
                 if fresh != report or self._current(token) is None:
                     self._active = self._dry_run = None
                     return None
@@ -292,14 +333,26 @@ class LibraryOrganizerReadBrokerImpl:
                 return None
 
     def cancel(self, *, token):
-        with self._lock:
-            if (type(token) is str and self._active is not None
-                    and self._active[3].token == token):
-                self._active = self._dry_run = None
+        # The target remains registered even while next_page temporarily
+        # clears _active. A stale token cannot cancel a later page.
+        with self._cancel_gate:
+            if type(token) is not str or token != self._cancel_target:
+                return
+            cancellation = self._review_cancel
+            cancellation.set()
+        if self._lock.acquire(blocking=False):
+            try:
+                if self._review_cancel is cancellation:
+                    self._active = self._dry_run = None
+            finally:
+                self._lock.release()
 
     def revoke(self):
         """Host-only lifetime boundary; not part of the public protocol."""
+        with self._cancel_gate:
+            self._review_cancel.set()
         with self._lock:
+            self._new_review()
             self._active = self._dry_run = None
 
 

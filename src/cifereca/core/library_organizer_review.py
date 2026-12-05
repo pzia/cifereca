@@ -512,7 +512,7 @@ def run_organizer_review(service, scope, *, cursor=None, view="all", cancelled=N
             return None
         summary = replace(summary, page_group_count=len(reports),
                           page_examined_groups=sum(bool(g["files"]) for g in reports),
-                          page_verified_groups=sum(g["physical_verified"] for g in reports),
+                          page_verified_groups=sum(g.get("physical_verified", False) for g in reports),
                           page_rename_advice=sum(g["copies"] == 1 and any(
                               f["reason"] == "rename_advice_only" or f.get("classified_path_advice")
                               for f in g["files"]) for g in reports),
@@ -531,13 +531,15 @@ def run_organizer_review(service, scope, *, cursor=None, view="all", cancelled=N
         return None
 
 
-def select_organizer_keeper_advice(scope, result, *, confirmed=False):
+def select_organizer_keeper_advice(scope, result, *, confirmed=False, cancelled=None):
     """Explicit selection of reviewed ADVICE only; never a mutation plan."""
     if (confirmed is not True or type(scope) is not OrganizerScope
             or not scope.bound() or type(result) is not dict
             or result.get("mutation_authorized") is not False):
         return None
     try:
+        if cancelled is not None and cancelled() is not False:
+            return None
         anchor = result.get("review_anchor")
         if (type(anchor) is not OrganizerCursor or anchor.scope is not scope
                 or sqlite_source_stamp(scope.database) != anchor.stamp):
@@ -554,7 +556,8 @@ def select_organizer_keeper_advice(scope, result, *, confirmed=False):
         eligible = {choice.artifact_id for choice in original.eligible}
         for review in reviews:
             if review.artifact_id in eligible:
-                if (not scope.bound()
+                if ((cancelled is not None and cancelled() is not False)
+                        or not scope.bound()
                         or sqlite_source_stamp(scope.database) != anchor.stamp
                         or review_canonical_keeper(
                             scope.storage, library_root=scope.root,
@@ -562,8 +565,8 @@ def select_organizer_keeper_advice(scope, result, *, confirmed=False):
                         ) != review):
                     return None
         selected = preview_keeper_bulk(reviews, identity_id=scope.identity, accept_all=True)
-        return (selected if scope.bound()
-                and sqlite_source_stamp(scope.database) == anchor.stamp else None)
+        return (selected if (cancelled is None or cancelled() is False)
+                and scope.bound() and sqlite_source_stamp(scope.database) == anchor.stamp else None)
     except Exception:
         # Advice selection is read-only. A failed SQLite/physical recheck or
         # a revoked/malformed private preview must never escape to CoreUI.
