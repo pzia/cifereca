@@ -20,6 +20,7 @@ class _UiHost:
         self.window = window
         self._action_context = action_context
         self._status_page = False
+        self._agent_dossier_route = None
         self._performance_generation = getattr(window, "_shell_page_rebuild_token", None)
     def _window_alive(self) -> bool:
         return not getattr(self.window, "_closed", False)
@@ -120,16 +121,17 @@ class _UiHost:
         return confirm_recipe(self, option, view, completed)
 
     def open_agent_dossier(self, view) -> bool:
-        """Optional trusted Status export entry; no plugin-supplied scope or bytes."""
-        if (not self._status_page or not self._window_alive()
-                or getattr(view, "route", None) != "status"
+        """Open the shell assistant for the route assigned to this host."""
+        if (self._agent_dossier_route is None or not self._window_alive()
+                or getattr(view, "route", None) != self._agent_dossier_route
                 or getattr(self.window, "_shell_page_rebuild_token", None) is not self._performance_generation):
             return False
         from .agent_dossier_dialog import open_agent_dossier
         return open_agent_dossier(self.window, view)
 
     def dismiss_agent_dossier(self, view) -> None:
-        if self._status_page:
+        if (self._agent_dossier_route is not None
+                and getattr(view, "route", None) == self._agent_dossier_route):
             from .agent_dossier_dialog import dismiss_agent_dossier
             dismiss_agent_dossier(self.window, view)
 

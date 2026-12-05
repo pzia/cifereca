@@ -94,9 +94,10 @@ def rebuild_plugin_pages(window, *, Gtk, Pango, clear_box, resolve_pages) -> Non
                 and page.group == "configuration" and page.priority <= 0
             )
             page_host = host
-            if page.route == "status":
+            if page.route in ("status", "diagnostics"):
                 page_host = window._UiHost(window)
-                page_host._status_page = True
+                page_host._agent_dossier_route = page.route
+                page_host._status_page = page.route == "status"
             widget = (
                 retained_plugins
                 if core_plugins_route and retained_plugins is not None

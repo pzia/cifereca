@@ -181,6 +181,46 @@ def test_assistant_requires_live_mounted_page(host):
 
 
 
+def test_diagnostics_host_only_admits_its_current_view(host, monkeypatch):
+    gi = pytest.importorskip("gi")
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from cifereca.gui import agent_dossier_dialog
+    from cifereca.gui.plugin_ui_host import _UiHost
+
+    window, dispatcher, _ = host
+    diagnostics = _UiHost(window)
+    diagnostics._agent_dossier_route = "diagnostics"
+    shared = _UiHost(window)
+    assert not diagnostics.open_agent_dossier(dispatcher.current_view("status"))
+    assert not diagnostics.confirm_status_recipe(None, None, None)
+
+    presented, closed = [], []
+
+    def dialog(_window, view, **_widgets):
+        return SimpleNamespace(view=view, present=lambda: presented.append(view),
+                               close=lambda: closed.append(view))
+
+    monkeypatch.setattr(agent_dossier_dialog, "_DossierDialog", dialog)
+    dispatcher.show("diagnostics")
+    stale = dispatcher.current_view("diagnostics")
+    dispatcher.show("status")
+    dispatcher.show("diagnostics")
+    view = dispatcher.current_view("diagnostics")
+    assert not diagnostics.open_agent_dossier(stale)
+    assert not shared.open_agent_dossier(view)
+    assert diagnostics.open_agent_dossier(view)
+    assert presented == [view]
+
+    window._shell_page_rebuild_token = object()
+    diagnostics.dismiss_agent_dossier(stale)
+    assert not closed
+    diagnostics.dismiss_agent_dossier(view)
+    assert closed == [view]
+    window._agent_dossier_dialog = None
+    assert not diagnostics.open_agent_dossier(view)
+
+
 class Widget:
     def __init__(self, **kwargs):
         self.handlers = {}
