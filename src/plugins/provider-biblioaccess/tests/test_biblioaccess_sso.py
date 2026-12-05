@@ -960,6 +960,46 @@ def test_five_complete_myloans_rows_claim_single_digital_branch():
         session.close()
 
 
+@pytest.mark.parametrize("armed,expired", [(True, False), (False, False), (True, True)])
+def test_myloans_trace_boundary_wraps_only_the_existing_read(armed, expired):
+    from cifereca.diagnostic_task_context import (
+        arm_loan_inventory_trace, diagnostic_task_reference, diagnostic_task_scope,
+        finish_loan_inventory_trace,
+    )
+
+    session, client, calls = _synced_session(expired=expired)
+    account, = session.connect()
+    account.identity_id = "identity-a"
+    read = client.read_authenticated_loans
+    observed_refs = []
+
+    def observe_read():
+        observed_refs.append(diagnostic_task_reference())
+        return read()
+
+    client.read_authenticated_loans = observe_read
+    try:
+        with diagnostic_task_scope():
+            parent = diagnostic_task_reference()
+            if armed:
+                arm_loan_inventory_trace(parent)
+            if expired:
+                with pytest.raises(mod.ProviderCapabilityError, match="loan_inventory_unavailable"):
+                    session.loan_inventory_snapshot(account)
+            else:
+                result = session.loan_inventory_snapshot(account)
+                assert result.status == "success" and len(result.loans) == 1
+
+            read_ref, = observed_refs
+            assert diagnostic_task_reference() == parent
+            assert (read_ref != parent) is armed
+            expected_ref = read_ref if armed and not expired else None
+            assert finish_loan_inventory_trace(parent) == (armed, expected_ref)
+        assert calls.count("live_loans") == 1 and calls.count("post") == 1
+    finally:
+        session.close()
+
+
 def test_in_flight_account_identity_change_fails_closed_and_revokes_jar():
     session, client, calls = _synced_session()
     account, = session.connect()
