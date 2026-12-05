@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from cifereca.plugin_api import UiPageContribution
+from cifereca.plugin_api.page_lifecycle import PageLifecycleV1
 from cifereca.plugin_api.version_inventory import version_inventory
 from diagnostics_ai import llm_destination, prepare_analysis, analyze_with_consent, export_analysis_json
 from diagnostics_explorer import (
@@ -539,6 +540,40 @@ class DiagnosticsPagePlugin:
             ("reports", "Rapports et vérifications", reports_tab),
         ):
             sections.add_titled(content, key, title)
+        open_dossier = getattr(host, "open_agent_dossier", None)
+        dismiss_dossier = getattr(host, "dismiss_agent_dossier", None)
+        if callable(open_dossier) and callable(dismiss_dossier):
+            exports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            dossier_button = Gtk.Button(label="Dossier agents…", halign=Gtk.Align.START)
+            dossier_button.set_sensitive(False)
+            exports_tab.append(dossier_button)
+            sections.add_titled(exports_tab, "exports", "Exports")
+            dossier_view = None
+
+            def clear_dossier_view(*_args):
+                nonlocal dossier_view
+                previous, dossier_view = dossier_view, None
+                dossier_button.set_sensitive(False)
+                if previous is not None:
+                    dismiss_dossier(previous)
+
+            def show_dossier_view(view):
+                nonlocal dossier_view
+                clear_dossier_view()
+                if view.is_current() and self._page_root is page_root and self.diagnostics is broker:
+                    dossier_view = view
+                    dossier_button.set_sensitive(True)
+
+            def request_dossier(_button):
+                if (dossier_view is not None and dossier_view.is_current()
+                        and self._page_root is page_root and self.diagnostics is broker):
+                    if not open_dossier(dossier_view):
+                        host.toast("Dossier agents indisponible pour cette vue")
+
+            dossier_button.connect("clicked", request_dossier)
+            page_root.cifereca_page_lifecycle_v1 = PageLifecycleV1(
+                clear_dossier_view, show_dossier_view, clear_dossier_view,
+            )
         sections.set_visible_child_name("journals")
         switcher = Gtk.StackSwitcher()
         switcher.set_stack(sections)

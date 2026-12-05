@@ -47,6 +47,59 @@ def spin_until(condition, seconds=8):
     raise AssertionError("GTK event did not complete")
 
 
+def test_diagnostics_exports_uses_only_the_current_mounted_view():
+    from cifereca.gui.page_lifecycle_controller import PageLifecycleDispatcher
+
+    calls = []
+
+    class DossierHost(Host):
+        def open_agent_dossier(self, view):
+            calls.append(("open", view))
+            return True
+
+        def dismiss_agent_dossier(self, view):
+            calls.append(("dismiss", view))
+
+    Gtk.init()
+    host = DossierHost()
+    plugin = page_module.DiagnosticsPagePlugin().activate(Context(SelectionBroker(), SelectionTasks()))
+    page = plugin._build(host)
+    dispatcher = PageLifecycleDispatcher(lambda: True, pytest.fail)
+    dispatcher.context_changed("alpha", None)
+    assert dispatcher.mount("diagnostics", page)
+    button = next(widget for widget in walk(page)
+                  if isinstance(widget, Gtk.Button) and widget.get_label() == "Dossier agents…")
+    try:
+        button.emit("clicked")
+        assert calls == []
+        dispatcher.show("diagnostics")
+        assert button.get_sensitive() and calls == []
+        button.emit("clicked")
+        action, first = calls[-1]
+        assert action == "open" and first.identity_id == "alpha" and first.is_current()
+
+        dispatcher.show("status")
+        button.emit("clicked")
+        assert len(calls) == 1 and not first.is_current()
+        dispatcher.show("diagnostics")
+        assert calls[-1][0] == "dismiss" and calls[-1][1] is first
+        button.emit("clicked")
+        _, second = calls[-1]
+        assert second.is_current() and second.generation != first.generation
+
+        dispatcher.context_changed("beta", None)
+        assert calls[-1][0] == "dismiss" and calls[-1][1] is second
+        button.emit("clicked")
+        _, latest = calls[-1]
+        assert latest.identity_id == "beta" and latest.is_current()
+        dispatcher.detach("diagnostics")
+        assert calls[-1][0] == "dismiss" and calls[-1][1] is latest
+        assert not button.get_sensitive()
+    finally:
+        dispatcher.dispose()
+        plugin.deactivate()
+
+
 def test_real_gtk_daily_journal_zip_cancel_then_accept(tmp_path, monkeypatch):
     Gtk.init()
     monkeypatch.setattr(page_module, "_readable_raw_export_folder",
