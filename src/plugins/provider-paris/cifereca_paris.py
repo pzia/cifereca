@@ -1012,6 +1012,12 @@ class ParisProviderSession(ParisSelectedDeliveryOperations, LegacyRightsResource
             raise ProviderConfigurationError("account_scope_mismatch")
         for loan in rows:
             loan.source_account_id = borrower_id or "primary"
+            # Both legacy and typed readers share this authenticated, pinned
+            # borrower scope. In particular, Core first-ACSM staging reads
+            # loans(account), not the typed snapshot. Preserve contradictory
+            # provenance for the downstream exact-scope guards to reject.
+            if loan.identity_id is None:
+                loan.identity_id = borrower_scope[1]
         return sorted(rows, key=lambda x: (x.due_at is None, x.due_at or "", x.title.casefold()))
 
     def loan_inventory_snapshot(self, account: Account) -> LoanInventorySnapshot:

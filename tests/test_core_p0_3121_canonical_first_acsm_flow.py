@@ -14,6 +14,7 @@ from cifereca import acsm_cache
 from cifereca.core.sync_coordination import synchronize_account_source
 from cifereca.models import Account, Loan
 from tests.test_core_p0_3171_canonical_sync_stage import rig, refs
+from tests.test_core_p0_8673_paris_initial_acsm import session_for
 from tests.test_core_p0_3171_atomic_publication_v14 import (
     BYTES, SHA, new_source, register,
 )
@@ -22,7 +23,7 @@ from tests.test_core_p0_3171_atomic_publication_v14 import (
 @pytest.mark.parametrize("provider_offer_available", [False, True])
 @pytest.mark.parametrize("invalid_receipt", [False, True])
 def test_canonical_paris_consumes_first_confirmed_acsm_without_second_get(
-    rig, tmp_path, invalid_receipt, provider_offer_available, monkeypatch,
+    rig, tmp_path, invalid_receipt, provider_offer_available, monkeypatch, request,
 ):
     # The selected executor verifies the SAME existing acquisition lock as
     # sync_coordination; the shared rig patches its own module only.
@@ -71,9 +72,15 @@ def test_canonical_paris_consumes_first_confirmed_acsm_without_second_get(
         provider="DILICOM", medium="digital",
         source_provider="paris", source_credential="paris-card",
         source_account_id="primary", identity_id="A",
-        due_at="2099-01-01T00:00:00Z", ebook_url=None,
+        due_at="2099-01-01T00:00:00+00:00", ebook_url=None,
     )
-    session.loans = lambda _: [loan]
+    # Exercise the actual Paris legacy reader and raw loan normalizer at
+    # the first-receipt boundary; retain the synthetic Core service and
+    # selected-right observation to isolate delivery and publication.
+    paris, _primary, _linked = session_for("paris-card", "A")
+    request.addfinalizer(paris.close)
+    paris.client.raw.update(Id=loan.id, RecordId=loan.record_id)
+    session.loans = paris.loans
     # When the later signed EbookUrl has disappeared, the selected provider
     # offers only an observed right, not a new content URL. The Core claim
     # receipt is the ONLY admissible initial fulfillment token.
