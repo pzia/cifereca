@@ -100,6 +100,10 @@ class CoreStatus:
                 self._service._account_context_epoch, health[1],
                 self._service.plugin_manager.registry_generation)
 
+    def generation_current(self, identity_id, generation):
+        """Internal export guard: same epoch as snapshot, without projection I/O."""
+        return generation is not None and self._generation(identity_id) == generation
+
     def _check_local(self):
         with self._lock:
             if self._closed:

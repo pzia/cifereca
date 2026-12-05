@@ -33,7 +33,7 @@ class _DossierDialog:
         if getattr(self.window, "_agent_dossier_dialog", None) is self:
             self.window._agent_dossier_dialog = None
         self.guard.cancel()
-        self.controller.close()
+        cancelled = self.controller.close()
         pending, self.pending = self.pending, None
         if pending is not None:
             pending.cancel()
@@ -46,6 +46,7 @@ class _DossierDialog:
                 widget.destroy()
             else:
                 widget.close()
+        return cancelled
 
     def finish(self, message=None):
         live = self.current()
@@ -201,7 +202,8 @@ class _DossierDialog:
             raise VaultError("agent_dossier_stale")
         dialog = self.Adw.MessageDialog(transient_for=self.window, modal=True,
             destroy_with_parent=True, heading=heading,
-            body="Opération locale. Annuler révoque le plan ; un ZIP déjà publié n’est pas supprimé.")
+            body="Opération locale. Annuler avant l’engagement final révoque le plan. "
+                 "Après engagement, l’écriture peut se terminer ; aucun ZIP publié n’est supprimé.")
         dialog.add_response("cancel", "Annuler")
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
@@ -209,7 +211,9 @@ class _DossierDialog:
 
         def cancelled(widget, _response):
             if self.widget is widget:
-                self.close()
+                cancelled_before_commit = self.close()
+                if cancelled_before_commit is False and not getattr(self.window, "_closed", True):
+                    self.window.toast("Publication déjà engagée ; le ZIP peut être enregistré.")
 
         dialog.connect("response", cancelled)
         dialog.present()

@@ -620,6 +620,14 @@ def test_runtime_dossier_real_core_ports_and_generation(tmp_path, monkeypatch):
 
         monkeypatch.setattr(status, "check_local", forbidden)
         monkeypatch.setattr(status, "request_recipe", forbidden)
+        snapshot = status.snapshot
+        reads = []
+
+        def counted(identity_id):
+            reads.append(identity_id)
+            return snapshot(identity_id)
+
+        monkeypatch.setattr(status, "snapshot", counted)
         args = dict(authorized=("context", "journal"), preset="all", is_current=lambda: True,
                     identity_id=identity, identity_wide_authorized=True, global_journal_authorized=True,
                     status=status, diagnostics=diagnostics)
@@ -639,5 +647,113 @@ def test_runtime_dossier_real_core_ports_and_generation(tmp_path, monkeypatch):
         with pytest.raises(VaultError, match="agent_dossier_stale"):
             _publish_plan(plan, review)
         assert not stale.exists()
+        assert reads == [identity, identity]  # one frozen snapshot per plan
         assert not (tmp_path / "capture-vault-v1").exists()
         assert core.brokers["tasks"]._executor is None
+
+
+def test_commit_revoke_before_admission_closes_publication(tmp_path):
+    from cifereca.core.agent_dossier import prepare_agent_dossier
+
+    def commit(admit):
+        assert plan.revoke() is True
+        return admit()
+
+    plan = prepare_agent_dossier(("journal",), {"journal": ("available", {"x": b"fixture"})},
+        destination=tmp_path / "agents.zip", max_bytes=8192, is_current=lambda: True, commit_guard=commit)
+    review = plan.review()
+    with pytest.raises(VaultError, match="agent_dossier_stale"):
+        _publish_plan(plan, review)
+    assert not list(tmp_path.iterdir())
+
+
+def test_commit_guard_must_actually_admit(tmp_path):
+    from cifereca.core.agent_dossier import prepare_agent_dossier
+
+    plan = prepare_agent_dossier(("journal",), {"journal": ("empty", {})},
+        destination=tmp_path / "agents.zip", max_bytes=8192, is_current=lambda: True,
+        commit_guard=lambda _admit: True)
+    with pytest.raises(VaultError, match="agent_dossier_stale"):
+        _publish_plan(plan, plan.review())
+    assert not list(tmp_path.iterdir())
+
+
+def test_commit_failure_remains_single_use(tmp_path, monkeypatch):
+    import os
+
+    plan = _prepare_plan(tmp_path)
+    review = plan.review()
+
+    def fail(*_args, **_kwargs):
+        assert plan.revoke() is False
+        raise OSError("fixture")
+
+    monkeypatch.setattr(os, "link", fail)
+    with pytest.raises(VaultError, match="private_zip_write_failed"):
+        _publish_plan(plan, review)
+    with pytest.raises(VaultError, match="agent_dossier_stale"):
+        _publish_plan(plan, review)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("phase", ["review", "commit"])
+def test_runtime_generation_only_check_preserves_revocation(tmp_path, phase):
+    from types import SimpleNamespace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    epoch = [0]
+    snapshots, generations = [], []
+
+    def snapshot(_identity):
+        snapshots.append(1)
+        return _status_fixture(epoch=epoch[0])
+
+    def same(identity, expected):
+        generations.append(1)
+        return identity == "fixture-A" and expected == ("fixture-runtime", epoch[0], 0, 0, 0)
+
+    def commit(admit):
+        epoch[0] += 2
+        return admit()
+
+    plan = prepare_runtime_agent_dossier(authorized=("context",), preset="all",
+        destination=tmp_path / "agents.zip", is_current=lambda: True,
+        identity_id="fixture-A", identity_wide_authorized=True,
+        status=SimpleNamespace(snapshot=snapshot, generation_current=same), commit_guard=commit)
+    if phase == "review":
+        epoch[0] += 2
+        with pytest.raises(VaultError, match="agent_dossier_stale"):
+            plan.review()
+    else:
+        with pytest.raises(VaultError, match="agent_dossier_stale"):
+            _publish_plan(plan, plan.review())
+    assert snapshots == [1] and generations
+    assert not list(tmp_path.iterdir())
+
+
+def test_core_status_generation_current_is_passive_and_exact(monkeypatch):
+    from types import SimpleNamespace
+    from cifereca.core.status import CoreStatus
+
+    status = CoreStatus.__new__(CoreStatus)
+    status._closed = False
+    status._instance = "fixture-runtime"
+    status._service = SimpleNamespace(current_identity=SimpleNamespace(identity_id="A"),
+        _source_context_epoch=1, _account_context_epoch=2,
+        plugin_manager=SimpleNamespace(registry_generation=4))
+    health = [False, 3]
+    status._health = SimpleNamespace(setting_state=lambda: tuple(health))
+
+    def forbidden(*_args):
+        pytest.fail("generation guard must not read Status snapshot")
+
+    monkeypatch.setattr(status, "snapshot", forbidden)
+    generation = ("fixture-runtime", 1, 2, 3, 4)
+    assert status.generation_current("A", generation) is True
+    assert status.generation_current("B", generation) is False
+    assert status.generation_current("A", None) is False
+    health[1] += 2
+    assert status.generation_current("A", generation) is False
+    assert status.generation_current("A", ("fixture-runtime", 1, 2, 5, 4)) is True
+    status._closed = True
+    assert status.generation_current("A", ("fixture-runtime", 1, 2, 5, 4)) is False

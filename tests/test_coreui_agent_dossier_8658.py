@@ -696,3 +696,137 @@ def test_worker_publication_revoked_while_fsync_waits(host, tmp_path, monkeypatc
         with pytest.raises(VaultError, match="agent_dossier_stale"):
             future.result(timeout=3)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("stage", ["before_admission", "after_admission"])
+def test_dialog_final_commit_order_with_cancel(host, tmp_path, monkeypatch, stage):
+    """B9 counterexample: order cancellation against owner commit, not link visibility."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue
+    from threading import Event
+    from cifereca.gui.agent_dossier_task import DossierTaskGuard
+
+    window, _, _ = host
+    q = Queue()
+    guard = DossierTaskGuard(q.put)
+    controller = AgentDossierController(window, "status")
+    dest = tmp_path / "agents.zip"
+    entered, release = Event(), Event()
+    original = os.link
+    serial, work = controller.begin_prepare(selected=("versions",), destination=dest,
+                                            owner_guard=guard.check)
+    result = work()
+    review = controller.accept_prepared(serial, result)
+    plan = result[0]
+    original_commit = plan._commit_guard
+
+    def commit_guard(admit):
+        if stage == "before_admission":
+            entered.set()
+            assert release.wait(3)
+        return original_commit(admit)
+
+    monkeypatch.setattr(plan, "_commit_guard", commit_guard)
+    publish = controller.begin_publish(review_id=review["review_id"], destination=review["destination"],
+                                       sha256_hex=review["sha256"], confirmed=True)
+
+    def link(*args, **kwargs):
+        if stage == "after_admission":
+            entered.set()
+            assert release.wait(3)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+    control = Control()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(guard.run, control, publish)
+        try:
+            from queue import Empty
+            from time import monotonic
+            deadline = monotonic() + 3
+            while not entered.is_set():
+                assert monotonic() < deadline
+                try:
+                    q.get(timeout=0.01)()
+                except Empty:
+                    pass
+            assert not dest.exists()
+            guard.cancel()
+            control.stopped = True
+            assert controller.close() is (stage == "before_admission")
+            assert not dest.exists()
+        finally:
+            release.set()
+        if stage == "before_admission":
+            with pytest.raises(VaultError, match="agent_dossier_stale"):
+                future.result(timeout=3)
+            assert not dest.exists()
+        else:
+            assert future.result(timeout=3) == review["bytes"]
+            assert dest.exists() and dest.stat().st_mode & 0o777 == 0o600
+    assert not list(tmp_path.glob(".cifereca-export-*"))
+
+
+def test_dialog_reports_cancellation_after_commit_as_engaged(host, tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue, Empty
+    from threading import Event
+    from time import monotonic
+
+    q = Queue()
+    entered, release = Event(), Event()
+    original_link = os.link
+    dest = tmp_path / "agents.zip"
+
+    class Handle:
+        def __init__(self, work, pool):
+            self.control = Control()
+            self.future = pool.submit(work, self.control)
+
+        def result(self):
+            return self.future.result()
+
+        def add_done_callback(self, callback):
+            self.future.add_done_callback(lambda _: callback(self))
+
+        def cancel(self):
+            self.control.stopped = True
+            self.future.cancel()
+
+    def pump(until):
+        deadline = monotonic() + 3
+        while not until():
+            assert monotonic() < deadline
+            try:
+                q.get(timeout=0.01)()
+            except Empty:
+                pass
+
+    def link(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return original_link(*args, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        session, dialog, _, messages, _ = start(host,
+            submit=lambda work, **_: Handle(work, pool), glib=SimpleNamespace(idle_add=q.put))
+        choose(session, dialog, str(dest))
+        pump(lambda: session.pending is None)
+        session.widget.emit("response", "continue")
+        handle = session.pending
+        try:
+            pump(entered.is_set)
+            assert not dest.exists()
+            session.widget.emit("response", "cancel")
+            assert session.closed and not dest.exists()
+            assert messages == ["Publication déjà engagée ; le ZIP peut être enregistré."]
+        finally:
+            release.set()
+        assert handle.future.result(timeout=3) > 0
+        q.get(timeout=3)()
+        assert dest.exists()
+        assert len(messages) == 1
+    assert not list(tmp_path.glob(".cifereca-export-*"))

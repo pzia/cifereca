@@ -74,12 +74,12 @@ class AgentDossierController:
         self._serial += 1
         plan, self._plan = self._plan, None
         self._review_id = None
-        if plan is not None:
-            plan.revoke()
+        return plan.revoke() if plan is not None else True
 
     def close(self):
-        self.invalidate()
+        cancelled = self.invalidate()
         self._closed = True
+        return cancelled
 
     def begin_prepare(self, *, destination: Path, selected=None, preset=None,
                       identity_wide_confirmed=False, global_journal_confirmed=False,
@@ -109,6 +109,12 @@ class AgentDossierController:
         def current():
             return owner_guard(owner_current)
 
+        def commit_guard(admit):
+            # Admission is ordered on the same thread as close/invalidate.
+            # The worker waits without holding a plan lock; owner only checks
+            # epochs and flips a flag, never writes the ZIP or waits for I/O.
+            return owner_guard(lambda: owner_current() and admit())
+
         status = self._manager.broker("status") if "context" in chosen else None
         diagnostics = self._manager.broker("diagnostics") if "journal" in chosen else None
         identity_id = self._view.identity_id
@@ -120,7 +126,7 @@ class AgentDossierController:
                 is_current=current, identity_id=identity_id,
                 identity_wide_authorized=identity_wide_confirmed,
                 global_journal_authorized=global_journal_confirmed,
-                status=status, diagnostics=diagnostics,
+                status=status, diagnostics=diagnostics, commit_guard=commit_guard,
             )
             try:
                 review = plan.review()

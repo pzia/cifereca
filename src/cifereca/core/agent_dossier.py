@@ -120,15 +120,18 @@ class _AgentDossierPlan:
     This is internal to Core, not a permission grant or plugin ABI. The
     caller owns producer admission, monotonic scope epochs and cancellation.
     Revoke on selection/context/destination changes or UI disposal. The
-    last guard check is immediately before exclusive publication, as for
-    other capture writers; it is not a transaction over producer state.
+    commit admission and revoke share a lock. Admission is the explicit
+    cancellation boundary, not the filesystem link or a transaction over
+    all producer state. No owner callback or filesystem I/O holds this lock.
     """
 
-    def __init__(self, payload, destination, max_bytes, is_current):
+    def __init__(self, payload, destination, max_bytes, is_current, commit_guard):
         self._payload = payload
         self._destination = destination
         self._max_bytes = max_bytes
         self._is_current = is_current
+        self._commit_guard = commit_guard
+        self._committed = False
         self._sha256 = sha256(payload).hexdigest()
         self._review_id = token_hex(32)
         self._lock = Lock()
@@ -150,10 +153,29 @@ class _AgentDossierPlan:
                 raise VaultError("agent_dossier_stale")
 
     def revoke(self):
-        """Discard unconsumed evidence and prevent any subsequent publication."""
+        """Return True if cancellation wins; False after commit admission."""
         with self._lock:
+            if self._committed:
+                return False
             self._revoked = True
             self._payload = None
+            return True
+
+    def _admit_commit(self):
+        # Called on the trusted owner when there is one. Revocation and
+        # admission are mutually exclusive; no I/O or callbacks in the lock.
+        with self._lock:
+            if self._revoked or not self._used or self._committed:
+                return False
+            self._committed = True
+            return True
+
+    def _commit(self):
+        self._check_current()
+        _require_current(lambda: self._commit_guard(self._admit_commit))
+        with self._lock:
+            if not self._committed:
+                raise VaultError("agent_dossier_stale")
 
     def review(self) -> dict:
         """Return a fresh manifest from the frozen ZIP, never a second snapshot."""
@@ -191,13 +213,14 @@ class _AgentDossierPlan:
         self._check_current()
         return write_capture_zip(
             self._destination, payload, confirmed=True, max_bytes=self._max_bytes,
-            before_publish=self._check_current,
+            before_publish=self._commit,
         )
 
 
 def prepare_agent_dossier(
     selected: tuple[str, ...], sections: dict[str, tuple[str, dict[str, bytes]]],
     *, destination: Path, max_bytes: int, is_current,
+    commit_guard=None,
 ) -> _AgentDossierPlan:
     """Prepare without writing; bind the exact local destination before review."""
     if (not isinstance(destination, Path) or not destination.is_absolute()
@@ -206,7 +229,9 @@ def prepare_agent_dossier(
     _require_current(is_current)
     payload = compose_agent_dossier(selected, sections, max_bytes=max_bytes)
     _require_current(is_current)
-    return _AgentDossierPlan(payload, destination, max_bytes, is_current)
+    if commit_guard is None:
+        commit_guard = lambda admit: is_current() is True and admit()
+    return _AgentDossierPlan(payload, destination, max_bytes, is_current, commit_guard)
 
 
 _INSTALLED_SECTIONS = frozenset({"versions", "contracts"})
@@ -384,6 +409,7 @@ def prepare_runtime_agent_dossier(
     *, authorized: tuple[str, ...], destination: Path, is_current,
     selected=None, preset=None, identity_id=None, identity_wide_authorized=False,
     global_journal_authorized=False, status=None, diagnostics=None,
+    commit_guard=None,
 ) -> _AgentDossierPlan:
     """Compose through existing passive Core ports, not a new collector.
 
@@ -417,14 +443,29 @@ def prepare_runtime_agent_dossier(
                 asdict(snapshot), default=_status_json_value, ensure_ascii=False,
                 allow_nan=False, sort_keys=True).encode("utf-8")})
 
+    # Trusted CoreStatus has a generation-only check. Older ports retain
+    # the full snapshot fallback; never silently accept an unknown epoch.
+    generation_current = getattr(status, "generation_current", None) if generation is not None else None
+
+    def same_generation():
+        if generation is None:
+            return True
+        if callable(generation_current):
+            return generation_current(identity_id, generation) is True
+        latest = _status_snapshot(status, identity_id)
+        return latest is not None and latest.generation == generation
+
     def current():
-        if is_current() is not True:
-            return False
-        if generation is not None:
-            latest = _status_snapshot(status, identity_id)
-            if latest is None or latest.generation != generation:
-                return False
-        return is_current() is True
+        return is_current() is True and same_generation() and is_current() is True
+
+    def commit(admit):
+        # For real CoreStatus recheck the cheap producer generation on the
+        # owner at admission too. Never perform a full snapshot on GTK here.
+        def final():
+            return ((not callable(generation_current) or same_generation()) and admit())
+        if commit_guard is None:
+            return is_current() is True and final()
+        return commit_guard(final)
 
     # The frozen payload does not follow subsequent observations within the
     # same authorization generation; their timestamps remain the original ones.
@@ -434,4 +475,4 @@ def prepare_runtime_agent_dossier(
     _require_current(current)
     sections.update(_installed_sections(tuple(name for name in chosen if name in _INSTALLED_SECTIONS), current))
     return prepare_agent_dossier(chosen, sections, destination=destination,
-                                 max_bytes=_RUNTIME_MAX_BYTES, is_current=current)
+                                 max_bytes=_RUNTIME_MAX_BYTES, is_current=current, commit_guard=commit)
