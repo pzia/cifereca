@@ -214,16 +214,33 @@ class HTTPTraceCapture:
         self._exchanges = []
         self._used = 0
         self._omitted = 0
+        self._task_coverage = {}
 
     def begin(self, request, producer):
+        from .diagnostic_task_context import (
+            diagnostic_task_reference, diagnostic_task_has_scope,
+            diagnostic_task_existing_reference,
+        )
         if not _trace_active():
+            # A copied context must not extend an already closed receipt,
+            # even if the late request occurs while Trace is disabled.
+            if self._task_coverage:
+                with self._lock:
+                    self._invalidate_task_receipt(diagnostic_task_existing_reference())
             return None
+        task_ref = None
         try:
+            task_ref = diagnostic_task_reference()
+            if task_ref is None and diagnostic_task_has_scope():
+                with self._lock:
+                    self._omitted += 1
+                return None
             # Serialize only bounded metadata. Preserve header order/duplicates
             # and reversible bytes (Latin-1), never merge into a dictionary.
             if (len(str(request.url)) + sum(len(k) + len(v) for k, v in request.headers.raw)
                     > self.metadata_limit):
                 with self._lock:
+                    self._invalidate_task_receipt(task_ref)
                     self._omitted += 1
                 return None
             metadata = dict(method=request.method, url=str(request.url),
@@ -232,6 +249,7 @@ class HTTPTraceCapture:
                             producer=producer)
             size = len(json.dumps(metadata, ensure_ascii=True).encode())
             with self._lock:
+                self._invalidate_task_receipt(task_ref)
                 if (size > self.metadata_limit or self._used + size > self.session_limit
                         or len(self._exchanges) >= self.exchange_limit):
                     self._omitted += 1
@@ -242,14 +260,90 @@ class HTTPTraceCapture:
                              request=metadata, response=None, outcome="in_progress",
                              duration_ms=None, request_body=self._body(),
                              response_body=self._body())
-                from .diagnostic_task_context import diagnostic_task_reference
-                task_ref = diagnostic_task_reference()
                 if task_ref is not None:
                     entry["task_ref"] = task_ref
                 self._exchanges.append(entry)
                 return _Exchange(self, entry)
         except Exception:
+            # An active capture failure must never disappear from the
+            # omission watermark used by a closed task window.
+            with self._lock:
+                self._invalidate_task_receipt(task_ref)
+                self._omitted += 1
             return None
+
+    def _invalidate_task_receipt(self, reference):
+        # Caller holds the capture lock. Keep a tombstone; a duplicate
+        # finalization must not reissue a receipt for the same reference.
+        if reference in self._task_coverage:
+            self._task_coverage[reference] = None
+
+    def begin_task_window(self):
+        """Read an insertion/omission watermark before a diagnostic task."""
+        from .logging_utils import trace_disable_generation
+        if not _trace_active():
+            return None
+        with self._lock:
+            generation = trace_disable_generation()
+            if not _trace_active():
+                return None
+            return (self.session_ref, len(self._exchanges), self._omitted, generation)
+
+    def finish_task_window(self, reference, window):
+        """Retain a bounded positive receipt only for a continuous clean task.
+
+        No omission can be attributed away inside the window, even one
+        caused by another concurrent task. Prior/later omissions stay global.
+        No receipt from an incomplete or ambiguous window is manufactured.
+        """
+        from .logging_utils import trace_disable_generation
+        if type(reference) is not str or not reference or window is None:
+            return
+        with self._lock:
+            if reference in self._task_coverage:
+                self._task_coverage[reference] = None
+                return
+            if len(self._task_coverage) >= min(1000, self.exchange_limit):
+                return
+            session, start, omitted, generation = window
+            if (session != self.session_ref or not _trace_active()
+                    or generation != trace_disable_generation()
+                    or omitted != self._omitted or not 0 <= start <= len(self._exchanges)):
+                return
+            entries = tuple(entry for entry in self._exchanges
+                            if entry.get("task_ref") == reference)
+            if (not entries or any(entry.get("task_ref") == reference
+                                   for entry in self._exchanges[:start])
+                    or any(entry.get("outcome") != "complete" for entry in entries)):
+                return
+            self._task_coverage[reference] = (
+                session, omitted, tuple(entry["exchange_ref"] for entry in entries))
+
+    def snapshot_for_task(self, reference):
+        """Project one exact task; retain the session-wide omission count."""
+        with self._lock:
+            snapshot = self.snapshot()
+            snapshot["exchanges"] = [entry for entry in snapshot["exchanges"]
+                                     if entry.get("task_ref") == reference]
+            # Explicitly unknown for new scoped archives without a receipt;
+            # only historical archives lacking the field may use the old rule.
+            snapshot["task_coverage"] = None
+            receipt = self._task_coverage.get(reference)
+            if receipt is not None:
+                session, omitted, refs = receipt
+                if (session == snapshot["session_ref"]
+                        and omitted <= snapshot["omitted_exchanges"]
+                        and refs == tuple(entry["exchange_ref"] for entry in snapshot["exchanges"])):
+                    snapshot["task_coverage"] = {
+                        "schema": "cifereca.http-task-coverage/1",
+                        "task_ref": reference,
+                        "capture_session_ref": session,
+                        "omissions_at_open": omitted,
+                        "omissions_at_close": omitted,
+                        "recorded_exchanges": len(refs),
+                        "trace_continuous": True,
+                    }
+            return snapshot
 
     @staticmethod
     def _body():

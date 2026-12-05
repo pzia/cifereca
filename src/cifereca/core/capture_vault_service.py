@@ -638,9 +638,7 @@ class _DiagnosticsPort(_Port):
             self._check_selection(scope, capability, source_ref, None, generation)
             if HTTP_TRACE.status()["active"] is not True:
                 raise VaultError("vault_trace_inactive")
-            snapshot = HTTP_TRACE.snapshot()
-            snapshot["exchanges"] = [entry for entry in snapshot["exchanges"]
-                                     if entry.get("task_ref") == source_ref]
+            snapshot = HTTP_TRACE.snapshot_for_task(source_ref)
             if not snapshot["exchanges"] or any(
                     entry.get("outcome") == "in_progress" for entry in snapshot["exchanges"]):
                 raise VaultError("vault_trace_incomplete")
