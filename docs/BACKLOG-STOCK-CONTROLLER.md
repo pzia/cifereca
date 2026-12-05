@@ -115,8 +115,8 @@ Après fusion et réception main, publier sur #8564 un commentaire OWNER immuabl
 non déclenchant, avec exactement deux lignes :
 
 ```text
-BACKLOG-NIGHTLY-PROBE v1
-{"main_sha":"<main exact>"}
+BACKLOG-NIGHTLY-PROBE v2
+{"scope":"read-only-current-main"}
 ```
 
 Le propriétaire active uniquement `BACKLOG_NIGHTLY_PROBE_ENABLED=true`,
@@ -129,10 +129,18 @@ Recevoir un tick dans la fenêtre Paris sur main exact, avec
 REST, flags authorization_verified=false et destruction_enabled=false.
 Le commentaire de sonde n'est jamais un plan ni une admission STOCK.
 Vérifier tous les jobs mutateurs ignorés, refs/curseurs inchangés.
-Un tick hors fenêtre ne consulte aucun port distant. Main avancé, commentaire
-modifié ou plus récent : refus ; renouveler explicitement la sonde sur main
-exact. Désactiver le switch de sonde après réception avant tout arbitrage
-writer. Aucun switch n'est configuré par cette PR.
+Un tick hors fenêtre ne consulte aucun port distant. Le format V2 autorise
+uniquement une observation sur le main effectivement exécuté : un nouveau
+commit entre deux ticks ne nécessite pas de renouveler le commentaire. Le
+SHA du checkout reste confronté au main distant avant et après observation ;
+une dérive pendant le tick entraîne un refus. Le reçu indique probe_version=2,
+le SHA effectivement observé et l'empreinte du commentaire. Le format V1
+historique (main_sha exact) reste strict, sans migration implicite. Le
+dernier commentaire OWNER des deux versions est seul sélectionné, sans
+repli si invalide ; une modification ou dérive de sélection est refusée.
+Les plans et demandes mutatrices conservent leurs liaisons SHA exactes.
+Désactiver le switch de sonde après réception avant tout arbitrage writer.
+Aucun switch n'est configuré par cette PR.
 
 ### Réception nécessaire avant exploitation
 
