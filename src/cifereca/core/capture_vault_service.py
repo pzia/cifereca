@@ -679,8 +679,14 @@ class _DiagnosticsPort(_Port):
                 try:
                     writer.save(payload, "completed", force=True)
                     self._check_selection(scope, capability, source_ref, None, generation)
+                    # _check_selection revalidates the exact live account;
+                    # the authorizer alone can admit an empty primary borrower.
+                    primary = (scope.provider_id, scope.instance_id, scope.account_id,
+                               scope.identity_id) if (self._producer == "ui.page.diagnostics"
+                                                      and scope.account_id == "") else None
                     if not health.link_capture(exact, source_ref, writer.capture_id,
-                                               lease=lease, port=pending_reader, consented=True):
+                                               lease=lease, port=pending_reader, consented=True,
+                                               empty_primary_scope=primary):
                         raise VaultError("vault_scope_denied")
                     self._check_selection(scope, capability, source_ref, writer.capture_id, generation)
                     service._storage.clear_pending(writer.capture_id, handle)
@@ -785,7 +791,10 @@ class _DiagnosticsPort(_Port):
             except (VaultError, ValueError, KeyError, TypeError):
                 continue
         current()
-        return health.restore_history(tuple(restored), lease=lease)
+        primary = (scope.provider_id, scope.instance_id, scope.account_id,
+                   scope.identity_id) if (self._producer == "ui.page.diagnostics"
+                                          and scope.account_id == "") else None
+        return health.restore_history(tuple(restored), lease=lease, empty_primary_scope=primary)
 
     def replay_provider_health(self, scope, capability, evidence_ref, capture_id, generation, *, confirmed=False):
         if confirmed is not True or scope == CaptureScope():

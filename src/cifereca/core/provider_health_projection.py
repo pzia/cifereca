@@ -198,7 +198,7 @@ class PassiveHealth:
         latest, baseline, anomalies = self.snapshot(scope)
         return tuple(row for row in (latest, baseline, *anomalies) if row is not None)
 
-    def restore_history(self, rows, *, lease):
+    def restore_history(self, rows, *, lease, empty_primary_scope=None):
         """Rehydrate historical evidence only, without notifications or latest PASS."""
         with self._lock:
             if not self._enabled or lease != self._generation:
@@ -207,9 +207,12 @@ class PassiveHealth:
             for scope, obs, books in rows:
                 if (type(scope) is not Scope or type(obs) is not Observation
                         or not all(type(v) is str and 0 < len(v) <= 256
-                                   for v in (scope.provider, scope.instance, scope.account,
+                                   for v in (scope.provider, scope.instance,
                                              scope.identity, scope.capability, obs.version,
                                              obs.observed_at, obs.evidence_ref, obs.capture_id))
+                        or type(scope.account) is not str or len(scope.account) > 256
+                        or (scope.account == "" and empty_primary_scope != (
+                            scope.provider, scope.instance, scope.account, scope.identity))
                         or obs.outcome is Outcome.UNKNOWN):
                     continue
                 if scope not in self._rows:
@@ -252,15 +255,21 @@ class PassiveHealth:
             latest, reference, anomalies = self._rows.get(scope, (None, None, ()))
             return latest, reference, tuple(anomalies)
 
-    def link_capture(self, scope, observation_ref, capture_id, *, lease, port, consented=False):
+    def link_capture(self, scope, observation_ref, capture_id, *, lease, port, consented=False,
+                     empty_primary_scope=None):
         """Explicitly link an existing completed capture, never start recording.
 
         The caller supplies its activation-bound vault port. Manual/public
         captures cannot attest an exact private scope.
         """
         from ..plugin_api.capture_vault import CaptureScope, VaultError
-        if consented is not True or not all((scope.provider, scope.instance,
-                                             scope.account, scope.identity)):
+        # An empty account remains an exact coordinate, never a wildcard.
+        # Only the activation-bound vault caller can attest its admission.
+        if (consented is not True or type(scope) is not Scope
+                or not all((scope.provider, scope.instance, scope.identity))
+                or type(scope.account) is not str
+                or (scope.account == "" and empty_primary_scope != (
+                    scope.provider, scope.instance, scope.account, scope.identity))):
             return False
         with self._lock:
             if (not self._enabled or lease != self._generation
