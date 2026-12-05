@@ -643,3 +643,39 @@ def test_replay_receipt_distinguishes_worker_outcome_from_ui_delivery(caplog, re
         ("start", "submitted"), ("terminal", "equal"),
         ("delivery", "changed" if revoked else "current")]
     assert len({r["operation"] for r in records}) == 1
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ("replay_incomplete", "replay_incomplete"),
+    ("replay_baseline", "replay_baseline"),
+    ("replay_worker_timeout", "replay_worker_timeout"),
+    ("PRIVATE token", "replay_internal"),
+    (None, "replay_internal"),
+])
+def test_replay_unknown_reason_is_closed_and_journalled(caplog, reason, expected):
+    import logging
+    from diagnostics_http_export import ProviderEvidenceArchive, ScopedHTTPArchive
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    caplog.set_level(logging.INFO, logger="cifereca.plugin.ui.page.diagnostics")
+    token = ScopedHTTPArchive("capture", CaptureScope("p", "i", "a", "o"),
+                              "loans", "ref", (1,))
+    controller = ProviderEvidenceArchive.__new__(ProviderEvidenceArchive)
+    controller.closed = False
+    controller.current = lambda: True
+    controller.handle = None
+    controller.tasks = Tasks()
+    controller.glib = SimpleNamespace(idle_add=lambda fn: fn())
+    controller.replay_consent = SimpleNamespace(get_active=lambda: True, set_active=Mock())
+    controller.status = SimpleNamespace(set_label=Mock())
+    controller.vault = SimpleNamespace(replay_provider_health=Mock(
+        return_value={"outcome": "unknown", "reason": reason}))
+    controller._selected = lambda: token
+    controller._valid = lambda item: item == token
+    controller._invalidate_exports = Mock()
+    controller._controls = Mock()
+    controller._replay()
+    controller.tasks.run()
+    terminal = [r for r in _receipt_records(caplog) if r["state"] == "terminal"]
+    assert len(terminal) == 1 and terminal[0]["reason"] == expected
+    assert "PRIVATE" not in caplog.text
+    assert http_export._REPLAY_REASONS[expected] in controller.status.set_label.call_args.args[0]

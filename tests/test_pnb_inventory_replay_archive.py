@@ -152,7 +152,9 @@ def test_exact_archived_digest_selection(monkeypatch, published_paris, kind, dec
     if mutation is not None:
         assert worker_receipts == [{"digest": meta["loan_inventory_digest_v1"], "rows": 1}]
     if expected == "unknown":
-        assert result == {"outcome": "unknown"}
+        assert result["outcome"] == "unknown"
+        assert result["reason"] in {"replay_baseline", "replay_worker", "replay_context_changed",
+                                    "replay_provider_binding"}
     else:
         assert result == {"outcome":expected, "projection":"loan_inventory_v1",
                           "observed_version":"1", "replay_version":descriptor.version, "rows":1}

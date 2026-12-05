@@ -555,6 +555,36 @@ _REPLAY_OUTCOMES = {"equal": "Conforme", "inventory_equal": "Inventaire conforme
                     "unknown": "Non qualifiable"}
 
 
+_REPLAY_REASONS = {
+    "replay_metadata": "métadonnées HTTP non admissibles",
+    "replay_scope": "portée de preuve non admissible",
+    "replay_incomplete": "bande HTTP ou reçu d’exhaustivité incomplet",
+    "replay_encoding": "encodage non pris en charge",
+    "replay_invalid": "archive non valide",
+    "replay_unmatched_request": "lecture non présente dans la preuve",
+    "replay_body_limit": "limite de taille des corps",
+    "replay_request_limit": "limite de taille du rejeu",
+    "replay_worker": "parseur isolé indisponible ou preuve refusée",
+    "replay_worker_timeout": "délai du parseur isolé dépassé",
+    "replay_unsupported": "parseur non déclaré",
+    "replay_source": "sources du parseur non qualifiées",
+    "replay_producer": "producteur de preuve non qualifié",
+    "replay_coordinates": "coordonnées non qualifiées",
+    "replay_projection_kind": "projection non qualifiée",
+    "replay_provider_binding": "fournisseur publié non qualifié",
+    "replay_observation": "observation archivée non qualifiée",
+    "replay_baseline": "référence métier absente ou non qualifiée",
+    "replay_version": "version de parseur non qualifiée",
+    "replay_context_changed": "contexte fournisseur modifié",
+    "replay_internal": "incident technique non qualifié",
+}
+
+
+def _replay_reason(result):
+    code = result.get("reason")
+    return code if type(code) is str and code in _REPLAY_REASONS else "replay_internal"
+
+
 _RECEIPT_LOG = logging.getLogger("cifereca.plugin.ui.page.diagnostics")
 _RECEIPT_ERRORS = frozenset({
     "cancelled", "vault_trace_incomplete", "vault_trace_inactive",
@@ -609,7 +639,7 @@ class _ProviderReceiptJournal:
                                   "selected", "not_selected", "cancelled", "restored",
                                   *_RECIPE_OUTCOMES, *_REPLAY_OUTCOMES}:
                         record["result"] = result
-                    if error in _RECEIPT_ERRORS or error == "other":
+                    if error in _RECEIPT_ERRORS or error in _REPLAY_REASONS or error == "other":
                         record["reason"] = error
                     if type(count) is int and 0 <= count <= 10000:
                         record["rows"] = count
@@ -718,6 +748,9 @@ class ProviderEvidenceArchive:
             self.replay_button = gtk.Button(label="Rejouer et comparer la preuve archivée")
             container.append(gtk.Label(label="3. Rejouer la preuve archivée, sans réseau",
                                        xalign=0, wrap=True))
+            container.append(gtk.Label(
+                label="Pilote qualifié pour les prêts (loans). Les autres capacités peuvent être archivées, mais leur rejeu n’est pas garanti.",
+                xalign=0, wrap=True))
             container.append(self.replay_consent)
             container.append(self.replay_button)
             self.replay_consent.connect("toggled", lambda *_: self._controls())
@@ -976,8 +1009,12 @@ class ProviderEvidenceArchive:
                     count = result.get("rows")
                     if type(count) is int and 0 <= count <= 10000:
                         message += f" {count} ligne(s) comparée(s)."
-                emit("terminal", outcome if outcome in _REPLAY_OUTCOMES else "unknown",
-                     count=result.get("rows") if outcome in _REPLAY_OUTCOMES and outcome != "unknown" else None)
+                outcome = outcome if outcome in _REPLAY_OUTCOMES else "unknown"
+                reason = _replay_reason(result) if outcome == "unknown" else None
+                if reason is not None:
+                    message = "Rejeu non qualifiable : " + _REPLAY_REASONS[reason] + "."
+                emit("terminal", outcome, error=reason,
+                     count=result.get("rows") if outcome != "unknown" else None)
             except Exception as exc:
                 outcome = "unknown"
                 emit("terminal", "refused", error=_receipt_error(exc))
@@ -1047,6 +1084,9 @@ class ProviderRecipeControls:
             self.restore_consent = gtk.CheckButton(
                 label="J’autorise la relecture locale des archives chiffrées de ce compte.")
             self.restore_button = gtk.Button(label="Restaurer les preuves historiques")
+            container.append(gtk.Label(
+                label="Option distincte : restauration d’archives existantes, sans nouvelle recette ni vérification actuelle.",
+                xalign=0, wrap=True))
             container.append(self.restore_consent)
             container.append(self.restore_button)
             self.restore_consent.connect("toggled", lambda *_: self._controls())
