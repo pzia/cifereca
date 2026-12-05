@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from cifereca.plugin_api import UiPageContribution
+from cifereca.plugin_api.page_lifecycle import PageLifecycleV1
 from cifereca.plugin_api.version_inventory import version_inventory
 from diagnostics_ai import llm_destination, prepare_analysis, analyze_with_consent, export_analysis_json
 from diagnostics_explorer import (
@@ -539,6 +540,40 @@ class DiagnosticsPagePlugin:
             ("reports", "Rapports et vérifications", reports_tab),
         ):
             sections.add_titled(content, key, title)
+        open_dossier = getattr(host, "open_agent_dossier", None)
+        dismiss_dossier = getattr(host, "dismiss_agent_dossier", None)
+        if callable(open_dossier) and callable(dismiss_dossier):
+            exports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            dossier_button = Gtk.Button(label="Dossier agents…", halign=Gtk.Align.START)
+            dossier_button.set_sensitive(False)
+            exports_tab.append(dossier_button)
+            sections.add_titled(exports_tab, "exports", "Exports")
+            dossier_view = None
+
+            def clear_dossier_view(*_args):
+                nonlocal dossier_view
+                previous, dossier_view = dossier_view, None
+                dossier_button.set_sensitive(False)
+                if previous is not None:
+                    dismiss_dossier(previous)
+
+            def show_dossier_view(view):
+                nonlocal dossier_view
+                clear_dossier_view()
+                if view.is_current() and self._page_root is page_root and self.diagnostics is broker:
+                    dossier_view = view
+                    dossier_button.set_sensitive(True)
+
+            def request_dossier(_button):
+                if (dossier_view is not None and dossier_view.is_current()
+                        and self._page_root is page_root and self.diagnostics is broker):
+                    if not open_dossier(dossier_view):
+                        host.toast("Dossier agents indisponible pour cette vue")
+
+            dossier_button.connect("clicked", request_dossier)
+            page_root.cifereca_page_lifecycle_v1 = PageLifecycleV1(
+                clear_dossier_view, show_dossier_view, clear_dossier_view,
+            )
         sections.set_visible_child_name("journals")
         switcher = Gtk.StackSwitcher()
         switcher.set_stack(sections)
@@ -1809,6 +1844,7 @@ class DiagnosticsPagePlugin:
             # through page_generation, and the prior task is cancelled.
             from gi.repository import GLib
             nonlocal search_timeout
+            invalidate_ai()
             invalidate_selection()
             if not journal_available:
                 display_events()  # Backward-compatible Core, local page search.
@@ -1827,7 +1863,6 @@ class DiagnosticsPagePlugin:
 
             search_timeout = GLib.timeout_add(220, apply_search)
 
-        search_filter.connect("changed", on_search_change)
         sort_latest.connect(
             "toggled",
             lambda *_: reset_events() if int(source_selector.get_selected()) == 3
@@ -1858,6 +1893,8 @@ class DiagnosticsPagePlugin:
             ai_input.get_buffer().set_text("")
             ai_report.get_buffer().set_text("")
             ai_status.set_text("Aperçu à actualiser avant toute nouvelle analyse")
+
+        search_filter.connect("changed", on_search_change)
 
         def choose_manual_log(_button):
             # A file portal grants access only to the explicitly chosen file.
@@ -1907,6 +1944,9 @@ class DiagnosticsPagePlugin:
                 selected_period = PERIODS[int(period_selector.get_selected())]
                 selected_module = module_filter.get_text().strip()
                 selected_provider = provider_filter.get_text().strip()
+                selected_search = (
+                    search_filter.get_text().strip() if selected_source == "journal" else ""
+                )
                 selected_severity = SEVERITIES[int(severity_selector.get_selected())]
                 selected_snapshot = ai_snapshot.get_active()
                 selected_support_report = ai_support_report.get_active()
@@ -1938,7 +1978,7 @@ class DiagnosticsPagePlugin:
                 return prepare_analysis(
                     self.llm, broker, source=selected_source,
                     module=selected_module, severity=selected_severity,
-                    provider_id=selected_provider,
+                    provider_id=selected_provider, search=selected_search,
                     since=explorer_since(selected_period),
                     include_snapshot=selected_snapshot,
                     include_support_report=selected_support_report,
@@ -2005,10 +2045,13 @@ class DiagnosticsPagePlugin:
                 f"{preview['bytes']} octets UTF-8. "
                 f"Journal sélectionné : "
                 f"{preview['manual_lines']} lignes de journal sélectionné (signaux seulement). "
-                f"Périmètre demandé : {scope['source']} · "
+                f"Filtres des événements du journal : {scope['source']} · "
                 f"{scope['module'] or 'tous modules'} · "
+                f"{scope.get('provider_id') or 'tous fournisseurs'} · "
                 f"{scope['severity'] or 'tous niveaux'} · "
                 f"depuis {scope['since'] or 'tout historique'} · "
+                f"recherche texte : {'active (terme non transmis)' if scope.get('search') else 'inactive'}. "
+                "Contexte facultatif : "
                 f"diagnostics structurés : {'oui' if scope['include_snapshot'] else 'non'} · "
                 f"rapport support : {'oui' if scope['include_support_report'] else 'non'} · "
                 f"journal manuel : {'oui' if scope.get('user_log_selected') else 'non'}. "

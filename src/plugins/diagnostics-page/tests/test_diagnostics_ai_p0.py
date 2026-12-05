@@ -555,11 +555,123 @@ def test_ai_preview_forwards_all_visible_filters_before_explicit_consent():
     assert llm.calls == 1
 
 
+def test_ai_provider_filter_can_be_approved_once_for_the_attested_provider():
+    model = FakeLLM(remote=True)
+    broker = FakeBroker([{**event(), "provider_id": "provider-bnf-pret"}])
+    preview = prepare_analysis(model, broker, provider_id="provider-bnf-pret")
+    assert broker.filters[0]["provider_id"] == "provider-bnf-pret"
+    assert preview["scope"]["provider_id"] == "provider-bnf-pret"
+    assert model.calls == 0
+
+    preview["scope"]["provider_id"] = "provider-paris"
+    with pytest.raises(ValueError, match="explicit_consent_required"):
+        analyze_with_consent(model, preview, approval_id=preview["approval_id"])
+    assert model.calls == 0
+
+    preview["scope"]["provider_id"] = "provider-bnf-pret"
+    assert analyze_with_consent(model, preview, approval_id=preview["approval_id"])["ok"]
+    with pytest.raises(ValueError, match="consent_already_used"):
+        analyze_with_consent(model, preview, approval_id=preview["approval_id"])
+    assert model.calls == 1
+
+
+def test_ai_refuses_broker_events_outside_the_requested_provider():
+    model = FakeLLM(remote=True)
+    broker = FakeBroker([{**event(), "provider_id": "provider-paris"}])
+    with pytest.raises(ValueError, match="diagnostics_provider_scope_mismatch"):
+        prepare_analysis(model, broker, provider_id="provider-bnf-pret")
+    assert model.calls == 0
+
+
+def test_ai_journal_search_is_bound_to_consent_and_not_transmitted():
+    model = FakeLLM(remote=True)
+    broker = FakeBroker([event()])
+    search = "incident synthétique token=FILTER_SECRET"
+    preview = prepare_analysis(model, broker, search=f" {search} ")
+    assert broker.filters[0]["search"] == search
+    assert preview["scope"]["search"] == search
+    assert "FILTER_SECRET" not in preview["prompt"]
+    assert model.calls == 0
+
+    preview["scope"]["search"] = "other query"
+    with pytest.raises(ValueError, match="explicit_consent_required"):
+        analyze_with_consent(model, preview, approval_id=preview["approval_id"])
+    assert model.calls == 0
+
+    preview["scope"]["search"] = search
+    assert analyze_with_consent(model, preview, approval_id=preview["approval_id"])["ok"]
+    assert "FILTER_SECRET" not in model.sent[0].prompt
+
+
+def test_gtk_journal_search_revokes_preview_even_when_term_returns():
+    import os
+
+    pytest.importorskip("gi")
+    if not os.environ.get("DISPLAY"):
+        pytest.skip("real GTK display required")
+    from .test_daily_journal_export_gtk import Context, Gtk, Host, spin_until, walk
+    from diagnostics_page_probe import Broker, Tasks
+    from cifereca_diagnostics_page import DiagnosticsPagePlugin
+
+    model = FakeLLM(remote=True)
+
+    class JournalBroker(Broker):
+        def events(self, **query):
+            self.event_queries.append(query)
+            rows = [{**event(), "source": "journal"}]
+            return {"events": rows, "total": len(rows), "offset": 0}
+
+        def export_raw_journal(self):
+            pytest.fail("preview must never export the raw journal")
+
+    class JournalContext(Context):
+        def service(self, name):
+            return model if name == "llm" else None
+
+    Gtk.init()
+    broker, host = JournalBroker(), Host()
+    plugin = DiagnosticsPagePlugin().activate(JournalContext(broker, Tasks()))
+    window = Gtk.Window()
+    host.window = window
+    page = plugin._build(host)
+    window.set_child(page)
+    window.present()
+    try:
+        search = next(widget for widget in walk(page) if isinstance(widget, Gtk.Entry)
+                      and widget.get_placeholder_text() == "Rechercher dans tous les événements")
+        buttons = {widget.get_label(): widget for widget in walk(page)
+                   if isinstance(widget, Gtk.Button)}
+        prepare = buttons["Prévisualiser pour l’IA"]
+        send = buttons["Autoriser et analyser"]
+        search.set_text("synthetic-alpha")
+        prepare.emit("clicked")
+        spin_until(send.get_sensitive)
+        assert any(q.get("search") == "synthetic-alpha" and q["limit"] == 24
+                   for q in broker.event_queries)
+
+        search.set_text("synthetic-beta")
+        assert not send.get_sensitive()
+        search.set_text("synthetic-alpha")
+        assert not send.get_sensitive()
+        send.emit("clicked")
+        assert model.calls == 0
+
+        prepare.emit("clicked")
+        spin_until(send.get_sensitive)
+        send.emit("clicked")
+        assert model.calls == 1
+        assert "synthetic-alpha" not in model.sent[0].prompt
+    finally:
+        plugin.deactivate()
+        window.destroy()
+
+
 @pytest.mark.parametrize("overrides", [
     {"source": None}, {"source": "private_file"}, {"module": []},
     {"module": "x" * 91}, {"module": "one\ninjected"},
     {"severity": None}, {"severity": "severe"},
     {"since": []}, {"since": "x" * 65},
+    {"search": []}, {"search": "x" * 501}, {"source": "app_log", "search": "incident"},
 ])
 def test_ai_invalid_scope_refused_before_broker_or_model(overrides):
     llm = FakeLLM()
@@ -579,13 +691,18 @@ def test_ai_tampered_filter_scope_cannot_reuse_approval():
     assert llm.calls == 0
 
 
-def test_ai_ui_uses_four_visible_broker_filters_and_invalidates_consent():
+def test_ai_ui_uses_visible_journal_filters_and_invalidates_consent():
     from pathlib import Path
     ui = (Path(__file__).parents[1] / "cifereca_diagnostics_page.py").read_text(encoding="utf-8")
     block = ui.split("        def prepare_ai(", 1)[1].split("        def finish_preview(", 1)[0]
     assert "selected_module = module_filter.get_text().strip()" in block
     assert "selected_severity = SEVERITIES[int(severity_selector.get_selected())]" in block
     assert "module=selected_module, severity=selected_severity" in block
+    assert "provider_id=selected_provider, search=selected_search" in block
+    search_change = ui.split("        def on_search_change(", 1)[1].split(
+        'search_filter.connect("changed", on_search_change)', 1,
+    )[0]
+    assert search_change.index("invalidate_ai()") < search_change.index("GLib.timeout_add(")
     for signal in (
         'source_selector.connect("notify::selected", invalidate_ai)',
         'severity_selector.connect("notify::selected", invalidate_ai)',
