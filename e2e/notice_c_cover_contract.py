@@ -462,8 +462,283 @@ def verify_notice_c_cover(window, later, capture, report, complete):
             cleanup()
             window.present()
             report["notice_c_cover_stage"] = "complete"
-            complete()
+            verify_supplier_remote_covers(window, later, capture, report, complete)
 
         later(40, guard(show))
+
+    later(40, guard(after_seed))
+
+
+
+def verify_supplier_remote_covers(window, later, capture, report, complete):
+    """#8666: real provider envelopes and live Search list/detail, cold/restart."""
+    from cifereca.gui.search_document_cover_bridge import search_cover_context
+    from cifereca.models import ItemDetail
+
+    temp = TemporaryDirectory(prefix="cifereca-8666-")
+    directory = Path(temp.name)
+    filename = directory / "notices.sqlite"
+    pool = ThreadPoolExecutor(max_workers=1)
+    gtk_thread = get_ident()
+    owner = window.service.current_identity.identity_id
+    original_loader, original_service = window.covers, window.document_covers
+    original_query = window.search_controls.state()
+    saved = {name: getattr(window, name, None) for name in (
+        "_remote_search_results", "_online_source_context", "_online_cover_context",
+        "_last_search_query", "_search_detail_cover_by_key",
+    )}
+    query = "Témoin"
+    urls = (
+        "https://couverture.numilog.com/9781234567890_GRANDE.jpg",
+        "https://www.gutenberg.org/cache/epub/42/pg42.cover.medium.jpg",
+    )
+    colors = ((126, 46, 85), (36, 116, 164))
+    images = {}
+    for uri, color in zip(urls, colors):
+        payload = BytesIO()
+        Image.new("RGB", (400, 600), color).save(payload, format="PNG")
+        images[uri] = payload.getvalue()
+    gets, reads, holdings_seen = [], [], []
+    state = {"phase": "cold", "index": 0}
+    report["supplier_cover_8666_stage"] = "seed"
+
+    def seed():
+        assert get_ident() != gtk_thread
+        calls = []
+        paths = [str(ROOT / "src/plugins/provider-biblioaccess"),
+                 str(ROOT / "src/plugins/provider-gutenberg")]
+        for path in paths:
+            sys.path.insert(0, path)
+        sessions = []
+        db = Storage(filename)
+        try:
+            from biblioaccess_catalogue_http import BiblioAccessCatalogueHTTP
+            from cifereca_biblioaccess_catalogue import LaRochelleCatalogueSession
+            from cifereca_gutenberg import GutenbergSession
+            html = ('<main id="body"><div class="col-lg-9">'
+                    '<a href="/1409/Catalog/Book/101/titre"><img src="' + urls[0] + '"></a>'
+                    '<div class="title"><a href="/1409/Catalog/Book/101/titre">Témoin La Rochelle</a></div>'
+                    '</div></main>')
+            atom = ('<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+                    '<id>https://www.gutenberg.org/ebooks/42</id><title>Témoin Gutenberg</title>'
+                    '<link rel="alternate" type="text/html" href="/ebooks/42"/>'
+                    '<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/ebooks/42.epub.images"/>'
+                    '<link rel="http://opds-spec.org/image/thumbnail" href="/cache/epub/42/pg42.cover.medium.jpg"/>'
+                    '</entry></feed>')
+            def serve(request):
+                assert request.method == "GET"
+                calls.append(request.url.host)
+                if request.url.host == "www.biblioaccess.com":
+                    assert request.url.path == "/1409/Catalog/SearchResultSummary"
+                    return httpx.Response(200, headers={"content-type": "text/html"}, text=html)
+                assert request.url.host == "www.gutenberg.org"
+                assert request.url.path.startswith("/ebooks/search.opds/")
+                return httpx.Response(200, headers={"content-type": "application/atom+xml"},
+                                      content=atom.encode())
+            catalogue = BiblioAccessCatalogueHTTP(transport=httpx.MockTransport(serve))
+            lr = LaRochelleCatalogueSession(
+                credential_id="__public__", label="La Rochelle", credentials={}, options={},
+                client_factory=lambda: catalogue,
+            )
+            sessions.append(lr)
+            gb = GutenbergSession(credential_id="__public__", label="Gutenberg",
+                                  credentials={}, options={"contact": "fixture@example.test"},
+                                  config={}, diagnostics=None)
+            sessions.append(gb)
+            gb.client.close()
+            gb.client = httpx.Client(transport=httpx.MockTransport(serve), trust_env=False)
+            rows = []
+            for session, uri in zip(sessions, urls):
+                session.connect()
+                response = session.search_with_response_facets(query, scope="catalog")
+                row, = _public_rows_from_response(response, session)
+                assert row.thumbnail_url == uri
+                assert row.owned is row.downloadable is False
+                assert row.download_url is None
+                assert _mirror_remote_results(NS(storage=db), [row], identity_id=owner,
+                                              require_public_cover_witness=True) == 1
+                doc = row._core_notice_canonical_cover_document_ref
+                fact = read_consolidated_notice_cover(db, doc)
+                assert tuple(c.url for c in fact.candidates) == (uri,)
+                rows.append(row)
+            assert calls == ["www.biblioaccess.com", "www.gutenberg.org"]
+            assert rows[0]._core_notice_canonical_cover_document_ref != rows[1]._core_notice_canonical_cover_document_ref
+            assert db.entitlements() == [] and db.acquisitions() == []
+            return tuple(rows)
+        finally:
+            for session in sessions:
+                session.close()
+            db.close()
+            for path in paths:
+                sys.path.remove(path)
+
+    def holdings(scope, item, *_a, **_kw):
+        assert scope.current(window.service)
+        assert any(item is candidate for candidate in state["rows"])
+        holdings_seen.append(item.source_provider)
+        return ItemDetail(record_id=item.record_id, docbase=item.docbase,
+                          title=item.title, author=item.author, type=item.type,
+                          year=item.published_at, thumbnail_url=item.thumbnail_url,
+                          availability_status="unknown", availability_label="Catalogue public",
+                          holdings=[], source_provider=item.source_provider,
+                          source_credential=item.source_credential)
+
+    holdings_patch = patch.object(window.service, "holdings_for_scope", side_effect=holdings)
+    holdings_patch.start()
+
+    def clear_rows():
+        page = window.search_page
+        if page._narrow_master_detail and page._narrow_detail_visible:
+            page.detail_back.emit("clicked")
+        window._remote_search_results = []
+        window._populate_local_search([])
+
+    def close_phase():
+        clear_rows()
+        window.covers, window.document_covers = original_loader, original_service
+        for key in ("service", "loader", "db"):
+            resource = state.pop(key, None)
+            if resource is not None:
+                resource.close()
+
+    def cleanup():
+        close_phase()
+        holdings_patch.stop()
+        window.search_controls.set_state(original_query, notify=False)
+        for key, value in saved.items():
+            setattr(window, key, value)
+        pool.shutdown(wait=True, cancel_futures=True)
+        temp.cleanup()
+
+    def guard(fn):
+        def run():
+            try:
+                fn()
+            except BaseException:
+                cleanup()
+                raise
+        return run
+
+    seed_job = pool.submit(seed)
+    deadline = monotonic() + 10
+
+    def after_seed():
+        if not seed_job.done():
+            assert monotonic() < deadline, "supplier C seed timeout"
+            later(40, guard(after_seed))
+            return
+        state["rows"] = seed_job.result()
+        start_phase()
+
+    def start_phase():
+        state["index"] = 0
+        db = state["db"] = Storage(filename)
+        loader = state["loader"] = CoverLoader(max_workers=2)
+        loader.root = directory / "images"
+        loader.root.mkdir(exist_ok=True)
+        loader.preview_root = loader.root / "previews-v1"
+        loader.preview_root.mkdir(exist_ok=True)
+
+        def serve(request):
+            uri = str(request.url)
+            assert request.method == "GET" and uri in images
+            assert state["phase"] == "cold", "supplier image network on restart"
+            gets.append(uri)
+            return httpx.Response(200, headers={"content-type": "image/png"},
+                                  content=images[uri], request=request)
+        loader.client.close()
+        loader.client = httpx.Client(transport=httpx.MockTransport(serve), trust_env=False)
+
+        def reader(ref):
+            assert get_ident() != gtk_thread
+            reads.append((state["phase"], ref))
+            return cached_notice_cover_snapshot(NS(storage=db), ref)
+
+        service = state["service"] = DocumentCoverService(
+            loader, cached_source_reader=reader, cached_source_scope=is_notice_cover_document,
+        )
+        window.covers, window.document_covers = loader, service
+        show()
+
+    def walk(widget):
+        yield widget
+        child = widget.get_first_child()
+        while child is not None:
+            yield from walk(child)
+            child = child.get_next_sibling()
+
+    def show():
+        clear_rows()
+        index = state["index"]
+        item = state["rows"][index]
+        window.navigate("search")
+        query_state = QueryState(text=query, field="all", scope="all")
+        window.search_controls.set_state(query_state, notify=False)
+        window._online_source_context = (query_state.text, query_state.field, query_state.scope, owner)
+        window._online_cover_context = search_cover_context(window)
+        window._last_search_query = query
+        window._remote_search_results = [item]
+        window._populate_search([item], announce=False)
+        page = window.search_page
+        assert page.store.get_n_items() == 1
+        row = page.store.get_item(0)
+        assert page.selection.get_selected_item() is None
+        state["holdings_before"] = len(holdings_seen)
+        report["supplier_cover_8666_stage"] = state["phase"] + "_list_" + str(index)
+        later(40, guard(lambda: verify(row, "list", monotonic() + 8)))
+
+    def verify(row, variant, deadline):
+        page = window.search_page
+        index = state["index"]
+        item = state["rows"][index]
+        uri = urls[index]
+        if variant == "list":
+            covers = [cell.cover for cell in walk(page)
+                      if isinstance(cell, BookListCell) and cell.get_mapped()
+                      and cell._bound_key == row.key]
+        else:
+            covers = [cover for cover in walk(page.detail)
+                      if isinstance(cover, CoverView) and cover.get_mapped()]
+        if (len(covers) != 1
+                or not isinstance(covers[0].picture.get_paintable(), Gdk.Texture)
+                or covers[0].placeholder.get_visible() or covers[0].spinner.get_visible()
+                or (variant == "detail" and len(holdings_seen) <= state["holdings_before"])):
+            assert monotonic() < deadline, "supplier Search texture timeout: " + variant
+            later(40, guard(lambda: verify(row, variant, deadline)))
+            return
+        cover = covers[0]
+        assert cover._loader is state["loader"]
+        assert cover._request.source_uri == uri and cover._request.still_current
+        with Image.open(BytesIO(cover.picture.get_paintable().save_to_png_bytes().get_data())) as image:
+            assert image.convert("RGB").getpixel((0, 0)) == colors[index]
+        assert (state["phase"], item._core_notice_canonical_cover_document_ref) in reads
+        label = "8666-" + state["phase"] + "-" + str(index) + "-" + variant
+        capture(label)
+        if variant == "list":
+            # The image must already be displayed BEFORE selecting a detail.
+            assert len(holdings_seen) == state["holdings_before"]
+            page.selection.set_selected(0)
+            report["supplier_cover_8666_stage"] = state["phase"] + "_detail_" + str(index)
+            later(40, guard(lambda: verify(row, "detail", monotonic() + 8)))
+            return
+        assert len(holdings_seen) == state["holdings_before"] + 1
+        state["index"] += 1
+        if state["index"] < len(urls):
+            show()
+            return
+        stats = state["loader"].stats()
+        assert gets == list(urls)
+        assert stats["download_ok"] == (2 if state["phase"] == "cold" else 0)
+        assert stats["ui_failed"] == 0
+        report["checks"]["P1_8666_real_remote_supplier_covers_" + state["phase"]] = True
+        close_phase()
+        if state["phase"] == "cold":
+            state["phase"] = "restart"
+            start_phase()
+            return
+        cleanup()
+        window.present()
+        report["supplier_cover_8666_stage"] = "complete"
+        complete()
 
     later(40, guard(after_seed))

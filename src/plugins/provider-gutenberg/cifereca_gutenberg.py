@@ -58,6 +58,60 @@ _EBOOK_RE = re.compile(r"(?:urn:gutenberg:|/ebooks/)(\d+)", re.I)
 _LOG = logging.getLogger("cifereca.plugin.provider.gutenberg")
 
 
+_XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
+_COVER_THUMBNAIL = frozenset({
+    "http://opds-spec.org/image/thumbnail", "https://opds-spec.org/image/thumbnail",
+    "http://opds-spec.org/thumbnail", "https://opds-spec.org/thumbnail",
+})
+_COVER_IMAGE = frozenset({
+    "http://opds-spec.org/image", "https://opds-spec.org/image",
+    "http://opds-spec.org/cover", "https://opds-spec.org/cover",
+})
+_GUTENBERG_ORIGIN = ("https", "www.gutenberg.org", 443)
+
+
+def _documentary_cover(entry, feed_base, response_url, ebook_no):
+    """The unique entry's own explicit image, never a sibling/acquisition."""
+    def official_base(value):
+        return catalogue_url_origin(value) == _GUTENBERG_ORIGIN
+
+    def resolve_base(base, raw):
+        if raw is None:
+            return base
+        return resolve_catalogue_link(base, raw, accept=official_base)
+
+    if not official_base(response_url):
+        return None
+    base = resolve_base(response_url, feed_base)
+    base = resolve_base(base, entry.get(_XML_BASE)) if base else None
+    if base is None:
+        return None
+    path = re.compile(r"/cache/epub/" + ebook_no + r"/pg" + ebook_no
+                      + r"\.cover\.(?:small|medium|large)\.jpg")
+    tiers = (set(), set())
+    for link in entry.findall(f"{{{ATOM}}}link"):
+        rel = link.get("rel", "").casefold()
+        tier = 0 if rel in _COVER_THUMBNAIL else 1 if rel in _COVER_IMAGE else None
+        if tier is None:
+            continue
+        media = link.get("type", "").split(";", 1)[0].strip().lower()
+        link_base = resolve_base(base, link.get(_XML_BASE))
+
+        def accept(url):
+            parts = urlsplit(url)
+            return (len(url) <= 512 and official_base(url) and not parts.query
+                    and path.fullmatch(parts.path) is not None)
+
+        image = (resolve_catalogue_link(link_base, link.get("href"), accept=accept)
+                 if link_base and media in {"", "image/jpeg"} else None)
+        if image is None:
+            return None
+        tiers[tier].add(image)
+        if len(tiers[tier]) > 1:
+            return None
+    return next(iter(tiers[0] or tiers[1]), None)
+
+
 def _documentary_subjects(entry):
     """Literal direct subject declarations, not inferred bookshelf genres."""
     exact_schemes = {
@@ -468,8 +522,13 @@ class GutenbergSession(ProviderSession):
                 href = html.unescape(str(link.attrib.get("href") or "").strip())
                 if not href:
                     continue
-                href = urljoin(base_url, href)
                 rel = str(link.attrib.get("rel") or "").strip()
+                if documentary and ("thumbnail" in rel.casefold()
+                                    or rel.casefold() in _COVER_IMAGE):
+                    # Only the strict direct-entry image reader below may
+                    # resolve these links for a documentary observation.
+                    continue
+                href = urljoin(base_url, href)
                 typ = str(link.attrib.get("type") or "").split(";", 1)[0].strip().lower()
                 link_title = str(link.attrib.get("title") or "")
                 href_lower = href.lower()
@@ -564,6 +623,9 @@ class GutenbergSession(ProviderSession):
                 "documentary_subjects": _documentary_subjects(entry) if documentary else [],
                 "bookshelves": bookshelves,
                 "thumbnail": thumbnail or cover,
+                "documentary_thumbnail": (
+                    _documentary_cover(entry, feed.xml_base, base_url, ebook_no)
+                    if documentary and own_coordinates else None),
                 "cover_origin": "opds_thumbnail" if thumbnail else ("opds_image" if cover else "unavailable"),
                 "friendly": friendly or f"https://www.gutenberg.org/ebooks/{ebook_no}",
                 "download": acquisition,
@@ -665,7 +727,8 @@ class GutenbergSession(ProviderSession):
                     )
                 rows[-1] = replace(
                     offer, source_collection="public_catalog",
-                    publisher=None, description=None, thumbnail_url=None,
+                    publisher=None, description=None,
+                    thumbnail_url=row["documentary_thumbnail"],
                     friendly_url=web, download_url=None, downloadable=False,
                     owned=False, metadata=metadata,
                 )

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import unquote, urlsplit
+from unicodedata import category
+from urllib.parse import unquote, urljoin, urlsplit
 
 BOOK_HOST = "www.biblioaccess.com"
 TENANT = "1409"
@@ -50,3 +51,34 @@ def book_id_from_url(url: str) -> str | None:
             or decoded.casefold().endswith((".acsm", ".lcpl", ".epub", ".pdf", ".zip"))):
         return None
     return match.group(1)
+
+
+def public_numilog_cover_url(src: object) -> str | None:
+    """Observed public CDN image family, not a delivery or loan reference."""
+    if type(src) is str and re.fullmatch(
+            r"https://couverture\.numilog\.com/[A-Za-z0-9_-]{1,128}_GRANDE\.jpg", src):
+        return src
+    return None
+
+
+def public_catalogue_cover_url(page_url: str, src: object) -> str | None:
+    """Only observed public image families; resolve against this response."""
+    if (type(src) is not str or not 0 < len(src) <= 512
+            or any(ch.isspace() or category(ch) in {"Cc", "Cf", "Cs"}
+                   or ch == "\\" for ch in src)):
+        return None
+    if public_numilog_cover_url(src):
+        return src
+    try:
+        raw = urlsplit(src)
+        if any(part in {".", ".."} for part in raw.path.split("/")):
+            return None
+        uri = urljoin(page_url, src)
+        parts = _parts(uri)
+        if (parts is None or parts.query or len(uri) > 512
+                or not re.fullmatch(r"/1409/Covers/[A-Za-z0-9_-]{1,200}\.(?:jpe?g|png|gif|webp)",
+                                    parts.path, re.I)):
+            return None
+        return uri
+    except (ValueError, UnicodeError):
+        return None

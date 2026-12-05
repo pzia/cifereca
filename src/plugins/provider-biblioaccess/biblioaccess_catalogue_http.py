@@ -38,6 +38,7 @@ class CatalogueSearchObservation:
     entitlements_verified: bool = False
     book_urls: tuple[tuple[str, str], ...] = ()
     book_titles: tuple[tuple[str, str], ...] = ()
+    book_images: tuple[tuple[str, str], ...] = ()
 
 
 def _checked_search_url(url: str, query: str, *, page: int | None = None) -> None:
@@ -158,7 +159,8 @@ class BiblioAccessCatalogueHTTP:
                             return CatalogueSearchObservation(
                                 tuple(sorted(links.book_ids)), 1, "summary_positive_partial",
                                 book_urls=tuple(sorted(links.book_urls)),
-                                book_titles=tuple(sorted(links.book_titles)))
+                                book_titles=tuple(sorted(links.book_titles)),
+                                book_images=tuple(sorted(links.book_images)))
                     return CatalogueSearchObservation(
                         (), 0, "summary_html_unverified")
                 if status != "search_redirect":
@@ -172,6 +174,8 @@ class BiblioAccessCatalogueHTTP:
             seen = set()
             book_urls = {}
             book_titles = {}
+            book_images = {}
+            repeated = set()
             page_count = 0
             expected_page = None
             while page_count < max_pages:
@@ -190,7 +194,9 @@ class BiblioAccessCatalogueHTTP:
                     html = _read_html(page)
                 links = extract_catalogue_links(target, html)
                 if target_page is None or page_count == target_page:
+                    repeated.update(seen.intersection(links.book_ids))
                     seen.update(links.book_ids)
+                    book_images.update(links.book_images)
                     for ident, detail_url in links.book_urls:
                         book_urls.setdefault(ident, detail_url)
                     for ident, title in links.book_titles:
@@ -203,7 +209,8 @@ class BiblioAccessCatalogueHTTP:
                          if target_page is not None and page_count <= target_page
                          else "page_read_unverified"),
                         book_urls=tuple(sorted(book_urls.items())),
-                        book_titles=tuple(sorted(book_titles.items())))
+                        book_titles=tuple(sorted(book_titles.items())),
+                        book_images=tuple(sorted((i, u) for i, u in book_images.items() if i not in repeated)))
                 current = parse_qs(urlsplit(target).query)
                 expected_page = int(current.get("pageindex", ["0"])[0]) + 1
                 _checked_search_url(links.next_page_url, query, page=expected_page)
@@ -211,7 +218,8 @@ class BiblioAccessCatalogueHTTP:
             return CatalogueSearchObservation(
                 tuple(sorted(seen)), page_count, "page_budget_exhausted",
                 book_urls=tuple(sorted(book_urls.items())),
-                book_titles=tuple(sorted(book_titles.items())))
+                book_titles=tuple(sorted(book_titles.items())),
+                        book_images=tuple(sorted((i, u) for i, u in book_images.items() if i not in repeated)))
         except httpx.HTTPError:
             raise CatalogueHTTPError("catalogue_transport_unavailable") from None
 

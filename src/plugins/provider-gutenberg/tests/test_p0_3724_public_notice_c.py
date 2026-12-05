@@ -31,10 +31,13 @@ ENTRY = """<entry>
 </entry>"""
 
 
-def make_session(entries=ENTRY, *, credential="__public__", credentials=None, options=None):
+def make_session(entries=ENTRY, *, credential="__public__", credentials=None, options=None,
+                 feed_base=None):
     calls = []
+    base = f' xml:base="{feed_base}"' if feed_base is not None else ""
     content = ('<feed xmlns="http://www.w3.org/2005/Atom" '
-               'xmlns:dcterms="http://purl.org/dc/terms/">' + entries + '</feed>').encode()
+               'xmlns:dcterms="http://purl.org/dc/terms/"' + base + '>'
+               + entries + '</feed>').encode()
     obj = GutenbergSession(
         credential_id=credential, label="Gutenberg", credentials=credentials or {},
         options={"contact": "fixture@example.test", **(options or {})},
@@ -344,6 +347,68 @@ def test_exact_subject_retained_after_eviction_and_restart(tmp_path, fields, exp
             if hits:
                 assert hits[0].document == canonical
             assert db.entitlements() == db.acquisitions() == db.placements() == []
+        assert len(calls) == 1
+    finally:
+        session.close()
+
+
+
+@pytest.mark.parametrize("image,expected", [
+    ('<link rel="http://opds-spec.org/image/thumbnail" href="/cache/epub/42/pg42.cover.medium.jpg"/>',
+     "https://www.gutenberg.org/cache/epub/42/pg42.cover.medium.jpg"),
+    ('<link rel="http://opds-spec.org/image" href="https://www.gutenberg.org/cache/epub/42/pg42.cover.medium.jpg"/>',
+     "https://www.gutenberg.org/cache/epub/42/pg42.cover.medium.jpg"),
+    ('<link rel="http://opds-spec.org/image" xml:base="/cache/epub/42/" href="pg42.cover.medium.jpg"/>',
+     "https://www.gutenberg.org/cache/epub/42/pg42.cover.medium.jpg"),
+    ("", None),
+    ('<link rel="http://opds-spec.org/image" href="/cache/epub/43/pg43.cover.medium.jpg"/>', None),
+    ('<link rel="http://opds-spec.org/image" href="/cache/epub/42/pg43.cover.medium.jpg"/>', None),
+    ('<link rel="http://opds-spec.org/image" href="/cache/epub/42/pg42.cover.medium.jpg?token=private"/>', None),
+    ('<link rel="http://opds-spec.org/image" href="http://www.gutenberg.org/cache/epub/42/pg42.cover.medium.jpg"/>', None),
+    ('<link rel="http://opds-spec.org/image" href="https://other.invalid/cache/epub/42/pg42.cover.medium.jpg"/>', None),
+    ('<link rel="http://opds-spec.org/image" xml:base="https://other.invalid/" href="/cache/epub/42/pg42.cover.medium.jpg"/>', None),
+    ('<content><link rel="http://opds-spec.org/image" href="/cache/epub/42/pg42.cover.medium.jpg"/></content>', None),
+    ('<link rel="http://opds-spec.org/image" href="/cache/epub/42/pg42.cover.medium.jpg"/><link rel="http://opds-spec.org/image" href="/cache/epub/42/pg42.cover.small.jpg"/>', None),
+])
+def test_documentary_cover_exact_public_occurrence(tmp_path, image, expected):
+    entries = ENTRY.replace('<link rel="http://opds-spec.org/image" href="/unsafe-cover.jpg?token=secret"/>', image)
+    session, calls = make_session(entries)
+    db = Storage(tmp_path / "cover.sqlite")
+    try:
+        response = session.search_with_response_facets("Exact OPDS book", "catalog")
+        raw, = response.results
+        assert response.public_notices[0].result is raw
+        assert raw.thumbnail_url == expected
+        assert raw.download_url is None and raw.downloadable is False
+        row, = _public_rows_from_response(response, session)
+        assert row.thumbnail_url == expected
+        assert _mirror_remote_results(SimpleNamespace(storage=db), [row],
+                                      identity_id="alice", require_public_cover_witness=True) == 1
+        snapshot = read_consolidated_notice_cover(db, row._core_notice_canonical_cover_document_ref)
+        assert tuple(c.url for c in snapshot.candidates) == ((expected,) if expected else ())
+        known, = merge_public_notice_c_known_rows(
+            [], search_public_notice_c(db, "Exact OPDS book"), identity_id="bob")
+        assert known["_cover_document_ref"] == row._core_notice_canonical_cover_document_ref
+        assert known["identity_id"] == "bob"
+        assert len(calls) == 1
+        assert db.entitlements() == [] and db.acquisitions() == []
+    finally:
+        session.close()
+        db.close()
+
+
+
+@pytest.mark.parametrize("feed_base,expected", [
+    ("/cache/epub/42/", "https://www.gutenberg.org/cache/epub/42/pg42.cover.medium.jpg"),
+    ("https://other.invalid/cache/epub/42/", None),
+])
+def test_documentary_cover_respects_declared_feed_base(feed_base, expected):
+    entries = ENTRY.replace('<link rel="http://opds-spec.org/image" href="/unsafe-cover.jpg?token=secret"/>',
+                            '<link rel="http://opds-spec.org/image" href="pg42.cover.medium.jpg"/>')
+    session, calls = make_session(entries, feed_base=feed_base)
+    try:
+        row, = session.search_with_response_facets("Exact OPDS book", "catalog").results
+        assert row.thumbnail_url == expected
         assert len(calls) == 1
     finally:
         session.close()
