@@ -528,6 +528,17 @@ class HTTPVaultArchive:
 
 
 
+def _archive_refusal_message(exc):
+    # Only public, fixed error codes; never display arbitrary exception data.
+    return {
+        "vault_trace_incomplete": "Archivage refusé : échanges de cette preuve absents ou incomplets.",
+        "vault_trace_inactive": "Archivage refusé : niveau Trace inactif.",
+        "vault_scope_denied": "Archivage refusé : sélection ou autorisation devenue invalide.",
+        "vault_confirmation_required": "Archivage refusé : consentement requis.",
+        "vault_archive_rollback_failed": "Archivage refusé : incident de stockage local.",
+    }.get(str(exc), "Archivage refusé ou annulé : preuve, clé ou stockage indisponible.")
+
+
 class ProviderEvidenceArchive:
     """Separate, explicit private observation selection; no provider requests."""
 
@@ -544,6 +555,14 @@ class ProviderEvidenceArchive:
         self.consent = gtk.CheckButton(label="J’autorise l’archivage chiffré de cette observation.")
         self.save = gtk.Button(label="Archiver la preuve sélectionnée")
         self.export = gtk.Button(label="Exporter la preuve archivée…")
+        self.recipe = None
+        if all(callable(getattr(broker, name, None)) for name in (
+                "provider_health_recipe_options", "run_provider_health_recipe")):
+            self.recipe = ProviderRecipeControls(container, broker=broker, tasks=tasks,
+                current=current, gtk=gtk, glib=glib, after=self.refresh,
+                restore=getattr(vault, "restore_provider_health_history", None))
+        container.append(gtk.Label(label="2. Archiver une observation (choisir « loans » pour les prêts)",
+                                   xalign=0, wrap=True))
         for widget in (self.status, self.reload, self.rows, self.consent, self.save, self.export):
             container.append(widget)
         self.exporter = HTTPTraceExport(
@@ -564,6 +583,8 @@ class ProviderEvidenceArchive:
             self.replay_consent = gtk.CheckButton(
                 label="J’autorise le rejeu local de cette preuve privée, sans requête fournisseur.")
             self.replay_button = gtk.Button(label="Rejouer et comparer la preuve archivée")
+            container.append(gtk.Label(label="3. Rejouer la preuve archivée, sans réseau",
+                                       xalign=0, wrap=True))
             container.append(self.replay_consent)
             container.append(self.replay_button)
             self.replay_consent.connect("toggled", lambda *_: self._controls())
@@ -572,12 +593,6 @@ class ProviderEvidenceArchive:
         self.consent.connect("toggled", lambda *_: self._controls())
         self.reload.connect("clicked", lambda *_: self.refresh())
         self.save.connect("clicked", self._archive)
-        self.recipe = None
-        if all(callable(getattr(broker, name, None)) for name in (
-                "provider_health_recipe_options", "run_provider_health_recipe")):
-            self.recipe = ProviderRecipeControls(container, broker=broker, tasks=tasks,
-                current=current, gtk=gtk, glib=glib, after=self.refresh,
-                restore=getattr(vault, "restore_provider_health_history", None))
         self.refresh()
 
     def _selected(self):
@@ -650,10 +665,11 @@ class ProviderEvidenceArchive:
             self.replay_consent.set_active(False)
         self._controls()
 
-    def refresh(self):
+    def refresh(self, *, selection=None):
         from cifereca.plugin_api.capture_vault import CaptureScope
         if self.closed or not self.current() or self.handle is not None:
             return
+        previous = selection if selection is not None else self._selected()
         self._invalidate_exports()
         self.consent.set_active(False)
         if self.replay_consent is not None:
@@ -678,7 +694,13 @@ class ProviderEvidenceArchive:
                                       f'{row["account_id"]} · {row["capability"]} · '
                                       f'{row["observed_at"]} · {row["outcome"]} · '
                                       + ("archivée" if token.capture_id else "non archivée"))
-            self.status.set_label(f"{len(self.tokens)} preuves privées disponibles ; aucun envoi.")
+            matches = [key for key, token in self.tokens.items() if token == previous]
+            if len(matches) == 1:
+                self.rows.set_active_id(matches[0])
+            self.status.set_label(
+                f"{len(self.tokens)} preuves privées disponibles ; choisir une observation dans la liste."
+                if self.tokens else "Aucune preuve privée disponible. Activer la surveillance et Trace, puis lancer une recette.")
+
         except Exception:
             self.tokens.clear()
             self.rows.remove_all()
@@ -705,19 +727,31 @@ class ProviderEvidenceArchive:
             self.status.set_label("Archivage indisponible.")
             return
         self._controls()
+        self.status.set_label("Archivage local chiffré en cours…")
         def completed(handle):
+            capture_id = None
             try:
-                handle.result()
-                okay = True
-            except Exception:
-                okay = False
+                result = handle.result()
+                if type(result) is str and result:
+                    capture_id = result
+                message = "Archivage non confirmé."
+            except Exception as exc:
+                message = _archive_refusal_message(exc)
             def deliver():
                 if self.closed or not self.current() or self.handle is not handle:
                     return False
                 self.handle = None
-                self.refresh()
-                if not okay:
-                    self.status.set_label("Archivage refusé ou annulé.")
+                if capture_id is None:
+                    self.refresh(selection=token)
+                    self.status.set_label(message)
+                else:
+                    archived = ScopedHTTPArchive(capture_id, token.scope, token.capability,
+                                                 token.evidence_ref, token.generation)
+                    self.refresh(selection=archived)
+                    if self._selected() == archived and self._valid(archived):
+                        self.status.set_label("Preuve archivée et sélectionnée. Autoriser le rejeu local pour la comparer.")
+                    else:
+                        self.status.set_label("Archivage terminé ; preuve non sélectionnable dans le contexte actuel.")
                 return False
             self.glib.idle_add(deliver)
         self.handle.add_done_callback(completed)
@@ -744,6 +778,7 @@ class ProviderEvidenceArchive:
             self.status.set_label("Rejeu indisponible.")
             return
         self._controls()
+        self.status.set_label("Rejeu local en cours, sans requête fournisseur…")
 
         def completed(handle):
             try:
@@ -755,6 +790,10 @@ class ProviderEvidenceArchive:
                     "inventory_equal": "Inventaire descriptif conforme (identifiants, titres, supports) ; enrichissement non comparé.",
                     "inventory_different": "Écart d’inventaire descriptif ; cause non établie, enrichissement non comparé.",
                 }.get(outcome, "Rejeu non qualifiable : preuve ou parseur insuffisant.")
+                if outcome in ("equal", "different", "inventory_equal", "inventory_different"):
+                    count = result.get("rows")
+                    if type(count) is int and 0 <= count <= 10000:
+                        message += f" {count} ligne(s) comparée(s)."
             except Exception:
                 message = "Rejeu refusé ou annulé."
 
@@ -798,6 +837,8 @@ class ProviderRecipeControls:
         self.run = gtk.Button(label="Lancer la recette manuelle du compte")
         self.status = gtk.Label(label="Recette en lecture seule ; aucun emprunt, achat ou téléchargement.",
                                 xalign=0, wrap=True)
+        container.append(gtk.Label(label="1. Choisir un compte et lancer la recette en lecture seule",
+                                   xalign=0, wrap=True))
         for widget in (self.status, self.reload, self.rows, self.consent, self.run):
             container.append(widget)
         self.restore_button = None
@@ -841,6 +882,7 @@ class ProviderRecipeControls:
     def refresh(self):
         if self.closed or not self.current() or self.handle is not None:
             return
+        previous = self._selected()
         self.consent.set_active(False)
         if self.restore_consent is not None:
             self.restore_consent.set_active(False)
@@ -853,9 +895,18 @@ class ProviderRecipeControls:
                 self.options[key] = row
                 self.rows.append(key, f"{scope.provider_id} · {scope.instance_id} · {scope.account_id}"
                                  + ("" if row["enabled"] else " · désactivé"))
+            matches = [key for key, row in self.options.items() if row == previous]
+            if len(matches) == 1:
+                self.rows.set_active_id(matches[0])
+            elif previous is None and len(self.options) == 1:
+                self.rows.set_active_id(next(iter(self.options)))
+            self.status.set_label(
+                f"{len(self.options)} compte(s) disponible(s). Choisir un compte, puis autoriser la recette."
+                if self.options else "Aucun compte de recette disponible. Vérifier la surveillance des fournisseurs, l’identité et les comptes connectés.")
         except Exception:
             self.options.clear()
             self.rows.remove_all()
+            self.status.set_label("Impossible de charger les comptes de recette.")
         self._controls()
 
     def _run(self, *_, restore=False):
@@ -887,6 +938,7 @@ class ProviderRecipeControls:
             self.status.set_label("Recette indisponible.")
             return
         self._controls()
+        self.status.set_label("Restauration locale en cours…" if restore else "Recette en cours…")
 
         def completed(handle):
             try:
@@ -895,8 +947,14 @@ class ProviderRecipeControls:
                     message = (f"{rows} preuve(s) historique(s) restaurée(s) ; état actuel non vérifié."
                                if type(rows) is int else "Restauration annulée.")
                 else:
-                    message = " ; ".join(f'{row["capability"]} : {row["outcome"]} ({row["reason"]})'
-                                         for row in rows) or "Recette annulée."
+                    labels = {"search": "Recherche", "detail": "Détail", "pagination": "Pagination",
+                              "availability": "Disponibilité", "personal_library": "Bibliothèque personnelle",
+                              "loans": "Prêts", "quotas": "Quotas", "rights": "Droits"}
+                    outcomes = {"success": "Réussi", "attested_empty": "Vide attesté", "unknown": "Non qualifié"}
+                    message = ("Recette terminée. Choisir ensuite une observation à archiver.\n"
+                               + "\n".join(f'{labels.get(row["capability"], row["capability"])} : '
+                                           f'{outcomes.get(row["outcome"], row["outcome"])} ({row["reason"]})'
+                                           for row in rows)) if rows else "Recette annulée."
             except Exception:
                 message = "Recette indisponible."
             def deliver():

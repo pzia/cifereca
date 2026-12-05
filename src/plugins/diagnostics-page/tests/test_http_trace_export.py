@@ -412,3 +412,92 @@ def test_generic_replay_worker_revalidates_exact_selection(change):
     else:
         controller.vault.replay_provider_health.assert_not_called()
         assert "conforme" not in controller.status.set_label.call_args.args[0]
+
+
+@pytest.mark.parametrize("error,expected", [
+    ("vault_trace_incomplete", "absents ou incomplets"),
+    ("vault_trace_inactive", "Trace inactif"),
+    ("vault_scope_denied", "autorisation devenue invalide"),
+    ("PRIVATE credentials", "preuve, clé ou stockage"),
+])
+def test_archive_refusal_has_safe_actionable_message(error, expected):
+    result = http_export._archive_refusal_message(RuntimeError(error))
+    assert expected in result
+    assert "PRIVATE" not in result
+
+
+@pytest.mark.parametrize("change", ["none", "revoked", "error", "cancelled"])
+def test_archive_receipt_selects_exact_committed_proof_without_replay(change):
+    from diagnostics_http_export import ProviderEvidenceArchive, ScopedHTTPArchive
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    token = ScopedHTTPArchive(None, CaptureScope("fixture", "i", "a", "owner"),
+                              "loans", "ref", (1, 2, "nonce", 3))
+    controller = ProviderEvidenceArchive.__new__(ProviderEvidenceArchive)
+    controller.closed = False
+    controller.current = lambda: True
+    controller.handle = None
+    controller.tasks = Tasks()
+    controller.glib = SimpleNamespace(idle_add=lambda fn: fn())
+    controller.consent = SimpleNamespace(get_active=lambda: True, set_active=Mock())
+    controller.status = SimpleNamespace(set_label=Mock())
+    controller.vault = SimpleNamespace(archive_provider_trace=Mock(return_value="capture"),
+                                       replay_provider_health=Mock())
+    state = {"selected": token, "valid": True}
+    controller._selected = lambda: state["selected"]
+    controller._valid = lambda item: state["valid"]
+    controller._invalidate_exports = Mock()
+    controller._controls = Mock()
+    def refresh(*, selection=None):
+        state["selected"] = selection if state["valid"] else None
+    controller.refresh = Mock(side_effect=refresh)
+    controller._archive()
+    controller.vault.archive_provider_trace.assert_not_called()
+    if change == "revoked":
+        state["valid"] = False
+    if change == "error":
+        controller.vault.archive_provider_trace.side_effect = RuntimeError("vault_trace_incomplete")
+    controller.tasks.run(cancelled=change == "cancelled")
+    message = controller.status.set_label.call_args.args[0]
+    if change == "none":
+        archived = ScopedHTTPArchive("capture", token.scope, token.capability, token.evidence_ref, token.generation)
+        controller.refresh.assert_called_once_with(selection=archived)
+        assert state["selected"] == archived
+        assert "archivée et sélectionnée" in message
+    else:
+        assert "archivée et sélectionnée" not in message
+        if change == "error":
+            assert "absents ou incomplets" in message
+    controller.vault.replay_provider_health.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["empty", "error", "one", "same", "other"])
+def test_recipe_refresh_reports_result_and_only_retains_exact_selection(mode):
+    from diagnostics_http_export import ProviderRecipeControls
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    old = {"scope": CaptureScope("fixture", "i", "a", "owner"), "generation": (1,), "enabled": True}
+    other = {**old, "scope": CaptureScope("fixture", "i", "b", "owner")}
+    state = {"key": "0" if mode in ("same", "other") else None}
+    controller = ProviderRecipeControls.__new__(ProviderRecipeControls)
+    controller.closed = False
+    controller.current = lambda: True
+    controller.handle = None
+    controller.options = {"0": old} if state["key"] is not None else {}
+    controller.consent = SimpleNamespace(set_active=Mock())
+    controller.restore_consent = None
+    controller.status = SimpleNamespace(set_label=Mock())
+    controller.rows = SimpleNamespace(
+        get_active_id=lambda: state["key"],
+        remove_all=lambda: state.update(key=None),
+        append=Mock(),
+        set_active_id=lambda key: state.update(key=key),
+    )
+    choices = {"empty": (), "one": (old,), "same": (other, old), "other": (other,)}
+    controller.broker = SimpleNamespace(provider_health_recipe_options=Mock(return_value=choices.get(mode)))
+    if mode == "error":
+        controller.broker.provider_health_recipe_options.side_effect = RuntimeError("private")
+    controller._controls = Mock()
+    controller.refresh()
+    assert state["key"] == {"one": "0", "same": "1"}.get(mode)
+    message = controller.status.set_label.call_args.args[0]
+    assert ("Aucun compte" if mode == "empty" else "Impossible" if mode == "error" else "disponible") in message
+    controller.consent.set_active.assert_called_once_with(False)
