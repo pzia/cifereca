@@ -559,3 +559,87 @@ def test_proof_selection_is_bound_to_recipe_account(selection):
     controller.rows = SimpleNamespace(get_active_id=lambda: "0")
     controller.recipe = SimpleNamespace(_selected=lambda: option)
     assert controller._selected() == (token if selection == "same" else None)
+
+
+def _receipt_records(caplog):
+    import json
+    prefix = "provider_ui_receipt "
+    return [json.loads(record.getMessage()[len(prefix):])
+            for record in caplog.records if record.getMessage().startswith(prefix)]
+
+
+def test_receipt_links_exact_scope_proof_and_archive_without_raw_identifiers(caplog):
+    import logging
+    from diagnostics_http_export import ScopedHTTPArchive, _ProviderReceiptJournal
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    caplog.set_level(logging.INFO, logger="cifereca.plugin.ui.page.diagnostics")
+    journal = _ProviderReceiptJournal()
+    scope = CaptureScope("PRIVATE-PROVIDER", "PRIVATE-INSTANCE", "PRIVATE-ACCOUNT", "PRIVATE-OWNER")
+    gen = (1, 2, "PRIVATE-GENERATION", 3)
+    pending = ScopedHTTPArchive(None, scope, "loans", "PRIVATE-EVIDENCE", gen)
+    archived = ScopedHTTPArchive("PRIVATE-CAPTURE", scope, "loans", "PRIVATE-EVIDENCE", gen)
+    recipe = journal.begin("recipe", scope, gen)
+    recipe("capability", "success", capability="loans")
+    journal.begin("archive", scope, gen, pending)("terminal", "committed", archive_id=archived.capture_id)
+    journal.begin("replay", scope, gen, archived)("terminal", "inventory_equal", count=4)
+    a, b, c = _receipt_records(caplog)
+    assert a["scope_ref"] == b["scope_ref"] == c["scope_ref"]
+    assert b["proof_ref"] == c["proof_ref"] and b["archive_ref"] == c["archive_ref"]
+    assert len({a["operation"], b["operation"], c["operation"]}) == 3
+    assert c["rows"] == 4 and c["result"] == "inventory_equal"
+    assert "PRIVATE" not in caplog.text
+    journal.begin("recipe", scope, (2,))("terminal", "completed")
+    _ProviderReceiptJournal().begin("recipe", scope, gen)("terminal", "completed")
+    assert len({a["scope_ref"], *[r["scope_ref"] for r in _receipt_records(caplog)[-2:]]}) == 3
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ("vault_trace_incomplete", "vault_trace_incomplete"),
+    ("vault_scope_denied", "vault_scope_denied"),
+    ("PRIVATE token", "other"),
+])
+def test_receipt_error_closed_codes_only(reason, expected):
+    assert http_export._receipt_error(RuntimeError(reason)) == expected
+
+
+def test_receipt_logging_failure_does_not_change_operation(monkeypatch):
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    journal = http_export._ProviderReceiptJournal()
+    emit = journal.begin("recipe", CaptureScope("p", "i", "a", "o"), (1,))
+    monkeypatch.setattr(http_export._RECEIPT_LOG, "info", Mock(side_effect=OSError("disk")))
+    emit("terminal", "completed")
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_replay_receipt_distinguishes_worker_outcome_from_ui_delivery(caplog, revoked):
+    import logging
+    from diagnostics_http_export import ProviderEvidenceArchive, ScopedHTTPArchive
+    from cifereca.plugin_api.capture_vault import CaptureScope
+    caplog.set_level(logging.INFO, logger="cifereca.plugin.ui.page.diagnostics")
+    token = ScopedHTTPArchive("capture", CaptureScope("p", "i", "a", "o"),
+                              "loans", "ref", (1,))
+    controller = ProviderEvidenceArchive.__new__(ProviderEvidenceArchive)
+    controller.closed = False
+    controller.current = lambda: True
+    controller.handle = None
+    controller.tasks = Tasks()
+    deliveries = []
+    controller.glib = SimpleNamespace(idle_add=deliveries.append)
+    controller.replay_consent = SimpleNamespace(get_active=lambda: True, set_active=Mock())
+    controller.status = SimpleNamespace(set_label=Mock())
+    controller.vault = SimpleNamespace(replay_provider_health=Mock(
+        return_value={"outcome": "equal", "rows": 4}))
+    controller._selected = lambda: token
+    controller._valid = Mock(return_value=True)
+    controller._invalidate_exports = Mock()
+    controller._controls = Mock()
+    controller._replay()
+    controller.tasks.run()
+    if revoked:
+        controller._valid.return_value = False
+    deliveries[0]()
+    records = _receipt_records(caplog)
+    assert [(r["state"], r["result"]) for r in records] == [
+        ("start", "submitted"), ("terminal", "equal"),
+        ("delivery", "changed" if revoked else "current")]
+    assert len({r["operation"] for r in records}) == 1
