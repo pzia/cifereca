@@ -11,6 +11,7 @@ from .library_organizer_review import (
     select_organizer_keeper_advice,
 )
 from .library_sqlite_freshness import sqlite_source_stamp
+from .library_organizer_trace import organizer_trace
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -57,6 +58,7 @@ def _mark_conflicted_page_destinations(entries, groups):
         else e for e in entries)
 
 
+@organizer_trace("prepare", scope_arg=0)
 def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=None,
                               rename_only=False):
     """Fresh explicit page selection. No filesystem or SQLite changes.
@@ -76,10 +78,11 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
         anchor = report.get("review_anchor")
         if (type(anchor) is not OrganizerCursor or anchor.scope is not scope
                 or sqlite_source_stamp(scope.database) != anchor.stamp
-                or report.get("mutation_authorized") is not False):
+                or report.get("mutation_authorized") is not False
+                or report.get("inventory_status") not in ("reviewed", "partial")):
             return None
         fresh = run_organizer_review(scope.service, scope,
-                                     cursor=anchor if anchor.offset else None)
+                                     cursor=anchor)
         if fresh != report:
             return None
         if group_index is not None and group_index >= len(fresh["groups"]):
@@ -139,7 +142,7 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
         entries = _mark_conflicted_page_destinations(entries, fresh["groups"])
         if (not scope.bound() or sqlite_source_stamp(scope.database) != anchor.stamp
                 or run_organizer_review(scope.service, scope,
-                                        cursor=anchor if anchor.offset else None) != fresh):
+                                        cursor=anchor) != fresh):
             return None
         # Resolve an ordinal against the freshly revalidated page, not a
         # path or identifier provided by the caller. Detect collisions on
@@ -179,6 +182,7 @@ def prepare_organizer_dry_run(scope, report, *, confirmed=False, group_index=Non
         return None
 
 
+@organizer_trace("confirm", scope_arg=0)
 def confirm_organizer_dry_run(scope, report, plan, *, confirmed=False):
     """Confirm the displayed dry-run only after fresh exact re-evaluation."""
     if (confirmed is not True or type(plan) is not OrganizerDryRunPlan
