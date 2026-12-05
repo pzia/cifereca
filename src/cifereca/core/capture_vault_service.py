@@ -804,7 +804,7 @@ class _DiagnosticsPort(_Port):
         if captured.summary.state != "completed" or captured.summary.source_session_ref != evidence_ref:
             raise VaultError("vault_scope_denied")
         replay = self._service._provider_replay
-        result = replay(scope, capability, evidence_ref, captured.payload) if replay is not None else {"outcome": "unknown"}
+        result = replay(scope, capability, evidence_ref, captured.payload) if replay is not None else {"outcome": "unknown", "reason": "replay_unsupported"}
         self._check_selection(scope, capability, evidence_ref, capture_id, generation)
         return result
 

@@ -143,16 +143,25 @@ def parse_projection(capability, read):
                         "rows": 1, "empty_attested": False}
     source["fixture_parser.py"] = b"def parse_projection(capability, read):\n    read('GET', 'https://fixture.invalid/read')\n    return ()"
     assert replay()["outcome"] == "different"
+    # Explicit capabilities reject unsupported or malformed declarations
+    # without invoking the parser; absence remains compatible.
+    with monkeypatch.context() as patch:
+        patch.setattr(Plugin, "health_replay_capabilities", ("rights",), raising=False)
+        assert replay() == {"outcome": "unknown", "reason": "replay_unsupported"}
+        patch.setattr(Plugin, "health_replay_capabilities", ("loans", "loans"))
+        assert replay() == {"outcome": "unknown", "reason": "replay_unsupported"}
+        patch.setattr(Plugin, "health_replay_capabilities", ("loans",))
+        assert replay()["outcome"] == "different"
     source["fixture_parser.py"] = b"def parse_projection(capability, read):\n    return ()"
-    assert replay() == {"outcome": "unknown"}
+    assert replay() == {"outcome": "unknown", "reason": "replay_worker"}
     source["fixture_parser.py"] = b"def parse_projection(capability, read):\n    read('GET', 'https://fixture.invalid/other')\n    return ()"
-    assert replay() == {"outcome": "unknown"}
+    assert replay() == {"outcome": "unknown", "reason": "replay_worker"}
     source["fixture_parser.py"] = b"def parse_projection(capability, read):\n    open('/etc/passwd').read()\n    read('GET', 'https://fixture.invalid/read')\n    return ()"
-    assert replay() == {"outcome": "unknown"}
+    assert replay() == {"outcome": "unknown", "reason": "replay_worker"}
     source["fixture_parser.py"] = b"import socket\ndef parse_projection(capability, read):\n    return ()"
-    assert replay() == {"outcome": "unknown"}
+    assert replay() == {"outcome": "unknown", "reason": "replay_worker"}
     record.enabled = False
-    assert replay() == {"outcome": "unknown"}
+    assert replay() == {"outcome": "unknown", "reason": "replay_provider_binding"}
     assert projection_digest(()) is not None
     assert projection_digest(None) is None
 
@@ -202,7 +211,7 @@ def test_installed_real_parser_in_shared_confined_worker(monkeypatch, html, rows
                                          "loans", ref, http_trace.build_http_trace_zip(snapshot),
                                          library=_published_fixture(manager, provider))
     if rows is None:
-        assert result == {"outcome": "unknown"}
+        assert result == {"outcome": "unknown", "reason": "replay_worker"}
     else:
         assert result == {"outcome": "equal", "observed_version": "test",
                           "replay_version": "test", "rows": len(rows),

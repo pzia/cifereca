@@ -566,7 +566,7 @@ _REPLAY_REASONS = {
     "replay_request_limit": "limite de taille du rejeu",
     "replay_worker": "parseur isolé indisponible ou preuve refusée",
     "replay_worker_timeout": "délai du parseur isolé dépassé",
-    "replay_unsupported": "parseur non déclaré",
+    "replay_unsupported": "capacité de rejeu non prise en charge ou parseur non déclaré",
     "replay_source": "sources du parseur non qualifiées",
     "replay_producer": "producteur de preuve non qualifié",
     "replay_coordinates": "coordonnées non qualifiées",

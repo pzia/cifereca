@@ -337,6 +337,20 @@ def _declared_modules(manager, record):
     return tuple((name, snapshot["files"][name + ".py"].decode("utf-8")) for name in declaration)
 
 
+def _declared_capabilities(record):
+    """Optional inert declaration; legacy installed parsers keep their ABI."""
+    import re
+    declaration = vars(type(record.service))
+    if "health_replay_capabilities" not in declaration:
+        return None
+    value = declaration["health_replay_capabilities"]
+    if (type(value) is not tuple or not 1 <= len(value) <= 16
+            or any(type(name) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) is None
+                   for name in value) or len(set(value)) != len(value)):
+        raise ReplayUnavailable("replay_unsupported")
+    return value
+
+
 def _declared_producer(record):
     """One exact producer of the already scope-bound observation.
 
@@ -457,6 +471,9 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
             record, _, provider_descriptor, _, _, _ = binding
             service = record.service
             replay_version = record.descriptor.version
+            capabilities = _declared_capabilities(record)
+            if capabilities is not None and capability not in capabilities:
+                return _unknown_replay("replay_unsupported")
             modules = _declared_modules(manager, record)
             producer = _declared_producer(record)
             coordinates = _declared_coordinates(record)
@@ -498,6 +515,7 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
             if (not _same_published_binding(binding, after)
                     or current.service is not service
                     or current.descriptor.version != replay_version
+                    or _declared_capabilities(current) != capabilities
                     or _declared_modules(manager, current) != modules
                     or _declared_producer(current) != producer
                     or _declared_coordinates(current) != coordinates
@@ -515,6 +533,8 @@ def replay_archived_observation(manager, scope, capability, evidence_ref, payloa
                 "rows": actual["rows"], "empty_attested": actual["rows"] == 0}
     except ReplayUnavailable as exc:
         # A closed Core code only; arbitrary exception text is never published.
+        if stage == "replay_context_changed":
+            return _unknown_replay(stage)
         return _unknown_replay(exc.args[0] if len(exc.args) == 1 else None)
     except Exception:
         return _unknown_replay(stage)
