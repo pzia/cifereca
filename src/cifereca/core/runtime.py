@@ -15,6 +15,7 @@ from ..task_admission import SharedTaskAdmission
 from .notice_c_work_runtime import NoticeWorkRuntime, validate_notice_work_admission
 from .notice_c_reparse_execution import PublicReplayRegistry
 from .notice_consolidator_trusted_registry import TrustedConsolidatorRegistry
+from .periodic import PeriodicCoordinator
 
 
 @dataclass(slots=True)
@@ -34,6 +35,7 @@ class CiferecaCore:
     brokers: dict[str, object] = field(default_factory=dict, repr=False)
     notice_work: NoticeWorkRuntime | None = field(default=None, repr=False)
     _notice_age_hold: object = field(default=None, init=False, repr=False)
+    _periodic: PeriodicCoordinator | None = field(default=None, repr=False)
 
     @classmethod
     def open(
@@ -126,10 +128,15 @@ class CiferecaCore:
         from .provider_health_replay import (
             replay_archived_observation, snapshot_published_provider_source,
         )
+        from .status import CoreStatus
+        periodic = PeriodicCoordinator()
+        status = CoreStatus(library, library._provider_health, periodic, brokers["tasks"])
+        brokers["status"] = status
         brokers["capture.vault"] = CoreCaptureVault(
             capture_root / "capture-vault-v1", config.path.parent / "capture-secrets",
             authorize_scope=capture_scope_authorizer(library),
             health=library._provider_health,
+            periodic=periodic,
             provider_source=lambda provider_id: snapshot_published_provider_source(plugins, library, provider_id),
             provider_replay=lambda *args: replay_archived_observation(plugins, *args, library=library),
             selection_current=lambda *args: diagnostic_health_selection_current(library, *args),
@@ -139,7 +146,6 @@ class CiferecaCore:
             policy=lambda: (config.get('diagnostics.capture_retention_days', 90),
                             config.get('diagnostics.capture_retention_bytes', 128 * 1024 * 1024)),
         )
-        brokers['capture.vault'].start_maintenance()
         # All three tools are optional. Register read factories, not plugin
         # instances, before the manager constructs its activation leases.
         from .maintenance_read_ports import maintenance_read_ports
@@ -207,6 +213,7 @@ class CiferecaCore:
             plugins=plugins,
             brokers=brokers,
             notice_work=notice_work,
+            _periodic=periodic,
         )
         if notice_age_registry is not None:
             try:
@@ -229,6 +236,8 @@ class CiferecaCore:
             except Exception:
                 core.close()
                 raise
+        brokers["capture.vault"].start_maintenance()
+        status.start()
         return core
 
     def install_notice_age_execution(self, registry):
@@ -325,6 +334,11 @@ class CiferecaCore:
 
     def close(self) -> None:
         self._notice_age_hold = None
+        status = self.brokers.get("status")
+        if status is not None:
+            status.close()
+        if self._periodic is not None:
+            self._periodic.close()
         health = getattr(self.library, '_provider_health', None)
         if health is not None:
             health.close()

@@ -205,7 +205,7 @@ def test_real_diagnostics_common_vault_restart(tmp_path, monkeypatch):
 
     try:
         set_diagnostics_level("trace")
-        for mime, data in [("application/octet-stream", b"private-binary\\x00"),
+        for mime, data in [("application/octet-stream", b"private-binary\x00"),
                            ("application/json", b'{"ok":true}')]:
             with httpx.Client(transport=TraceHTTPTransport(
                     httpx.MockTransport(lambda r: httpx.Response(200, headers={"Content-Type": mime},

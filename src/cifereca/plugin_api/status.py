@@ -1,0 +1,57 @@
+"""Descriptive Core Status. Evidence carries no business or transfer authority."""
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, Protocol, runtime_checkable
+
+from .capture_vault import CaptureScope
+
+STATUS_CONTRACT = "cifereca.status/1"
+StatusGeneration = tuple[str, int, int, int, int]
+RecipeGeneration = tuple[int, int, str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class StatusCapability:
+    """Freshness describes evidence age. A provider outcome never grants rights."""
+
+    capability: str
+    authority: str
+    scope: CaptureScope | None
+    outcome: str
+    coverage: Literal["unverified", "local", "scope"]
+    observed_at: datetime | None = None
+    freshness: Literal["unverified", "fresh", "stale"] = "unverified"
+
+
+@dataclass(frozen=True, slots=True)
+class StatusTransition:
+    capability: str
+    scope: CaptureScope | None
+    previous: str | None
+    outcome: str
+    observed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class StatusSnapshot:
+    identity_id: str
+    generation: StatusGeneration
+    capabilities: tuple[StatusCapability, ...]
+    transitions: tuple[StatusTransition, ...]
+    truncated: bool
+    schema: str = STATUS_CONTRACT
+
+
+@dataclass(frozen=True, slots=True)
+class StatusRecipeOption:
+    scope: CaptureScope
+    generation: RecipeGeneration
+    periodic: bool
+    registry_generation: int
+
+
+@runtime_checkable
+class StatusBroker(Protocol):
+    def snapshot(self, identity_id: str) -> StatusSnapshot | None: ...
+    def check_local(self, identity_id: str) -> StatusSnapshot | None: ...
+    def recipe_options(self) -> tuple[StatusRecipeOption, ...]: ...

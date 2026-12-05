@@ -3462,6 +3462,15 @@ class LibraryService:
             return {}
         return dict(getattr(service, "last_run_diagnostic", {}) or {})
 
+    def cached_runtime_status(self) -> tuple[dict[str, Any], float] | None:
+        """Return the last typed runtime observation without discovery or a probe."""
+        stamp = self._kobo_adept_state_cache_at
+        state = self._kobo_adept_state_cache
+        if (state is None or not stamp or stamp != self._kobo_adept_state_cache_at
+                or state is not self._kobo_adept_state_cache):
+            return None
+        return dict(state), stamp
+
     def kobo_adept_state(self, *, force: bool = False, full: bool = False) -> dict[str, Any]:
         """Read descriptive status from the installed runtime, not its wire protocol."""
         cache_seconds = 60
