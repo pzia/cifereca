@@ -208,7 +208,11 @@ def test_catalogue_cover_exact_anchor_without_detail_get(tmp_path, image, href, 
         assert known["_cover_document_ref"] == row._core_notice_canonical_cover_document_ref
         assert known["identity_id"] == "bob"
         assert len(calls) == (2 if redirect else 1)
-        assert response.partial and not response.catalogue_complete
+        # A successfully observed Search page is not a partial response;
+        # neither Search nor a direct positive summary proves completeness.
+        assert response.partial is (not redirect)
+        assert response.catalogue_complete is False
+        assert response.terminal_empty is False
         assert db.entitlements() == [] and db.acquisitions() == []
     finally:
         session.close()
