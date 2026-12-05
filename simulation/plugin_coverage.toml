@@ -12,11 +12,11 @@ data = []
 gap = "Baen : faux catalogue/fiches/EPUB HTTP et recette GTK synthétique 429/503/partiel ; aucune preuve du serveur Baen réel, de ses règles q/page ou de comptes"
 
 [package.constellations]
-contract_tests = ["src/plugins/constellations/tests/test_constellations.py"]
+contract_tests = ["src/plugins/constellations/tests/test_constellations.py", "simulation/tests/test_editorial_scenarios.py"]
 failure_tests = ["src/plugins/constellations/tests/test_constellations_malformed_rows_p1.py"]
 gtk_scenarios = ["e2e/constellations_detail_probe.py"]
 data = ["local-library", "specialized-seed"]
-gap = "JSON exposé en HTTP local ; promenades et graphe à vérifier sur vraie UI"
+gap = "Moteur réel : identité, nœud isolé, classement et promenades ; chargement du jeu éditorial dans la vraie UI à vérifier"
 
 [package.diagnostics-page]
 contract_tests = ["src/plugins/diagnostics-page/tests/test_contract_039.py"]
@@ -46,10 +46,10 @@ data = ["local-library"]
 gap = "États vide/partiel/erreur identités à recetter"
 
 [package.literary-criticism]
-contract_tests = ["simulation/tests/test_editorial_http_service.py"]
-failure_tests = ["src/plugins/literary-criticism/tests/test_secure_feed_transport.py"]
+contract_tests = ["simulation/tests/test_editorial_http_service.py", "simulation/tests/test_editorial_scenarios.py"]
+failure_tests = ["src/plugins/literary-criticism/tests/test_secure_feed_transport.py", "simulation/tests/test_editorial_scenarios.py"]
 data = ["specialized-seed"]
-gap = "Flux RSS/JSON Feed servis en HTTP local ; abonnements, page GTK et autres sources non recettés"
+gap = "Flux RSS/JSON Feed locaux, déduplication, éditions ambiguës et distinction vide/invalide ; raccordement aux abonnements, au cache applicatif et à GTK à vérifier"
 
 [package.maintenance-library-audit]
 contract_tests = ["src/plugins/maintenance-library-audit/tests/test_contract_039.py"]
@@ -106,6 +106,12 @@ failure_tests = ["src/plugins/recommendations/tests/test_recommendation_error_pr
 gtk_scenarios = ["e2e/recommendations_detail_probe.py"]
 data = ["local-library"]
 gap = "Affinité, aucune recommandation, données partielles, performance"
+
+[package.status-page]
+contract_tests = ["src/plugins/status-page/tests/test_status_page.py"]
+gtk_scenarios = ["src/plugins/status-page/tests/test_status_page.py"]
+data = []
+gap = "Page locale : route et brokers ; widgets GTK avec snapshots synthétiques, changement de portée et rejet d'un résultat tardif. Aucun profil dataset ni parcours de la fenêtre complète référencé"
 
 [package.runtime-kobo-adept]
 contract_tests = ["simulation/tests/test_adept_profile_simulation.py"]
