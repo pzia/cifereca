@@ -7,9 +7,14 @@ must bind the resulting bytes and destination to their explicit export review.
 from __future__ import annotations
 
 from hashlib import sha256
+from io import BytesIO
 import json
+from pathlib import Path
+from secrets import token_hex
+from threading import Lock
+from zipfile import ZipFile
 
-from .capture_export import build_capture_zip
+from .capture_export import build_capture_zip, write_capture_zip
 from .capture_vault import VaultError
 
 _SECTIONS = frozenset({
@@ -94,3 +99,108 @@ def compose_agent_dossier(
     ).encode("utf-8")
     members["README.txt"] = _README
     return build_capture_zip(members, max_bytes=max_bytes)
+
+
+def _require_current(is_current) -> None:
+    """A trusted producer guard must attest the exact monotonic generation."""
+    try:
+        current = is_current()
+    except Exception:
+        current = False
+    if current is not True:
+        raise VaultError("agent_dossier_stale")
+
+
+class _AgentDossierPlan:
+    """Single-use local publication of the exact reviewed bytes and path.
+
+    This is internal to Core, not a permission grant or plugin ABI. The
+    caller owns producer admission, monotonic scope epochs and cancellation.
+    Revoke on selection/context/destination changes or UI disposal. The
+    last guard check is immediately before exclusive publication, as for
+    other capture writers; it is not a transaction over producer state.
+    """
+
+    def __init__(self, payload, destination, max_bytes, is_current):
+        self._payload = payload
+        self._destination = destination
+        self._max_bytes = max_bytes
+        self._is_current = is_current
+        self._sha256 = sha256(payload).hexdigest()
+        self._review_id = token_hex(32)
+        self._lock = Lock()
+        self._reviewed = False
+        self._used = False
+        self._revoked = False
+
+    def _check_current(self):
+        with self._lock:
+            if self._revoked:
+                raise VaultError("agent_dossier_stale")
+        try:
+            _require_current(self._is_current)
+        except VaultError:
+            self.revoke()
+            raise
+        with self._lock:
+            if self._revoked:
+                raise VaultError("agent_dossier_stale")
+
+    def revoke(self):
+        """Discard unconsumed evidence and prevent any subsequent publication."""
+        with self._lock:
+            self._revoked = True
+            self._payload = None
+
+    def review(self) -> dict:
+        """Return a fresh manifest from the frozen ZIP, never a second snapshot."""
+        self._check_current()
+        with self._lock:
+            if self._revoked or self._used or self._payload is None:
+                raise VaultError("agent_dossier_stale")
+            with ZipFile(BytesIO(self._payload)) as archive:
+                manifest = json.loads(archive.read("manifest.json"))
+            self._reviewed = True
+            return {
+                "review_id": self._review_id,
+                "destination": str(self._destination),
+                "sha256": self._sha256,
+                "bytes": len(self._payload),
+                "manifest": manifest,
+                "warning": _README.decode("utf-8"),
+            }
+
+    def publish(self, *, review_id: str, destination: str, sha256_hex: str,
+                confirmed: bool = False) -> int:
+        """Consume an exact review once, including on failure or cancellation."""
+        self._check_current()
+        with self._lock:
+            if self._revoked or self._used or self._payload is None:
+                raise VaultError("agent_dossier_stale")
+            if (not self._reviewed or confirmed is not True
+                    or type(review_id) is not str or review_id != self._review_id
+                    or type(destination) is not str or destination != str(self._destination)
+                    or type(sha256_hex) is not str or sha256_hex != self._sha256):
+                raise VaultError("agent_dossier_confirmation_required")
+            payload = self._payload
+            self._payload = None
+            self._used = True
+        self._check_current()
+        return write_capture_zip(
+            self._destination, payload, confirmed=True, max_bytes=self._max_bytes,
+            before_publish=self._check_current,
+        )
+
+
+def prepare_agent_dossier(
+    selected: tuple[str, ...], sections: dict[str, tuple[str, dict[str, bytes]]],
+    *, destination: Path, max_bytes: int, is_current,
+) -> _AgentDossierPlan:
+    """Prepare without writing; bind the exact local destination before review."""
+    if (not isinstance(destination, Path) or not destination.is_absolute()
+            or destination.suffix.lower() != ".zip" or ".." in destination.parts):
+        raise VaultError("private_zip_destination")
+    _require_current(is_current)
+    payload = compose_agent_dossier(selected, sections, max_bytes=max_bytes)
+    _require_current(is_current)
+    return _AgentDossierPlan(payload, destination, max_bytes, is_current)
