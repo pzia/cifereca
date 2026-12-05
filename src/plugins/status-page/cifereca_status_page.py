@@ -64,6 +64,12 @@ class _StatusPage:
         actions.set_min_children_per_line(1)
         self.check = self._button("Vérifier localement", self._check_local)
         actions.append(self.check)
+        self.dossier = None
+        if (callable(getattr(host, "open_agent_dossier", None))
+                and callable(getattr(host, "dismiss_agent_dossier", None))):
+            self.dossier = self._button("Dossier agents", self._export_dossier)
+            self.dossier.set_sensitive(False)
+            actions.append(self.dossier)
         self.links = []
         for label, route in (("Diagnostics", "diagnostics"), ("Plugins", "plugins"), ("Accueil", "dashboard")):
             button = self._button(label, lambda route=route: self._navigate(route))
@@ -102,6 +108,10 @@ class _StatusPage:
             child = self.groups.get_first_child()
 
     def _dispose(self):
+        if self.dossier is not None:
+            if self.view is not None:
+                self.host.dismiss_agent_dossier(self.view)
+            self.dossier.set_sensitive(False)
         self.view = None
         self._cancel_load()
         self._clear()
@@ -112,7 +122,11 @@ class _StatusPage:
         self._dispose()
 
     def _show(self, view):
+        if self.dossier is not None and self.view is not None and self.view is not view:
+            self.host.dismiss_agent_dossier(self.view)
         self.view = view
+        if self.dossier is not None:
+            self.dossier.set_sensitive(self._active(view))
         for button, route in self.links:
             button.set_visible(self._has_route(route))
         self._load(view)
@@ -128,6 +142,10 @@ class _StatusPage:
     def _navigate(self, route):
         if self._active(self.view) and self._has_route(route):
             self.host.navigate(route)
+
+    def _export_dossier(self):
+        if self.dossier is not None and self._active(self.view):
+            self.host.open_agent_dossier(self.view)
 
     def _check_local(self):
         if self._active(self.view):

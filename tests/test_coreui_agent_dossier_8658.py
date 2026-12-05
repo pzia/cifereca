@@ -8,6 +8,7 @@ import pytest
 from cifereca.core.capture_vault import VaultError
 from cifereca.core.source_context import revoke_source_context
 from cifereca.gui.agent_dossier_controller import AgentDossierController
+from cifereca.gui.agent_dossier_dialog import open_agent_dossier, dismiss_agent_dossier
 from cifereca.gui.page_lifecycle_controller import PageLifecycleDispatcher
 from cifereca.plugin_api.page_lifecycle import PageLifecycleV1
 from cifereca.plugin_api.status import StatusSnapshot
@@ -176,3 +177,522 @@ def test_assistant_requires_live_mounted_page(host):
         AgentDossierController(window, "diagnostics")
     with pytest.raises(VaultError, match="agent_dossier_invalid_scope"):
         AgentDossierController(window, "library")
+
+
+
+
+class Widget:
+    def __init__(self, **kwargs):
+        self.handlers = {}
+        self.children = []
+        self.label = kwargs.get("label", "")
+        self.active = False
+        self.sensitive = True
+        self.closed = False
+
+    def connect(self, event, callback, *args):
+        self.handlers[event] = (callback, args)
+        return event
+
+    def disconnect(self, event):
+        del self.handlers[event]
+
+    def emit(self, event, *args):
+        callback, extra = self.handlers[event]
+        return callback(self, *args, *extra)
+
+    def append(self, child):
+        self.children.append(child)
+
+    def set_active(self, value):
+        if self.active != value:
+            self.active = value
+            if "toggled" in self.handlers:
+                self.emit("toggled")
+
+    def get_active(self):
+        return self.active
+
+    def set_sensitive(self, value):
+        self.sensitive = value
+
+    def close(self):
+        self.closed = True
+        if "response" in self.handlers:
+            self.emit("response", "cancel")
+
+    def present(self):
+        pass
+
+    def set_child(self, child):
+        self.children = [child]
+
+    set_extra_child = set_child
+
+    def add_response(self, *_):
+        pass
+
+    def set_default_response(self, response):
+        assert response == "cancel"
+
+    set_close_response = set_default_response
+
+    def get_buffer(self):
+        return self
+
+    def set_text(self, text):
+        self.text = text
+
+
+class Chooser(Widget):
+    path = None
+
+    @classmethod
+    def new(cls, *_):
+        return cls()
+
+    def set_modal(self, value):
+        assert value is True
+
+    def set_current_name(self, name):
+        assert name.endswith(".zip")
+
+    def get_file(self):
+        return SimpleNamespace(get_path=lambda: self.path)
+
+    def destroy(self):
+        self.closed = True
+
+    show = Widget.present
+
+
+Gtk = SimpleNamespace(Box=Widget, CheckButton=Widget, Button=Widget, TextView=Widget,
+    ScrolledWindow=Widget, FileChooserNative=Chooser, Orientation=SimpleNamespace(VERTICAL=1),
+    WrapMode=SimpleNamespace(WORD_CHAR=1), FileChooserAction=SimpleNamespace(SAVE=1),
+    ResponseType=SimpleNamespace(ACCEPT=1))
+Adw = SimpleNamespace(MessageDialog=Widget)
+
+
+class Control:
+    def __init__(self):
+        self.stopped = False
+
+    def cancelled(self):
+        return self.stopped
+
+
+class InlineHandle:
+    def __init__(self, work):
+        self.control = Control()
+        try:
+            self.value = work(self.control)
+            self.error = None
+        except Exception as exc:
+            self.error = exc
+
+    def result(self):
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+    def add_done_callback(self, callback):
+        callback(self)
+
+    def cancel(self):
+        self.control.stopped = True
+
+
+def task_port(window, submit):
+    old = window.plugin_manager.broker
+    window.plugin_manager.broker = lambda name: (
+        SimpleNamespace(submit=submit) if name == "tasks" else old(name))
+
+
+def start(host, *, submit=lambda work, **_: InlineHandle(work),
+          glib=SimpleNamespace(idle_add=lambda callback: callback())):
+    window, dispatcher, reads = host
+    task_port(window, submit)
+    messages = []
+    window.toast = messages.append
+    view = dispatcher.current_view("status")
+    assert open_agent_dossier(window, view, Adw=Adw, Gtk=Gtk, GLib=glib)
+    session = window._agent_dossier_dialog
+    assert not open_agent_dossier(window, view, Adw=Adw, Gtk=Gtk, GLib=glib)
+    dialog = session.widget
+    controls = {child.label: child for child in dialog.children[0].children}
+    return session, dialog, controls, messages, reads
+
+
+def choose(session, dialog, path):
+    dialog.emit("response", "continue")
+    chooser = session.widget
+    chooser.path = path
+    chooser.emit("response", Gtk.ResponseType.ACCEPT)
+    return chooser
+
+
+def test_dialog_review_precedes_write_and_presets_do_not_grant_scope(host, tmp_path):
+    session, dialog, controls, messages, reads = start(host)
+    controls["Tout inclure autorisé"].emit("clicked")
+    assert not controls["Journal brut global : toutes les identités"].active
+    assert not controls["Status : profil entier, tous ses comptes"].active
+    assert reads == []
+    dest = tmp_path / "agents.zip"
+    choose(session, dialog, str(dest))
+    assert not dest.exists() and reads == []
+    review = session.widget
+    document = json.loads(review.children[0].children[0].text)
+    assert document["destination"] == str(dest)
+    assert {row["id"] for row in document["manifest"]["sections"]} == {"versions", "contracts"}
+    review.emit("response", "continue")
+    assert session.closed and dest.exists()
+    assert messages == ["Dossier agents enregistré localement."]
+    assert dest.stat().st_mode & 0o777 == 0o600
+    with ZipFile(dest) as archive:
+        assert not any("journal" in name for name in archive.namelist())
+    review.emit("response", "continue")
+    assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_dialog_global_scope_explicit_then_revocable(host, tmp_path):
+    session, dialog, controls, _, reads = start(host)
+    grant = controls["J’autorise la lecture du journal global non expurgé"]
+    grant.set_active(True)
+    controls["Investigation"].emit("clicked")
+    assert controls["Journal brut global : toutes les identités"].active
+    grant.set_active(False)
+    assert not controls["Journal brut global : toutes les identités"].active
+    grant.set_active(True)
+    controls["Investigation"].emit("clicked")
+    assert reads == []
+    choose(session, dialog, str(tmp_path / "agents.zip"))
+    assert reads.count("journal") == 1
+    review = session.widget
+    review.emit("response", "cancel")
+    assert not list(tmp_path.iterdir())
+    review.emit("response", "continue")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("stage", ["selection", "chooser", "remote", "review", "navigation", "dispose"])
+def test_dialog_cancel_or_stale_response_never_writes(host, tmp_path, stage):
+    session, dialog, _, _, reads = start(host)
+    if stage == "selection":
+        dialog.emit("response", "cancel")
+        dialog.emit("response", "continue")
+    elif stage == "chooser":
+        dialog.emit("response", "continue")
+        native = session.widget
+        native.emit("response", -1)
+        native.path = str(tmp_path / "agents.zip")
+        native.emit("response", 1)
+    elif stage == "remote":
+        choose(session, dialog, None)
+    else:
+        choose(session, dialog, str(tmp_path / "agents.zip"))
+        review = session.widget
+        if stage == "review":
+            review.emit("response", "cancel")
+        elif stage == "navigation":
+            host[1].show("diagnostics")
+            host[1].show("status")
+        else:
+            dismiss_agent_dossier(host[0], session.view)
+        review.emit("response", "continue")
+    assert session.closed and host[0]._agent_dossier_dialog is None
+    assert reads == [] and not list(tmp_path.iterdir())
+
+
+def test_dialog_late_selection_signals_do_not_consume_review(host, tmp_path):
+    session, dialog, controls, _, _ = start(host)
+    dest = tmp_path / "agents.zip"
+    choose(session, dialog, str(dest))
+    controls["Versions Core installées"].set_active(False)
+    controls["Tout inclure autorisé"].emit("clicked")
+    session.widget.emit("response", "continue")
+    assert dest.exists()
+
+
+def test_dialog_gtk_widgets_and_real_response_when_display_available(host, tmp_path):
+    import os
+
+    gi = pytest.importorskip("gi")
+    if not os.environ.get("DISPLAY"):
+        pytest.skip("display unavailable")
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, GLib, Gtk
+
+    Adw.init()
+    fake, dispatcher, _ = host
+    window = Gtk.Window()
+    for key, value in vars(fake).items():
+        setattr(window, key, value)
+    window.toast = lambda *_: None
+    task_port(window, lambda work, **_: InlineHandle(work))
+    window.present()
+    try:
+        assert open_agent_dossier(window, dispatcher.current_view("status"))
+        session = window._agent_dossier_dialog
+        assert isinstance(session.widget, Adw.MessageDialog)
+        session.widget.response("continue")
+        native = session.widget
+        assert isinstance(native, Gtk.FileChooserNative)
+        # Do not automate a platform file chooser in a headless unit test;
+        # exercise its cancellation and then the actual GTK review response.
+        native.emit("response", Gtk.ResponseType.CANCEL)
+        assert session.closed
+        assert open_agent_dossier(window, dispatcher.current_view("status"))
+        session = window._agent_dossier_dialog
+        review = session.controller.prepare(selected=("versions",), destination=tmp_path / "agents.zip")
+        selection = session.widget
+        session.widget = None
+        selection.close()
+        session.review(review)
+        assert isinstance(session.widget, Adw.MessageDialog)
+        assert not (tmp_path / "agents.zip").exists()
+        session.widget.response("continue")
+        context = GLib.MainContext.default()
+        while context.pending():
+            context.iteration(False)
+        assert (tmp_path / "agents.zip").exists()
+    finally:
+        session = getattr(window, "_agent_dossier_dialog", None)
+        if session is not None:
+            session.close()
+        window.destroy()
+
+
+def test_dialog_worker_bridge_keeps_gtk_on_owner_thread(host, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue, Empty
+    from threading import get_ident
+    from time import monotonic
+
+    owner = get_ident()
+    queue = Queue()
+    worker_threads, owner_checks = [], []
+    window, dispatcher, _ = host
+    original_view = dispatcher.current_view
+
+    def current_view(route):
+        assert get_ident() == owner
+        owner_checks.append(route)
+        return original_view(route)
+
+    dispatcher.current_view = current_view
+    original_broker = window.plugin_manager.broker
+
+    def broker(name):
+        port = original_broker(name)
+        if name == "diagnostics":
+            def raw():
+                assert get_ident() != owner
+                worker_threads.append(get_ident())
+                return port.export_raw_journal()
+            return SimpleNamespace(export_raw_journal=raw)
+        return port
+
+    window.plugin_manager.broker = broker
+
+    class Handle:
+        def __init__(self, work, pool):
+            self.control = Control()
+            self.future = pool.submit(work, self.control)
+
+        def result(self):
+            return self.future.result()
+
+        def add_done_callback(self, callback):
+            self.future.add_done_callback(lambda _: callback(self))
+
+        def cancel(self):
+            self.control.stopped = True
+            self.future.cancel()
+
+    def pump(until):
+        deadline = monotonic() + 5
+        while not until():
+            assert monotonic() < deadline
+            try:
+                callback = queue.get(timeout=0.05)
+            except Empty:
+                continue
+            callback()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        session, dialog, controls, _, reads = start(host,
+            submit=lambda work, **_: Handle(work, pool), glib=SimpleNamespace(idle_add=queue.put))
+        controls["J’autorise la lecture du journal global non expurgé"].set_active(True)
+        controls["Investigation"].emit("clicked")
+        dest = tmp_path / "agents.zip"
+        choose(session, dialog, str(dest))
+        assert session.pending is not None and not dest.exists()
+        pump(lambda: session.pending is None)
+        assert session.widget is not None and worker_threads and owner_checks
+        assert reads.count("journal") == 1 and not dest.exists()
+        session.widget.emit("response", "continue")
+        pump(lambda: session.closed)
+        assert dest.exists()
+
+
+def test_worker_guard_timeout_and_cancellation_are_closed():
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue
+    from cifereca.gui.agent_dossier_task import DossierTaskGuard
+
+    queue = Queue()
+    checked = []
+    guard = DossierTaskGuard(queue.put, timeout=0.02)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(guard.run, Control(), lambda: guard.check(lambda: checked.append(True) or True))
+        assert future.result(timeout=1) is False
+        queue.get_nowait()()
+        assert not checked
+        guard.cancel()
+        future = pool.submit(guard.run, Control(), lambda: guard.check(lambda: True))
+        assert future.result(timeout=1) is False
+        assert queue.empty()
+
+
+def test_dialog_worker_cancel_during_journal_read(host, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue, Empty
+    from threading import Event
+    from time import monotonic
+
+    window, _, _ = host
+    entered, release = Event(), Event()
+    queue = Queue()
+    old = window.plugin_manager.broker
+
+    def broker(name):
+        port = old(name)
+        if name != "diagnostics":
+            return port
+
+        def raw():
+            entered.set()
+            assert release.wait(3)
+            return port.export_raw_journal()
+
+        return SimpleNamespace(export_raw_journal=raw)
+
+    window.plugin_manager.broker = broker
+
+    class Handle:
+        def __init__(self, work, pool):
+            self.control = Control()
+            self.future = pool.submit(work, self.control)
+
+        def result(self):
+            return self.future.result()
+
+        def add_done_callback(self, callback):
+            self.future.add_done_callback(lambda _: callback(self))
+
+        def cancel(self):
+            self.control.stopped = True
+            self.future.cancel()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        session, dialog, controls, _, _ = start(host,
+            submit=lambda work, **_: Handle(work, pool), glib=SimpleNamespace(idle_add=queue.put))
+        controls["J’autorise la lecture du journal global non expurgé"].set_active(True)
+        controls["Investigation"].emit("clicked")
+        choose(session, dialog, str(tmp_path / "agents.zip"))
+        handle = session.pending
+        deadline = monotonic() + 3
+        try:
+            while not entered.is_set():
+                assert monotonic() < deadline
+                try:
+                    queue.get(timeout=0.05)()
+                except Empty:
+                    pass
+            session.widget.emit("response", "cancel")
+            assert session.closed and handle.control.cancelled()
+        finally:
+            release.set()
+        with pytest.raises(Exception):
+            handle.future.result(timeout=3)
+        queue.get(timeout=3)()
+        assert not list(tmp_path.iterdir())
+
+
+def test_dialog_real_core_task_broker(host, tmp_path):
+    from queue import Queue, Empty
+    from time import monotonic
+    from cifereca.task_runtime import TaskBrokerImpl
+
+    queue = Queue()
+    tasks = TaskBrokerImpl(None, max_workers=1)
+
+    def pump(until):
+        deadline = monotonic() + 5
+        while not until():
+            assert monotonic() < deadline
+            try:
+                queue.get(timeout=0.05)()
+            except Empty:
+                pass
+
+    try:
+        session, dialog, _, _, _ = start(host, submit=tasks.submit,
+                                        glib=SimpleNamespace(idle_add=queue.put))
+        dest = tmp_path / "agents.zip"
+        choose(session, dialog, str(dest))
+        pump(lambda: session.pending is None)
+        assert not dest.exists()
+        session.widget.emit("response", "continue")
+        pump(lambda: session.closed)
+        assert dest.exists()
+    finally:
+        tasks.close()
+
+
+def test_worker_publication_revoked_while_fsync_waits(host, tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Queue, Empty
+    from threading import Event
+    from time import monotonic
+    from cifereca.gui.agent_dossier_task import DossierTaskGuard
+
+    window, _, _ = host
+    controller = AgentDossierController(window, "status")
+    queue = Queue()
+    guard = DossierTaskGuard(queue.put)
+    serial, prepare = controller.begin_prepare(selected=("versions",),
+        destination=tmp_path / "agents.zip", owner_guard=guard.check)
+    review = controller.accept_prepared(serial, prepare())
+    work = controller.begin_publish(review_id=review["review_id"], destination=review["destination"],
+                                    sha256_hex=review["sha256"], confirmed=True)
+    entered, release = Event(), Event()
+    fsync = os.fsync
+
+    def hold(fd):
+        fsync(fd)
+        entered.set()
+        assert release.wait(3)
+
+    monkeypatch.setattr(os, "fsync", hold)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        control = Control()
+        future = pool.submit(guard.run, control, work)
+        try:
+            deadline = monotonic() + 3
+            while not entered.is_set():
+                assert monotonic() < deadline
+                try:
+                    queue.get(timeout=0.05)()
+                except Empty:
+                    pass
+            guard.cancel()
+            control.stopped = True
+            controller.close()
+        finally:
+            release.set()
+        with pytest.raises(VaultError, match="agent_dossier_stale"):
+            future.result(timeout=3)
+    assert not list(tmp_path.iterdir())

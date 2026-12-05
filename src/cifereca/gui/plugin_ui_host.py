@@ -119,6 +119,20 @@ class _UiHost:
         from .status_page_actions import confirm_recipe
         return confirm_recipe(self, option, view, completed)
 
+    def open_agent_dossier(self, view) -> bool:
+        """Optional trusted Status export entry; no plugin-supplied scope or bytes."""
+        if (not self._status_page or not self._window_alive()
+                or getattr(view, "route", None) != "status"
+                or getattr(self.window, "_shell_page_rebuild_token", None) is not self._performance_generation):
+            return False
+        from .agent_dossier_dialog import open_agent_dossier
+        return open_agent_dossier(self.window, view)
+
+    def dismiss_agent_dossier(self, view) -> None:
+        if self._status_page:
+            from .agent_dossier_dialog import dismiss_agent_dossier
+            dismiss_agent_dossier(self.window, view)
+
     def navigate(self, route: str) -> None:
         if self._window_alive():
             self.window.navigate(route)

@@ -1,10 +1,9 @@
 """Trusted CoreUI preparation of the common agents export, without GTK widgets.
 
-One assistant is bound to an existing rendered page lease. The shell's
-future dialog supplies explicit scope choices and exact reviewed confirmation;
-this module is not a plugin port. All calls are on the owner thread. The
-caller must cancel on dialog closure or selection/destination edits. No
-background task, Core startup, active check or capture is admitted here.
+One assistant is bound to an existing rendered page lease. The shell dialog
+supplies explicit scope choices and exact reviewed confirmation. State changes
+are owner-thread only; frozen work may use the existing task broker with a
+bounded owner-thread guard. No Core startup, active check or capture.
 """
 from __future__ import annotations
 
@@ -82,8 +81,9 @@ class AgentDossierController:
         self.invalidate()
         self._closed = True
 
-    def prepare(self, *, destination: Path, selected=None, preset=None,
-                identity_wide_confirmed=False, global_journal_confirmed=False):
+    def begin_prepare(self, *, destination: Path, selected=None, preset=None,
+                      identity_wide_confirmed=False, global_journal_confirmed=False,
+                      owner_guard=lambda check: check()):
         """Read only admitted producers after the shell obtains scope choices.
 
         Scope confirmation is distinct from the final ZIP confirmation. The
@@ -103,30 +103,49 @@ class AgentDossierController:
         chosen = select_agent_dossier_sections(tuple(authorized), selected=selected, preset=preset)
         serial = self._serial
 
-        def current():
+        def owner_current():
             return self._serial == serial and self._current()
+
+        def current():
+            return owner_guard(owner_current)
 
         status = self._manager.broker("status") if "context" in chosen else None
         diagnostics = self._manager.broker("diagnostics") if "journal" in chosen else None
-        plan = prepare_runtime_agent_dossier(
-            authorized=tuple(authorized), selected=chosen, destination=destination,
-            is_current=current, identity_id=self._view.identity_id,
-            identity_wide_authorized=identity_wide_confirmed,
-            global_journal_authorized=global_journal_confirmed,
-            status=status, diagnostics=diagnostics,
-        )
-        try:
-            review = plan.review()
-            if not current():
-                raise VaultError("agent_dossier_stale")
-        except BaseException:
+        identity_id = self._view.identity_id
+        allowed = tuple(authorized)
+
+        def work():
+            plan = prepare_runtime_agent_dossier(
+                authorized=allowed, selected=chosen, destination=destination,
+                is_current=current, identity_id=identity_id,
+                identity_wide_authorized=identity_wide_confirmed,
+                global_journal_authorized=global_journal_confirmed,
+                status=status, diagnostics=diagnostics,
+            )
+            try:
+                review = plan.review()
+                if not current():
+                    raise VaultError("agent_dossier_stale")
+                return plan, review
+            except BaseException:
+                plan.revoke()
+                raise
+
+        return serial, work
+
+    def accept_prepared(self, serial, result):
+        plan, review = result
+        if self._serial != serial or not self._current():
             plan.revoke()
-            raise
+            raise VaultError("agent_dossier_stale")
         self._plan, self._review_id = plan, review["review_id"]
         return review
 
-    def publish(self, *, review_id: str, destination: str, sha256_hex: str, confirmed=False):
-        """Only a response to this exact currently presented review may write."""
+    def prepare(self, **kwargs):
+        serial, work = self.begin_prepare(**kwargs)
+        return self.accept_prepared(serial, work())
+
+    def begin_publish(self, *, review_id: str, destination: str, sha256_hex: str, confirmed=False):
         if not self._current():
             if get_ident() == self._owner_thread:
                 self.invalidate()
@@ -134,10 +153,23 @@ class AgentDossierController:
         if self._plan is None or type(review_id) is not str or review_id != self._review_id:
             raise VaultError("agent_dossier_stale")
         plan = self._plan
-        try:
+        # Reserve this review now, before scheduling. Keep the plan attached
+        # so cancellation can still revoke it while the task is running.
+        self._review_id = None
+
+        def work():
             return plan.publish(review_id=review_id, destination=destination,
                                 sha256_hex=sha256_hex, confirmed=confirmed)
+
+        return work
+
+    def publish(self, *, review_id: str, destination: str, sha256_hex: str, confirmed=False):
+        """Only a response to this exact currently presented review may write."""
+        work = self.begin_publish(review_id=review_id, destination=destination,
+                                  sha256_hex=sha256_hex, confirmed=confirmed)
+        plan = self._plan
+        try:
+            return work()
         finally:
-            # A late callback for an old review must not consume a newer one.
             if self._plan is plan:
                 self.invalidate()
