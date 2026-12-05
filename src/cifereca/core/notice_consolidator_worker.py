@@ -204,6 +204,7 @@ def _execute_replay(envelope):
     import re
     import types
     import urllib.parse
+    import zlib
     import __future__
     import _strptime
     import encodings.ascii
@@ -249,7 +250,7 @@ def _execute_replay(envelope):
             raise ValueError("replay_entry")
         method, url, status, content_type, encoded = row[:5]
         encoding = row[5] if len(row) == 6 else "identity"
-        if encoding not in ("identity", "br") or (len(row) == 6 and encoding != "br"):
+        if len(row) == 6 and encoding not in ("br", "gzip"):
             raise ValueError("replay_encoding")
         if (method not in ("GET", "HEAD") or type(url) is not str
                 or type(status) is not int or not 100 <= status <= 599
@@ -294,6 +295,16 @@ def _execute_replay(envelope):
     for method, url, status, content_type, charset, body, encoding in tape:
         if encoding == "br":
             body = _decode_brotli(decoder, body, remaining)
+        elif encoding == "gzip":
+            # One gzip member only. Cap output even for a zero-byte remaining
+            # budget, and refuse suffixes, truncated input and concatenation.
+            stream = zlib.decompressobj(wbits=31)
+            try:
+                body = stream.decompress(body, remaining + 1)
+            except zlib.error:
+                raise ValueError("replay_encoding") from None
+            if not stream.eof or stream.unused_data or stream.unconsumed_tail:
+                raise ValueError("replay_encoding")
         if len(body) > remaining:
             raise ValueError("replay_body_limit")
         remaining -= len(body)

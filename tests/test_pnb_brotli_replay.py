@@ -88,7 +88,7 @@ def parse_projection(capability, read):
     ("httpx_buffered_content", "br", "68656c6c6f", True),
     ("transport_bytes", "identity", "68656c6c6f", True),
     ("unknown", "br", "68656c6c6f", False),
-    ("transport_bytes", "gzip", "68656c6c6f", False),
+    ("transport_bytes", "deflate", "68656c6c6f", False),
     ("transport_bytes", "br, br", "0b028068656c6c6f03", False),
 ))
 def test_archive_representation_not_guessed(monkeypatch, representation, encoding, body, expected):

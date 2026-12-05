@@ -166,6 +166,7 @@ def parse_projection(capability, read):
     assert projection_digest(None) is None
 
 
+@pytest.mark.parametrize("content_encoding", ["identity", "gzip"])
 @pytest.mark.parametrize("html, rows", [
     ('<section class="active-loans"></section>', ()),
     ('<section class="active-loans"><div class="js-loan">'
@@ -173,9 +174,10 @@ def parse_projection(capability, read):
      '</div></section>', (("loan1", "book1", "Livre", ""),)),
     ('<html>login</html>', None),
 ])
-def test_installed_real_parser_in_shared_confined_worker(monkeypatch, html, rows):
+def test_installed_real_parser_in_shared_confined_worker(monkeypatch, html, rows, content_encoding):
     """Use actual installed-source snapshot and actual parser, not a fake callback."""
     from contextlib import nullcontext
+    import gzip
     from pathlib import Path
     from cifereca.core.provider_health_replay import projection_digest, replay_archived_observation
     from cifereca.plugin_api.capture_vault import CaptureScope
@@ -194,12 +196,17 @@ def test_installed_real_parser_in_shared_confined_worker(monkeypatch, html, rows
     manager = SimpleNamespace(_records={provider: record}, hold_descriptive_lifecycle=nullcontext)
     monkeypatch.setattr(http_trace, "_trace_active", lambda: True)
     capture = http_trace.HTTPTraceCapture()
+    body = html.encode("utf-8")
+    headers = {"content-type": "text/html; charset=utf-8", "content-encoding": content_encoding}
+    if content_encoding == "gzip":
+        body = gzip.compress(body, mtime=0)
     with diagnostic_task_scope():
         ref = diagnostic_task_reference()
         exchange = capture.begin(httpx.Request("GET", "https://pret.bnf.fr/my_profile/activity"), provider)
         exchange.finish_body("request", "complete")
-        exchange.response(httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}))
-        exchange.observe("response", html.encode("utf-8"))
+        exchange.response(httpx.Response(200, headers=headers, stream=httpx.ByteStream(b"")))
+        exchange.entry["response_body"]["representation"] = "transport_bytes"
+        exchange.observe("response", body)
         exchange.finish_body("response", "complete")
         exchange.terminal("complete")
     snapshot = capture.snapshot()
