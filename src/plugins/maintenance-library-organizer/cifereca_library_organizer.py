@@ -300,6 +300,7 @@ class OrganizerPlugin:
         group.add(row)
         outer.append(group)
         review_view = Gtk.ComboBoxText()
+        review_view.set_name("organizer-review-view")
         for key, label in ORGANIZER_VIEWS:
             review_view.append(key, label)
         review_view.set_active_id("candidates")
@@ -317,6 +318,7 @@ class OrganizerPlugin:
         simulation = Gtk.Button(label="Préparer le plan à blanc")
         simulation.set_sensitive(False)
         simulation_scope = Gtk.ComboBoxText()
+        simulation_scope.set_name("organizer-simulation-scope")
         simulation_scope.append("all", "Tous les groupes de cette page")
         simulation_scope.set_active_id("all")
         simulation_scope.set_sensitive(False)
