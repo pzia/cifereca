@@ -16,9 +16,10 @@ import hmac
 import re
 import stat
 from pathlib import Path
-from threading import Event, RLock, Thread
+from threading import Event, RLock
 
 from .capture_key import CaptureKey
+from .periodic import PeriodicCoordinator
 from .capture_vault import EncryptedCaptureVault, VaultError, MAX_FILE, MAX_SESSIONS
 from ..plugin_api.capture_vault import CaptureScope, CaptureSummary, CapturedSession
 
@@ -299,7 +300,7 @@ class CoreCaptureVault:
     """Composition-owned singleton; construction performs no capture I/O."""
     def __init__(self, directory: Path, key_directory: Path, *, authorize_scope,
                  policy=None, health=None, selection_current=None, restore_current=None,
-                 provider_source=None, provider_replay=None):
+                 provider_source=None, provider_replay=None, periodic: PeriodicCoordinator | None = None):
         self._health = health
         self._selection_current = selection_current
         self._restore_current = restore_current
@@ -310,8 +311,9 @@ class CoreCaptureVault:
         self._key_source = CaptureKey(key_directory)
         self._authorize_scope = authorize_scope
         self._lock = RLock()
+        self._periodic = periodic if periodic is not None else PeriodicCoordinator()
+        self._owns_periodic = periodic is None
         self._stop = Event()
-        self._maintenance = None
         # Core-owned, bounded quarantine of failed writes in this process.
         # Only the exact authenticated writer binding can be retried.
         self._failed_archives = {}
@@ -383,27 +385,28 @@ class CoreCaptureVault:
     def start_maintenance(self):
         # Do not create a directory or a key merely by opening Core.
         with self._lock:
-            if (self._maintenance is not None or self._stop.is_set()
-                    or not self._storage.path.exists()):
+            if not self._stop.is_set() and self._storage.path.exists():
+                self._periodic.register("capture-retention", self._maintain_periodically,
+                                        interval=3600)
+
+    def _maintain_periodically(self):
+        with self._lock:
+            if self._stop.is_set():
                 return
-            def work():
-                while not self._stop.is_set():
-                    try:
-                        self.maintain()
-                    except VaultError:
-                        # Keep unreadable captures intact. Access/admission
-                        # reports the concrete closed error to the consumer.
-                        pass
-                    if self._stop.wait(3600):
-                        break
-            self._maintenance = Thread(target=work, daemon=True,
-                                       name="capture-retention")
-            self._maintenance.start()
+            try:
+                self.maintain()
+            except VaultError:
+                # Keep unreadable captures intact. Access/admission reports
+                # the concrete closed error to the consumer.
+                pass
 
     def close(self):
-        self._stop.set()
-        if self._maintenance is not None:
-            self._maintenance.join()
+        with self._lock:
+            self._stop.set()
+        if self._owns_periodic:
+            self._periodic.close()
+        else:
+            self._periodic.unregister("capture-retention")
 
     def for_plugin(self, plugin_id: str, *, trusted: bool = False):
         if plugin_id not in _ALLOWED:

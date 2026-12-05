@@ -59,6 +59,7 @@ class PassiveHealth:
         self._generation = 0
         self._diagnostic_nonce = uuid4().hex
         self._transitions = deque(maxlen=256)
+        self._transition_history = deque(maxlen=256)
         self._overflow = False
 
     def set_enabled(self, enabled):
@@ -74,6 +75,7 @@ class PassiveHealth:
                 self._rows.clear()
                 self._witnesses.clear()
                 self._transitions.clear()
+                self._transition_history.clear()
                 self._overflow = False
 
     def setting_guard(self):
@@ -150,8 +152,10 @@ class PassiveHealth:
         if changed and observation.outcome is not Outcome.UNKNOWN:
             if len(self._transitions) == self._transitions.maxlen:
                 self._overflow = True
-            self._transitions.append((scope, previous.outcome if previous else None,
-                                      observation.outcome, observation.observed_at))
+            transition = (scope, previous.outcome if previous else None,
+                          observation.outcome, observation.observed_at)
+            self._transitions.append(transition)
+            self._transition_history.append(transition)
         return changed
 
     def retain_book_witnesses(self, scope, observation, books, *, lease):
@@ -343,6 +347,11 @@ class PassiveHealth:
                 (row for row in self._transitions
                  if row[0].identity and row[0].identity != identity_id), maxlen=256)
             return rows
+
+    def transition_history(self, scopes):
+        """Read retained changes without consuming the existing notification queue."""
+        with self._lock:
+            return tuple(row for row in self._transition_history if row[0] in scopes)
 
     def inventory(self):
         """Immutable snapshot of observed scopes, not installed providers."""
