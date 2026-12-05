@@ -349,3 +349,71 @@ def test_probe_refuses_newer_owner_comment_between_reads(monkeypatch):
     with pytest.raises(core.Refusal, match="nightly probe selection drift"):
         nightly.probe(probe_env(), SHA, token="fake", clock=lambda: WINTER)
     delegation.verify_comment.assert_not_called()
+
+
+def probe_v2(**changes):
+    return dict(probe_comment(), **{
+        "body": nightly.PROBE_V2_PREFIX + core.encode({"scope": "read-only-current-main"}).decode(),
+        **changes})
+
+
+def test_v2_owner_probe_survives_main_advances_without_authorizing_writes(monkeypatch, capsys):
+    read = Mock(remaining=290, rate_remaining=900, rate_reset_at=123)
+    monkeypatch.setattr(core, "ReadOnlyAPI", Mock(return_value=read))
+    writer, git_stage = Mock(), Mock()
+    monkeypatch.setattr(core, "WriteAPI", writer)
+    monkeypatch.setattr(core, "GitStage", git_stage)
+    guard = Mock()
+    monkeypatch.setattr(core, "main_guard", guard)
+    monkeypatch.setattr(delegation, "public_repository", Mock())
+    monkeypatch.setattr(delegation, "verify_comment", Mock())
+    comment = probe_v2(id=9877)
+    monkeypatch.setattr(core, "snapshot", Mock(return_value={"comments": [probe_comment(), comment]}))
+    for main in (SHA, "d" * 40):
+        nightly.probe(dict(probe_env(), GITHUB_SHA=main), main, token="fake", clock=lambda: WINTER)
+        receipt = core.strict_json(capsys.readouterr().out)
+        assert receipt["main_sha"] == main and receipt["probe_version"] == 2
+        assert receipt["comment_id"] == comment["id"]
+        assert receipt["comment_sha256"] == core.sha256(comment["body"].encode())
+        assert receipt["authorization_verified"] is False
+        assert receipt["destruction_enabled"] is False
+    assert [call.args[1] for call in guard.call_args_list] == [SHA, SHA, "d" * 40, "d" * 40]
+    writer.assert_not_called()
+    git_stage.assert_not_called()
+    with pytest.raises(core.Refusal):
+        nightly.parse_plan(comment)
+
+
+@pytest.mark.parametrize("scope_payload", [
+    {}, {"scope": "writer"}, {"scope": "read-only-current-main", "main_sha": SHA},
+])
+def test_probe_v2_rejects_invalid_latest_scope_without_fallback(monkeypatch, scope_payload):
+    old = probe_v2(id=9876)
+    latest = probe_v2(id=9877, body=nightly.PROBE_V2_PREFIX + core.encode(scope_payload).decode())
+    monkeypatch.setattr(core, "snapshot", Mock(return_value={"comments": [old, latest]}))
+    with pytest.raises(core.Refusal):
+        nightly.latest_probe(Mock(), SHA)
+
+
+def test_newer_stale_v1_refuses_even_with_older_valid_v2(monkeypatch):
+    old = probe_v2(id=9876)
+    latest = probe_comment(id=9877)
+    monkeypatch.setattr(core, "snapshot", Mock(return_value={"comments": [old, latest]}))
+    with pytest.raises(core.Refusal, match="nightly probe main drift"):
+        nightly.latest_probe(Mock(), "d" * 40)
+
+
+def test_v2_still_refuses_main_change_during_observation(monkeypatch, capsys):
+    monkeypatch.setattr(core, "ReadOnlyAPI", Mock())
+    monkeypatch.setattr(core, "main_guard", Mock(side_effect=[None, core.Refusal("main drift")]))
+    monkeypatch.setattr(delegation, "public_repository", Mock())
+    monkeypatch.setattr(delegation, "verify_comment", Mock())
+    monkeypatch.setattr(core, "snapshot", Mock(return_value={"comments": [probe_v2()]}))
+    writer, stage = Mock(), Mock()
+    monkeypatch.setattr(core, "WriteAPI", writer)
+    monkeypatch.setattr(core, "GitStage", stage)
+    with pytest.raises(core.Refusal, match="main drift"):
+        nightly.probe(probe_env(), SHA, token="fake", clock=lambda: WINTER)
+    assert capsys.readouterr().out == ""
+    writer.assert_not_called()
+    stage.assert_not_called()

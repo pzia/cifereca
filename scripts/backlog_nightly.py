@@ -23,6 +23,8 @@ CURSOR = "nightly-cursor-v1"
 SWITCH = "BACKLOG_NIGHTLY_ENABLED"
 PROBE_SWITCH = "BACKLOG_NIGHTLY_PROBE_ENABLED"
 PROBE_PREFIX = "BACKLOG-NIGHTLY-PROBE v1\n"
+PROBE_V2_PREFIX = "BACKLOG-NIGHTLY-PROBE v2\n"
+PROBE_SCOPE = "read-only-current-main"
 ZONE = ZoneInfo("Europe/Paris")
 MAX_COMMANDS = 21
 MAX_LOTS = 3
@@ -143,13 +145,19 @@ def latest_plan(api):
 def latest_probe(api, current):
     snap = core.snapshot(api, delegation.CONTROL_ISSUE)
     candidates = [c for c in snap["comments"] if delegation.owner(c.get("user"))
-                  and c["body"].startswith(PROBE_PREFIX)]
+                  and c["body"].startswith((PROBE_PREFIX, PROBE_V2_PREFIX))]
     core.require(bool(candidates), "nightly probe comment missing")
+    # Newest owner request wins across both versions; never fall back on refusal.
     comment = max(candidates, key=lambda c: c["id"])
-    body = immutable_owner_comment(comment, PROBE_PREFIX)
-    request = core.strict_json(body[len(PROBE_PREFIX):])
-    core.exact_keys(request, ("main_sha",))
-    core.require(request["main_sha"] == current, "nightly probe main drift")
+    prefix = PROBE_V2_PREFIX if comment["body"].startswith(PROBE_V2_PREFIX) else PROBE_PREFIX
+    body = immutable_owner_comment(comment, prefix)
+    request = core.strict_json(body[len(prefix):])
+    if prefix == PROBE_PREFIX:
+        core.exact_keys(request, ("main_sha",))
+        core.require(request["main_sha"] == current, "nightly probe main drift")
+    else:
+        core.exact_keys(request, ("scope",))
+        core.require(request["scope"] == PROBE_SCOPE, "invalid nightly probe scope")
     return comment, core.sha256(body.encode("utf-8"))
 
 
@@ -172,6 +180,7 @@ def probe(env, current, *, token, clock=lambda: dt.datetime.now(dt.timezone.utc)
     core.require(in_window(clock()), "nightly probe window elapsed")
     emit("NIGHTLY_READ_ONLY_PROBE", main_sha=current, comment_id=comment["id"],
          comment_sha256=digest, local_time=now.astimezone(ZONE).isoformat(),
+         probe_version=2 if comment["body"].startswith(PROBE_V2_PREFIX) else 1,
          authorization_verified=False, destruction_enabled=False,
          **cost(api, core.MAX_API_REQUESTS))
 
