@@ -1295,6 +1295,10 @@ def main():
 
             def received():
                 report["checks"]["P0_7100_real_guided_" + key] = True
+                def labels_contain(fragment):
+                    return any(fragment in node.get_text() for node in walk(outer)
+                               if isinstance(node, Gtk.Label) and node.get_visible())
+
                 if args.guided_only == "derived" and key == "derived_list":
                     following, = (node for node in walk(outer)
                                   if isinstance(node, Gtk.Button)
@@ -1302,10 +1306,6 @@ def main():
                     simulation, = (node for node in walk(outer)
                                    if isinstance(node, Gtk.Button)
                                    and node.get_label() == "Confirmer la simulation sans écriture")
-
-                    def labels_contain(fragment):
-                        return any(fragment in node.get_text() for node in walk(outer)
-                                   if isinstance(node, Gtk.Label) and node.get_visible())
 
                     assert labels_contain("16 reçu(s)") and following.get_sensitive()
                     assert not simulation.get_sensitive()
