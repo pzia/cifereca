@@ -431,12 +431,13 @@ def test_runtime_presets_only_select_authorized_sections():
     assert select_agent_dossier_sections(admitted, preset="technical") == ("context", "contracts", "versions")
     assert select_agent_dossier_sections(admitted, preset="all") == ("context", "contracts", "journal", "versions")
     assert select_agent_dossier_sections(("versions", "context"), preset="investigation") == ("context", "versions")
-    for kwargs in ({"selected": ("journal",)}, {"selected": ("versions", "versions")},
+    for kwargs in ({"selected": ("journal",)}, {"selected": ("captures",)},
+                   {"selected": ("versions", "versions")},
                    {"preset": "invalid"}, {"preset": "all", "selected": ("versions",)}, {}):
         with pytest.raises(VaultError, match="agent_dossier_invalid"):
             select_agent_dossier_sections(("versions",), **kwargs)
     with pytest.raises(VaultError, match="agent_dossier_invalid"):
-        select_agent_dossier_sections(("captures",), preset="all")
+        select_agent_dossier_sections(("source",), preset="all")
 
 
 def test_runtime_dossier_frozen_status_and_global_journal(tmp_path):
@@ -595,6 +596,79 @@ def test_runtime_status_error_is_closed(tmp_path):
             identity_id="fixture-A", identity_wide_authorized=True,
             status=SimpleNamespace(snapshot=fail))
     assert not list(tmp_path.iterdir())
+
+
+def test_dossier_binds_one_manual_http_archive_and_its_binary_policy(tmp_path, monkeypatch):
+    import httpx
+    from cifereca import http_trace
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+    from cifereca.core.capture_vault_service import CoreCaptureVault
+    from cifereca.plugin_api.capture_vault import CaptureScope
+
+    monkeypatch.setattr(http_trace, "_trace_active", lambda: True)
+    capture = http_trace.HTTPTraceCapture(include_binary=True)
+    exchange = capture.begin(httpx.Request("GET", "https://fixture.invalid/resource"), "fixture")
+    exchange.finish_body("request", "complete")
+    exchange.response(httpx.Response(200, headers={"content-type": "application/octet-stream"}))
+    exchange.observe("response", b"\x00fixture-private-binary")
+    exchange.finish_body("response", "complete")
+    exchange.terminal("complete")
+    snapshot = capture.snapshot()
+    payload = http_trace.build_http_trace_zip(snapshot)
+    monkeypatch.setattr(http_trace, "HTTP_TRACE", capture)
+
+    manual = CaptureScope()
+    private = CaptureScope("fixture", "connection", "account", "identity")
+    vault = CoreCaptureVault(tmp_path / "vault", tmp_path / "secrets",
+                             authorize_scope=lambda _producer, scope: scope in (manual, private))
+    try:
+        port = vault.for_plugin("ui.page.diagnostics")
+        other = vault.for_plugin("ui.page.browser-recorder")
+        writer = port.begin(manual, snapshot["session_ref"], consented=True)
+        writer.save(payload, "completed", force=True)
+        private_writer = port.begin(private, snapshot["session_ref"], consented=True)
+        private_writer.save(payload, "completed", force=True)
+        recorder = other.begin(manual, snapshot["session_ref"], consented=True)
+        recorder.save(payload, "completed", force=True)
+
+        destination = tmp_path / "agent.zip"
+
+        def prepare(capture_id):
+            return prepare_runtime_agent_dossier(
+                authorized=("captures",), preset="all", destination=destination,
+                is_current=lambda: True, manual_http_capture_id=capture_id, capture_vault=port,
+            )
+
+        with pytest.raises(VaultError, match="agent_dossier_invalid_scope"):
+            prepare(None)
+        for forbidden in (private_writer.capture_id, recorder.capture_id):
+            with pytest.raises(VaultError, match="vault_scope_denied"):
+                prepare(forbidden)
+
+        plan = prepare(writer.capture_id)
+        review = plan.review()
+        section, = review["manifest"]["sections"]
+        assert section["coverage"] == "partial"
+        assert section["members"][0]["sha256"] == sha256(payload).hexdigest()
+        capture.set_include_binary(False)
+        capture.set_include_binary(True)
+        with pytest.raises(VaultError, match="agent_dossier_stale"):
+            plan.publish(review_id=review["review_id"], destination=review["destination"],
+                         sha256_hex=review["sha256"], confirmed=True)
+        assert not destination.exists()
+
+        capture.set_include_binary(False)
+        plan = prepare(writer.capture_id)
+        review = plan.review()
+        plan.publish(review_id=review["review_id"], destination=review["destination"],
+                     sha256_hex=review["sha256"], confirmed=True)
+        assert destination.stat().st_mode & 0o777 == 0o600
+        with ZipFile(destination) as dossier:
+            archive = dossier.read("sections/captures/manual-http-archive.zip")
+        assert b"fixture-private-binary" not in archive
+        assert port.read(manual, writer.capture_id).payload == payload
+    finally:
+        vault.close()
 
 
 def test_runtime_dossier_real_core_ports_and_generation(tmp_path, monkeypatch):
