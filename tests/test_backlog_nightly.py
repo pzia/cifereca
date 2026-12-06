@@ -28,7 +28,7 @@ def env():
             "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "schedule",
             "GITHUB_WORKFLOW_REF": core.REPO + "/.github/workflows/backlog-compaction.yml@refs/heads/main",
             "GITHUB_ACTOR": "scheduler", "GITHUB_TRIGGERING_ACTOR": "scheduler",
-            nightly.SWITCH: "true", "BACKLOG_FLOW_CURSOR_ENABLED": "true",
+            nightly.SWITCH: "true", nightly.MODE: "queue", "BACKLOG_FLOW_CURSOR_ENABLED": "true",
             "BACKLOG_FLOW_COMPACTION_ENABLED": "true",
             "BACKLOG_FLOW_APPROVALS": core.encode(standing).decode(),
             "BACKLOG_DELEGATED_AUTHORITY": core.encode(authority).decode(),
@@ -417,3 +417,127 @@ def test_v2_still_refuses_main_change_during_observation(monkeypatch, capsys):
     assert capsys.readouterr().out == ""
     writer.assert_not_called()
     stage.assert_not_called()
+
+
+def pilot_env():
+    return dict(env(), **{nightly.MODE: "pilot", **{k: "false" for k in nightly.PILOT_FORBIDDEN}})
+
+
+def pilot_comment(day="2026-12-04", main=SHA):
+    return dict(plan(), body=nightly.PILOT_PREFIX + core.encode({"main_sha": main, "date": day}).decode())
+
+
+def pilot_ports(monkeypatch, comment=None, available=1000):
+    read = Mock(remaining=290, rate_remaining=available, rate_reset_at=123)
+    writer = Mock(remaining=350, rate_remaining=available, rate_reset_at=123)
+    monkeypatch.setattr(core, "ReadOnlyAPI", Mock(return_value=read))
+    monkeypatch.setattr(core, "WriteAPI", Mock(return_value=writer))
+    monkeypatch.setattr(core, "main_guard", Mock())
+    monkeypatch.setattr(delegation, "public_repository", Mock())
+    monkeypatch.setattr(delegation, "verify_comment", Mock())
+    monkeypatch.setattr(core, "snapshot", Mock(return_value={"comments": [comment or pilot_comment()]}))
+    native = Mock(return_value={"status": "FLOW_CURSOR_PROPOSAL", "results": [],
+                                "destruction_enabled": False})
+    monkeypatch.setattr(flow, "run_flow", native)
+    monkeypatch.setattr(delegation, "run_stock", Mock())
+    monkeypatch.setattr(delegation, "run_flow_purge", Mock())
+    return native
+
+
+def test_pilot_claim_precedes_writer_and_never_replays(monkeypatch):
+    native = pilot_ports(monkeypatch)
+    stage = Stage()
+    def flow_once(*args, **kwargs):
+        assert stage.writes[-1]["phase"] == "running"
+        assert stage.writes[-1]["reason"] == nightly.PILOT_REASON
+        return {"status": "FLOW_CURSOR_PROPOSAL", "results": [], "destruction_enabled": False}
+    native.side_effect = flow_once
+    nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    assert native.call_count == 1
+    assert [s["phase"] for s in stage.writes] == ["running", "done"]
+    assert core.WriteAPI.call_count == 1
+    delegation.run_stock.assert_not_called()
+    delegation.run_flow_purge.assert_not_called()
+    with pytest.raises(core.Refusal, match="explicit reconciliation"):
+        nightly.run(env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    assert native.call_count == 1
+
+
+def test_pilot_uncertain_native_result_is_consumed(monkeypatch):
+    native = pilot_ports(monkeypatch)
+    native.side_effect = core.Refusal("uncertain native mutation")
+    stage = Stage()
+    with pytest.raises(core.Refusal, match="uncertain native"):
+        nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    assert native.call_count == 1 and stage.writes[-1]["phase"] == "running"
+
+
+def test_pilot_lost_claim_ack_never_starts_writer(monkeypatch):
+    native = pilot_ports(monkeypatch)
+    stage = Stage()
+    replace = stage.replace_nightly_cursor
+    def lost(previous, raw):
+        replace(previous, raw)
+        raise core.Refusal("lost acknowledgement")
+    stage.replace_nightly_cursor = lost
+    with pytest.raises(core.Refusal, match="lost acknowledgement"):
+        nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    native.assert_not_called()
+    core.WriteAPI.assert_not_called()
+
+
+@pytest.mark.parametrize("day", ["2026-12-03", "2026-12-05"])
+def test_pilot_date_expired_or_future(monkeypatch, day):
+    native = pilot_ports(monkeypatch, pilot_comment(day=day))
+    stage = Stage()
+    nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    assert not stage.writes
+    native.assert_not_called()
+    core.WriteAPI.assert_not_called()
+
+
+@pytest.mark.parametrize("key", nightly.PILOT_FORBIDDEN)
+def test_pilot_forbidden_switch(monkeypatch, key):
+    native = pilot_ports(monkeypatch)
+    stage = Stage()
+    with pytest.raises(core.Refusal, match="purge and stock"):
+        nightly.run(dict(pilot_env(), **{key: "true"}), SHA, token="fake",
+                    stage=stage, clock=lambda: WINTER)
+    assert not stage.writes
+    native.assert_not_called()
+
+
+def test_pilot_refuses_stale_main_and_plan(monkeypatch):
+    native = pilot_ports(monkeypatch, pilot_comment(main="d" * 40))
+    stage = Stage()
+    with pytest.raises(core.Refusal, match="pilot main drift"):
+        nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    core.snapshot.return_value = {"comments": [pilot_comment(), plan()]}
+    with pytest.raises(core.Refusal, match="conflicts with plan"):
+        nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    assert not stage.writes
+    native.assert_not_called()
+
+
+def test_pilot_window_elapsed_after_claim_consumes_without_writer(monkeypatch):
+    native = pilot_ports(monkeypatch)
+    stage = Stage()
+    clock = Mock(side_effect=[WINTER, WINTER, WINTER + dt.timedelta(hours=3)])
+    with pytest.raises(core.Refusal, match="pilot window elapsed"):
+        nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=clock)
+    nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    assert stage.writes[-1]["phase"] == "running"
+    native.assert_not_called()
+
+
+def test_missing_nightly_mode_never_defaults_to_general_writer(monkeypatch):
+    native = pilot_ports(monkeypatch)
+    stage = Stage()
+    with pytest.raises(core.Refusal, match="explicit nightly mode"):
+        nightly.run(dict(env(), **{nightly.MODE: ""}), SHA, token="fake", stage=stage,
+                    clock=lambda: WINTER)
+    native.assert_not_called()
+    assert not stage.writes

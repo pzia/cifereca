@@ -22,6 +22,11 @@ PREFIX = "BACKLOG-NIGHTLY-PLAN v1\n"
 CURSOR = "nightly-cursor-v1"
 SWITCH = "BACKLOG_NIGHTLY_ENABLED"
 PROBE_SWITCH = "BACKLOG_NIGHTLY_PROBE_ENABLED"
+MODE = "BACKLOG_NIGHTLY_MODE"
+PILOT_PREFIX = "BACKLOG-NIGHTLY-PILOT v1\n"
+PILOT_REASON = "pilot-flux-one-shot"
+PILOT_FORBIDDEN = ("BACKLOG_FLOW_PURGE_ENABLED", "BACKLOG_STOCK_ENABLED",
+                   "BACKLOG_STOCK_PURGE_ENABLED")
 PROBE_PREFIX = "BACKLOG-NIGHTLY-PROBE v1\n"
 PROBE_V2_PREFIX = "BACKLOG-NIGHTLY-PROBE v2\n"
 PROBE_SCOPE = "read-only-current-main"
@@ -119,6 +124,7 @@ def parse_plan(comment):
 def authorize_command(env, current, mode, scheduled):
     """Separate scheduled context; no synthetic actor or dispatch event."""
     context(env, current)
+    core.require(env.get(MODE) == "queue", "nightly delegated mode not selected")
     core.require(in_window(dt.datetime.now(dt.timezone.utc)), "outside nightly window")
     comment, index = scheduled
     plan, _ = parse_plan(comment)
@@ -260,12 +266,99 @@ def enough(api, limit):
     return type(api.rate_remaining) is int and api.rate_remaining >= limit + delegation.STOCK_RATE_RESERVE
 
 
+def latest_pilot(api):
+    snap = core.snapshot(api, delegation.CONTROL_ISSUE)
+    candidates = [c for c in snap["comments"] if delegation.owner(c.get("user"))
+                  and c["body"].startswith(PILOT_PREFIX)]
+    core.require(bool(candidates), "nightly pilot comment missing")
+    # Never admit a delegated plan in pilot mode, even if stale or malformed.
+    core.require(not any(delegation.owner(c.get("user")) and c["body"].startswith(PREFIX)
+                         for c in snap["comments"]), "nightly pilot conflicts with plan")
+    comment = max(candidates, key=lambda c: c["id"])
+    body = immutable_owner_comment(comment, PILOT_PREFIX)
+    request = core.strict_json(body[len(PILOT_PREFIX):])
+    core.exact_keys(request, ("main_sha", "date"))
+    core.checked_sha(request["main_sha"])
+    day = dt.date.fromisoformat(request["date"])
+    core.require(day.isoformat() == request["date"], "invalid nightly pilot date")
+    return comment, request, core.sha256(body.encode("utf-8"))
+
+
+def run_pilot(env, current, *, token, stage, clock, now):
+    """First and only pilot attempt; a leased cursor is consumed before FLUX."""
+    core.require(all(env.get(k) == "false" for k in PILOT_FORBIDDEN),
+                 "nightly pilot requires purge and stock switches false")
+    # Any existing queue/pilot cursor blocks this inaugural pilot. Never clear,
+    # replace or adopt an existing cursor in order to retry an uncertain tick.
+    if stage.remote_head(CURSOR) is not None:
+        emit("NIGHTLY_PILOT_CONSUMED")
+        return
+    read = core.ReadOnlyAPI(token)
+    core.main_guard(read, current)
+    delegation.public_repository(read)
+    selection = latest_pilot(read)
+    comment, request, digest = selection
+    if request["date"] != now.astimezone(ZONE).date().isoformat():
+        emit("NIGHTLY_PILOT_DATE_CLOSED", **cost(read, core.MAX_API_REQUESTS))
+        return
+    core.require(request["main_sha"] == current, "nightly pilot main drift")
+
+    def verify():
+        core.require(latest_pilot(read) == selection, "nightly pilot selection drift")
+        delegation.verify_comment(read, comment)
+        core.main_guard(read, current)
+        moment = clock()
+        core.require(in_window(moment) and moment.astimezone(ZONE).date().isoformat() == request["date"],
+                     "nightly pilot window elapsed")
+
+    verify()
+    if not enough(read, flow.FLOW_STANDING_MAX_API_REQUESTS):
+        emit("NIGHTLY_RATE_DEFERRED", **cost(read, core.MAX_API_REQUESTS))
+        return
+    state = {"version": 1, "repository": core.REPO, "plan_id": comment["id"],
+             "plan_sha256": digest, "main_sha": current, "index": 0, "attempts": 1,
+             "phase": "running", "last": None, "reason": PILOT_REASON}
+    revision = save(stage, None, state)
+    # A lost CAS acknowledgement or any subsequent failure consumes the pilot.
+    emit("NIGHTLY_PILOT_CLAIMED", plan_id=comment["id"], plan_sha256=digest,
+         main_sha=current, cursor_sha=revision, **cost(read, core.MAX_API_REQUESTS))
+    verify()
+    core.require(stage.remote_head(CURSOR) == revision, "nightly pilot cursor drift")
+    core.require(enough(read, flow.FLOW_STANDING_MAX_API_REQUESTS),
+                 "nightly pilot quota insufficient after claim")
+    fapi = core.WriteAPI(token)
+
+    def accept(rows):
+        emit("NIGHTLY_FLOW_OBSERVATIONS", results=rows)
+        return True
+
+    result = flow.run_flow(env, current, now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           engine=core, api=fapi, stage=stage, accept=accept)
+    core.require(result["status"] in ("FLOW_CURSOR_PROPOSAL", "FLOW_BUDGET_DEFERRED")
+                 and result["destruction_enabled"] is False, "unexpected nightly pilot receipt")
+    emit("NIGHTLY_FLOW", receipt={k: v for k, v in result.items() if k != "results"},
+         **cost(fapi, flow.FLOW_STANDING_MAX_API_REQUESTS))
+    revision = save(stage, revision, {**state, "phase": "done", "index": 1, "attempts": 0})
+    emit("NIGHTLY_PILOT_DONE", plan_id=comment["id"], plan_sha256=digest,
+         main_sha=current, cursor_sha=revision, flow_status=result["status"],
+         **cost(read, core.MAX_API_REQUESTS))
+
+
 def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone.utc)):
     context(env, current)
     now = clock()
     if not in_window(now):
         emit("NIGHTLY_OUTSIDE_WINDOW")
         return
+    core.require(env.get(MODE) in ("pilot", "queue"), "explicit nightly mode required")
+    if env[MODE] == "pilot":
+        return run_pilot(env, current, token=token, stage=stage, clock=clock, now=now)
+    # Queue mode is a separate explicit owner choice, never a pilot fallback.
+    # An existing pilot cursor requires reconciliation before queue admission.
+    revision = stage.remote_head(CURSOR)
+    if revision is not None:
+        core.require(decode_state(stage.read_remote(CURSOR, revision))["reason"] != PILOT_REASON,
+                     "nightly pilot cursor requires explicit reconciliation")
     deadline = time.monotonic() + DEADLINE_SECONDS
     # This API only observes the plan; all native writers get a fresh bounded
     # port, whose own guards and actual quota remain authoritative.
