@@ -41,6 +41,24 @@ def walk(widget):
         child = child.get_next_sibling()
 
 
+def _acquire_bulk_keyboard_focus(window, button, activate_toplevel):
+    """Acquire real X11 keyboard focus without dismissing another window."""
+    if not button.get_mapped() or not button.get_sensitive() or button.get_root() is not window:
+        return False
+    if not window.is_active():
+        # grab_focus() can succeed internally while X11 sends keys elsewhere.
+        # This isolated Xvfb probe already has a native activation helper.
+        # Never steal focus from another mapped GTK toplevel or bypass a dialog.
+        if any(other is not window and other.get_mapped() for other in Gtk.Window.list_toplevels()):
+            return False
+        window.present()
+        activate_toplevel()
+        # X11 focus delivery is asynchronous. Require another actual GTK tick.
+        return False
+    button.grab_focus()
+    return button.has_focus()
+
+
 class Broker:
     def __init__(self):
         self.event_queries = []
@@ -1001,8 +1019,8 @@ def main():
                 # entering the native grab_focus() call. A GI exception in
                 # that call bypasses on_timeout; the prior report then had
                 # wait_line=1004 but no privacy-safe evidence explaining it.
-                # The CI exporter already restricts these five booleans to
-                # the failing diagnostics-large-1600 bulk-fixture stage.
+                # The CI exporter restricts these five booleans to the
+                # failing 1366/1600 bulk-fixture stage.
                 # No labels, event text, GTK reprs or screenshots are exported.
                 if report.get("stage") == "P0_2140_bulk_fixture":
                     report["bulk_focus_observation"] = {
@@ -1012,12 +1030,12 @@ def main():
                         "button_focused": bool(button.has_focus()),
                         "toplevel_focus_is_button": window[0].get_focus() is button,
                     }
-                if not button.get_mapped():
-                    return False
-                button.grab_focus()
-                return button.has_focus()
+                return _acquire_bulk_keyboard_focus(window[0], button, activate_x11_test_window)
             until(acquired_focus, activate, seconds=4, on_timeout=focus_timeout)
         def activate():
+            assert window[0].is_active()
+            assert button.get_root() is window[0]
+            assert button.get_mapped() and button.get_sensitive()
             assert button.has_focus()
             press("space")
             later(done, 100)

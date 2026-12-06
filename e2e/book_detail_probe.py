@@ -21,6 +21,9 @@ from time import monotonic
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "environnements/openai-chat-debian"))
 
+# A fixed checkpoint survives native termination before a JSON report exists.
+print("CIFERECA_E2E_BOOK_DETAIL_PHASE:preflight", file=sys.stderr, flush=True)
+
 # Native GTK accessibility test context, independent of a screen reader.
 os.environ["GTK_A11Y"] = "test"
 
@@ -113,6 +116,7 @@ def main():
         "Ouvrir le document", "Ouvrir le document", "Notice du plugin",
     ]
     assert [link.relation for link in links] == ["gallica", "alternate", "related"]
+    print("CIFERECA_E2E_BOOK_DETAIL_PHASE:core_setup", file=sys.stderr, flush=True)
     if args.plugin_scroll_only:
         core = CiferecaCore.open(
             no_plugins=True, activate_plugins=True,
@@ -318,6 +322,13 @@ def main():
                 report["callback_line"] = line
             else:
                 report.pop("callback_line", None)
+            # Only fixed function identifiers; keep the initiating checkpoint
+            # even if a native abort prevents fail()/save() from running.
+            native_stage = (name if name in {"verify_catalogue_tie_cover_gtk", "verify_first",
+                                             "verify_second", "start_plugin_scroll",
+                                             "start_synthetic_plugin_scroll"}
+                            else report["public_stage"])
+            print("CIFERECA_E2E_BOOK_DETAIL_PHASE:" + native_stage, file=sys.stderr, flush=True)
             try:
                 fn()
             except Exception as exc:
@@ -1280,6 +1291,7 @@ def main():
         def do_activate(self):
             nonlocal window, device
             report["public_stage"] = "activation"
+            print("CIFERECA_E2E_BOOK_DETAIL_PHASE:activation", file=sys.stderr, flush=True)
             if args.appearance is not None:
                 Adw.StyleManager.get_default().set_color_scheme(
                     Adw.ColorScheme.FORCE_DARK if args.appearance == "dark"
@@ -1300,6 +1312,7 @@ def main():
             else:
                 later(130, verify_catalogue_tie_cover_gtk)
         def do_shutdown(self):
+            print("CIFERECA_E2E_BOOK_DETAIL_PHASE:shutdown", file=sys.stderr, flush=True)
             if window is not None:
                 if original_search_books[0] is not None:
                     window.search_books = original_search_books[0]

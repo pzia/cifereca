@@ -696,6 +696,36 @@ class BulkFailureDiagnosisTests(unittest.TestCase):
 
 
 class NativeAbortDiagnosisTests(unittest.TestCase):
+    def test_book_detail_native_checkpoint_requires_abort_and_closed_phase(self):
+        module = _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scenario = "book-detail-1600"
+            folder = root / scenario / scenario
+            folder.mkdir(parents=True)
+            source = root / "summary.json"
+            log = folder / "stderr.log"
+            prefix = "CIFERECA_E2E_BOOK_DETAIL_PHASE:"
+            source.write_text(json.dumps([{"scenario": scenario, "returncode": 134}]))
+            log.write_text(prefix + "preflight\n" + prefix + "verify_second\n"
+                           + prefix + "PRIVATE_TOKEN\n" + "prefix " + prefix + "shutdown\n")
+            out = module.safe_summary(source)["results"][0]
+            self.assertEqual(out["book_detail_native_last_phase"], "verify_second")
+            self.assertEqual(out["native_failure_kind"], "unclassified_native_abort")
+            self.assertNotIn("PRIVATE_TOKEN", repr(out))
+            for stage in ("activation", "callback_other", "core_setup", "shutdown"):
+                log.write_text(prefix + stage + "\n")
+                self.assertEqual(module.safe_summary(source)["results"][0]["book_detail_native_last_phase"], stage)
+            for invalid in ("PRIVATE_TOKEN", "activation extra", "activation\x00", "é"):
+                log.write_text(prefix + invalid + "\n")
+                self.assertNotIn("book_detail_native_last_phase", module.safe_summary(source)["results"][0])
+            log.write_text(prefix + "shutdown\n")
+            for code in (0, 1):
+                source.write_text(json.dumps([{"scenario": scenario, "returncode": code}]))
+                self.assertNotIn("book_detail_native_last_phase", module.safe_summary(source)["results"][0])
+            self.assertEqual(module._native_abort_diagnosis(source, scenario, -6)["book_detail_native_last_phase"], "shutdown")
+            self.assertNotIn("book_detail_native_last_phase", module._native_abort_diagnosis(source, "diagnostics-1366", 134))
+
     def test_only_closed_native_markers_are_published(self):
         module = _module()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1111,10 +1141,14 @@ def test_plugin_scroll_failure_exports_only_closed_fixture_checkpoint():
 
 
 def test_p0_5376_bulk_focus_public_evidence_is_closed_boolean_only():
+    for scenario in ("diagnostics-1366", "diagnostics-large-1600"):
+        _check_bulk_focus_public_evidence(scenario)
+
+
+def _check_bulk_focus_public_evidence(scenario):
     module = _module()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        scenario = "diagnostics-large-1600"
         report = root / scenario / scenario / "screen.json"
         report.parent.mkdir(parents=True)
         source = root / "summary.json"
@@ -1198,6 +1232,53 @@ def test_p0_5376_diagnostics_file_selector_timeout_exports_only_closed_booleans(
 
 class DiagnosticsFocusAndFileChooserPrivacyTests(unittest.TestCase):
     """Execute the closed-evidence guards under unittest discover in CI."""
+
+    def test_bulk_focus_acquisition_preserves_native_guards(self):
+        import ast
+        from types import SimpleNamespace
+
+        path = ROOT / "e2e/diagnostics_page_probe.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "_acquire_bulk_keyboard_focus")
+        windows = []
+        calls = []
+        namespace = {"Gtk": SimpleNamespace(Window=SimpleNamespace(list_toplevels=lambda: windows))}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), namespace)
+        acquire = namespace[helper.name]
+        state = SimpleNamespace(active=False, mapped=True, sensitive=True, focused=False)
+        window = SimpleNamespace(is_active=lambda: state.active,
+                                 present=lambda: calls.append("present"))
+        windows.append(window)
+        button = SimpleNamespace(get_mapped=lambda: state.mapped,
+                                 get_sensitive=lambda: state.sensitive,
+                                 get_root=lambda: window,
+                                 grab_focus=lambda: calls.append("grab_focus") or True,
+                                 has_focus=lambda: state.focused)
+        activate = lambda: calls.append("activate")
+        other = SimpleNamespace(get_mapped=lambda: True)
+        windows.append(other)
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, [])
+        windows.remove(other)
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, ["present", "activate"])
+        calls.clear()
+        state.active = True
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, ["grab_focus"])
+        calls.clear()
+        state.focused = True
+        self.assertIs(acquire(window, button, activate), True)
+        self.assertEqual(calls, ["grab_focus"])
+        calls.clear()
+        for attr in ("mapped", "sensitive"):
+            setattr(state, attr, False)
+            self.assertIs(acquire(window, button, activate), False)
+            setattr(state, attr, True)
+        button.get_root = lambda: object()
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, [])
 
     def test_bulk_focus_allowlist_is_enforced(self):
         test_p0_5376_bulk_focus_public_evidence_is_closed_boolean_only()
