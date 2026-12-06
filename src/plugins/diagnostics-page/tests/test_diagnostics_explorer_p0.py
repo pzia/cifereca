@@ -730,3 +730,22 @@ def test_explorer_without_source_explicitly_queries_canonical_journal():
         "since": None, "until": None, "limit": PAGE_SIZE,
         "offset": 0, "search": "échec",
     }]
+
+
+
+def test_opening_identity_rollup_header_uses_full_snapshot_and_retains_limits():
+    from diagnostics_explorer import opening_identity_rollup_label
+    summary = dict(observations=65, success=30, partial=29, failed=1, unknown=1,
+                   repeated=2, conflict=1, invalid=1)
+    payload = dict(status="partial", sources=[{"source": "journal"}], total=66,
+                   offset=50, opening_identity_rollup=summary)
+    header = explorer_header(payload, [event("one")])
+    assert "29 partielle(s)" in header
+    assert "65 observation(s)" in header
+    assert "pas missions complètes" in header
+    assert "couverture partielle" in header
+    assert "1 référence(s) contradictoire(s)" in header
+    for bad in (True, -1, "1", 1000001, 0):
+        invalid = dict(summary, success=bad)
+        assert opening_identity_rollup_label(dict(payload, opening_identity_rollup=invalid)) == ""
+    assert opening_identity_rollup_label({}) == ""

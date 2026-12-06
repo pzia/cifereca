@@ -807,6 +807,24 @@ def diagnostic_channel_caption(payload: Mapping[str, Any]) -> str:
     )
 
 
+def opening_identity_rollup_label(payload: Mapping[str, Any]) -> str:
+    """The broker's full filtered snapshot, never a count of the visible page."""
+    summary = payload.get("opening_identity_rollup")
+    fields = {"observations", "success", "partial", "failed", "unknown", "repeated", "conflict", "invalid"}
+    if (type(summary) is not dict or set(summary) != fields
+            or any(type(value) is not int or not 0 <= value <= 1000000 for value in summary.values())
+            or not summary["observations"]
+            or sum(summary[key] for key in fields - {"observations"}) != summary["observations"]):
+        return ""
+    coverage = " · couverture partielle" if payload.get("status") == "partial" else ""
+    return (f" · Phases identité (journal filtré retenu, pas missions complètes) : "
+            f"{summary['success']} réussie(s), {summary['partial']} partielle(s), "
+            f"{summary['failed']} échouée(s), {summary['unknown']} inconnue(s)"
+            f" · {summary['observations']} observation(s), {summary['repeated']} observation(s) supplémentaire(s) sur références répétées, "
+            f"{summary['conflict']} référence(s) contradictoire(s), {summary['invalid']} reçu(s) invalide(s)"
+            + coverage)
+
+
 def explorer_header(payload: Mapping[str, Any], rows: list[dict[str, str]],
                     *, search: str = "") -> str:
     if not isinstance(payload, Mapping):
@@ -826,7 +844,7 @@ def explorer_header(payload: Mapping[str, Any], rows: list[dict[str, str]],
     if not payload.get("sources"):
         return "Canaux de diagnostic indisponibles — aucune donnée exploitable"
     suffix = " · recherche dans cette page uniquement" if search else ""
-    return f"{shown} événements affichés · {total} disponibles · page à partir de {offset + 1}{suffix}" + cover_failure_page_summary(rows)
+    return f"{shown} événements affichés · {total} disponibles · page à partir de {offset + 1}{suffix}" + cover_failure_page_summary(rows) + opening_identity_rollup_label(payload)
 
 
 def empty_observation(payload: Mapping[str, Any], *, period: str,
