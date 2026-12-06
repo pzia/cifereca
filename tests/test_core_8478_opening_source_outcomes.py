@@ -1,15 +1,22 @@
 """#8478: attribute actual opening outcomes without exporting account keys."""
 import json
+import logging
 from types import SimpleNamespace as NS
 
+import pytest
+
+from cifereca import logging_utils
 from cifereca.core import sync_coordination
+from cifereca.core.diagnostic_journal import query_journal
+from cifereca.core.diagnostic_source_sync import CANONICAL_EXECUTION_STATUSES
 from cifereca.core.public_provider_diagnostics import registered_public_provider_id
+from cifereca.diagnostic_task_context import diagnostic_task_scope
 from tests.synthetic_loan_inventory import attach_opening_loan_reader
 from tests.test_core_p0_1346_opening_source_isolation import _accounts
 from tests.test_sync_state_contract import _service
 
 
-def test_opening_source_receipt_uses_existing_reads_and_preserves_partial(tmp_path, monkeypatch):
+def test_opening_source_receipt_uses_existing_reads_and_preserves_partial(tmp_path, monkeypatch, caplog):
     service = _service(tmp_path)
     try:
         paris, kobo, numilog = _accounts(service)
@@ -24,7 +31,12 @@ def test_opening_source_receipt_uses_existing_reads_and_preserves_partial(tmp_pa
         attach_opening_loan_reader(service, read, typed=lambda account: account is not numilog)
         # Registry is deliberately empty in this synthetic Core fixture.
         # The receipt must not invent provider IDs when registration is absent.
-        result = service.opening_sync()
+        def fail_mirror():
+            raise RuntimeError("synthetic mirror failure after identity persistence")
+
+        monkeypatch.setattr(service, "mirror_personal_libraries", fail_mirror)
+        with caplog.at_level(logging.INFO, logger="cifereca"):
+            result = service.opening_sync()
         rows = {r["identity_id"]: r for r in result["identities"]}
         assert calls == ["kobo", "paris", "numilog"]
         assert rows["default"]["status"] == "partial"
@@ -42,14 +54,108 @@ def test_opening_source_receipt_uses_existing_reads_and_preserves_partial(tmp_pa
                  "status": "partial", "reasons": ["loan_legacy_unverified"], "count": 1},
             ],
         }
+        formatter = logging_utils.CanonicalEventFormatter(
+            "%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s"
+        )
+        canonical = [record for record in caplog.records
+                     if getattr(record, "_cifereca_journal_payload", {}).get("operation")
+                     == "opening sync identity"]
+        journal_path = tmp_path / "cifereca.log"
+        journal_path.write_text("\n".join(formatter.format(record) for record in canonical) + "\n")
+        assert len(canonical) == 2
+        assert result["catalog_mirror"]["status"] == "failed"
         for owner, items in expected.items():
             receipt = rows[owner]["source_phase_outcomes"]
             assert receipt == {"items": sorted(items, key=lambda x: (x["provider_id"], x["status"], x["reasons"])), "truncated": 0}
-            assert service.storage.latest_sync_run(owner)["detail"]["source_phase_outcomes"] == receipt
+            persisted = service.storage.latest_sync_run(owner)
+            assert persisted["detail"]["source_phase_outcomes"] == receipt
+            event, = query_journal(journal_path, search=persisted["sync_run_id"])["events"]
+            assert event["status"] == "partial"
+            assert "task_ref" not in event
+            assert event["detail"] == {
+                "schema_version": 1,
+                "operation_kind": "opening_sync",
+                "phase": "identity_persisted",
+                "run_ref": persisted["sync_run_id"],
+                "scope_kind": "identity_run",
+                "identity_id": owner,
+                "account_scope": "not_attested",
+                "source_receipt_coverage": "retained_groups",
+                "source_phase_outcomes": receipt,
+            }
             raw = json.dumps(receipt)
             for secret in ("PRIVATE_CREDENTIAL_URL", "paris-private", "kobo-private", "numilog-private",
                            "borrower", "shopper"):
                 assert secret not in raw
+    finally:
+        service.close()
+
+
+def test_opening_identity_receipt_requires_final_persistence(tmp_path, monkeypatch, caplog):
+    service = _service(tmp_path)
+    original_put = service.storage.sync_run_put
+
+    def fail_final_put(row):
+        if row.get("finished_at") is not None:
+            raise RuntimeError("synthetic final persistence failure")
+        return original_put(row)
+
+    monkeypatch.setattr(service.storage, "sync_run_put", fail_final_put)
+    try:
+        with caplog.at_level(logging.INFO, logger="cifereca"), pytest.raises(
+            RuntimeError, match="synthetic final persistence failure"
+        ):
+            service.opening_sync()
+        assert not any(getattr(record, "_cifereca_journal_payload", {}).get("operation")
+                       == "opening sync identity" for record in caplog.records)
+    finally:
+        service.close()
+
+
+def test_opening_identity_receipt_preserves_observed_counts_and_worker_reference(caplog):
+    logger = logging.getLogger("cifereca")
+    run_id = "sync:" + "a" * 32
+    execution = dict.fromkeys(CANONICAL_EXECUTION_STATUSES, 0)
+    execution.update(present_attested=552, skipped_archived=5)
+    sources = {"items": [], "truncated": 6}
+    with diagnostic_task_scope():
+        sync_coordination._record_opening_identity_receipt(
+            logger, run_id=run_id, identity_id="alpha", status="partial",
+            detail={"canonical_execution": execution, "source_phase_outcomes": sources},
+        )
+        sync_coordination._record_opening_identity_receipt(
+            logger, run_id="sync:" + "b" * 32, identity_id="beta", status="partial",
+            detail={"canonical_execution": {"present_attested": 0}},
+        )
+    receipts = [record._cifereca_journal_payload for record in caplog.records
+                if getattr(record, "_cifereca_journal_payload", None)]
+    first, second = receipts
+    assert first["task_ref"] == second["task_ref"]
+    assert first["task_ref"] != run_id
+    assert first["detail"]["source_receipt_coverage"] == "truncated"
+    assert first["detail"]["source_phase_outcomes"] == sources
+    assert first["detail"]["canonical_execution"] == execution
+    assert second["detail"]["source_receipt_coverage"] == "unknown"
+    assert "source_phase_outcomes" not in second["detail"]
+    assert "canonical_execution" not in second["detail"]
+
+
+def test_opening_identity_receipt_failure_leaves_persisted_result(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    observed = []
+
+    def fail_observer(_logger, *, run_id, identity_id, status, detail):
+        persisted = service.storage.latest_sync_run(identity_id)
+        observed.append((run_id, status, persisted["sync_run_id"], persisted["status"]))
+        raise RuntimeError("synthetic journal failure")
+
+    monkeypatch.setattr(sync_coordination, "_record_opening_identity_receipt", fail_observer)
+    try:
+        result = service.opening_sync()
+        assert len(observed) == len(result["identities"]) == 2
+        for (run_id, status, persisted_id, persisted_status), identity in zip(observed, result["identities"]):
+            assert run_id == persisted_id
+            assert status == persisted_status == identity["status"]
     finally:
         service.close()
 

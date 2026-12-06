@@ -90,6 +90,10 @@ def test_real_diagnostics_native_http_export(tmp_path, monkeypatch):
                     and w.get_label()=='Exporter les échanges HTTP…')
         checkbox=next(w for w in walk(page) if isinstance(w,Gtk.CheckButton)
                       and w.get_label()=='Inclure les contenus binaires dans les captures HTTP')
+        sections = next(w for w in walk(page) if isinstance(w, Gtk.Stack)
+                        and w.get_name() == "diagnostics-sections")
+        assert button.get_parent() is sections.get_child_by_name("capture")
+        assert checkbox.get_parent() is sections.get_child_by_name("capture")
         assert checkbox.get_active() and checkbox.get_sensitive()
         controller=plugin._http_trace_export
         assert controller not in plugin._support_exports
