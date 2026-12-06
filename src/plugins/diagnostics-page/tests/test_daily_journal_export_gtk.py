@@ -100,6 +100,102 @@ def test_diagnostics_exports_uses_only_the_current_mounted_view():
         plugin.deactivate()
 
 
+def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
+    from cifereca.gui.page_lifecycle_controller import PageLifecycleDispatcher
+
+    reads, pending = [], []
+
+    def read_catalog():
+        reads.append(True)
+        return tuple(SimpleNamespace(producer_id=producer, state="completed",
+                                     saved_at="2026-12-05T13:00:00+00:00", payload_bytes=512)
+                     for producer in ("ui.page.fixture", "ui.page.other", "ui.page.diagnostics"))
+
+    class CatalogContext(Context):
+        def broker(self, name):
+            if name == "capture.vault":
+                return SimpleNamespace(
+                    manual_capture_catalog=read_catalog,
+                    archive_http_trace=lambda **_: pytest.fail("implicit archive"),
+                )
+            return super().broker(name)
+
+    class CatalogHandle:
+        def __init__(self, work):
+            self.work = work
+            self.cancelled = False
+
+        def add_done_callback(self, callback):
+            self.callback = callback
+
+        def cancel(self):
+            self.cancelled = True
+
+        def complete(self):
+            self.value = self.work(None)
+            self.callback(self)
+
+        def result(self):
+            return self.value
+
+    class CatalogTasks(SelectionTasks):
+        def submit(self, fn, *, label, kind):
+            if label == "Catalogue des captures":
+                handle = CatalogHandle(fn)
+                pending.append(handle)
+                return handle
+            return super().submit(fn, label=label, kind=kind)
+
+    Gtk.init()
+    host = Host()
+    plugin = page_module.DiagnosticsPagePlugin().activate(CatalogContext(SelectionBroker(), CatalogTasks()))
+    window = Gtk.Window()
+    host.window = window
+    page = plugin._build(host)
+    dispatcher = PageLifecycleDispatcher(lambda: True, pytest.fail)
+    dispatcher.context_changed("alpha", None)
+    assert dispatcher.mount("diagnostics", page)
+    dispatcher.show("diagnostics")
+    window.set_child(page)
+    window.present()
+    try:
+        spin_until(page.get_mapped)
+        stack = next(node for node in walk(page)
+                     if isinstance(node, Gtk.Stack) and node.get_name() == "diagnostics-sections")
+        stack.set_visible_child_name("capture")
+        assert not pending and not reads
+        assert any(isinstance(node, Gtk.Expander) and node.get_label() == "Archives HTTP et preuves de rejeu"
+                   for node in walk(stack.get_visible_child()))
+        button = next(node for node in walk(page) if isinstance(node, Gtk.Button)
+                      and node.get_label() == "Actualiser le catalogue des archives")
+        results = button.get_next_sibling()
+        assert isinstance(results, Gtk.Label)
+        button.emit("clicked")
+        first, = pending
+        dispatcher.context_changed("beta", None)
+        dispatcher.context_changed("alpha", None)
+        assert first.cancelled
+        button.emit("clicked")
+        second = pending[-1]
+        assert second is not first
+        first.complete()
+        while GLib.MainContext.default().iteration(False):
+            pass
+        assert not button.get_sensitive()
+        assert results.get_text() == "Lecture du catalogue…"
+        second.complete()
+        spin_until(button.get_sensitive)
+        assert [line.split(" · ", 1)[0] for line in results.get_text().splitlines()] == [
+            "ui.page.fixture", "ui.page.other", "Trace HTTP",
+        ]
+        stack.set_visible_child_name("journals")
+        assert results.get_text() == ""
+    finally:
+        dispatcher.dispose()
+        plugin.deactivate()
+        window.destroy()
+
+
 def test_real_gtk_daily_journal_zip_cancel_then_accept(tmp_path, monkeypatch):
     Gtk.init()
     monkeypatch.setattr(page_module, "_readable_raw_export_folder",

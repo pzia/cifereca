@@ -6,6 +6,9 @@
 `datasetctl.py` orchestre les faux services Cifereca dans un environnement UX
 entièrement isolé.
 
+La [couverture fonctionnelle](FUNCTIONAL_COVERAGE.md) associe les parcours,
+les fixtures, les contrats exercés et les résultats de qualification.
+
 ## Principes
 
 - profils TOML versionnés ;
@@ -86,6 +89,10 @@ Pour récupérer les variables XDG :
 ```bash
 python3 simulation/datasetctl.py env ux-library
 ```
+
+Cette sortie retire aussi `CIFERECA_UX_SPECIALIZED_DATA` lorsque le profil
+choisi désactive le corpus spécialisé. `exec` et la commande affichée par
+`exec --dry-run` appliquent le même isolement lors d'un changement de profil.
 
 
 ## Fixtures E2E reproductibles

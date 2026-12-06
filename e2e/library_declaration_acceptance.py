@@ -91,10 +91,12 @@ def exercise(*, parent, Gtk, Adw, GLib, Pango, device, until, walk, report,
     report['checks']['native_declaration_audit_done'] = True
     checkpoint('maint_declaration_audit_done')
     assert audit.redacted()['status'] == 'complete', audit.redacted().get('reasons')
+    report['checks']['native_declaration_audit_validated'] = True
     if attested:
         report['checks']['native_declaration_attested_audit_complete'] = True
     session = LocalInspection(audit, lambda: True, 'default', roots=(directory,), service=service)
     right, = session.page(state='rights_without_verified_file').cases
+    report['checks']['native_declaration_right_ready'] = True
     if attested:
         report['checks']['native_declaration_attested_right_ready'] = True
     host = Adw.Window(transient_for=parent, modal=True, title='Synthetic declaration host')
@@ -111,6 +113,7 @@ def exercise(*, parent, Gtk, Adw, GLib, Pango, device, until, walk, report,
 
     unchanged = {table: rows(table) for table in (
         'entitlements', 'acquisition_ledger', 'placements', 'artifacts', 'backup_items')}
+    report['checks']['native_declaration_snapshot_ready'] = True
 
     def declarations():
         return [json.loads(value) for key, value in rows('metadata')
@@ -127,7 +130,7 @@ def exercise(*, parent, Gtk, Adw, GLib, Pango, device, until, walk, report,
             and w.get_name() == 'reconciliation-guided-step'
         )
 
-    def click(widget, callback):
+    def click(widget, callback, *, observe_expander=False):
         def ready():
             if not widget.get_mapped() or not widget.get_sensitive():
                 return False
@@ -156,15 +159,25 @@ def exercise(*, parent, Gtk, Adw, GLib, Pango, device, until, walk, report,
                 picked = picked.get_parent()
             return picked is widget
 
-        until(ready, lambda: (device.click_widget(widget), callback()))
+        def dispatch():
+            if observe_expander:
+                report['checks']['native_declaration_expander_target_ready'] = True
+            device.click_widget(widget)
+            if observe_expander:
+                report['checks']['native_declaration_expander_pointer_dispatched'] = True
+            callback()
+
+        until(ready, dispatch)
 
     def message():
         return next((w for w in Gtk.Window.list_toplevels()
                      if isinstance(w, Adw.MessageDialog) and w.get_visible()), None)
 
     def start():
+        report['checks']['native_declaration_host_mapped'] = True
         controller.session = session
         controller.present()
+        report['checks']['native_declaration_controller_presented'] = True
         until(lambda: controller.dialog.get_mapped(), select_right)
 
     def select_right():
@@ -295,7 +308,20 @@ def exercise(*, parent, Gtk, Adw, GLib, Pango, device, until, walk, report,
         expander = next(w for w in walk(controller.dialog)
                         if isinstance(w, Gtk.Expander)
                         and w.get_label() == 'Association déclarée · sans preuve fournisseur')
-        click(expander, lambda: until(expander.get_expanded, preview_cancel))
+        def expanded_changed(widget, _property):
+            if widget.get_expanded():
+                report['checks']['native_declaration_expanded_observed'] = True
+            elif report['checks'].get('native_declaration_expanded_observed') is True:
+                report['checks']['native_declaration_closed_after_open'] = True
+
+        observer = expander.connect('notify::expanded', expanded_changed)
+
+        def opened():
+            expander.disconnect(observer)
+            preview_cancel()
+
+        click(expander, lambda: until(expander.get_expanded, opened),
+              observe_expander=True)
 
     def preview_cancel():
         report['checks']['native_declaration_expander_open'] = True
@@ -381,4 +407,5 @@ def exercise(*, parent, Gtk, Adw, GLib, Pango, device, until, walk, report,
         done()
 
     host.present()
+    report['checks']['native_declaration_host_presented'] = True
     until(host.get_mapped, start)

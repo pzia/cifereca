@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -110,14 +112,40 @@ class SpecializedLifecycleTests(unittest.TestCase):
             self.assertFalse(datasetctl.specialized_status(profile)["complete"])
 
     def test_disabled_mode_does_not_create_or_export_fixtures(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
-            datasetctl.RUNTIME_ENV: tmp, "CIFERECA_DATASET_PLUGIN_SOURCE": str(Path(tmp)/"empty")
-        }):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = datasetctl.load_catalog()
             profile = self.profile(enabled=False)
-            prepared = datasetctl.prepare(profile, datasetctl.load_catalog())
+            with patch.dict(os.environ, {datasetctl.RUNTIME_ENV: tmp}):
+                previous = datasetctl.prepare(self.profile(name="previous"), catalog)
+            with patch.dict(os.environ, previous["env"]):
+                prepared = datasetctl.prepare(profile, catalog)
+                self.assertEqual(os.environ["CIFERECA_UX_SPECIALIZED_DATA"],
+                                 str(previous["specialized"]))
+                read_specialized = [
+                    sys.executable, "-c",
+                    "import os; print(os.environ.get('CIFERECA_UX_SPECIALIZED_DATA', 'absent'))",
+                ]
+                datasetctl_command = [sys.executable, str(datasetctl.ROOT / "datasetctl.py")]
+                export = subprocess.check_output(
+                    [*datasetctl_command, "env", "e2e-empty"], text=True, timeout=10,
+                )
+                dry_run = subprocess.check_output(
+                    [*datasetctl_command, "exec", "--dry-run", "e2e-empty", "--", *read_specialized],
+                    text=True, timeout=10,
+                )
+                shell_commands = {
+                    "env": export + shlex.join(read_specialized),
+                    "exec --dry-run": dry_run,
+                }
+                for entry_point, script in shell_commands.items():
+                    with self.subTest(entry_point=entry_point):
+                        output = subprocess.check_output(["sh", "-ec", script], text=True, timeout=10)
+                        self.assertEqual(output.strip(), "absent")
             self.assertIsNone(prepared["specialized"])
-            self.assertNotIn("CIFERECA_UX_SPECIALIZED_DATA", prepared["env"])
-            self.assertFalse((Path(tmp) / "specialized-test" / "specialized").exists())
+            self.assertIsNone(prepared["env"].get("CIFERECA_UX_SPECIALIZED_DATA"))
+            self.assertFalse((root / profile["name"] / "specialized").exists())
+            self.assertTrue((previous["specialized"] / "manifest.json").is_file())
 
 
 if __name__ == "__main__":

@@ -20,6 +20,48 @@ def walk(widget):
         child = child.get_next_sibling()
 
 
+def _observe_native_search_holdings(window, remote, original, outcome, phase, observations, *, delivery=None):
+    """Observe only the exact synthetic occurrence; never change delivery."""
+    def wrapped(selected_id, item, payload, *, context=None):
+        stage = phase.get("stage")
+        if item is not remote or stage not in ("before_replay", "late_replay"):
+            return original(selected_id, item, payload, context=context)
+        page = window.search_page
+        header = getattr(page.detail, "_last_header_cover", lambda: None)()
+        row = page.selection.get_selected_item()
+        generation = window._search_detail_request_context()
+        observations[f"holdings_{outcome}_{stage}"] = True
+        result = original(selected_id, item, payload, context=context)
+        current = getattr(page.detail, "_last_header_cover", lambda: None)()
+        # A worker result or a stale completion is not a GTK delivery receipt.
+        # Only the actual current synthetic response, after its renderer
+        # returns with a replacement header on the same row, arms this ABA.
+        if (delivery is not None and stage == "before_replay" and outcome == "success"
+                and payload is delivery["payload"] and context is not None
+                and context == generation == window._search_detail_request_context()
+                and row is not None and page.selection.get_selected_item() is row
+                and header is not None and current is not None and current is not header):
+            delivery["receipt"] = (context, row, current)
+        if stage == "late_replay" and header is not None and current is not None and current is not header:
+            observations["holdings_replaced_header_during_replay"] = True
+            if (row is not None and page.selection.get_selected_item() is row
+                    and window._search_detail_request_context() == generation):
+                observations["holdings_replaced_header_same_context"] = True
+                if header is phase.get("expected_cover"):
+                    observations["holdings_replaced_expected_header"] = True
+        return result
+    return wrapped
+
+
+def _native_search_holdings_delivered(window, row, cover, delivery):
+    receipt = delivery.get("receipt")
+    return (receipt is not None and cover is not None
+            and receipt[0] == window._search_detail_request_context()
+            and receipt[1] is row and receipt[2] is cover
+            and window.search_page.selection.get_selected_item() is row
+            and getattr(window.search_page.detail, "_last_header_cover", lambda: None)() is cover)
+
+
 def verify_local_notice_c_views(window, later, capture, report, complete, *, late_audit=None,
                                 settled_capture=False):
     """One retained C, three completed test Origins, six real GTK list/detail views.
@@ -66,7 +108,7 @@ def verify_local_notice_c_views(window, later, capture, report, complete, *, lat
     from cifereca.gui.document_cover_service import DocumentCoverService
     from cifereca.gui.notice_cover_cached_reader import cached_notice_cover_snapshot
     from cifereca.gui.query_model import QueryState
-    from cifereca.models import HistoryItem, Loan, SearchResult
+    from cifereca.models import HistoryItem, ItemDetail, Loan, SearchResult
     from cifereca.plugin_api import ProviderSearchResponse, PublicSearchNotice
     from cifereca.plugin_api.provider_rights_observation import (
         ProviderRightsScope, ProviderRightObservation, ProviderRightsSnapshot,
@@ -299,6 +341,8 @@ def verify_local_notice_c_views(window, later, capture, report, complete, *, lat
         callback_patch = state.pop("canonical_native_callback_patch", None)
         if callback_patch is not None:
             callback_patch.stop()
+        for observer in reversed(state.pop("canonical_native_holdings_observers", [])):
+            observer.stop()
         saved_native = state.pop("canonical_native_saved", {})
         for name, value in saved_native.items():
             setattr(window, name, value)
@@ -1758,6 +1802,40 @@ epub_metadata._publish_cover(data, "png")
                                             source_credential=source[2], source_account_id=source[3],
                                             owned=False, downloadable=False, download_url=None, metadata={},
                                         )
+                                        observations = {}
+                                        report["local_c_search_aba_observations"] = observations
+                                        holdings_phase = {"stage": "before_replay"}
+                                        observers = state["canonical_native_holdings_observers"] = []
+                                        # This synthetic occurrence has no supplier availability
+                                        # dependency. Keep the real runner and guarded GTK delivery.
+                                        # Delegate every other occurrence to the unchanged service.
+                                        synthetic_detail = ItemDetail(
+                                            record_id=remote.record_id, docbase=remote.docbase,
+                                            title=remote.title, author=remote.author, type=remote.type,
+                                            year=remote.published_at, thumbnail_url=None,
+                                            availability_status="unknown", availability_label="Catalogue public",
+                                            holdings=[], source_provider=remote.source_provider,
+                                            source_credential=remote.source_credential,
+                                        )
+                                        delivery = {"payload": synthetic_detail}
+                                        original_holdings = window.service.holdings_for_scope
+                                        
+                                        def native_holdings(scope, item, *args, **kwargs):
+                                            if item is not remote:
+                                                return original_holdings(scope, item, *args, **kwargs)
+                                            assert scope.current(window.service)
+                                            return synthetic_detail
+                                        
+                                        holdings_observer = patch.object(window.service, "holdings_for_scope", new=native_holdings)
+                                        holdings_observer.start()
+                                        observers.append(holdings_observer)
+                                        for name, outcome in (("_apply_search_detail", "success"),
+                                                              ("_search_detail_error", "error")):
+                                            observer = patch.object(window, name, new=_observe_native_search_holdings(
+                                                window, remote, getattr(window, name), outcome, holdings_phase, observations,
+                                                delivery=delivery))
+                                            observer.start()
+                                            observers.append(observer)
                                         # The public plugin port must not return the private
                                         # EPUB proof or a private DocumentRef to Recommendations.
                                         host = _UiHost(window)
@@ -1898,7 +1976,13 @@ epub_metadata._publish_cover(data, "png")
                                             def painted(variant, deadline, retired=None):
                                                 nonlocal late_count
                                                 cover = current_cover(variant)
-                                                if not (cover is not None and cover._request is not None
+                                                # Before arming the initial detail ABA, require the
+                                                # current holdings callback to have actually rendered.
+                                                # Reuse the existing paint deadline and retry cadence.
+                                                holdings_delivered = (
+                                                    route != "search" or variant != "detail" or retired is not None
+                                                    or _native_search_holdings_delivered(window, row, cover, delivery))
+                                                if not (holdings_delivered and cover is not None and cover._request is not None
                                                         and cover._request.still_current
                                                         and cover._request.source_uri == evidence.embedded.candidate.url
                                                         and isinstance(cover.picture.get_paintable(), Gdk.Texture)
@@ -1907,6 +1991,7 @@ epub_metadata._publish_cover(data, "png")
                                                     if monotonic() < deadline:
                                                         later(40, guard(lambda: painted(variant, deadline, retired)))
                                                         return
+                                                    assert holdings_delivered
                                                     # Closed AST coordinates discriminate the exact
                                                     # failing predicate, without publishing any URI,
                                                     # source object, image, account or exception text.
@@ -1951,6 +2036,9 @@ epub_metadata._publish_cover(data, "png")
                                                             assert not cover.placeholder.get_visible()
                                                             assert not cover.spinner.get_visible()
                                                     assert False, "native EPUB occurrence paint deadline"
+                                                if route == "search" and variant == "detail" and retired is None:
+                                                    assert _native_search_holdings_delivered(window, row, cover, delivery)
+                                                    report["checks"]["P1_8154_native_epub_search_holdings_delivered_before_aba"] = True
                                                 texture = cover.picture.get_paintable()
                                                 with Image.open(BytesIO(texture.save_to_png_bytes().get_data())) as image:
                                                     rgb = image.convert("RGB")
@@ -1991,8 +2079,19 @@ epub_metadata._publish_cover(data, "png")
                                                 callback, source_changed = callbacks.pop(retired)
                                                 # A late missing result must not clear the NEW pixels,
                                                 # and an old source event must not rebind the new lease.
+                                                observe_detail = route == "search" and variant == "detail"
+                                                if observe_detail:
+                                                    holdings_phase.update(stage="late_replay", expected_cover=cover)
+                                                    observations["header_same_before_replay"] = (
+                                                        getattr(page.detail, "_last_header_cover", lambda: None)() is cover)
                                                 callback(None)
+                                                if observe_detail:
+                                                    observations["header_same_after_missing"] = (
+                                                        getattr(page.detail, "_last_header_cover", lambda: None)() is cover)
                                                 source_changed()
+                                                if observe_detail:
+                                                    observations["header_same_after_source"] = (
+                                                        getattr(page.detail, "_last_header_cover", lambda: None)() is cover)
                                                 late_count += 1
 
                                                 def after_late():
@@ -2000,6 +2099,20 @@ epub_metadata._publish_cover(data, "png")
                                                     if route == "search":
                                                         report["local_c_stage"] = f"native_epub_exact_search_{variant}_late_aba"
                                                     covers = mapped_covers(variant)
+                                                    if observe_detail:
+                                                        holdings_phase.clear()
+                                                        observations["mapped_header_same_after_idle"] = (
+                                                            len(covers) == 1 and covers[0] is cover)
+                                                        observations["row_same_after_idle"] = (
+                                                            page.selection.get_selected_item() is row)
+                                                        observations["restored_lease_same_after_idle"] = (
+                                                            cover._request is restored)
+                                                        observations["restored_lease_current_after_idle"] = (
+                                                            restored.still_current is True)
+                                                        observations["retired_lease_current_after_idle"] = (
+                                                            retired.still_current is True)
+                                                        observations["texture_same_after_idle"] = (
+                                                            cover.picture.get_paintable() is texture)
                                                     assert len(covers) != 0
                                                     assert len(covers) == 1
                                                     assert covers[0] is cover

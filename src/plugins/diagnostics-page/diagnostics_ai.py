@@ -19,6 +19,7 @@ import os
 import re
 import stat
 from typing import Any
+import unicodedata
 
 from cifereca.plugin_api import LLMRequest
 from diagnostics_explorer import public_source_evidence, public_provider_id
@@ -58,6 +59,44 @@ _USER_LOG_TOKEN = re.compile(
     r"(?<!\S)(?P<key>status|phase|severity|code)=(?P<value>[a-z_]{2,40})(?!\w)"
 )
 
+_SEARCH_TERMS = {
+    "auth": ("authentification", "authentifier", "connexion", "connecter", "auth", "login"),
+    "loans": ("prêt", "prêts", "emprunt", "emprunts", "emprunter", "restitution", "loans"),
+    "search": ("recherche", "rechercher", "catalogue", "catalog", "search"),
+    "sync": ("synchronisation", "synchroniser", "sync"),
+    "download": ("téléchargement", "télécharger", "download"),
+    "import": ("importation", "importer", "import"),
+    "replay": ("rejeu", "rejouer", "replay"),
+    "timeout": ("délai", "expiration", "timeout"),
+    "error": ("erreur", "erreurs", "échec", "échoue", "échouent", "failed", "error"),
+    "incomplete": ("incomplet", "incomplète", "partiel", "partielle", "partial"),
+}
+_SEARCH_HTTP_CODES = frozenset({"400", "401", "403", "404", "409", "429", "500", "502", "503", "504"})
+_SEARCH_SIGNALS = frozenset(_SEARCH_TERMS) | {f"http_{code}" for code in _SEARCH_HTTP_CODES}
+_MAX_QUESTION_CHARS = 240
+_MAX_SEARCH_SIGNALS = 4
+
+
+def assisted_search_signals(question: str) -> tuple[str, ...]:
+    """Project a question onto public operational terms before preparing an IA preview."""
+    if type(question) is not str or len(question) > _MAX_QUESTION_CHARS:
+        raise ValueError("invalid_diagnostics_question")
+    words = frozenset(re.findall(r"\b\w+\b", unicodedata.normalize("NFC", question).casefold()))
+    matched = tuple(signal for signal, aliases in _SEARCH_TERMS.items() if not words.isdisjoint(aliases))
+    codes = tuple(f"http_{code}" for code in sorted(words & _SEARCH_HTTP_CODES))
+    return (matched + codes)[:_MAX_SEARCH_SIGNALS]
+
+
+def _public_log_signals(line: str) -> dict[str, str]:
+    if len(line) > 1024:
+        return {}
+    signals = {}
+    for match in _USER_LOG_TOKEN.finditer(line):
+        key, value = match.group("key", "value")
+        if value in _USER_LOG_SIGNALS[key]:
+            signals[key] = value
+    return signals
+
 
 def read_user_selected_log(path: str) -> dict[str, Any]:
     """Read ONE explicitly selected regular file, once, with strict limits.
@@ -93,14 +132,7 @@ def read_user_selected_log(path: str) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     recognized = 0
     for number, line in enumerate(lines, start=1):
-        # Oversized hostile lines are not candidates for token extraction.
-        if len(line) > 1024:
-            continue
-        signals: dict[str, str] = {}
-        for match in _USER_LOG_TOKEN.finditer(line):
-            key, value = match.group("key"), match.group("value")
-            if value in _USER_LOG_SIGNALS[key]:
-                signals[key] = value
+        signals = _public_log_signals(line)
         if not signals:
             continue
         recognized += 1
@@ -321,15 +353,9 @@ _PUBLIC_EVENT_LEVELS = frozenset({
 })
 
 
-def _public_event_row(item: Mapping[str, Any]) -> dict[str, str]:
-    """Minimise Core event metadata again at the model transmission edge.
-
-    The real Core emits a closed vocabulary. A malformed or substituted
-    broker must not turn a free-form module, status, source or event ID into
-    a person's name in an LLM prompt. Messages have their separate Core
-    redaction contract and receive full redaction before size limiting.
-    """
-    row: dict[str, str] = {}
+def _public_event_row(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Project Core event provenance and public operational values for the model."""
+    row: dict[str, Any] = {}
     stamp = item.get("timestamp")
     if type(stamp) is str and len(stamp) <= 40:
         try:
@@ -353,6 +379,7 @@ def _public_event_row(item: Mapping[str, Any]) -> dict[str, str]:
     for field, allowed in (
         ("severity", _PUBLIC_EVENT_LEVELS),
         ("status", _PUBLIC_EVENT_STATUSES),
+        ("operation", _STRUCTURED_TOP_LEVEL),
     ):
         value = item.get(field)
         if type(value) is str and value.casefold() in allowed:
@@ -365,9 +392,14 @@ def _public_event_row(item: Mapping[str, Any]) -> dict[str, str]:
     ):
         # IDs without an attested source and date cannot be cited as evidence.
         row["event_id"] = event_id
+    detail = _public_structured_detail(item.get("detail"))
+    if detail:
+        row["detail"] = detail
     message = item.get("message")
     if type(message) is str:
-        row["message"] = message
+        signals = _public_log_signals(message)
+        if signals:
+            row["message_signals"] = signals
     return row
 
 
@@ -521,6 +553,7 @@ def prepare_analysis(
     provider_id: str = "", search: str = "",
     include_snapshot: bool = False, include_support_report: bool = False,
     manual_log: dict[str, Any] | None = None,
+    search_signals: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Read only 24 public events once, bound preview to exact destination."""
     from cifereca_diagnostics_page import redacted_detail, format_diagnostic_detail
@@ -549,6 +582,10 @@ def prepare_analysis(
         raise ValueError("unsupported_structured_scope")
     if type(include_support_report) is not bool:
         raise ValueError("unsupported_support_scope")
+    if (type(search_signals) is not tuple or len(search_signals) > _MAX_SEARCH_SIGNALS
+            or any(type(signal) is not str or signal not in _SEARCH_SIGNALS for signal in search_signals)
+            or len(set(search_signals)) != len(search_signals)):
+        raise ValueError("invalid_diagnostics_search_signals")
     if manual_log is not None:
         if type(manual_log) is not dict or set(manual_log) != {
             "rows", "recognized", "truncated",
@@ -596,6 +633,8 @@ def prepare_analysis(
     }
     if manual_log is not None:
         scope["user_log_selected"] = True
+    if search_signals:
+        scope["assisted_search"] = True
     query = dict(source=source, module=module, severity=severity,
                  since=since, until=None, limit=_MAX_EVENTS, offset=0,
                  **extra_filters)
@@ -667,6 +706,14 @@ def prepare_analysis(
         "États de sources publiés par le Core (non exhaustifs) : "
         + json.dumps(states, ensure_ascii=False, sort_keys=True) + "\n"
     )
+    if search_signals:
+        header += (
+            "Recherche assistée, signaux techniques de la question : "
+            + json.dumps(search_signals)
+            + ". Propose des mots-clés littéraux et filtres de journal à essayer manuellement. "
+              "Distingue les résultats cités des pistes de recherche. "
+              "Sans événement correspondant, propose uniquement des pistes.\n"
+        )
 
     def evidence_body(
         event_rows: list, structured_rows: list, support_sections: dict,
@@ -808,7 +855,7 @@ def prepare_analysis(
         truncated = True
     if manual_log is not None and manual_log["truncated"]:
         truncated = True
-    if not filtered and not structured and not support_sections and not selected_manual:
+    if not filtered and not structured and not support_sections and not selected_manual and not search_signals:
         raise ValueError("no_diagnostic_events")
     if len(filtered) < min(len(events), _MAX_EVENTS):
         truncated = True
@@ -864,8 +911,54 @@ def prepare_analysis(
     }
 
 
+def prepare_replay_analysis(llm: Any, *, capability: str, outcome: str,
+                            reason: str | None, rows: int | None) -> dict[str, Any]:
+    """Prepare a preview from a local comparison receipt only."""
+    from diagnostics_http_export import _RECIPE_LABELS, _REPLAY_OUTCOMES, _REPLAY_REASONS
+
+    if (type(capability) is not str or capability not in _RECIPE_LABELS
+            or type(outcome) is not str or outcome not in _REPLAY_OUTCOMES
+            or (reason is not None and (outcome != "unknown" or type(reason) is not str
+                                       or reason not in _REPLAY_REASONS))
+            or (rows is not None and (outcome == "unknown" or type(rows) is not int
+                                     or not 0 <= rows <= 10000))):
+        raise ValueError("invalid_diagnostics_replay_receipt")
+
+    receipt = {"capability": capability, "outcome": outcome}
+    if reason is not None:
+        receipt["reason"] = reason
+    if rows is not None:
+        receipt["rows"] = rows
+    destination = llm_destination(llm)
+    scope = {
+        "source": "local_replay", "module": "", "severity": "", "since": None,
+        "include_snapshot": False, "include_support_report": False,
+    }
+    prompt = (
+        "Analyse uniquement le résultat synthétique d’un rejeu local hors réseau. "
+        "Propose des hypothèses et des vérifications non destructives. "
+        "Un résultat inventory_* compare uniquement l’inventaire descriptif. "
+        "Un résultat unknown ne permet pas de conclure. Aucun événement à citer.\n"
+        + json.dumps(receipt, sort_keys=True)
+    )
+    provenance = {
+        "count": 0, "structured_count": 0, "manual_lines": 0, "support_fields": 0,
+        "total_available": None, "sample_truncated": False, "source_states": (),
+        "chars": len(prompt), "bytes": _prompt_bytes(prompt), "generated": False,
+        "limitations": "Un résultat de rejeu local. Aucune causalité établie.",
+    }
+    refs = ()
+    approval = _OneUseApproval(_fingerprint(prompt, destination, refs, scope, provenance))
+    return {
+        "prompt": prompt, "destination": destination, "scope": scope,
+        "approval_id": approval.token, "_approval_state": approval,
+        "evidence_refs": refs, **provenance,
+    }
+
+
 def analyze_with_consent(
     llm: Any, preview: Mapping[str, Any], *, approval_id: str, control: Any = None,
+    current: Any = None,
 ) -> dict[str, Any]:
     """No approve token => no LLM call. Does not cache prompts or answers."""
     if not isinstance(preview, Mapping):
@@ -885,13 +978,15 @@ def analyze_with_consent(
         not isinstance(gate, _OneUseApproval)
         or not isinstance(refs, tuple)
         or not isinstance(scope, dict)
-        or scope.keys() - {"provider_id", "search", "user_log_selected"} != {
+        or scope.keys() - {"provider_id", "search", "user_log_selected", "assisted_search"} != {
             "source", "module", "severity", "since",
             "include_snapshot", "include_support_report",
         }
         or ("user_log_selected" in scope and scope["user_log_selected"] is not True)
+        or ("assisted_search" in scope and scope["assisted_search"] is not True)
         or type(scope.get("include_snapshot")) is not bool
         or type(scope.get("include_support_report")) is not bool
+        or (scope["source"] == "local_replay" and not callable(current))
     ):
         raise ValueError("explicit_consent_required")
     try:
@@ -905,10 +1000,16 @@ def analyze_with_consent(
     if not isinstance(approval_id, str) or approval_id != preview.get("approval_id"):
         raise ValueError("explicit_consent_required")
     gate.consume(approval_id, fingerprint)
-    if control is not None and control.cancelled():
+    if ((current is not None and current() is not True)
+            or (control is not None and control.cancelled())):
         return {"ok": False, "reason": "cancelled"}
+    system = _SYSTEM
+    if scope["source"] == "local_replay":
+        system = ("Réponds en français. Analyse le résultat de comparaison fourni. "
+                  "Sépare observations, hypothèses non prouvées et vérifications non destructives. "
+                  "N’invente ni événements, ni référence, ni cause.")
     response = llm.generate(
-        LLMRequest(prompt, task="generate", system=_SYSTEM, max_output_tokens=384),
+        LLMRequest(prompt, task="generate", system=system, max_output_tokens=384),
         control=control,
     )
     if not response.ok:
