@@ -380,3 +380,52 @@ def test_native_search_aba_requires_current_gtk_holdings_delivery(case):
         assert not ready(window, row, cover, delivery)
         state.context = (2, 2, 3, "fixture")
         assert not ready(window, row, replacement, delivery)
+
+
+@pytest.mark.parametrize("status", ["FAIL", "RUNNING", "PASS"])
+def test_generic_checkpoint_exact_report(tmp_path, monkeypatch, status):
+    probe = tmp_path / "e2e/book_detail_probe.py"
+    probe.parent.mkdir()
+    probe.write_text('_PUBLIC_STAGE_CODES = frozenset(["search_initial"])\nlater(1, fn)\n')
+    monkeypatch.setattr(receipt, "ROOT", tmp_path)
+    report = dict(git_sha=SHA, scenario="book-detail-gtk", width=1366, status=status,
+                  public_stage="search_initial", callback_line=2,
+                  capture_failure_phase="imagegrab", error="PRIVATE_TOKEN")
+    result = receipt.closed_generic_probe_failure(report, SHA, "book-detail-1366")
+    expected = {"failed_generic_report_state": status}
+    if status != "PASS":
+        expected.update(failed_generic_public_stage="search_initial",
+                        failed_generic_callback_line=2, failed_generic_capture_phase="imagegrab")
+    assert result == expected
+    assert receipt.closed_generic_probe_failure(report, "f" * 40, "book-detail-1366") == {
+        "failed_generic_report_state": "identity_invalid"}
+    assert receipt.closed_generic_probe_failure(report, SHA, "book-detail-1600") == {
+        "failed_generic_report_state": "identity_invalid"}
+    report.update(status="FAIL", public_stage="PRIVATE_TOKEN", callback_line=True,
+                  capture_failure_phase=["PRIVATE_TOKEN"])
+    assert receipt.closed_generic_probe_failure(report, SHA, "book-detail-1366") == {
+        "failed_generic_report_state": "FAIL"}
+    report["status"] = ["PRIVATE_TOKEN"]
+    assert receipt.closed_generic_probe_failure(report, SHA, "book-detail-1366") == {
+        "failed_generic_report_state": "status_invalid"}
+
+
+@pytest.mark.parametrize("code", [-6, 134, 1, 0, True, 999, "PRIVATE_TOKEN"])
+def test_generic_runner_exit_is_closed(tmp_path, code):
+    import json
+    scenario = "book-detail-1366"
+    result = receipt.closed_generic_runner_failure(tmp_path, scenario, 250)
+    assert result == {"failed_generic_runner_exit": 250, "failed_generic_runner_summary": "unavailable"}
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps([dict(scenario=scenario, returncode=code, stderr="PRIVATE_TOKEN")]))
+    expected = {"failed_generic_runner_exit": 250, "failed_generic_runner_summary": "invalid"}
+    if type(code) is int and -255 <= code <= 255 and code:
+        expected.update(failed_generic_runner_summary="observed", failed_generic_probe_exit=code)
+    assert receipt.closed_generic_runner_failure(tmp_path, scenario, 250) == expected
+    assert receipt.closed_generic_runner_failure(tmp_path, "bnf-covers-1366", 250) == {}
+    summary.write_text(json.dumps([dict(scenario="book-detail-1600", returncode=134)]))
+    assert receipt.closed_generic_runner_failure(tmp_path, scenario, 250) == {
+        "failed_generic_runner_exit": 250, "failed_generic_runner_summary": "invalid"}
+    summary.write_text("PRIVATE_TOKEN")
+    assert receipt.closed_generic_runner_failure(tmp_path, scenario, 250) == {
+        "failed_generic_runner_exit": 250, "failed_generic_runner_summary": "unavailable"}
