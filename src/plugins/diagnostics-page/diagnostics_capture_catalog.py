@@ -31,6 +31,12 @@ class ManualCaptureCatalog:
         self.refresh.set_sensitive(True)
         self.results.set_text("")
 
+    def section_changed(self, stack, _param):
+        # Leaving the tab revokes both the visible snapshot and pending read.
+        # Returning to the same tab cannot revive a previous handle (ABA).
+        if stack.get_visible_child_name() != "capture":
+            self.invalidate()
+
     def _request(self, _button):
         if not self.current() or self.handle is not None:
             return
