@@ -269,6 +269,44 @@ def _events(log_path: Path):
     return events, gaps, active_missing
 
 
+def _opening_identity_rollup(events: list[dict[str, Any]]) -> dict[str, int] | None:
+    """Count retained identity-phase receipts, not complete sync missions."""
+    counts = dict(observations=0, success=0, partial=0, failed=0,
+                  unknown=0, repeated=0, conflict=0, invalid=0)
+    runs = {}
+    for event in events:
+        if (event.get("source") != "journal" or event.get("module") != "SYNC"
+                or event.get("operation") != "opening sync identity"):
+            continue
+        counts["observations"] += 1
+        detail = event.get("detail")
+        if (type(detail) is not dict or type(detail.get("schema_version")) is not int
+                or detail["schema_version"] != 1 or detail.get("operation_kind") != "opening_sync"
+                or detail.get("phase") != "identity_persisted" or detail.get("scope_kind") != "identity_run"
+                or detail.get("account_scope") != "not_attested"
+                or type(detail.get("run_ref")) is not str
+                or re.fullmatch(r"sync:[0-9a-f]{32}", detail["run_ref"]) is None):
+            counts["invalid"] += 1
+            continue
+        ref = detail["run_ref"]
+        status = event.get("status")
+        outcome = status if status in ("success", "partial", "failed") else "unknown"
+        try:
+            signature = (outcome, status, json.dumps(detail, sort_keys=True, ensure_ascii=True, allow_nan=False))
+        except (ValueError, TypeError, RecursionError):
+            counts["invalid"] += 1
+            continue
+        if ref not in runs:
+            runs[ref] = signature
+        else:
+            counts["repeated"] += 1
+            if runs[ref] != signature:
+                runs[ref] = None
+    for signature in runs.values():
+        counts["conflict" if signature is None else signature[0]] += 1
+    return counts if counts["observations"] else None
+
+
 def query_journal(
     log_path: Path, *, search: str = "", module: str = "",
     severity: str = "", provider_id: str = "",
@@ -368,7 +406,9 @@ def query_journal(
     if events:
         source_state["first_event"] = min(row["timestamp"] for row in events)
         source_state["last_event"] = max(row["timestamp"] for row in events)
+    opening_identity_rollup = _opening_identity_rollup(matched)
     return {
+        **({"opening_identity_rollup": opening_identity_rollup} if opening_identity_rollup is not None else {}),
         "status": state,
         "sources": [source_state],
         "total": len(matched),
