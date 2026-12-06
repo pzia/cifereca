@@ -183,8 +183,11 @@ def test_assistant_requires_live_mounted_page(host):
 
 def test_diagnostics_host_only_admits_its_current_view(host, monkeypatch):
     gi = pytest.importorskip("gi")
-    gi.require_version("Gtk", "4.0")
-    gi.require_version("Adw", "1")
+    try:
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+    except ValueError:
+        pytest.skip("GTK4 or libadwaita unavailable")
     from cifereca.gui import agent_dossier_dialog
     from cifereca.gui.plugin_ui_host import _UiHost
 
@@ -496,6 +499,83 @@ def test_dialog_gtk_widgets_and_real_response_when_display_available(host, tmp_p
         while context.pending():
             context.iteration(False)
         assert (tmp_path / "agents.zip").exists()
+    finally:
+        session = getattr(window, "_agent_dossier_dialog", None)
+        if session is not None:
+            session.close()
+        window.destroy()
+
+
+def test_diagnostics_dialog_loads_metadata_then_requires_exact_archive_choice(host):
+    import os
+    from cifereca.plugin_api.capture_vault import CaptureScope, CaptureSummary
+
+    gi = pytest.importorskip("gi")
+    if not os.environ.get("DISPLAY"):
+        pytest.skip("display unavailable")
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, GLib, Gtk
+
+    Adw.init()
+    fake, dispatcher, calls = host
+    dispatcher.show("diagnostics")
+    manual = CaptureScope()
+    first = CaptureSummary("a" * 32, manual, "first", "completed", "2026-12-05T10:00:00Z", 100)
+    second = CaptureSummary("b" * 32, manual, "second", "completed", "2026-12-05T11:00:00Z", 250)
+
+    def sessions(scope):
+        assert scope == manual
+        calls.append("listed")
+        return (first, second)
+
+    port = SimpleNamespace(sessions=sessions, read=lambda *_: pytest.fail("premature payload read"))
+    vault = SimpleNamespace(for_plugin=lambda producer: port if producer == "ui.page.diagnostics" else None)
+    broker = fake.plugin_manager.broker
+    fake.plugin_manager.broker = lambda name: vault if name == "capture.vault" else broker(name)
+    window = Gtk.Window()
+    for key, value in vars(fake).items():
+        setattr(window, key, value)
+    window.toast = lambda *_: None
+    task_port(window, lambda work, **_: InlineHandle(work))
+    window.present()
+
+    def children(dialog):
+        child = dialog.get_extra_child().get_first_child()
+        while child is not None:
+            yield child
+            child = child.get_next_sibling()
+
+    try:
+        assert open_agent_dossier(window, dispatcher.current_view("diagnostics"))
+        session = window._agent_dossier_dialog
+        load = next(child for child in children(session.widget) if isinstance(child, Gtk.Button)
+                    and child.get_label() == "Lister les archives HTTP manuelles")
+        assert calls == []
+        load.emit("clicked")
+        context = GLib.MainContext.default()
+        while context.pending():
+            context.iteration(False)
+        assert calls == ["listed"]
+        nodes = list(children(session.widget))
+        picker = next(child for child in nodes if isinstance(child, Gtk.DropDown))
+        assert picker.get_model().get_n_items() == 3
+        checkboxes = {child.get_label(): child for child in nodes if isinstance(child, Gtk.CheckButton)}
+        consent = checkboxes["J’autorise l’inclusion de cette archive brute globale"]
+        choice = checkboxes["Archive HTTP manuelle choisie"]
+        assert not consent.get_sensitive() and not choice.get_sensitive()
+        picker.set_selected(1)
+        consent.set_active(True)
+        choice.set_active(True)
+        picker.set_selected(2)
+        assert not consent.get_active() and not choice.get_active()
+        consent.set_active(True)
+        choice.set_active(True)
+        admissions = []
+        session.choose = lambda *args, **kwargs: admissions.append((args, kwargs))
+        session.widget.response("continue")
+        assert admissions[0][1] == {"manual_http_capture_id": second.capture_id}
+        assert "captures" in admissions[0][0][0] and calls == ["listed"]
     finally:
         session = getattr(window, "_agent_dossier_dialog", None)
         if session is not None:

@@ -12,6 +12,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 from secrets import token_hex
 from threading import Lock
 from zipfile import ZipFile
@@ -32,6 +33,7 @@ _README = (
     "Une couverture partielle ou indisponible ne prouve pas l'absence de données.\n"
     "Les empreintes vérifient les octets, pas l'identité ni la causalité.\n"
     "Le journal brut, si sélectionné, est global (toutes les identités), pas filtré par compte.\n"
+    "L'archive HTTP manuelle choisie est globale et ne couvre que les échanges instrumentés.\n"
     "Les données peuvent contenir des credentials : vérifier avant tout partage.\n"
     "Aucun téléchargement, rejeu ou transfert n'est effectué par la composition.\n"
 ).encode("utf-8")
@@ -317,8 +319,9 @@ def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: P
             plan.revoke()
 
 
-_RUNTIME_SECTIONS = _INSTALLED_SECTIONS | {"context", "journal"}
+_RUNTIME_SECTIONS = _INSTALLED_SECTIONS | {"context", "journal", "captures"}
 _RUNTIME_MAX_BYTES = 16 * 1024 * 1024
+_CAPTURE_ID = re.compile(r"[0-9a-f]{32}\Z")
 _PRESETS = {
     "technical": frozenset({"versions", "contracts", "context"}),
     "investigation": frozenset({"context", "journal", "versions"}),
@@ -405,10 +408,32 @@ def _journal_section(diagnostics):
     return coverage, {"global-retained-journal.json": raw}
 
 
+def _manual_http_capture_section(vault, capture_id, *, include_binary):
+    from ..http_trace import project_archived_http_zip
+    from ..plugin_api.capture_vault import CaptureScope, CaptureSummary, CapturedSession
+
+    scope = CaptureScope()
+    row = vault.read(scope, capture_id)
+    if (type(row) is not CapturedSession or type(row.summary) is not CaptureSummary
+            or row.summary.capture_id != capture_id or row.summary.scope != scope
+            or row.summary.state != "completed" or type(row.payload) is not bytes
+            or type(row.summary.payload_bytes) is not int
+            or not 0 < len(row.payload) == row.summary.payload_bytes <= _RUNTIME_MAX_BYTES):
+        raise VaultError("agent_dossier_capture_invalid")
+    try:
+        payload = project_archived_http_zip(
+            row.payload, include_binary=include_binary, source_session_ref=row.summary.source_session_ref,
+        )
+    except Exception:
+        raise VaultError("agent_dossier_capture_invalid") from None
+    return "partial", {"manual-http-archive.zip": payload}
+
+
 def prepare_runtime_agent_dossier(
     *, authorized: tuple[str, ...], destination: Path, is_current,
     selected=None, preset=None, identity_id=None, identity_wide_authorized=False,
     global_journal_authorized=False, status=None, diagnostics=None,
+    manual_http_capture_id=None, capture_vault=None,
     commit_guard=None,
 ) -> _AgentDossierPlan:
     """Compose through existing passive Core ports, not a new collector.
@@ -428,9 +453,18 @@ def prepare_runtime_agent_dossier(
         raise VaultError("agent_dossier_invalid_scope")
     if "journal" in chosen and (global_journal_authorized is not True or diagnostics is None):
         raise VaultError("agent_dossier_invalid_scope")
+    if "captures" in chosen and (type(manual_http_capture_id) is not str
+            or _CAPTURE_ID.fullmatch(manual_http_capture_id) is None or capture_vault is None):
+        raise VaultError("agent_dossier_invalid_scope")
     _require_current(is_current)
     generation = None
     sections = {}
+    trace = None
+    if "captures" in chosen:
+        from ..http_trace import HTTP_TRACE
+
+        trace = HTTP_TRACE
+        binary_policy = trace.binary_policy()
     if "context" in chosen:
         snapshot = _status_snapshot(status, identity_id)
         if snapshot is None:
@@ -455,14 +489,18 @@ def prepare_runtime_agent_dossier(
         latest = _status_snapshot(status, identity_id)
         return latest is not None and latest.generation == generation
 
+    def binary_policy_current():
+        return trace is None or trace.binary_policy() == binary_policy
+
     def current():
-        return is_current() is True and same_generation() and is_current() is True
+        return is_current() is True and same_generation() and binary_policy_current() and is_current() is True
 
     def commit(admit):
         # For real CoreStatus recheck the cheap producer generation on the
         # owner at admission too. Never perform a full snapshot on GTK here.
         def final():
-            return ((not callable(generation_current) or same_generation()) and admit())
+            return ((not callable(generation_current) or same_generation())
+                    and binary_policy_current() and admit())
         if commit_guard is None:
             return is_current() is True and final()
         return commit_guard(final)
@@ -472,6 +510,11 @@ def prepare_runtime_agent_dossier(
     _require_current(current)
     if "journal" in chosen:
         sections["journal"] = _journal_section(diagnostics)
+    if "captures" in chosen:
+        _require_current(current)
+        sections["captures"] = _manual_http_capture_section(
+            capture_vault, manual_http_capture_id, include_binary=binary_policy[0],
+        )
     _require_current(current)
     sections.update(_installed_sections(tuple(name for name in chosen if name in _INSTALLED_SECTIONS), current))
     return prepare_agent_dossier(chosen, sections, destination=destination,

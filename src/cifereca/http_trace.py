@@ -205,6 +205,7 @@ class HTTPTraceCapture:
         if type(include_binary) is not bool:
             raise ValueError("include_binary must be a boolean")
         self._include_binary = include_binary
+        self._binary_policy_epoch = 0
         self.body_limit = body_limit
         self.session_limit = session_limit
         self.exchange_limit = exchange_limit
@@ -354,7 +355,14 @@ class HTTPTraceCapture:
         if type(value) is not bool:
             raise ValueError("include_binary must be a boolean")
         with self._lock:
-            self._include_binary = value
+            if self._include_binary is not value:
+                self._include_binary = value
+                self._binary_policy_epoch += 1
+
+    def binary_policy(self) -> tuple[bool, int]:
+        """Snapshot the policy and its monotonic revision without reading capture data."""
+        with self._lock:
+            return self._include_binary, self._binary_policy_epoch
 
     def status(self):
         """Small aggregate view, without copying bodies for a UI refresh."""
