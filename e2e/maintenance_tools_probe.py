@@ -53,6 +53,13 @@ def _maintenance_failure_line(exc: BaseException) -> int | None:
     return line
 
 
+def _maintenance_watchdog_expired(report, fail):
+    if report["status"] == "RUNNING":
+        report["maintenance_timeout_kind"] = "global_watchdog"
+        fail(TimeoutError("Maintenance GTK recipe timeout"))
+    return False
+
+
 def walk(widget):
     yield widget
     child = widget.get_first_child()
@@ -661,6 +668,7 @@ def main():
                                "open_dialog": 6, "cancel_dialog": 7,
                                "reopen": 8, "apply_dialog": 9, "refused": 10}
                     report["maintenance_failure_stage"] = markers.get(callback.__name__, 0)
+                report["maintenance_timeout_kind"] = "predicate_deadline"
                 raise AssertionError("GTK maintenance operation timed out")
             else:
                 later(check, 95)
@@ -2030,8 +2038,7 @@ def main():
 
     app = Application()
     GLib.timeout_add_seconds(
-        48, lambda: (fail(TimeoutError("Maintenance GTK recipe timeout")), False)[1]
-        if report["status"] == "RUNNING" else False,
+        48, lambda: _maintenance_watchdog_expired(report, fail),
     )
     app.run([sys.argv[0]])
     if report["status"] == "RUNNING":

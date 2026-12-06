@@ -697,6 +697,117 @@ class NativeAbortDiagnosisTests(unittest.TestCase):
                 self.assertNotIn("maintenance_failure_line", out)
                 self.assertNotIn("maintenance_last_safe_checkpoint", out)
 
+    def test_maintenance_timeout_kind_and_declaration_observations_are_closed(self):
+        for width in (920, 1024, 1280, 1366, 1600, 1728):
+            scenario = f"maintenance-tools-{width}"
+            folder = self.root / scenario / scenario
+            folder.mkdir(parents=True)
+            report = folder / "screen.json"
+            self.write([{"scenario": scenario, "returncode": 1}])
+            data = {"checks": {"native_declaration_audit_done": True}}
+            for field, expected in (
+                ("native_declaration_audit_validated", "declaration_audit_validated"),
+                ("native_declaration_right_ready", "declaration_right_ready"),
+                ("native_declaration_snapshot_ready", "declaration_snapshot_ready"),
+                ("native_declaration_host_presented", "declaration_host_presented"),
+                ("native_declaration_host_mapped", "declaration_host_mapped"),
+                ("native_declaration_controller_presented", "declaration_controller_presented"),
+                ("native_declaration_expander_target_ready", "declaration_expander_target_ready"),
+                ("native_declaration_expander_pointer_dispatched", "declaration_expander_pointer_dispatched"),
+            ):
+                data["checks"][field] = True
+                report.write_text(json.dumps(data))
+                row = self.module.safe_summary(self.source)["results"][0]
+                self.assertEqual(row["maintenance_last_safe_checkpoint"], expected)
+                self.assertNotIn("maintenance_timeout_kind", row)
+            for kind in ("global_watchdog", "predicate_deadline"):
+                data["maintenance_timeout_kind"] = kind
+                data["checks"]["native_declaration_expanded_observed"] = True
+                data["checks"]["native_declaration_closed_after_open"] = True
+                data["checks"]["PRIVATE"] = True
+                report.write_text(json.dumps(data))
+                row = self.module.safe_summary(self.source)["results"][0]
+                self.assertEqual(row["maintenance_timeout_kind"], kind)
+                self.assertEqual(row["maintenance_declaration_expander_observation"],
+                                 {"expanded_observed": True, "closed_after_open": True})
+                self.assertNotIn("PRIVATE", repr(row))
+            for invalid in (None, True, 1, [], {}, "PRIVATE"):
+                data["maintenance_timeout_kind"] = invalid
+                data["checks"]["native_declaration_expanded_observed"] = invalid
+                data["checks"]["native_declaration_closed_after_open"] = 1
+                # True is itself a legitimate observation; all other types are not.
+                report.write_text(json.dumps(data))
+                row = self.module.safe_summary(self.source)["results"][0]
+                self.assertNotIn("maintenance_timeout_kind", row)
+                if invalid is True:
+                    self.assertEqual(row["maintenance_declaration_expander_observation"],
+                                     {"expanded_observed": True})
+                else:
+                    self.assertNotIn("maintenance_declaration_expander_observation", row)
+            data["maintenance_timeout_kind"] = "global_watchdog"
+            report.write_text(json.dumps(data))
+            self.write([{"scenario": scenario, "returncode": 0}])
+            row = self.module.safe_summary(self.source)["results"][0]
+            self.assertNotIn("maintenance_timeout_kind", row)
+            self.assertNotIn("maintenance_declaration_expander_observation", row)
+
+    def test_maintenance_timeout_observations_do_not_cross_scenario_boundary(self):
+        scenario = "maintenance-origin-1366"
+        folder = self.root / scenario / scenario
+        folder.mkdir(parents=True)
+        self.write([{"scenario": scenario, "returncode": 1}])
+        (folder / "screen.json").write_text(json.dumps({
+            "checks": {"native_declaration_expanded_observed": True},
+            "maintenance_timeout_kind": "global_watchdog",
+        }))
+        row = self.module.safe_summary(self.source)["results"][0]
+        self.assertNotIn("maintenance_timeout_kind", row)
+        self.assertNotIn("maintenance_declaration_expander_observation", row)
+
+    def test_maintenance_timeout_paths_keep_distinct_deadlines_without_gtk(self):
+        import ast
+        from types import SimpleNamespace
+
+        path = ROOT / "e2e/maintenance_tools_probe.py"
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "_maintenance_watchdog_expired")
+        namespace = {}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), namespace)
+        for status in ("RUNNING", "PASS", "FAIL"):
+            report, failures = {"status": status}, []
+            self.assertIs(namespace[helper.name](report, failures.append), False)
+            if status == "RUNNING":
+                self.assertEqual(report["maintenance_timeout_kind"], "global_watchdog")
+                self.assertEqual(len(failures), 1)
+                self.assertIsInstance(failures[0], TimeoutError)
+            else:
+                self.assertEqual(report, {"status": status})
+                self.assertEqual(failures, [])
+        self.assertIn("48, lambda: _maintenance_watchdog_expired(report, fail),", source)
+        until = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                     and node.name == "until" and any(arg.arg == "timeout" for arg in node.args.kwonlyargs))
+        self.assertEqual(ast.literal_eval(until.args.kw_defaults[0]), 6.0)
+        pending, report, clock = [], {}, [0.0]
+        scope = {"monotonic": lambda: clock[0], "later": lambda callback, _delay: pending.append(callback),
+                 "args": SimpleNamespace(guided_only=None), "report": report}
+        exec(compile(ast.Module(body=[until], type_ignores=[]), str(path), "exec"), scope)
+        scope["until"](lambda: False, lambda: self.fail("unexpected callback"))
+        clock[0] = 6.0
+        with self.assertRaisesRegex(AssertionError, "GTK maintenance operation timed out"):
+            pending.pop(0)()
+        self.assertEqual(report, {"maintenance_timeout_kind": "predicate_deadline"})
+        pending.clear()
+        report.clear()
+        called = []
+        clock[0] = 0.0
+        scope["until"](lambda: True, lambda: called.append(True))
+        clock[0] = 6.0
+        pending.pop(0)()
+        self.assertEqual(called, [True])
+        self.assertEqual(report, {})
+
     def test_maintenance_probe_reports_innermost_own_frame_without_gtk_import(self):
         import ast
 
