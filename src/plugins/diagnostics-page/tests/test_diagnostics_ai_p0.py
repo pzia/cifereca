@@ -2617,3 +2617,27 @@ def test_inconsistent_broker_total_is_not_reported_as_known():
     preview = prepare_analysis(FakeLLM(), InconsistentBroker([event()]))
     assert preview["count"] == 1
     assert preview["total_available"] is None
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_analysis_discards_completion_after_destination_change(replay):
+    class SwitchingModel(FakeLLM):
+        switched = False
+
+        def destination(self):
+            row = super().destination()
+            return {**row, "model": "changed-model"} if self.switched else row
+
+        def generate(self, request, *, control=None):
+            result = super().generate(request, control=control)
+            self.switched = True
+            return result
+
+    model = SwitchingModel()
+    preview = (prepare_replay_analysis(model, capability="loans",
+                                      outcome="inventory_different", reason=None, rows=4)
+               if replay else prepare_analysis(model, FakeBroker([event()])))
+    result = analyze_with_consent(model, preview, approval_id=preview["approval_id"],
+                                  current=lambda: True)
+    assert result == {"ok": False, "reason": "cancelled"}
+    assert model.calls == 1

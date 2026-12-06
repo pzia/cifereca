@@ -1021,6 +1021,13 @@ def analyze_with_consent(
     if not response.ok or response.generated is not True:
         # Errors from the provider are not trusted presentation content.
         return {"ok": False, "reason": "unavailable"}
+    # The configured destination may have changed while generation was running.
+    try:
+        destination_current = llm_destination(llm)
+    except ValueError:
+        return {"ok": False, "reason": "unavailable"}
+    if destination_current != destination:
+        return {"ok": False, "reason": "cancelled"}
     if type(response.text) is not str or not response.text.strip():
         return {"ok": False, "reason": "invalid_llm_response"}
     from cifereca_diagnostics_page import redacted_ai_response
