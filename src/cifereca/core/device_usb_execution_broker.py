@@ -281,8 +281,9 @@ class ReaderUsbExecutionBrokerImpl:
     def review_existing(self, *, identity_id: str, device_id: str, mountpoint: Path,
                         expected_profile_epoch: int, inventory, entry):
         """Fresh read-only documentary review of one exact inventory selection."""
-        from .device_usb_managed_scan import UsbReaderInventory, UsbInventoryEntry
-        from .device_usb_inventory_review import review_reader_entry
+        from .device_usb_managed_scan import MAX_SELECTED_BYTES, UsbReaderInventory, UsbInventoryEntry
+        from .device_usb_import_stream import _open_reader_stream, _reader_stream_size
+        from .device_usb_inventory_review import ReaderDocumentReview, _review_epub_stream, review_reader_entry
         service = self.service
         storage, config = service.storage, service.config
         scope = self._scope(identity_id, device_id)
@@ -294,8 +295,19 @@ class ReaderUsbExecutionBrokerImpl:
                 or not self._mount_attested(scope, mountpoint, mount_key=inventory.mount_key[2:])):
             return None
         try:
-            result = review_reader_entry(identity_id=identity_id, binding=scope.binding,
-                mountpoint=mountpoint, inventory=inventory, entry=entry)
+            if _reader_stream_size(entry.size, entry.format_hint):
+                try:
+                    with _open_reader_stream(self, scope, mountpoint, inventory, entry) as content:
+                        result = _review_epub_stream(content.stream, entry.format_hint)
+                        if not content.current():
+                            return None
+                except (OSError, ValueError, RuntimeError):
+                    result = ReaderDocumentReview("stream_unavailable")
+            elif type(entry.size) is int and entry.size > MAX_SELECTED_BYTES:
+                result = ReaderDocumentReview("size_limit")
+            else:
+                result = review_reader_entry(identity_id=identity_id, binding=scope.binding,
+                    mountpoint=mountpoint, inventory=inventory, entry=entry)
             return result if (self.service is service and service.storage is storage
                               and service.config is config
                               and self._mount_attested(scope, mountpoint, mount_key=inventory.mount_key[2:])) else None

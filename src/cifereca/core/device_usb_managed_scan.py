@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import stat
 import time
-from typing import Mapping, Sequence
+from typing import Protocol, Mapping, Sequence
 
 from . import device_usb_mount as linux_mount
 from .device_usb_mount import observe_linux_usb_mount
@@ -100,9 +100,13 @@ def _file_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+class _ChunkCapture(Protocol):
+    def append(self, data: bytes, /) -> None: ...
+
+
 def _regular_hash(
     directory_fd: int, name: str, original: os.stat_result,
-    *, budget: int, mount_id: int, single_link: bool = False, capture: list[bytes] | None = None,
+    *, budget: int, mount_id: int, single_link: bool = False, capture: _ChunkCapture | None = None,
 ) -> tuple[str, int] | None:
     if (not stat.S_ISREG(original.st_mode)
             or (single_link and original.st_nlink != 1)
@@ -379,6 +383,22 @@ def snapshot_reader_entry(
     a staging receipt or a claim that the source remains current afterward.
     Core must supply the live binding and independently guard the profile epoch.
     """
+    if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_SELECTED_BYTES:
+        return None
+    chunks: list[bytes] = []
+    if not _capture_reader_entry(
+        identity_id=identity_id, binding=binding, mountpoint=mountpoint,
+        inventory=inventory, entry=entry, max_bytes=max_bytes, capture=chunks,
+    ):
+        return None
+    return b"".join(chunks)
+
+
+def _capture_reader_entry(
+    *, identity_id: str, binding: Mapping[str, object], mountpoint: Path,
+    inventory: UsbReaderInventory, entry: UsbInventoryEntry,
+    max_bytes: int, capture: _ChunkCapture,
+) -> bool:
     if (type(inventory) is not UsbReaderInventory
             or type(entry) is not UsbInventoryEntry
             or type(identity_id) is not str or not identity_id
@@ -387,20 +407,19 @@ def snapshot_reader_entry(
             or inventory.device_id != binding.get("device_id")
             or not isinstance(mountpoint, Path)
             or not _relative(entry.relative_path)
-            or type(max_bytes) is not int or not 1 <= max_bytes <= MAX_SELECTED_BYTES
             or type(entry.size) is not int or not 0 < entry.size <= max_bytes
             or type(inventory.entries) is not tuple or len(inventory.entries) > _MAX_FILES
             or not any(row is entry for row in inventory.entries)
             or _book_hint(entry.relative_path) != entry.format_hint):
-        return None
+        return False
     components = entry.relative_path.split("/")
     if len(components) > _MAX_DEPTH + 1:
-        return None
+        return False
     before = observe_linux_usb_mount(identity_id=identity_id, binding=dict(binding),
                                      mountpoint=mountpoint)
     if (before is None or before.scope_key() != inventory.mount_key
             or before.usb_fingerprint != inventory.fingerprint):
-        return None
+        return False
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     descriptors: list[int] = []
     try:
@@ -409,31 +428,30 @@ def snapshot_reader_entry(
             descriptors.append(fd)
             if (linux_mount._fd_mount_id(fd) != before.mount_id
                     or os.fstat(fd).st_dev != os.makedev(before.major, before.minor)):
-                return None
+                return False
         parent = descriptors[-1]
         name = components[-1]
         original = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if (_file_stamp(original) != entry.file_stamp or original.st_size != entry.size
                 or original.st_dev != os.makedev(before.major, before.minor)):
-            return None
-        chunks: list[bytes] = []
+            return False
         result = _regular_hash(parent, name, original, budget=max_bytes,
-                               mount_id=before.mount_id, single_link=True, capture=chunks)
+                               mount_id=before.mount_id, single_link=True, capture=capture)
         if result != (entry.sha256, entry.size):
-            return None
+            return False
         after = observe_linux_usb_mount(identity_id=identity_id, binding=dict(binding),
                                         mountpoint=mountpoint)
         if (after is None or after.scope_key() != before.scope_key()
                 or not linux_mount._directory_chain_current(
                     mountpoint, "/".join(components[:-1]) or None, descriptors, before.mount_id)):
-            return None
+            return False
         final = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if (not stat.S_ISREG(final.st_mode) or final.st_nlink != 1
                 or _file_stamp(final) != entry.file_stamp):
-            return None
-        return b"".join(chunks)
+            return False
+        return True
     except (OSError, ValueError, UnicodeError, OverflowError):
-        return None
+        return False
     finally:
         for fd in reversed(descriptors):
             os.close(fd)

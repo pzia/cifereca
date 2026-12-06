@@ -110,10 +110,17 @@ def activate_identity(window, identity_id: str) -> None:
         window.library_page.detail.empty("Nouvelle identité", "Chargement de la bibliothèque…")
     # All native private projections have now been retired. Render the
     # visible opt-in page once under the newly installed context.
+    readers_visible = window.view_stack.get_visible_child_name() == "readers"
+    if readers_visible:
+        window._render_readers()
     page_lifecycle_controller.resume(window)
     if (getattr(window, "_closed", False) or window.service is not service
             or window._identity_context_generation != lifecycle_generation):
         return
+    if readers_visible:
+        # Readers projects the local Library cache even when the independent
+        # loan load is unavailable (for example on a disconnected profile).
+        window.refresh_library(False)
     from cifereca.core.source_context import source_context_epoch
     admitted_identity_id = identity_id
     admitted_source_epoch = source_context_epoch(service)
@@ -129,7 +136,8 @@ def activate_identity(window, identity_id: str) -> None:
         if not window._identity_request_current(admitted_identity_id, identity_generation):
             return
         window._populate_loans(rows)
-        window.refresh_library(False)
+        if not readers_visible:
+            window.refresh_library(False)
         window.refresh_recent()
         route = window.view_stack.get_visible_child_name() if hasattr(window, "view_stack") else None
         if route == "dashboard":
