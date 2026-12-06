@@ -1475,7 +1475,7 @@ class DiagnosticsPagePlugin:
                         extra.set_selectable(True)
                         extra.add_css_class("dim-label")
                         item.append(extra)
-                    opening_summary = row.get("opening_identity_summary")
+                    opening_summary = row.get("opening_identity_summary") or row.get("opening_mission_summary")
                     if opening_summary:
                         extra = Gtk.Label(label=_safe_text(opening_summary), xalign=0)
                         extra.set_wrap(True)

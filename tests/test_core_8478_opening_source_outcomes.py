@@ -257,9 +257,12 @@ def test_opening_mission_terminal_is_bounded_and_never_promotes_return(caplog):
 
 def test_opening_mission_terminal_observer_failure_is_nonfatal(monkeypatch):
     from cifereca import diagnostics
+    calls = []
     def fail(*args, **kwargs):
+        calls.append(args[:3])
         raise RuntimeError("synthetic journal failure")
     monkeypatch.setattr(diagnostics, "_core_journal_record", fail)
-    sync_coordination._record_opening_mission_terminal(
+    assert sync_coordination._record_opening_mission_terminal(
         "opening:" + "a" * 32, deep=False, status="failed",
-    )
+    ) is None
+    assert calls == [("SYNC", "opening sync mission", "failed")]

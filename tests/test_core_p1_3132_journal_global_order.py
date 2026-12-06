@@ -131,3 +131,38 @@ def test_opening_identity_rollup_nonfinite_payload_is_invalid():
     counts = _opening_identity_rollup([event])
     assert counts["invalid"] == 1
     assert counts["success"] == 0
+
+
+def test_opening_mission_rollup_is_global_and_separate_from_identity(tmp_path):
+    import json
+    from cifereca.core.diagnostic_journal import export_raw_journal
+
+    def receipt(number, status="returned", **overrides):
+        detail = dict(schema_version=1, operation_kind="opening_sync",
+                      phase="mission_terminal", scope_kind="opening_mission",
+                      account_scope="not_attested", adept_coverage="not_attested",
+                      mission_ref=f"opening:{number:032x}", execution_status=status,
+                      mode="fast")
+        detail.update(overrides)
+        envelope = dict(schema_version=1, category="SYNC", operation="opening sync mission",
+                        status=status, message="terminal mission", detail=detail)
+        return "2026-10-26 09:00:00,000 INFO cifereca [Worker] DIAG_JSON " + json.dumps(envelope) + "\n"
+
+    path = tmp_path / "cifereca.log"
+    rotated = tmp_path / "cifereca.log.1"
+    rotated.write_text("".join(receipt(n) for n in range(60)), encoding="utf-8")
+    path.write_text(receipt(0) + receipt(1, "failed") + receipt(60, "busy")
+                    + receipt(61, "cancelled") + receipt(62, "failed")
+                    + receipt(63, execution_status="success") + _line(99), encoding="utf-8")
+    expected = dict(observations=66, returned=59, busy=1, cancelled=1, failed=1,
+                    repeated=2, conflict=1, invalid=1)
+    before = (rotated.read_bytes(), path.read_bytes())
+    first = query_journal(path, limit=50)
+    assert first["total"] == 67
+    assert first["opening_mission_rollup"] == expected
+    assert query_journal(path, offset=50, sort_order="desc")["opening_mission_rollup"] == expected
+    assert query_journal(path, search="terminal mission")["opening_mission_rollup"] == expected
+    assert "opening_mission_rollup" not in query_journal(path, search="BNF ACSM")
+    assert "opening_identity_rollup" not in first
+    assert b'"execution_status": "success"' in export_raw_journal(path)
+    assert before == (rotated.read_bytes(), path.read_bytes())
