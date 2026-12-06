@@ -16,7 +16,7 @@ from cifereca.diagnostics import Diagnostics
 from cifereca.services import LibraryService
 from cifereca.storage import Storage
 from cifereca.plugins.manager import PluginManager
-from cifereca.paths import data_dir
+from cifereca.paths import data_dir, state_dir
 from cifereca.catalog import LocalCatalog
 from cifereca.core.device_usb_managed_scan import _file_stamp
 from tests.test_p1_8188_storage_publication import _write_valid_epub
@@ -24,12 +24,16 @@ from tests.test_p1_8188_storage_publication import _write_valid_epub
 
 @pytest.fixture
 def native_service(tmp_path, monkeypatch):
+    # Only canonicalize the disposable test base, never a product root.
+    tmp_path = tmp_path.resolve(strict=True)
     for key in ('DATA', 'CACHE', 'CONFIG', 'STATE'):
         monkeypatch.setenv('XDG_'+key+'_HOME', str(tmp_path/key.lower()))
     data_dir().chmod(0o700)
+    state_dir().chmod(0o700)
     config = Config(tmp_path/'config.json')
     library = tmp_path/'library'
     config.set('library.directory', str(library))
+    config.set('kobo_backup.directory', '')
     config.set('identities', [{'id':'alice','label':'Alice','directory_name':'alice'},
                               {'id':'bob','label':'Bob','directory_name':'bob'}])
     config.set('providers.accounts', [])
@@ -37,7 +41,9 @@ def native_service(tmp_path, monkeypatch):
     service = LibraryService(config, storage, Diagnostics())
     service.select_identity('alice')
     for owner in service.identities:
-        (library/owner.directory_name).mkdir(parents=True, exist_ok=True)
+        profile = library / owner.directory_name
+        profile.mkdir(parents=True, exist_ok=True)
+        profile.chmod(0o700)
     manager = PluginManager(brokers=build_public_brokers(service), disable_plugins=True)
     service.attach_plugin_manager(manager)
     reader = tmp_path/'reader'; reader.mkdir()
@@ -115,6 +121,18 @@ def test_native_gtk_inventory_confirmation(native_service,decision):
     Gtk.init(); Adw.init()
     service, manager, broker, reader, source, before = native_service
     a = _prepare(native_service); target = _target(a)
+    # Three books/documents preexist outside the managed directory. A fourth
+    # candidate inside that directory is described by location, not ownership.
+    other_kepub = reader / "second.kepub.epub"
+    _write_valid_epub(other_kepub)
+    other_pdf = reader / "third.pdf"
+    other_pdf.write_bytes(b"%PDF-1.4 fixture")
+    managed = reader / service.storage.device_binding_get("reader-A")["target_directory"]
+    managed.mkdir(parents=True)
+    managed_book = managed / "fourth.epub"
+    _write_valid_epub(managed_book)
+    untouched = {file: (file.read_bytes(), _file_stamp(file.stat()))
+                 for file in (other_kepub, other_pdf, managed_book)}
     win = Gtk.Window(title='Synthetic reader',default_width=850,default_height=450)
     win.service=service; win.config=service.config; win.plugin_manager=manager
     win._reader_scope_identity='alice'; win._reader_selected_device_id='reader-A'
@@ -153,8 +171,19 @@ def test_native_gtk_inventory_confirmation(native_service,decision):
         dialog=win._reader_inventory_dialog
         assert dialog.get_visible()
         extra=dialog.get_extra_child()
+        selector = next(w for w in widgets(extra) if isinstance(w, Gtk.DropDown))
+        model = selector.get_model()
+        labels = [model.get_string(index) for index in range(model.get_n_items())]
+        assert sum(label.endswith("· hors dossier géré") for label in labels) == 3
+        assert sum(label.endswith("· dossier géré") for label in labels) == 1
         review=next(w for w in widgets(extra) if isinstance(w,Gtk.Button) and w.get_label()=='Examiner le fichier sélectionné')
         prepare=next(w for w in widgets(extra) if isinstance(w,Gtk.Button) and w.get_label()=='Préparer l’import du fichier sélectionné')
+        selector.set_selected(next(i for i, label in enumerate(labels) if label.startswith("third.pdf")))
+        prepare.emit("clicked")
+        assert any(isinstance(w, Gtk.Label) and "Import indisponible pour ce format" in w.get_label()
+                   for w in widgets(extra))
+        assert not question()
+        selector.set_selected(next(i for i, label in enumerate(labels) if label.startswith("book.epub")))
         review.emit('clicked')
         wait(lambda:any(isinstance(w,Gtk.Label) and 'Format observé' in w.get_label() for w in widgets(extra)))
         assert not service.storage.acquisitions() and not target.exists()
@@ -182,6 +211,8 @@ def test_native_gtk_inventory_confirmation(native_service,decision):
                 assert len(receipt)==1 and receipt[0][3] is False
             else: wait(lambda:question() is None)
         assert _file_stamp(source.stat())==before
+        assert all((file.read_bytes(), _file_stamp(file.stat())) == original
+                   for file, original in untouched.items())
         if decision=='import':
             assert target.read_bytes()==source.read_bytes()
             assert len(service.storage.placements())==1
@@ -221,3 +252,242 @@ def test_other_reader_root_refuses_app_writes(native_service, app_area):
     assert {p.relative_to(other): p.stat().st_mtime_ns for p in other.rglob('*')} == before_other
     assert not _target(a).exists() and not service.storage.acquisitions()
     assert _file_stamp(source.stat()) == before
+
+
+def _pad_epub_to(path, expected_size):
+    from zipfile import ZIP_STORED, ZipFile
+
+    name = "fixture-padding.bin"
+    overhead = 30 + 46 + 2 * len(name)
+    remaining = expected_size - path.stat().st_size - overhead
+    assert remaining > 0
+    block = bytes(1024 * 1024)
+    with ZipFile(path, "a", compression=ZIP_STORED) as archive, archive.open(name, "w") as padding:
+        while remaining:
+            piece = block[:remaining]
+            padding.write(piece)
+            remaining -= len(piece)
+    assert path.stat().st_size == expected_size
+
+
+@pytest.mark.parametrize(("mib", "suffix", "interrupt"), [
+    (32, ".epub", True),
+    (64, ".kepub.epub", False),
+])
+def test_large_reader_import_uses_one_canonical_commit(native_service, monkeypatch, mib, suffix, interrupt):
+    from hashlib import file_digest
+    from cifereca.core import device_usb_import_finalization as finalization
+    from cifereca.core import device_usb_import_stream as stream
+    from cifereca.locking import InterProcessLock
+    from cifereca.paths import acquisition_lock_file
+
+    service, _, broker, reader, source, _ = native_service
+    large_source = reader / ("large" + suffix)
+    source.rename(large_source)
+    _pad_epub_to(large_source, mib * 1024 * 1024)
+    stamp = _file_stamp(large_source.stat())
+    binding = dict(identity_id="alice", device_id="reader-A", mountpoint=reader,
+                   expected_profile_epoch=service._account_context_epoch)
+    inventory = broker.inventory_existing(**binding)
+    entry, = inventory.entries
+    request = dict(binding, inventory=inventory, entry=entry)
+
+    # Real SQLite, filesystem, O_TMPFILE and acquisition lease. Inject only
+    # positive block lineage because CI/Cloud commonly run on overlayfs.
+    def fixture_disk(fd):
+        return os.fstat(fd).st_dev, stream._fd_mount_id(fd), reader
+
+    monkeypatch.setattr(stream, "_direct_disk", fixture_disk)
+    lock = acquisition_lock_file(create=False)
+    assert not lock.exists()
+    assert broker.prepare_existing_import(**request) is None
+    assert not lock.exists()
+    with InterProcessLock(acquisition_lock_file(), consumer=True):
+        assert broker.prepare_existing_import(**request) is None
+    # Separate the exact root guard predicates, without printing paths.
+    # No scope or root authority is replaced; inspect the real broker result.
+    scope = broker._scope("alice", "reader-A")
+    assert scope is not None
+    roots = tuple(dict.fromkeys(
+        path for owner in service.config.identities()
+        for path in stream.configured_identity_roots(
+            service.config, owner["id"])[owner["id"]]
+    ))
+    canonical = {
+        "scope_in_roots": scope.identity_root in roots,
+        "profile_roots": all(path.resolve() == path for path in roots),
+        "data": data_dir(create=False).resolve() == data_dir(create=False),
+        "state": state_dir(create=False).resolve() == state_dir(create=False),
+    }
+    assert all(canonical.values()), canonical
+
+    # A symlinked state root must still fail before opening a stream.
+    alias = reader.parent / "state-alias"
+    alias.symlink_to(state_dir().parent, target_is_directory=True)
+    with monkeypatch.context() as linked:
+        linked.setenv("XDG_STATE_HOME", str(alias))
+        with pytest.raises(ValueError, match="^reader_stream_roots_unverified$"):
+            with stream._open_reader_stream(broker, scope, reader, inventory, entry):
+                pytest.fail("symlinked state root admitted")
+        assert broker.review_existing(**request).status == "stream_unavailable"
+        assert broker.prepare_existing_import(**request) is None
+        assert not service.storage.acquisitions()
+
+    # These are disposable fixture roots, not product permission changes.
+    # Prove the specific permission refusal, not an earlier unrelated refusal.
+    for root in (scope.identity_root, state_dir()):
+        root.chmod(0o775)
+        try:
+            with pytest.raises(ValueError, match="^reader_stage_directory_unverified$"):
+                with stream._open_reader_stream(broker, scope, reader, inventory, entry):
+                    pytest.fail("group-writable root admitted")
+            assert broker.review_existing(**request).status == "stream_unavailable"
+            assert broker.prepare_existing_import(**request) is None
+            assert not service.storage.acquisitions()
+        finally:
+            root.chmod(0o700)
+
+    # Preserve the broker verdict, but report a bounded reason if review fails.
+    # The broker imports the function from the stream module inside its method.
+    from contextlib import contextmanager
+    import re
+    import stat
+
+    reasons = []
+    original_open = stream._open_reader_stream
+
+    @contextmanager
+    def observed_open(*args, **kwargs):
+        try:
+            with original_open(*args, **kwargs) as content:
+                yield content
+        except (OSError, ValueError, RuntimeError) as exc:
+            reason = exc.args[0] if exc.args else None
+            safe_reason = (reason if isinstance(reason, str)
+                           and re.fullmatch(r"reader_[a-z0-9_]{1,80}", reason)
+                           else None)
+            reasons.append((type(exc).__name__, getattr(exc, "errno", None), safe_reason))
+            raise
+
+    modes = {name: oct(stat.S_IMODE(path.stat().st_mode)) for name, path in (
+        ("data", data_dir(create=False)), ("state", state_dir(create=False)),
+        ("profile", service.library_dir() / "alice"),
+    )}
+    with monkeypatch.context() as observation:
+        observation.setattr(stream, "_open_reader_stream", observed_open)
+        result = broker.review_existing(**request)
+    assert result is not None and result.status == "review", (modes, reasons, result and result.status)
+    admission = broker.prepare_existing_import(**request)
+    assert admission is not None
+    assert not service.storage.acquisitions()
+    assert not (data_dir() / "acquisition-work").exists()
+    work = broker.admit_existing_import(admission, confirmed=True, rights_confirmed=True)
+    with InterProcessLock(lock, existing_nofollow=True):
+        assert broker.prepare_existing_import(**request) is None
+    operation = admission.plan.operation_id
+    target = admission.plan.scope.identity_root / "manual" / (
+        "reader-import-v1-" + operation.split(":", 1)[1] + suffix
+    )
+    if interrupt:
+        def before_commit(*_args, **_kwargs):
+            raise OSError("fixture: stop before canonical commit")
+
+        with monkeypatch.context() as pending:
+            pending.setattr(finalization, "_commit_reader_manual_placement", before_commit)
+            assert work().status == "reconciliation_required"
+        assert work().status == "consent_consumed"
+        assert not service.storage.placements()
+        assert service.storage.acquisition_get(operation)["status"] == "reader_import_ready"
+        assert not finalization.reader_import_visible(service.storage, target, operation)
+        with InterProcessLock(lock, consumer=True) as lease:
+            with pytest.raises(ValueError, match="reader_publication_source_unverified"):
+                finalization._commit_reader_manual_placement(
+                    service.storage, library_root=target.parents[2], path=target,
+                    operation_id=operation, shared_lock=lease, context_current=lambda: True,
+                    transaction_guard=lambda db: True)
+        inode = target.stat().st_ino
+        fresh = broker.prepare_existing_import(**request)
+        work = broker.admit_existing_import(fresh, confirmed=True, rights_confirmed=True)
+    result = work()
+    assert result.status == "published"
+    assert work().status == "consent_consumed"
+    if interrupt:
+        assert target.stat().st_ino == inode
+    receipt = service.storage.acquisition_get(result.operation_id)["metadata"]
+    from pathlib import Path
+    staged = Path(receipt["stage_root"]) / receipt["stage_directory"] / receipt["stage_name"]
+    assert len({file.stat().st_ino for file in (large_source, staged, target)}) == 3
+    assert _file_stamp(large_source.stat()) == stamp
+    assert target.stat().st_size == entry.size
+    with target.open("rb") as file:
+        assert file_digest(file, "sha256").hexdigest() == entry.sha256
+    assert finalization.reader_import_visible(service.storage, target, result.operation_id)
+    assert len(service.storage.placements()) == 1
+    assert broker.admit_existing_import(admission, confirmed=True, rights_confirmed=True) is None
+
+
+def test_large_reader_import_rejects_missing_disk_proof_and_over_limit(native_service, monkeypatch):
+    from cifereca.core import device_usb_import_stream as stream
+
+    service, _, broker, reader, source, _ = native_service
+    _pad_epub_to(source, stream._MAX_STREAM + 1)
+    binding = dict(identity_id="alice", device_id="reader-A", mountpoint=reader,
+                   expected_profile_epoch=service._account_context_epoch)
+
+    def rejected_disk(_fd):
+        raise ValueError("unverified local disk")
+
+    monkeypatch.setattr(stream, "_direct_disk", rejected_disk)
+    inventory = broker.inventory_existing(**binding)
+    assert broker.prepare_existing_import(**binding, inventory=inventory, entry=inventory.entries[0]) is None
+    assert not service.storage.acquisitions()
+    _write_valid_epub(source)
+    _pad_epub_to(source, stream.MAX_SELECTED_BYTES + 1)
+    inventory = broker.inventory_existing(**binding)
+    request = dict(binding, inventory=inventory, entry=inventory.entries[0])
+    assert broker.review_existing(**request).status == "stream_unavailable"
+    assert broker.prepare_existing_import(**request) is None
+    assert not (data_dir() / "acquisition-work").exists()
+
+
+@pytest.mark.parametrize(("bytes_free", "inodes_free", "accepted"), [
+    (224 * 1024 * 1024, 16, True),
+    (224 * 1024 * 1024 - 4096, 16, False),
+    (224 * 1024 * 1024, 15, False),
+])
+def test_stream_checks_aggregate_space_for_shared_disk(tmp_path, monkeypatch, bytes_free,
+                                                       inodes_free, accepted):
+    from types import SimpleNamespace
+    from cifereca.core import device_usb_import_stream as stream
+
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(stream.os, "fstatvfs", lambda _fd: SimpleNamespace(
+            f_frsize=4096, f_bavail=bytes_free // 4096, f_favail=inodes_free))
+        if accepted:
+            stream._check_space(fd, fd, 64 * 1024 * 1024, 2, 1)
+        else:
+            with pytest.raises(OSError, match="reader_stream_space_unavailable"):
+                stream._check_space(fd, fd, 64 * 1024 * 1024, 2, 1)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("extra_byte", [0, 1])
+def test_large_reader_stream_zip_inflation_boundary(tmp_path, extra_byte):
+    from zipfile import ZIP_DEFLATED, ZipFile
+    from cifereca.core.device_usb_inventory_review import _review_epub_stream
+
+    source = tmp_path / "padding.epub"
+    _write_valid_epub(source)
+    with ZipFile(source, "a", compression=ZIP_DEFLATED) as archive:
+        remaining = 128 * 1024 * 1024 + extra_byte - sum(item.file_size for item in archive.infolist())
+        block = bytes(1024 * 1024)
+        with archive.open("payload", "w") as member:
+            while remaining:
+                piece = block[:remaining]
+                member.write(piece)
+                remaining -= len(piece)
+    with source.open("rb") as file:
+        result = _review_epub_stream(file, "epub")
+    assert result.status == ("archive_unverified" if extra_byte else "review")

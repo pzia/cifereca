@@ -190,7 +190,11 @@ def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False,
         root,
     )
     nonce = object()
-    window._reader_usb_preview_nonce = nonce
+    nonce_attr = "_reader_inventory_nonce" if inventory else "_reader_usb_preview_nonce"
+    setattr(window, nonce_attr, nonce)
+    if inventory:
+        from .reader_inventory_dialog import close_stale_reader_inventory
+        close_stale_reader_inventory(window)
     broker = None
     epoch = getattr(service, "_account_context_epoch", None)
     if inventory:
@@ -213,15 +217,22 @@ def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False,
         except Exception:
             return False
 
+    def inventory_binding_current() -> bool:
+        try:
+            return storage.device_binding_get(device) == binding
+        except Exception:
+            return False
+
     def current() -> bool:
         return (
             not getattr(window, "_closed", False)
-            and getattr(window, "_reader_usb_preview_nonce", None) is nonce
+            and getattr(window, nonce_attr, None) is nonce
             and (not inventory or (
                 getattr(window, "service", None) is service
                 and getattr(service, "storage", None) is storage
                 and getattr(window, "config", None) is config
-                and getattr(service, "_account_context_epoch", None) == epoch))
+                and getattr(service, "_account_context_epoch", None) == epoch
+                and inventory_binding_current()))
             and getattr(getattr(service, "current_identity", None),
                         "identity_id", None) == scope[0]
             and getattr(window, "_reader_scope_identity", None) == scope[0]
@@ -231,7 +242,7 @@ def request_reader_usb_preview(window, button, *, Gtk, manual: bool = False,
             and getattr(window, "_route_display_token", None) is scope[5]
             and getattr(window, "_reader_selection_generation", None) == scope[6]
             and root_current()
-            and (source_snapshot is None
+            and (inventory or source_snapshot is None
                  or getattr(window, "_reader_library_snapshot", None)
                     is source_snapshot)
             and _exact_binding(storage, scope[0], scope[1], scope[2])

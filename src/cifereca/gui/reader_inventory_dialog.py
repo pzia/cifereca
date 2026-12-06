@@ -15,6 +15,12 @@ def _import_summary(admission):
         'Une copie indépendante sera ajoutée à Cifereca. Aucun fichier de la liseuse ne sera modifié ou supprimé.'))
 
 
+def close_stale_reader_inventory(window):
+    dialog = getattr(window, "_reader_inventory_dialog", None)
+    if dialog is not None and not dialog._reader_inventory_current():
+        dialog.close()
+
+
 def show_reader_inventory(window, *, Gtk, inventory, current, review_selected,
                           prepare_selected, admit_selected):
     from gi.repository import Adw
@@ -37,13 +43,21 @@ def show_reader_inventory(window, *, Gtk, inventory, current, review_selected,
     dialog.add_response('close', 'Fermer')
     dialog.set_close_response('close')
     window._reader_inventory_dialog = dialog
+    dialog._reader_inventory_current = current
 
     def live():
         return getattr(window, '_reader_inventory_dialog', None) is dialog and current()
 
     cancel_event = Event()
+    confirmation = None
+
     def closed(*_args):
+        nonlocal confirmation
         cancel_event.set()
+        stale = confirmation
+        confirmation = None
+        if stale is not None:
+            stale.close()
         if getattr(window, '_reader_inventory_dialog', None) is dialog:
             window._reader_inventory_dialog = None
     dialog.connect('response', closed)
@@ -77,7 +91,11 @@ def show_reader_inventory(window, *, Gtk, inventory, current, review_selected,
         cancel_event.set()
         cancel_event = Event()
         rows = inventory.entries[offset:offset+size]
-        selection.set_model(Gtk.StringList.new([row.relative_path for row in rows]))
+        selection.set_model(Gtk.StringList.new([
+            f"{row.relative_path} · "
+            + ("dossier géré" if row.in_managed_directory else "hors dossier géré")
+            for row in rows
+        ]))
         if rows:
             selection.set_selected(0)
         page_label.set_label(f'{offset+1 if rows else 0}–{offset+len(rows)} / {len(inventory.entries)}')
@@ -109,7 +127,9 @@ def show_reader_inventory(window, *, Gtk, inventory, current, review_selected,
             protection = {'not_detected': 'non détectée', 'reported': 'signalée',
                           'unknown': 'inconnue'}.get(result.protection, 'inconnue')
             status = {'review':'Structure examinée', 'acsm_token':'Jeton ACSM, pas un livre',
-                      'protection_reported':'Protection signalée'}.get(result.status,'Fichier non qualifié')
+                      'protection_reported':'Protection signalée',
+                      'stream_unavailable':'Fichier volumineux : vérifiez le support et l’espace disque local.',
+                      'size_limit':'Fichier trop volumineux pour ce format.'}.get(result.status,'Fichier non qualifié')
             details.set_label('\n'.join(filter(None, (status,
                 f'Format observé : {result.observed_format or "inconnu"}',
                 f'Protection : {protection}', result.title,
@@ -127,6 +147,9 @@ def show_reader_inventory(window, *, Gtk, inventory, current, review_selected,
         if type(index) is not int or not 0 <= index < len(rows):
             return
         entry = rows[index]
+        if entry.format_hint not in ('epub', 'kepub'):
+            details.set_label('Import indisponible pour ce format. Choisissez un fichier EPUB ou KEPUB.')
+            return
         token = nonce = object()
         cancel_event.set()
         cancel_event = Event()
@@ -136,10 +159,11 @@ def show_reader_inventory(window, *, Gtk, inventory, current, review_selected,
                     and selection.get_selected() == index
                     and not getattr(window, '_reader_sync_active', False))
         def finish(result):
+            nonlocal confirmation
             if not selected_current():
                 return
             if type(result) is not _Admission or result.plan.entry is not entry:
-                details.set_label('Import non admissible : protection ou format non qualifié, ou support changé.')
+                details.set_label('Import non admissible : vérifiez le format, la taille, l’espace disque ou le support.')
                 return
             comparison = result.plan.comparison
             if comparison in ('same_sha_review', 'same_sha_conflict', 'comparison_unbounded'):
@@ -148,6 +172,7 @@ def show_reader_inventory(window, *, Gtk, inventory, current, review_selected,
             if comparison not in ('same_title_review', 'no_match_observed'):
                 return
             question = Adw.MessageDialog.new(dialog, 'Confirmer l’import local', _import_summary(result))
+            confirmation = question
             question.set_modal(True)
             question.add_response('cancel', 'Annuler')
             question.add_response('import', 'Importer comme variante distincte' if comparison == 'same_title_review' else 'Importer cette copie')
@@ -158,6 +183,9 @@ def show_reader_inventory(window, *, Gtk, inventory, current, review_selected,
             question.set_response_enabled('import', False)
             attestation.connect('toggled', lambda item: question.set_response_enabled('import', item.get_active() and selected_current()))
             def answered(_dialog, response):
+                nonlocal confirmation
+                if confirmation is question:
+                    confirmation = None
                 if response != 'import' or not selected_current() or not attestation.get_active():
                     event.set()
                     return
