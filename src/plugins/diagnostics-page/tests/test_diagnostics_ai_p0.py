@@ -7,11 +7,55 @@ import pytest
 from cifereca.plugin_api import LLMResult
 from diagnostics_ai import (
     llm_destination, prepare_analysis, analyze_with_consent,
-    export_analysis_json, prepare_replay_analysis,
+    assisted_search_signals, export_analysis_json, prepare_replay_analysis,
 )
 
 
 from .diagnostics_test_fixtures import FakeBroker, FakeLLM
+
+
+def test_assisted_search_projects_question_locally_and_suggests_queries_with_empty_evidence():
+    model = FakeLLM(remote=True)
+    broker = FakeBroker([])
+    question = "Pourquoi l’emprunt échoue avec HTTP 503 ? account=PRIVATE_SESSION"
+    signals = assisted_search_signals(question)
+    assert signals == ("loans", "error", "http_503")
+    preview = prepare_analysis(model, broker, search="LOCAL_FILTER", search_signals=signals)
+    assert broker.filters[0]["search"] == "LOCAL_FILTER"
+    assert preview["scope"]["assisted_search"] is True
+    assert preview["count"] == 0
+    assert "pistes" in preview["prompt"] and "http_503" in preview["prompt"]
+    assert all(value not in preview["prompt"] for value in (question, "PRIVATE_SESSION", "LOCAL_FILTER"))
+    assert model.calls == 0
+    approval = preview["approval_id"]
+    with pytest.raises(ValueError, match="explicit_consent_required"):
+        analyze_with_consent(model, {**preview, "prompt": preview["prompt"].replace("http_503", "http_401")},
+                             approval_id=approval)
+    assert model.calls == 0
+    assert analyze_with_consent(model, preview, approval_id=approval)["ok"]
+    assert model.sent[0].prompt == preview["prompt"]
+
+
+def test_assisted_search_rejects_unbounded_or_unknown_signals_before_reading_events():
+    broker = FakeBroker([])
+    assert assisted_search_signals("synthetic-nothing") == ()
+    assert assisted_search_signals("e\u0301chec") == ("error",)
+    with pytest.raises(ValueError, match="invalid_diagnostics_question"):
+        assisted_search_signals("x" * 241)
+    with pytest.raises(ValueError, match="invalid_diagnostics_search_signals"):
+        prepare_analysis(FakeLLM(), broker, search_signals=("PRIVATE_SESSION",))
+    assert broker.filters == []
+
+
+def test_assisted_search_evidence_uses_event_provenance_without_free_form_messages():
+    model = FakeLLM(remote=True)
+    broker = FakeBroker([{**event("Bearer PRIVATE_RAW_JOURNAL", "ref-search-2026"), "source": "journal"}])
+    preview = prepare_analysis(model, broker, search_signals=("loans",))
+    assert preview["count"] == 1
+    assert preview["evidence_refs"][0]["event_id"] == "ref-search-2026"
+    assert "ref-search-2026" in preview["prompt"]
+    assert "PRIVATE_RAW_JOURNAL" not in preview["prompt"]
+    assert model.calls == 0
 
 
 @pytest.mark.parametrize("remote", [False, True])
@@ -705,6 +749,23 @@ def test_gtk_journal_search_revokes_preview_even_when_term_returns():
         send.emit("clicked")
         assert model.calls == 1
         assert "synthetic-alpha" not in model.sent[0].prompt
+
+        question = next(widget for widget in walk(page) if isinstance(widget, Gtk.Entry)
+                        and (widget.get_placeholder_text() or "").startswith("Exemple : pourquoi"))
+        question.set_text("Pourquoi la synchronisation échoue ? PRIVATE")
+        prepare.emit("clicked")
+        spin_until(send.get_sensitive)
+        question.set_text("Pourquoi la connexion échoue ?")
+        question.set_text("Pourquoi la synchronisation échoue ? PRIVATE")
+        assert not send.get_sensitive()
+        send.emit("clicked")
+        assert model.calls == 1
+        prepare.emit("clicked")
+        spin_until(send.get_sensitive)
+        send.emit("clicked")
+        assert model.calls == 2
+        assert '"sync", "error"' in model.sent[-1].prompt
+        assert "PRIVATE" not in model.sent[-1].prompt
     finally:
         plugin.deactivate()
         window.destroy()
