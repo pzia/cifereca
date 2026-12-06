@@ -491,6 +491,7 @@ class DiagnosticsPagePlugin:
         if broker is None:
             raise RuntimeError("plugin Diagnostics non activé")
         journal_available = callable(getattr(broker, "export_raw_journal", None))
+        http_available = callable(getattr(broker, "http_trace_status", None))
         vault = self.context.broker("capture.vault")
         manual_catalog = getattr(vault, "manual_capture_catalog", None)
 
@@ -540,7 +541,7 @@ class DiagnosticsPagePlugin:
         reports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for key, title, content in (
             ("journals", "Journaux", journals_tab),
-            ("capture", "Captures" if callable(manual_catalog) else "Perfs", capture_tab),
+            ("capture", "Captures" if callable(manual_catalog) or http_available else "Perfs", capture_tab),
             ("system", "État système", system_tab),
             ("reports", "Rapports et vérifications", reports_tab),
         ):
@@ -826,15 +827,16 @@ class DiagnosticsPagePlugin:
             "Peut contenir mots de passe, cookies, tokens et URLs privées."
         )
         advanced_box.append(journals_raw_export)
-        journals_include_binary = Gtk.CheckButton(label="Inclure les contenus binaires dans les captures HTTP")
-        journals_tab.append(journals_include_binary)
-        journals_http_export = Gtk.Button(label="Exporter les échanges HTTP…")
-        journals_tab.append(journals_http_export)
+        capture_include_binary = Gtk.CheckButton(label="Inclure les contenus binaires dans les captures HTTP")
+        capture_http_export = Gtk.Button(label="Exporter les échanges HTTP…")
+        if http_available:
+            capture_tab.append(capture_include_binary)
+            capture_tab.append(capture_http_export)
         from diagnostics_http_export import HTTPTraceExport
         self._http_trace_export = HTTPTraceExport(
-            journals_http_export, broker=broker, tasks=self.tasks, host=host,
+            capture_http_export, broker=broker, tasks=self.tasks, host=host,
             current=lambda: self._page_root is page_root and self.diagnostics is broker,
-            folder=_readable_raw_export_folder, include_binary=journals_include_binary,
+            folder=_readable_raw_export_folder, include_binary=capture_include_binary,
         )
 
         if callable(getattr(vault, "archive_http_trace", None)):
@@ -851,7 +853,7 @@ class DiagnosticsPagePlugin:
                 folder=_readable_raw_export_folder, gtk=Gtk, gio=Gio, glib=GLib,
             )
             archive_exporter = self._http_vault_archive.exporter
-            journals_include_binary.connect("toggled", lambda *_: archive_exporter.invalidate())
+            capture_include_binary.connect("toggled", lambda *_: archive_exporter.invalidate())
             replay_archive = self._http_vault_archive.private
 
         # FlowBox wraps four actions even in narrow 760px windows.
@@ -1469,6 +1471,13 @@ class DiagnosticsPagePlugin:
                             f"{reconciliation['note']}"
                         )
                         extra = Gtk.Label(label=content, xalign=0)
+                        extra.set_wrap(True)
+                        extra.set_selectable(True)
+                        extra.add_css_class("dim-label")
+                        item.append(extra)
+                    opening_summary = row.get("opening_identity_summary")
+                    if opening_summary:
+                        extra = Gtk.Label(label=_safe_text(opening_summary), xalign=0)
                         extra.set_wrap(True)
                         extra.set_selectable(True)
                         extra.add_css_class("dim-label")

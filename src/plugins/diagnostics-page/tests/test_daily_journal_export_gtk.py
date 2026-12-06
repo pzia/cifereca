@@ -47,6 +47,69 @@ def spin_until(condition, seconds=8):
     raise AssertionError("GTK event did not complete")
 
 
+def test_journals_show_opening_identity_scope_and_observed_source_reasons():
+    class OpeningBroker(SelectionBroker):
+        def events(self, **query):
+            self.event_queries.append(dict(query))
+            return {"total": 1, "offset": 0, "next_offset": None, "sources": [], "events": [{
+                "source": "journal", "module": "SYNC", "operation": "opening sync identity",
+                "event_id": "a" * 20, "timestamp": "2026-12-06T10:00:00+00:00",
+                "message": "Synchronisation d’ouverture · phase identité partielle",
+                "severity": "warning", "status": "partial",
+                "detail": {
+                    "schema_version": 1, "operation_kind": "opening_sync", "phase": "identity_persisted",
+                    "scope_kind": "identity_run", "account_scope": "not_attested", "identity_id": "alpha",
+                    "source_receipt_coverage": "truncated",
+                    "source_phase_outcomes": {"items": [
+                        {"provider_id": "fixture", "status": "partial", "count": 2,
+                         "reasons": ["canonical_pending"]},
+                    ], "truncated": 1},
+                },
+            }]}
+
+    Gtk.init()
+    host = Host()
+    plugin = page_module.DiagnosticsPagePlugin().activate(Context(OpeningBroker(), SelectionTasks()))
+    window = Gtk.Window()
+    host.window = window
+    try:
+        page = plugin._build(host)
+        window.set_child(page)
+        window.present()
+        spin_until(page.get_mapped)
+        stack = next(node for node in walk(page)
+                     if isinstance(node, Gtk.Stack) and node.get_name() == "diagnostics-sections")
+        stack.set_visible_child_name("journals")
+        refresh = next(node for node in walk(stack.get_visible_child()) if isinstance(node, Gtk.Button)
+                       and node.get_tooltip_text() == "Actualiser les journaux sans synchronisation")
+        refresh.emit("clicked")
+
+        def group():
+            return next((node for node in walk(page) if isinstance(node, Gtk.Expander)
+                         and (node.get_label() or "").startswith("SYNC · journal")), None)
+
+        spin_until(group)
+        group().set_expanded(True)
+
+        def summary():
+            return next((node for node in walk(page) if isinstance(node, Gtk.Label)
+                         and node.get_text().startswith("Phase identité persistée")), None)
+
+        spin_until(summary)
+        label = reveal_diagnostics_section(summary())
+        spin_until(label.get_mapped)
+        text = label.get_text()
+        assert "portée compte non attestée" in text
+        assert "Identité locale · alpha" in text
+        assert "fixture · partielle · 2 source(s) · canonical_pending" in text
+        assert "1 source(s) omise(s)" in text
+        assert any(isinstance(node, Gtk.Expander) and node.get_label() == "Détails expurgés"
+                   for node in walk(stack.get_visible_child()))
+    finally:
+        plugin.deactivate()
+        window.close()
+
+
 def test_diagnostics_exports_uses_only_the_current_mounted_view():
     from cifereca.gui.page_lifecycle_controller import PageLifecycleDispatcher
 

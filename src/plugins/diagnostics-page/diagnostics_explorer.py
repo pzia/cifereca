@@ -405,6 +405,9 @@ def sanitized_rows(payload: Mapping[str, Any], *, search: str = "",
         # operational projection and must never inherit arbitrary detail.
         if include_detail is True and "detail" in raw:
             safe["detail"] = redacted_detail(raw["detail"])
+            opening = opening_identity_summary(raw)
+            if opening is not None:
+                safe["opening_identity_summary"] = opening
         results.append(safe)
     def chronological_key(row: dict[str, str]) -> tuple[datetime, str]:
         try:
@@ -426,6 +429,48 @@ def sanitized_rows(payload: Mapping[str, Any], *, search: str = "",
         # Historic feeds had only a local page ordering contract.
         results.sort(key=chronological_key, reverse=newest_first)
     return results
+
+
+def opening_identity_summary(event: Mapping[str, Any]) -> str | None:
+    """Explain a single persisted opening phase, keeping its event available."""
+    detail = event.get("detail")
+    if (event.get("source") != "journal" or event.get("module") != "SYNC"
+            or event.get("operation") != "opening sync identity" or not isinstance(detail, Mapping)
+            or type(detail.get("schema_version")) is not int or detail["schema_version"] != 1
+            or detail.get("operation_kind") != "opening_sync" or detail.get("phase") != "identity_persisted"
+            or detail.get("scope_kind") != "identity_run" or detail.get("account_scope") != "not_attested"):
+        return None
+    lines = ["Phase identité persistée · portée compte non attestée"]
+    scope = detail.get("identity_id")
+    if type(scope) is str and scope:
+        lines.append(f"Identité locale · {scope[:160]}")
+    receipt = detail.get("source_phase_outcomes")
+    if not isinstance(receipt, Mapping) or not isinstance(receipt.get("items"), (list, tuple)):
+        lines.append("Bilan par source indisponible")
+        return "\n".join(lines)
+    groups = receipt["items"]
+    for group in groups[:6]:
+        if not isinstance(group, Mapping):
+            continue
+        provider, status = group.get("provider_id"), group.get("status")
+        count, reasons = group.get("count"), group.get("reasons")
+        if (type(provider) is not str or type(status) is not str or type(count) is not int
+                or not isinstance(reasons, (list, tuple))):
+            continue
+        outcome = {"success": "réussie", "partial": "partielle", "failed": "échouée"}.get(status, "inconnue")
+        observed = ", ".join(reason[:100] for reason in reasons[:8] if type(reason) is str)
+        if len(reasons) > 8:
+            observed += "…"
+        lines.append(f"{provider[:90]} · {outcome} · {count} source(s)"
+                     + (f" · {observed}" if observed else " · aucun motif observé"))
+    if not groups:
+        lines.append("Aucun groupe de sources dans le reçu")
+    if len(groups) > 6:
+        lines.append(f"{len(groups) - 6} groupe(s) supplémentaire(s) dans le détail de l’événement")
+    truncated = receipt.get("truncated")
+    if type(truncated) is int and truncated > 0:
+        lines.append(f"Reçu tronqué à la source · {truncated} source(s) omise(s)")
+    return "\n".join(lines)
 
 
 def published_task_reference(row: Mapping[str, Any]) -> str | None:
