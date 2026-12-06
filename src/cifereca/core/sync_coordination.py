@@ -50,6 +50,12 @@ _OPENING_LOAN_READ_BATCH: ContextVar[Any] = ContextVar(
 )
 
 
+# Correlation only: never a lock, admission, or provider/account identifier.
+_OPENING_MISSION_REF: ContextVar[str | None] = ContextVar(
+    "cifereca.opening.mission_ref", default=None,
+)
+
+
 def _record_opening_observation_timing(detail: dict, phase: str, started: float) -> None:
     """Aggregate scoped Core phase wall time; NOT provider HTTP request counts.
 
@@ -708,10 +714,78 @@ def _run_opening_with_lease(self, lock, *, progress, deep, batch=None):
         _OPENING_CANONICAL_LEASE.reset(lease_token)
 
 
+def _record_opening_mission_terminal(mission_ref, *, deep, status, result=None):
+    """Observe the terminal execution, not a verdict of all business phases."""
+    if mission_ref is None:
+        return
+    try:
+        from ..diagnostic_task_context import diagnostic_task_reference
+        from ..diagnostics import _core_journal_record
+
+        fields = {
+            "schema_version": 1,
+            "operation_kind": "opening_sync",
+            "phase": "mission_terminal",
+            "mission_ref": mission_ref,
+            "scope_kind": "opening_mission",
+            "account_scope": "not_attested",
+            "execution_status": status,
+            "mode": "deep" if deep else "fast",
+            "identity_coverage": "unknown",
+            "mirror_status": "unknown",
+            "adept_coverage": "not_attested",
+        }
+        if status == "returned" and type(result) is dict:
+            rows = result.get("identities")
+            if type(rows) is list and len(rows) <= 64:
+                counts = dict.fromkeys(("success", "partial", "failed", "cancelled", "unknown"), 0)
+                for row in rows:
+                    value = row.get("status") if type(row) is dict else None
+                    counts[value if type(value) is str and value in counts else "unknown"] += 1
+                fields["identity_counts"] = counts
+                fields["identity_coverage"] = "returned_rows"
+            mirror = result.get("catalog_mirror")
+            value = mirror.get("status") if type(mirror) is dict else None
+            if type(value) is str and value in (
+                "inventory_only", "partial", "failed", "blocked", "not_run", "unknown",
+            ):
+                fields["mirror_status"] = value
+            complete = result.get("library_projection_complete")
+            if type(complete) is bool:
+                fields["library_projection_complete"] = complete
+        reference = diagnostic_task_reference()
+        if reference is not None:
+            fields["task_ref"] = reference
+        label = {
+            "returned": "terminée (résultat métier distinct)",
+            "busy": "refusée (verrou occupé)",
+            "cancelled": "annulée",
+            "failed": "interrompue par une erreur",
+        }[status]
+        message = f"Synchronisation d’ouverture · mission {label}"
+        if status == "returned":
+            message += f" · miroir : {fields['mirror_status']}"
+        severity = (logging.ERROR if status == "failed" else logging.WARNING
+                    if status != "returned" or fields["mirror_status"] in ("failed", "blocked", "partial")
+                    else logging.INFO)
+        logging.getLogger("cifereca").log(severity, "%s", message, extra=_core_journal_record(
+            "SYNC", "opening sync mission", status, message, fields,
+        ))
+    except Exception:
+        # Diagnostic failure cannot replace a returned result or original exception.
+        pass
+
+
 def opening_sync(self, progress: Callable[[dict[str, Any]], None] | None=None, *, deep: bool=False, lock_factory, lock_path) -> dict[str, Any]:
     """One opening mission, optional pure reads, then the original exclusive writer."""
     from .opening_loan_read_batch import OpeningLoanReadBatch
+    from ..plugin_api import Cancelled
     path = Path(lock_path())
+    try:
+        mission_ref = "opening:" + uuid4().hex
+    except Exception:
+        mission_ref = None
+    mission_token = _OPENING_MISSION_REF.set(mission_ref)
     # This reservation coalesces opening missions across processes. It is
     # never used as acquisition/publication authority. All writers and
     # physical reader handoffs still use the unchanged acquisition lock.
@@ -743,9 +817,19 @@ def opening_sync(self, progress: Callable[[dict[str, Any]], None] | None=None, *
             # Preserve the precise partial/failed state in the structured facts.
             outcome = "success" if summary.get("status") == "success" else "failed"
             self._record_action(str(summary.get("identity_id") or "") or None, "synchronization", outcome, facts={"deep": bool(deep), "status": summary.get("status"), "errors": int(summary.get("errors") or 0)})
+        _record_opening_mission_terminal(mission_ref, deep=deep, status="returned", result=result)
         return result
     except LockBusyError as exc:
+        _record_opening_mission_terminal(mission_ref, deep=deep, status="busy")
         raise ProviderConfigurationError("Une synchronisation automatique est déjà en cours") from exc
+    except Cancelled:
+        _record_opening_mission_terminal(mission_ref, deep=deep, status="cancelled")
+        raise
+    except Exception:
+        _record_opening_mission_terminal(mission_ref, deep=deep, status="failed")
+        raise
+    finally:
+        _OPENING_MISSION_REF.reset(mission_token)
 
 
 def _opening_loan_acquisition_allowed(loan: Loan, *, session: Any = None) -> bool:
@@ -1067,6 +1151,9 @@ def _record_opening_identity_receipt(logger, *, run_id, identity_id, status, det
         "account_scope": "not_attested",
         "source_receipt_coverage": "unknown",
     }
+    mission_ref = _OPENING_MISSION_REF.get()
+    if mission_ref is not None:
+        fields["mission_ref"] = mission_ref
     if receipt is not None:
         fields["source_phase_outcomes"] = receipt
         fields["source_receipt_coverage"] = "truncated" if receipt["truncated"] else "retained_groups"

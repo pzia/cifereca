@@ -64,6 +64,18 @@ def test_opening_source_receipt_uses_existing_reads_and_preserves_partial(tmp_pa
         journal_path.write_text("\n".join(formatter.format(record) for record in canonical) + "\n")
         assert len(canonical) == 2
         assert result["catalog_mirror"]["status"] == "failed"
+        terminal, = [record._cifereca_journal_payload for record in caplog.records
+                     if getattr(record, "_cifereca_journal_payload", {}).get("operation")
+                     == "opening sync mission"]
+        assert terminal["status"] == "returned"
+        mission_ref = terminal["detail"]["mission_ref"]
+        assert mission_ref.startswith("opening:") and len(mission_ref) == 40
+        assert terminal["detail"]["identity_counts"] == {
+            "success": 0, "partial": 2, "failed": 0, "cancelled": 0, "unknown": 0,
+        }
+        assert terminal["detail"]["mirror_status"] == "failed"
+        assert terminal["detail"]["adept_coverage"] == "not_attested"
+        assert "task_ref" not in terminal
         for owner, items in expected.items():
             receipt = rows[owner]["source_phase_outcomes"]
             assert receipt == {"items": sorted(items, key=lambda x: (x["provider_id"], x["status"], x["reasons"])), "truncated": 0}
@@ -77,6 +89,7 @@ def test_opening_source_receipt_uses_existing_reads_and_preserves_partial(tmp_pa
                 "operation_kind": "opening_sync",
                 "phase": "identity_persisted",
                 "run_ref": persisted["sync_run_id"],
+                "mission_ref": mission_ref,
                 "scope_kind": "identity_run",
                 "identity_id": owner,
                 "account_scope": "not_attested",
@@ -108,6 +121,13 @@ def test_opening_identity_receipt_requires_final_persistence(tmp_path, monkeypat
             service.opening_sync()
         assert not any(getattr(record, "_cifereca_journal_payload", {}).get("operation")
                        == "opening sync identity" for record in caplog.records)
+        terminal, = [record._cifereca_journal_payload for record in caplog.records
+                     if getattr(record, "_cifereca_journal_payload", {}).get("operation")
+                     == "opening sync mission"]
+        assert terminal["status"] == "failed"
+        assert terminal["detail"]["identity_coverage"] == "unknown"
+        assert "identity_counts" not in terminal["detail"]
+        assert sync_coordination._OPENING_MISSION_REF.get() is None
     finally:
         service.close()
 
@@ -200,3 +220,46 @@ def test_source_receipt_truncation_is_explicit_and_never_drops_counts_silently()
     assert len(result["items"]) == 64
     assert result["truncated"] == 6
     assert sum(row["count"] for row in result["items"]) + result["truncated"] == len(accounts)
+
+
+
+def test_opening_mission_terminal_is_bounded_and_never_promotes_return(caplog):
+    with caplog.at_level(logging.INFO, logger="cifereca"), diagnostic_task_scope():
+        sync_coordination._record_opening_mission_terminal(
+            "opening:" + "a" * 32, deep=True, status="returned",
+            result={"identities": [{"status": "success", "identity_id": "PRIVATE_ID"},
+                                   {"status": ["PRIVATE_STATUS"]}],
+                    "catalog_mirror": {"status": "PRIVATE_MIRROR"},
+                    "library_projection_complete": False, "private": "PRIVATE_EXTRA"},
+        )
+        sync_coordination._record_opening_mission_terminal(
+            "opening:" + "b" * 32, deep=False, status="returned",
+            result={"identities": [{"status": "success"}] * 65},
+        )
+        sync_coordination._record_opening_mission_terminal(
+            "opening:" + "c" * 32, deep=False, status="cancelled",
+        )
+    first, second, third = [record._cifereca_journal_payload for record in caplog.records
+                           if getattr(record, "_cifereca_journal_payload", {}).get("operation")
+                           == "opening sync mission"]
+    assert first["status"] == second["status"] == "returned"
+    assert first["detail"]["identity_counts"]["success"] == 1
+    assert first["detail"]["identity_counts"]["unknown"] == 1
+    assert first["detail"]["mirror_status"] == "unknown"
+    assert first["detail"]["library_projection_complete"] is False
+    assert first["detail"]["adept_coverage"] == "not_attested"
+    assert first["task_ref"] == second["task_ref"] == third["task_ref"]
+    assert "PRIVATE_" not in json.dumps([first, second, third])
+    assert second["detail"]["identity_coverage"] == "unknown"
+    assert "identity_counts" not in second["detail"]
+    assert third["status"] == "cancelled"
+
+
+def test_opening_mission_terminal_observer_failure_is_nonfatal(monkeypatch):
+    from cifereca import diagnostics
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic journal failure")
+    monkeypatch.setattr(diagnostics, "_core_journal_record", fail)
+    sync_coordination._record_opening_mission_terminal(
+        "opening:" + "a" * 32, deep=False, status="failed",
+    )
