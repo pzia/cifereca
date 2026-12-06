@@ -9,7 +9,9 @@ from typing import Any
 from cifereca.plugin_api import UiPageContribution
 from cifereca.plugin_api.page_lifecycle import PageLifecycleV1
 from cifereca.plugin_api.version_inventory import version_inventory
-from diagnostics_ai import llm_destination, prepare_analysis, analyze_with_consent, export_analysis_json
+from diagnostics_ai import (
+    llm_destination, prepare_analysis, prepare_replay_analysis, analyze_with_consent, export_analysis_json,
+)
 from diagnostics_explorer import (
     SOURCES, SEVERITIES, PERIODS, PAGE_SIZE, fetch_explorer_page,
     sanitized_rows, module_groups, linked_operation_groups, source_summaries, explorer_header,
@@ -545,6 +547,7 @@ class DiagnosticsPagePlugin:
         open_dossier = getattr(host, "open_agent_dossier", None)
         dismiss_dossier = getattr(host, "dismiss_agent_dossier", None)
         dossier_button = catalog = page_view = None
+        replay_archive = None
         if callable(open_dossier) and callable(dismiss_dossier):
             exports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
             dossier_button = Gtk.Button(label="Dossier agents…", halign=Gtk.Align.START)
@@ -568,6 +571,8 @@ class DiagnosticsPagePlugin:
                 previous, page_view = page_view, None
                 if catalog is not None:
                     catalog.invalidate()
+                if replay_archive is not None:
+                    replay_archive.clear_replay_analysis()
                 if dossier_button is not None:
                     dossier_button.set_sensitive(False)
                     if previous is not None:
@@ -846,6 +851,7 @@ class DiagnosticsPagePlugin:
             )
             archive_exporter = self._http_vault_archive.exporter
             journals_include_binary.connect("toggled", lambda *_: archive_exporter.invalidate())
+            replay_archive = self._http_vault_archive.private
 
         # FlowBox wraps four actions even in narrow 760px windows.
         journals_select_actions = Gtk.FlowBox()
@@ -1902,13 +1908,15 @@ class DiagnosticsPagePlugin:
         ai_result = ""
         ai_json = ""
         ai_generation = 0
+        ai_replay_current = None
 
         def invalidate_ai(*_args):
-            nonlocal ai_preview, ai_result, ai_json, ai_generation
+            nonlocal ai_preview, ai_result, ai_json, ai_generation, ai_replay_current
             ai_generation += 1
             ai_preview = None
             ai_result = ""
             ai_json = ""
+            ai_replay_current = None
             if self._ai_handle is not None and not self._ai_handle.done():
                 self._ai_handle.cancel()
             ai_prepare.set_sensitive(True)
@@ -1959,7 +1967,7 @@ class DiagnosticsPagePlugin:
             manual_state.set_text("Aucun journal sélectionné · aucune lecture automatique")
 
         def prepare_ai(_button):
-            nonlocal ai_generation, ai_preview, ai_result, ai_json
+            nonlocal ai_generation, ai_preview, ai_result, ai_json, ai_replay_current
             if self.llm is None:
                 ai_status.set_text("Service IA désactivé : aucun envoi.")
                 return
@@ -1984,6 +1992,7 @@ class DiagnosticsPagePlugin:
             ai_preview = None
             ai_result = ""
             ai_json = ""
+            ai_replay_current = None
             ai_input.get_buffer().set_text("")
             ai_report.get_buffer().set_text("")
             ai_send.set_sensitive(False)
@@ -2033,9 +2042,31 @@ class DiagnosticsPagePlugin:
 
             handle.add_done_callback(completed)
 
+        def prepare_replay_ai(receipt, archive_current):
+            nonlocal ai_replay_current
+            invalidate_ai()
+            sections.set_visible_child_name("reports")
+            token = ai_generation
+
+            def current():
+                return token == ai_generation and archive_current()
+
+            ai_replay_current = current
+            capability, outcome, reason, rows = receipt
+            try:
+                preview = prepare_replay_analysis(
+                    self.llm, capability=capability, outcome=outcome, reason=reason, rows=rows,
+                )
+            except Exception:
+                preview = None
+            finish_preview(token, preview, None)
+
         def finish_preview(token, preview, error):
             nonlocal ai_preview
             if token != ai_generation:
+                return False
+            if ai_replay_current is not None and not ai_replay_current():
+                invalidate_ai()
                 return False
             if error is not None or not isinstance(preview, Mapping):
                 ai_status.set_text("Aperçu IA indisponible : aucune donnée transmise")
@@ -2047,6 +2078,17 @@ class DiagnosticsPagePlugin:
                 "DISTANT — aucun envoi avant autorisation"
                 if dest["remote"] else "LOCAL — aucun appel avant autorisation"
             )
+            if scope["source"] == "local_replay":
+                ai_status.set_text(
+                    f"{locality} · {dest['provider']} · modèle {dest['model']} · "
+                    f"hôte {dest['host']} · {preview['bytes']} octets UTF-8. "
+                    "L’aperçu contient uniquement le résultat synthétique du rejeu local."
+                )
+                ai_input.get_buffer().set_text(preview["prompt"])
+                ai_expander.set_expanded(True)
+                ai_preview = preview
+                ai_send.set_sensitive(True)
+                return False
             source_states = preview.get("source_states") or ()
             source_warnings = [
                 str(row.get("source", "inconnue")) + " : " +
@@ -2093,6 +2135,10 @@ class DiagnosticsPagePlugin:
             nonlocal ai_preview, ai_generation
             if ai_preview is None:
                 return
+            current = ai_replay_current
+            if current is not None and not current():
+                invalidate_ai()
+                return
             selected = ai_preview
             ai_preview = None  # single-use consent per request
             ai_send.set_sensitive(False)
@@ -2103,7 +2149,7 @@ class DiagnosticsPagePlugin:
                 handle = self.tasks.submit(
                     lambda control: analyze_with_consent(
                         self.llm, selected, approval_id=selected["approval_id"],
-                        control=control,
+                        control=control, current=current,
                     ),
                     label="Analyse Diagnostics IA explicite", kind="diagnostics",
                 )
@@ -2131,6 +2177,9 @@ class DiagnosticsPagePlugin:
             nonlocal ai_result, ai_json
             if token != ai_generation:
                 return False
+            if ai_replay_current is not None and not ai_replay_current():
+                invalidate_ai()
+                return False
             ai_prepare.set_sensitive(True)
             if error or not isinstance(result, Mapping) or not result.get("ok"):
                 ai_status.set_text("Analyse IA indisponible ou annulée ; aucun diagnostic confirmé")
@@ -2154,20 +2203,27 @@ class DiagnosticsPagePlugin:
                 + ", ".join(ambiguous_refs)
                 if ambiguous_refs else ""
             )
-            ai_result = (
-                "# Analyse générée par IA — hypothèses NON vérifiées\n"
-                + f"Destination annoncée : {result['provider']} / {result['model']}\n"
-                + f"Provenance : {result['evidence_count']} événements Core et "
-                  f"{result['structured_count']} diagnostics structurés et "
-                  f"{result['support_fields']} rubriques support expurgées et "
-                  f"{result['manual_lines']} lignes de journal sélectionné (signaux)\n"
-                + f"Limites : {result['limitations']}\n\n"
-                + "## Analyse du modèle (inférée)\n"
-                + result["text"]
-                + "\n\n## Références d’événements présentes dans l’extrait\n"
+            replay = result["scope"]["source"] == "local_replay"
+            provenance = (
+                "Provenance : résultat synthétique du rejeu local\n" if replay else
+                f"Provenance : {result['evidence_count']} événements Core et "
+                f"{result['structured_count']} diagnostics structurés et "
+                f"{result['support_fields']} rubriques support expurgées et "
+                f"{result['manual_lines']} lignes de journal sélectionné (signaux)\n"
+            )
+            references = "" if replay else (
+                "\n\n## Références d’événements présentes dans l’extrait\n"
                 + citations + unsupported + ambiguity
                 + "\nLa correspondance d’un identifiant ne prouve PAS "
                   "la véracité de l’affirmation associée.\n"
+            )
+            ai_result = (
+                "# Analyse générée par IA — hypothèses NON vérifiées\n"
+                + f"Destination annoncée : {result['provider']} / {result['model']}\n"
+                + provenance
+                + f"Limites : {result['limitations']}\n\n"
+                + "## Analyse du modèle (inférée)\n"
+                + result["text"] + references
             )
             ai_report.get_buffer().set_text(ai_result)
             ai_export.set_sensitive(True)
@@ -2218,6 +2274,21 @@ class DiagnosticsPagePlugin:
         provider_filter.connect("changed", invalidate_ai)
         ai_snapshot.connect("toggled", invalidate_ai)
         ai_support_report.connect("toggled", invalidate_ai)
+
+        if replay_archive is not None and self.llm is not None:
+            def revoke_replay_ai():
+                if ai_replay_current is not None:
+                    invalidate_ai()
+
+            def revoke_replay_on_tab(*_args):
+                if sections.get_visible_child_name() != "reports":
+                    revoke_replay_ai()
+
+            replay_archive.install_replay_analysis(
+                archive_container, Gtk, prepare=prepare_replay_ai, revoke=revoke_replay_ai,
+            )
+            sections.connect("notify::visible-child-name", revoke_replay_on_tab)
+            page_root.connect("unmap", lambda *_: replay_archive.clear_replay_analysis())
 
         versions_snapshot = [None]
 

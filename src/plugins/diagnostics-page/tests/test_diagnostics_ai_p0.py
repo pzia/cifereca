@@ -7,11 +7,55 @@ import pytest
 from cifereca.plugin_api import LLMResult
 from diagnostics_ai import (
     llm_destination, prepare_analysis, analyze_with_consent,
-    export_analysis_json,
+    export_analysis_json, prepare_replay_analysis,
 )
 
 
 from .diagnostics_test_fixtures import FakeBroker, FakeLLM
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_replay_preview_uses_exact_one_use_consent_and_current_receipt(remote):
+    model = FakeLLM(remote=remote)
+    preview = prepare_replay_analysis(
+        model, capability="loans", outcome="inventory_different", reason=None, rows=4,
+    )
+    approval = preview["approval_id"]
+    assert preview["destination"]["remote"] is remote
+    assert json.loads(preview["prompt"].splitlines()[-1]) == {
+        "capability": "loans", "outcome": "inventory_different", "rows": 4,
+    }
+    assert preview["evidence_refs"] == ()
+    assert model.calls == 0
+    with pytest.raises(ValueError, match="explicit_consent_required"):
+        analyze_with_consent(model, preview, approval_id=approval)
+    with pytest.raises(ValueError, match="explicit_consent_required"):
+        analyze_with_consent(model, {**preview, "prompt": preview["prompt"] + " changed"},
+                             approval_id=approval, current=lambda: True)
+    assert model.calls == 0
+    assert analyze_with_consent(model, preview, approval_id=approval, current=lambda: True)["ok"]
+    assert model.sent[0].prompt == preview["prompt"]
+    with pytest.raises(ValueError, match="consent_already_used"):
+        analyze_with_consent(model, preview, approval_id=approval, current=lambda: True)
+    assert model.calls == 1
+
+
+def test_replay_unknown_reason_is_bounded_and_revocation_consumes_approval():
+    model = FakeLLM(remote=True)
+    for fields in ({"capability": "signed-secret"}, {"reason": "private traceback"},
+                   {"rows": 1}, {"outcome": "signed-secret"}):
+        receipt = {"capability": "loans", "outcome": "unknown", "reason": "replay_incomplete",
+                   "rows": None, **fields}
+        with pytest.raises(ValueError, match="invalid_diagnostics_replay_receipt"):
+            prepare_replay_analysis(model, **receipt)
+    preview = prepare_replay_analysis(model, capability="loans", outcome="unknown",
+                                      reason="replay_incomplete", rows=None)
+    approval = preview["approval_id"]
+    assert "replay_incomplete" in preview["prompt"]
+    assert not analyze_with_consent(model, preview, approval_id=approval, current=lambda: False)["ok"]
+    with pytest.raises(ValueError, match="consent_already_used"):
+        analyze_with_consent(model, preview, approval_id=approval, current=lambda: True)
+    assert model.calls == 0
 
 
 def event(message="TRACE sync status=partial", ref="event-1"):
@@ -661,6 +705,142 @@ def test_gtk_journal_search_revokes_preview_even_when_term_returns():
         send.emit("clicked")
         assert model.calls == 1
         assert "synthetic-alpha" not in model.sent[0].prompt
+    finally:
+        plugin.deactivate()
+        window.destroy()
+
+
+def test_gtk_replay_analysis_requires_separate_preview_and_revokes_at_tab_or_selection_change():
+    from concurrent.futures import Future
+    import os
+    from types import SimpleNamespace
+
+    pytest.importorskip("gi")
+    if not os.environ.get("DISPLAY"):
+        pytest.skip("real GTK display required")
+    from .test_daily_journal_export_gtk import Context, Gtk, Host, spin_until, walk
+    from diagnostics_page_probe import Broker, ImmediateHandle, SelectionTasks
+    from cifereca_diagnostics_page import DiagnosticsPagePlugin
+
+    model = FakeLLM(remote=True)
+    control = SimpleNamespace(cancelled=lambda: False)
+
+    class ReplayBroker(Broker):
+        generation = 1
+
+        def provider_health_active_observations(self):
+            return tuple({
+                "provider_id": "private-provider", "instance_id": "private-instance",
+                "account_id": f"account-{index}", "identity_id": "private-identity",
+                "capability": "loans", "capture_id": f"private-archive-{index}",
+                "evidence_ref": f"private-evidence-{index}", "observed_at": "fixture",
+                "outcome": "success", "generation": (self.generation,),
+            } for index in (1, 2))
+
+        def provider_health_selection_current(self, _scope, _capability, _ref, _capture, generation):
+            return generation == (self.generation,)
+
+    class Vault:
+        calls = 0
+
+        def archive_http_trace(self, *args, **kwargs):
+            pytest.fail("analysis must never archive a capture")
+
+        archive_provider_trace = archive_http_trace
+
+        def replay_provider_health(self, *args, confirmed):
+            assert confirmed
+            self.calls += 1
+            return {"outcome": "inventory_different", "rows": 4, "body": "PRIVATE BODY",
+                    "token": "PRIVATE CREDENTIAL"}
+
+    class ReplayTasks(SelectionTasks):
+        pending = None
+
+        def submit(self, fn, *, label, kind):
+            if label == "Rejeu local de preuve fournisseur":
+                return ImmediateHandle(fn(control))
+            if label == "Analyse Diagnostics IA explicite":
+                handle = Future()
+                self.pending = (handle, fn)
+                return handle
+            return super().submit(fn, label=label, kind=kind)
+
+        def complete(self):
+            handle, fn = self.pending
+            self.pending = None
+            handle.set_result(fn(control))
+
+    class ReplayContext(Context):
+        def broker(self, name):
+            return vault if name == "capture.vault" else super().broker(name)
+
+        def service(self, name):
+            return model if name == "llm" else None
+
+    Gtk.init()
+    broker, tasks, host, vault = ReplayBroker(), ReplayTasks(), Host(), Vault()
+    plugin = DiagnosticsPagePlugin().activate(ReplayContext(broker, tasks))
+    window = Gtk.Window()
+    host.window = window
+    page = plugin._build(host)
+    window.set_child(page)
+    window.present()
+    try:
+        spin_until(page.get_mapped)
+        archive = plugin._http_vault_archive.private
+        sections = next(widget for widget in walk(page)
+                        if isinstance(widget, Gtk.Stack) and widget.get_name() == "diagnostics-sections")
+        send = next(widget for widget in walk(page) if isinstance(widget, Gtk.Button)
+                    and widget.get_label() == "Autoriser et analyser")
+        queries = len(broker.event_queries)
+
+        def replay():
+            sections.set_visible_child_name("journals")
+            archive.replay_consent.set_active(True)
+            archive.replay_button.emit("clicked")
+            spin_until(archive.analysis_button.get_sensitive)
+            assert not send.get_sensitive()
+            archive.analysis_button.emit("clicked")
+            assert sections.get_visible_child_name() == "reports"
+            assert send.get_sensitive()
+
+        archive.rows.set_active(0)
+        assert not archive.analysis_button.get_sensitive()
+        assert vault.calls == model.calls == 0
+        replay()
+        assert vault.calls == 1 and model.calls == 0
+        sections.set_visible_child_name("journals")
+        assert not send.get_sensitive()
+        sections.set_visible_child_name("reports")
+        send.emit("clicked")
+        assert tasks.pending is None
+
+        sections.set_visible_child_name("journals")
+        archive.analysis_button.emit("clicked")
+        archive.rows.set_active(1)
+        archive.rows.set_active(0)
+        assert not send.get_sensitive()
+        assert not archive.analysis_button.get_sensitive()
+        assert model.calls == 0
+
+        replay()
+        send.emit("clicked")
+        broker.generation += 1
+        tasks.complete()
+        assert model.calls == 0
+        archive.refresh()
+        archive.rows.set_active(0)
+        replay()
+        send.emit("clicked")
+        tasks.complete()
+        assert model.calls == 1 and vault.calls == 3
+        sent = model.sent[0].prompt
+        assert json.loads(sent.splitlines()[-1]) == {
+            "capability": "loans", "outcome": "inventory_different", "rows": 4,
+        }
+        assert "PRIVATE" not in sent and "private-" not in sent
+        assert len(broker.event_queries) == queries
     finally:
         plugin.deactivate()
         window.destroy()
