@@ -7,6 +7,7 @@ The final library publication/registration is intentionally not exposed yet.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -142,7 +143,7 @@ def _current(plan):
 
 def prepare_reader_import(broker, *, identity_id: str, device_id: str,
                           mountpoint: Path, inventory: UsbReaderInventory,
-                          entry: UsbInventoryEntry) -> _Plan | None:
+                          entry: UsbInventoryEntry, _allow_stream=False) -> _Plan | None:
     """Worker-only, read-only. Retain this exact plan for separate UI consent."""
     if (not sys.platform.startswith("linux") or not hasattr(os, "O_NOFOLLOW")
             or type(inventory) is not UsbReaderInventory or type(entry) is not UsbInventoryEntry
@@ -155,11 +156,19 @@ def prepare_reader_import(broker, *, identity_id: str, device_id: str,
                                                         mount_key=inventory.mount_key[2:]):
             return None
         binding = deepcopy(scope.binding)
-        content = snapshot_reader_entry(identity_id=identity_id, binding=binding,
-            mountpoint=mountpoint, inventory=inventory, entry=entry)
-        if content is None:
-            return None
-        review = _review_bytes(content, entry.format_hint)
+        from .device_usb_import_stream import _open_reader_stream, _reader_stream_size
+        from .device_usb_inventory_review import _review_epub_stream
+        if _allow_stream and _reader_stream_size(entry.size, entry.format_hint):
+            with _open_reader_stream(broker, scope, mountpoint, inventory, entry) as content:
+                review = _review_epub_stream(content.stream, entry.format_hint)
+                if not content.current():
+                    return None
+        else:
+            content = snapshot_reader_entry(identity_id=identity_id, binding=binding,
+                mountpoint=mountpoint, inventory=inventory, entry=entry)
+            if content is None:
+                return None
+            review = _review_bytes(content, entry.format_hint)
         # Raw protected bytes / tokens are not admitted. PDF protection and
         # KEPUB semantics remain explicitly uncertain; stage is not import.
         if (entry.format_hint not in _SUFFIX or review.status != "review"
@@ -210,7 +219,7 @@ def _overlaps(a, b):
     return a.is_relative_to(b) or b.is_relative_to(a)
 
 
-def _stage_root(plan):
+def _stage_root(plan, *, stream=None):
     # Reuse the existing acquisition-work area, outside both source and
     # canonical library. The app-owned data directory must already exist.
     base = data_dir(create=False)
@@ -231,6 +240,8 @@ def _stage_root(plan):
     fd = _private_dir(base, private=False)
     try:
         for name in ("acquisition-work", "reader-import"):
+            if stream is not None:
+                stream.check_destination(fd, library=False)
             try:
                 os.mkdir(name, 0o700, dir_fd=fd)
                 os.fsync(fd)
@@ -258,6 +269,7 @@ def _stage_root(plan):
 
 def _verified_stage(directory, name, entry):
     """No adoption of an existing name; callers compare the journaled pin."""
+    from .device_usb_import_stream import _hash_exact
     fd = _private_dir(directory)
     try:
         file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -268,10 +280,10 @@ def _verified_stage(directory, name, entry):
                     or before.st_mode & 0o077 or before.st_nlink != 1
                     or before.st_size != entry.size):
                 raise ValueError("reader_stage_bytes_unverified")
-            data = stream.read(entry.size + 1)
+            digest = _hash_exact(stream, entry.size)
             after = os.fstat(stream.fileno())
             named = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (len(data) != entry.size or sha256(data).hexdigest() != entry.sha256
+            if (digest != entry.sha256
                     or _file_stamp(before) != _file_stamp(after)
                     or _file_stamp(after) != _file_stamp(named)
                     or named.st_nlink != 1 or not _same_directory(directory, fd)):
@@ -315,9 +327,13 @@ def _receipt_matches(plan, row, stage_root):
 
 
 def _new_stage(plan, stage_root, content, current):
+    from .device_usb_import_stream import _ReaderStream
     root_fd = _private_dir(stage_root)
     fd = None
     try:
+        if type(content) is _ReaderStream:
+            content.check_destination(root_fd, library=False)
+            content.check_space(1, 1)
         if not current() or not _same_directory(stage_root, root_fd):
             raise ValueError("reader_stage_scope_changed")
         directory_name = "stage-" + token_hex(16)
@@ -330,10 +346,16 @@ def _new_stage(plan, stage_root, content, current):
         name = "source" + _SUFFIX[plan.entry.format_hint]
         if not current() or not _same_directory(directory, fd):
             raise ValueError("reader_stage_scope_changed")
+        if type(content) is _ReaderStream:
+            content.check_destination(fd, library=False)
+            content.check_space(1, 1)
         file_fd = os.open("source.part", os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                           os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
         with os.fdopen(file_fd, "wb") as stream:
-            stream.write(content)
+            if type(content) is _ReaderStream:
+                content.copy(stream, current)
+            else:
+                stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
             written = os.fstat(stream.fileno())
@@ -392,6 +414,7 @@ def admit_reader_import(plan: _Plan, *, confirmed: bool,
 
     def work():
         nonlocal used
+        publication_committed = False
         with once:
             if used:
                 return ReaderImportResult("consent_consumed")
@@ -401,7 +424,8 @@ def admit_reader_import(plan: _Plan, *, confirmed: bool,
                 with plan.storage._lock, plan.storage._connect() as db:
                     if not _final_context[0]() or _final_context[1](db) is not True:
                         return ReaderImportResult("scope_changed")
-            with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True) as lease:
+            with (InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True) as lease,
+                  ExitStack() as resources):
                 def current():
                     return (lease.consumer_current() and _current(plan)
                             and (cancelled is None or cancelled() is False)
@@ -413,19 +437,36 @@ def admit_reader_import(plan: _Plan, *, confirmed: bool,
                 if _comparison(plan.storage, plan.inventory.identity_id,
                                plan.entry, plan.review) != (plan.comparison, plan.comparison_witness):
                     return ReaderImportResult("comparison_changed")
-                content = snapshot_reader_entry(identity_id=plan.inventory.identity_id,
-                    binding=plan.binding, mountpoint=plan.mountpoint,
-                    inventory=plan.inventory, entry=plan.entry)
-                if (content is None or _review_bytes(content, plan.entry.format_hint) != plan.review
-                        or not current()):
+                from .device_usb_import_stream import _ReaderStream, _open_reader_stream, _reader_stream_size
+                from .device_usb_inventory_review import _review_epub_stream
+                if _final_context is not None and _reader_stream_size(plan.entry.size, plan.entry.format_hint):
+                    if not _final_context[2]():
+                        return ReaderImportResult("scope_changed")
+                    content = resources.enter_context(_open_reader_stream(
+                        plan.broker, plan.scope, plan.mountpoint, plan.inventory, plan.entry,
+                        lease=lease, current=current,
+                    ))
+                    review = _review_epub_stream(content.stream, plan.entry.format_hint)
+                    if not content.current():
+                        return ReaderImportResult("source_changed")
+                else:
+                    content = snapshot_reader_entry(identity_id=plan.inventory.identity_id,
+                        binding=plan.binding, mountpoint=plan.mountpoint,
+                        inventory=plan.inventory, entry=plan.entry)
+                    if content is None:
+                        return ReaderImportResult("source_changed")
+                    review = _review_bytes(content, plan.entry.format_hint)
+                if review != plan.review or not current():
                     return ReaderImportResult("source_changed")
                 def finish(root, staged_status):
+                    nonlocal publication_committed
                     if _final_context is None:
                         return ReaderImportResult(staged_status, plan.operation_id)
                     from .device_usb_import_finalization import finalize_staged_reader_import
                     memory, sql, physical = _final_context
                     result = finalize_staged_reader_import(plan, stage_root=root, content=content,
                         shared_lock=lease, context_current=physical, transaction_guard=sql)
+                    publication_committed = True
                     # The atomic B commit is now durable. Catalogue projection is
                     # separate and may be repaired by the existing local scan;
                     # never report a failed import or retry B on projection error.
@@ -447,7 +488,9 @@ def admit_reader_import(plan: _Plan, *, confirmed: bool,
                     with plan.storage._lock, plan.storage._connect() as db:
                         if not _final_context[0]() or _final_context[1](db) is not True:
                             return ReaderImportResult("scope_changed")
-                root = _stage_root(plan)
+                if not current() or (_final_context is not None and not _final_context[2]()):
+                    return ReaderImportResult("scope_changed")
+                root = _stage_root(plan, stream=content) if type(content) is _ReaderStream else _stage_root(plan)
                 row = plan.storage.acquisition_get(plan.operation_id)
                 if row is not None:
                     if (_final_context is not None and row.get("status") in ("reader_import_prepared", "reader_import_ready")
@@ -476,8 +519,12 @@ def admit_reader_import(plan: _Plan, *, confirmed: bool,
         except LockBusyError:
             return ReaderImportResult("busy")
         except (OSError, ValueError, RuntimeError):
+            if publication_committed:
+                return ReaderImportResult("published_projection_pending", plan.operation_id)
             return ReaderImportResult("reconciliation_required")
         except Exception:
+            if publication_committed:
+                return ReaderImportResult("published_projection_pending", plan.operation_id)
             # Storage failure must never fall back to another writer.
             return ReaderImportResult("reconciliation_required")
     return work

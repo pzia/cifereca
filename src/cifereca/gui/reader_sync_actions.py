@@ -1,6 +1,7 @@
 """Explicit GTK grouped synchronization via the trusted reader broker."""
 from __future__ import annotations
 
+import logging
 import secrets
 import time
 from threading import Event
@@ -12,6 +13,18 @@ from ..task_queue import TaskPriority
 from .reader_usb_preview_actions import _discover_mounted_binding, _summary
 
 
+_LOG = logging.getLogger("cifereca")
+
+_SYNC_RESULT_LABELS = {
+    "completed": "Synchronisation terminée",
+    "cancelled": "Synchronisation interrompue",
+    "partial": "Synchronisation partielle",
+    "pending": "Synchronisation incomplète",
+    "blocked": "Synchronisation refusée : réexaminez la liseuse",
+    "unavailable": "Liseuse indisponible : vérifiez la connexion",
+}
+
+
 def request_reader_sync(window, button, *, Adw=None):
     service = window.service
     storage = service.storage
@@ -21,13 +34,16 @@ def request_reader_sync(window, button, *, Adw=None):
     generation = getattr(window, "_reader_selection_generation", None)
     route = getattr(window, "_route_display_token", None)
     if not owner or not device or owner != getattr(window, "_reader_scope_identity", None):
+        window._reader_status_label.set_label("Choisissez une liseuse du profil actif.")
         return
     binding = storage.device_binding_get(device)
     if not binding or binding.get("enabled") is not True:
+        window._reader_status_label.set_label("Activez les examens pour cette liseuse avant de synchroniser.")
         return
     fingerprint = (binding.get("metadata") or {}).get("usb_fingerprint")
     broker = window.plugin_manager.broker("reader.usb")
     if not fingerprint or not callable(getattr(broker, "prepare_delta", None)):
+        window._reader_status_label.set_label("Liseuse non vérifiée. Vérifiez son association.")
         return
     if getattr(window, "_reader_sync_active", False):
         return
@@ -37,6 +53,7 @@ def request_reader_sync(window, button, *, Adw=None):
 
     def current():
         return (not getattr(window, "_closed", False)
+                and window.service is service and service.storage is storage
                 and getattr(window, "_reader_sync_nonce", None) is nonce
                 and getattr(service.current_identity, "identity_id", None) == owner
                 and service._account_context_epoch == epoch
@@ -55,18 +72,21 @@ def request_reader_sync(window, button, *, Adw=None):
         return (volume, proposal) if proposal is not None else None
 
     def error(_failure=None):
+        _LOG.info("reader-sync verdict=unavailable")
         if current():
             window._reader_status_label.set_label(
                 "Synchronisation indisponible : vérifiez le support et les anomalies.")
 
     def ready(result):
         if not current():
+            _LOG.info("reader-sync phase=prepare verdict=scope_changed")
             return
         if result is None:
             error()
             return
         volume, (report, items) = result
-        window._reader_status_label.set_label(_summary(report))
+        summary = _summary(report)
+        window._reader_status_label.set_label(summary)
         # The same read-only projection used by Examiner exposes the reasons
         # for blocked books, without minting authority or showing raw errors.
         if (source_snapshot is not None
@@ -82,12 +102,18 @@ def request_reader_sync(window, button, *, Adw=None):
                 from .reader_page_controller import reader_selected
                 reader_selected(window, selection)
         if not items:
+            _LOG.info("reader-sync phase=prepare verdict=no_admissible_delta candidates=0")
+            window._reader_status_label.set_label(
+                summary + " Aucune opération admissible à confirmer."
+            )
             return
         api = Adw
         if api is None:
             from gi.repository import Adw as api
         uploads = sum(fmt is not None for _, _, fmt, _, _ in items)
         size = sum(size for _, _, _, _, size in items)
+        _LOG.info("reader-sync phase=prepare verdict=confirmation uploads=%d removals=%d",
+                  uploads, len(items) - uploads)
         dialog = api.MessageDialog.new(
             window, "Confirmer la synchronisation ?",
             f"{uploads} envoi(s), {len(items)-uploads} retrait(s) de copies gérées. "
@@ -112,13 +138,22 @@ def request_reader_sync(window, button, *, Adw=None):
         dialog.add_response("cancel", "Annuler")
         dialog.add_response("sync", "Synchroniser")
         dialog.set_close_response("cancel")
+        dialog.set_default_response("cancel")
+        dialog.set_modal(True)
         window._reader_sync_dialog = dialog
 
         def answered(_dialog, response):
             if getattr(window, "_reader_sync_dialog", None) is not dialog:
                 return
             window._reader_sync_dialog = None
-            if response != "sync" or not current() or getattr(window, "_reader_sync_active", False):
+            if not current():
+                _LOG.info("reader-sync phase=confirmation verdict=scope_changed")
+                return
+            if response != "sync":
+                window._reader_status_label.set_label("Confirmation annulée. Aucun transfert ni retrait effectué.")
+                _LOG.info("reader-sync phase=confirmation verdict=cancelled")
+                return
+            if getattr(window, "_reader_sync_active", False):
                 return
             now = int(time.time())
             confirmations = []
@@ -149,7 +184,11 @@ def request_reader_sync(window, button, *, Adw=None):
                     expected_profile_epoch=epoch, mount_key=volume.selection_key(),
                     cancelled=cancellation.is_set, progress=progress)
             except Exception:
-                error()
+                _LOG.info("reader-sync phase=admission verdict=refused")
+                if current():
+                    window._reader_status_label.set_label(
+                        "Synchronisation refusée. Réexaminez la liseuse avant de confirmer."
+                    )
                 return
             window._reader_sync_active = True
             window._reader_sync_cancel = cancellation
@@ -157,11 +196,16 @@ def request_reader_sync(window, button, *, Adw=None):
             def finished(value):
                 window._reader_sync_active = False
                 window._reader_sync_cancel = None
+                if type(value) is UsbSyncResult:
+                    _LOG.info("reader-sync phase=execution verdict=%s copied=%d removed=%d pending=%d failed=%d observed=%s",
+                              value.status if value.status in _SYNC_RESULT_LABELS else "unknown",
+                              value.copied, value.removed, value.pending, value.failed, value.observed)
                 if current():
                     window._render_readers()
                     if type(value) is UsbSyncResult:
+                        heading = _SYNC_RESULT_LABELS.get(value.status, "Résultat non vérifié")
                         window._reader_status_label.set_label(
-                            ("Synchronisation interrompue : " if value.status == "cancelled" else "Synchronisation : ") + f"{value.copied} copié(s), {value.removed} retiré(s), "
+                            f"{heading} : {value.copied} copié(s), {value.removed} retiré(s), "
                             f"{value.pending} en attente, {value.failed} échec(s). "
                             + ("Observation vérifiée." if value.observed else "Présence non confirmée."))
                     else:

@@ -16,7 +16,7 @@ from .recent_time import format_recent_timestamp
 
 
 FILTERS = ("all", "to_send", "to_remove", "without_intent", "last_present", "anomalies")
-FILTER_LABELS = ("Tous", "À mettre", "À retirer", "Sans intention", "Dernier état présent", "À vérifier")
+FILTER_LABELS = ("Tous", "Souhait de présence", "Souhait de retrait", "Sans intention", "Dernier état présent", "À vérifier")
 
 
 def build_readers_page(window, *, Gtk, MasterDetailPage):
@@ -39,7 +39,7 @@ def build_readers_page(window, *, Gtk, MasterDetailPage):
     page.toolbar.append(filter_label)
     filter_chooser = Gtk.DropDown.new_from_strings(list(FILTER_LABELS))
     filter_chooser.set_tooltip_text(
-        "Filtrer les souhaits enregistrés, jamais la présence réelle des fichiers."
+        "Filtrer les souhaits enregistrés. Les opérations restantes nécessitent un examen du support."
     )
     page.toolbar.append(filter_chooser)
 
@@ -94,6 +94,7 @@ def build_readers_page(window, *, Gtk, MasterDetailPage):
     filter_chooser.connect("notify::selected", select_filter)
     page.connect_selected(lambda row: reader_selected(window, row))
     refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+    refresh._cifereca_action_id = "reader-local-refresh"
     refresh.set_tooltip_text(
         "Actualiser uniquement les souhaits locaux enregistrés. "
         "Ne scanne pas la liseuse ni les fournisseurs."
@@ -212,6 +213,20 @@ def build_readers_page(window, *, Gtk, MasterDetailPage):
     toggle.connect("clicked", toggle_clicked)
     page.header_actions.append(toggle)
     window._reader_activation_button = toggle
+    if hasattr(Gtk, "AccessibleProperty"):
+        for button, label in (
+            (refresh, "Actualiser les souhaits locaux"),
+            (inspect, "Examiner les changements sur la liseuse"),
+            (inventory, "Inventorier les livres sur la liseuse"),
+            (cancel, "Interrompre la synchronisation"),
+            (local, "Associer une liseuse locale"),
+            (setup, "Initialiser le dossier géré"),
+            (directory, "Configurer le dossier géré"),
+            (forget, "Dissocier la liseuse"),
+            (pair, "Associer une liseuse USB"),
+            (formats_button, "Déclarer les formats pris en charge"),
+        ):
+            button.update_property([Gtk.AccessibleProperty.LABEL], [label])
     return page
 
 
@@ -229,10 +244,6 @@ def render_readers(window, *, Gtk, BookListItem) -> None:
         return
     window._readers_rendering = True
     try:
-        inventory_dialog = getattr(window, "_reader_inventory_dialog", None)
-        if inventory_dialog is not None:
-            window._reader_inventory_dialog = None
-            inventory_dialog.close()
         window._reader_items = {}
         window._reader_source_items = {}
         window._reader_library_snapshot = None
@@ -278,7 +289,8 @@ def render_readers(window, *, Gtk, BookListItem) -> None:
 
         # Never retain a selection from Alice when the active identity is Bob,
         # even if both identities happen to have reader-0 or the same SHA.
-        if getattr(window, "_reader_scope_identity", None) != identity_id:
+        scope_changed = getattr(window, "_reader_scope_identity", None) != identity_id
+        if scope_changed:
             window._reader_selected_device_id = None
         window._reader_scope_identity = identity_id
         selected = getattr(window, "_reader_selected_device_id", None)
@@ -288,7 +300,7 @@ def render_readers(window, *, Gtk, BookListItem) -> None:
             window._reader_selection_generation += 1
         window._reader_selected_device_id = selected
 
-        if ids != getattr(window, "_reader_device_ids", ()):
+        if scope_changed or ids != getattr(window, "_reader_device_ids", ()):
             labels = [
                 (row.get("label") if type(row.get("label")) is str
                  and row["label"].isprintable() and row["label"]
@@ -405,13 +417,15 @@ def render_readers(window, *, Gtk, BookListItem) -> None:
             format_summary += " · Préférence prochains ajouts : " + preferred.upper()
         window._reader_status_label.set_label(
             f"{snapshot.total_local} livre(s) visibles · "
-            f"{snapshot.wanted_keep} à mettre · "
-            f"{snapshot.wanted_remove} à retirer · "
+            f"{snapshot.wanted_keep} souhait(s) de présence · "
+            f"{snapshot.wanted_remove} souhait(s) de retrait · "
             f"{snapshot.no_intention} sans intention · "
             "Présence USB actuelle non confirmée" + suffix + " · " + format_summary
         )
     finally:
         window._readers_rendering = False
+        from .reader_inventory_dialog import close_stale_reader_inventory
+        close_stale_reader_inventory(window)
 
 
 def reader_selected(window, row) -> None:

@@ -15,6 +15,8 @@ def show_route(window, route: str, *, Gtk, idle_add=None) -> None:
     # window. Only the latest invocation may continue rendering its page.
     token = object()
     window._route_display_token = token
+    from .reader_inventory_dialog import close_stale_reader_inventory
+    close_stale_reader_inventory(window)
 
     def is_current():
         return (

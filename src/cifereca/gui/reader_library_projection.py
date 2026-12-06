@@ -151,9 +151,15 @@ def project_reader_library(
         last_at = last_at if type(last_at) is int and last_at > 0 else None
         label = {
             "none": "Aucun souhait · présence non confirmée",
-            "keep": "À mettre · présence à vérifier",
-            "remove": "À retirer · présence à vérifier",
+            "keep": "Souhait : présence",
+            "remove": "Souhait : retrait",
         }[desired]
+        if desired != "none":
+            if last_known in ("present", "missing") and last_at is not None:
+                observed = "présent" if last_known == "present" else "absent"
+                label += f" · dernier état : {observed} (à revérifier)"
+            else:
+                label += " · état actuel non vérifié"
         if (view_filter == "to_send" and desired != "keep"
                 or view_filter == "to_remove" and desired != "remove"
                 or view_filter == "without_intent" and desired != "none"
