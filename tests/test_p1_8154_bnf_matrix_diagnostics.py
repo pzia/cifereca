@@ -101,6 +101,8 @@ def test_first_detail_observation_preserves_short_circuit(stop):
     assert observe_first_detail(report, tuple(lambda i=i: predicate(i) for i in range(5))) is (stop == 5)
     assert calls == list(range(min(stop + 1, 5)))
     expected = {FIRST_DETAIL_KEYS[i]: i != stop for i in calls}
+    import json
+    report = json.loads(json.dumps(report, sort_keys=True))
     assert closed_failure(report, SHA)["failed_bnf_first_detail_observations"] == expected
     restart_failure(report, "child_timeout")
     assert "failed_bnf_first_detail_observations" not in closed_failure(report, SHA)

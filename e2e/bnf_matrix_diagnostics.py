@@ -97,11 +97,11 @@ def closed_failure(report, sha):
         result["failed_bnf_reason"] = reason
     observations = report.get("bnf_first_detail_observations")
     if stage == "first_detail" and phase == "cold" and type(observations) is dict:
-        keys = tuple(observations)
-        if (keys == FIRST_DETAIL_KEYS[:len(keys)] and keys
+        keys = FIRST_DETAIL_KEYS[:len(observations)]
+        if (keys and set(observations) == set(keys)
                 and all(type(observations[key]) is bool for key in keys)
                 and all(observations[key] for key in keys[:-1])):
-            result["failed_bnf_first_detail_observations"] = dict(observations)
+            result["failed_bnf_first_detail_observations"] = {key: observations[key] for key in keys}
     wait_failure = report.get("bnf_wait_failure")
     if type(wait_failure) is str and wait_failure in ("predicate_timeout", "callback_exception"):
         result["failed_bnf_wait_failure"] = wait_failure
