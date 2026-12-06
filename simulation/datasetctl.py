@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socket
@@ -41,6 +42,11 @@ CATALOG_FILE = ROOT / "services" / "catalog.toml"
 PROFILES_DIR = ROOT / "profiles"
 DEFAULT_RUNTIME_ROOT = ROOT / ".runtime"
 RUNTIME_ENV = "CIFERECA_DATASET_RUNTIME"
+SPECIALIZED_DATA_ENV = "CIFERECA_UX_SPECIALIZED_DATA"
+PROFILE_ENV_KEYS = (
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    "CIFERECA_UX_PROFILE", SPECIALIZED_DATA_ENV,
+)
 
 
 class DatasetError(RuntimeError):
@@ -527,7 +533,9 @@ def isolated_env(profile: dict) -> dict[str, str]:
     for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
         Path(env[key]).mkdir(parents=True, exist_ok=True)
     if (profile.get("specialized") or {}).get("enabled", False):
-        env["CIFERECA_UX_SPECIALIZED_DATA"] = str(runtime / "specialized")
+        env[SPECIALIZED_DATA_ENV] = str(runtime / "specialized")
+    else:
+        env.pop(SPECIALIZED_DATA_ENV, None)
     return env
 
 
@@ -835,12 +843,11 @@ def cifereca_command(profile: dict, catalog: dict[str, dict], extra: list[str], 
 
 
 def printable_command(command: list[str], env: dict[str, str]) -> str:
-    import shlex
-    prefix = " ".join(
-        f"{key}={shlex.quote(env[key])}"
-        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
-    )
-    return prefix + " " + " ".join(shlex.quote(x) for x in command)
+    prefix = ["env"]
+    if SPECIALIZED_DATA_ENV not in env:
+        prefix.extend(("-u", SPECIALIZED_DATA_ENV))
+    prefix.extend(f"{key}={env[key]}" for key in PROFILE_ENV_KEYS if key in env)
+    return shlex.join([*prefix, *command])
 
 
 def command_profiles(_args, _catalog) -> int:
@@ -1025,11 +1032,12 @@ def command_config(args, catalog) -> int:
 
 def command_env(args, catalog) -> int:
     _, profile = load_profile(args.profile)
-    prepared = prepare(profile, catalog)
-    for key in ("XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME","XDG_STATE_HOME","CIFERECA_UX_PROFILE","CIFERECA_UX_SPECIALIZED_DATA"):
-        if key not in prepared["env"]:
-            continue
-        print(f"export {key}={json.dumps(prepared['env'][key])}")
+    env = prepare(profile, catalog)["env"]
+    for key in PROFILE_ENV_KEYS:
+        if key in env:
+            print(f"export {key}={shlex.quote(env[key])}")
+        else:
+            print(f"unset {key}")
     return 0
 
 
