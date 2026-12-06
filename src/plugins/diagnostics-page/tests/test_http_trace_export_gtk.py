@@ -262,6 +262,14 @@ def test_real_diagnostics_common_vault_restart(tmp_path, monkeypatch):
         window.set_child(page)
         window.present()
         spin_until(page.get_mapped)
+        sections = next(widget for widget in walk(page)
+                        if isinstance(widget, Gtk.Stack) and widget.get_name() == "diagnostics-sections")
+        sections.set_visible_child_name("capture")
+        archive_group = next(widget for widget in walk(sections.get_visible_child())
+                             if isinstance(widget, Gtk.Expander)
+                             and widget.get_label() == "Archives HTTP et preuves de rejeu")
+        archive_group.set_expanded(True)
+        spin_until(plugin._http_vault_archive.save.get_mapped)
         return plugin, window
 
     try:
