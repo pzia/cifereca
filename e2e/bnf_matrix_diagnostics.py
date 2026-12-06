@@ -31,6 +31,19 @@ STAGES = frozenset({
 REASONS = ("child_exit", "child_timeout", "child_runtime", "child_receipt_invalid")
 
 
+FIRST_DETAIL_KEYS = ("widget", "identity", "mapped", "source", "paintable")
+
+
+def observe_first_detail(report, predicates):
+    observations = {}
+    report["bnf_first_detail_observations"] = observations
+    for key, predicate in zip(FIRST_DETAIL_KEYS, predicates, strict=True):
+        observations[key] = bool(predicate())
+        if not observations[key]:
+            return False
+    return True
+
+
 def closed_stage(value):
     return value if type(value) is str and value in STAGES else None
 
@@ -49,6 +62,7 @@ def restart_failure(report, reason, restarted=None, returncode=None):
     report["last_stage"] = "canonical_epub_interprocess_restart"
     report.pop("synthetic_title_failure", None)
     report.pop("bnf_wait_failure", None)
+    report.pop("bnf_first_detail_observations", None)
     if (type(restarted) is dict and restarted.get("git_sha") == report.get("git_sha")
             and restarted.get("status") in ("FAIL", "RUNNING")):
         stage = closed_stage(restarted.get("last_stage"))
@@ -81,6 +95,13 @@ def closed_failure(report, sha):
     reason = report.get("bnf_failure_reason")
     if reason in REASONS:
         result["failed_bnf_reason"] = reason
+    observations = report.get("bnf_first_detail_observations")
+    if stage == "first_detail" and phase == "cold" and type(observations) is dict:
+        keys = tuple(observations)
+        if (keys == FIRST_DETAIL_KEYS[:len(keys)] and keys
+                and all(type(observations[key]) is bool for key in keys)
+                and all(observations[key] for key in keys[:-1])):
+            result["failed_bnf_first_detail_observations"] = dict(observations)
     wait_failure = report.get("bnf_wait_failure")
     if type(wait_failure) is str and wait_failure in ("predicate_timeout", "callback_exception"):
         result["failed_bnf_wait_failure"] = wait_failure
