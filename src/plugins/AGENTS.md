@@ -1,15 +1,5 @@
 # Instructions agents — Plugins
 
-Hérite de `/AGENTS.md`.
+Hérite de [AGENTS.md](../../AGENTS.md). Propriétaire [plugins](../../.agents/roles/plugins.md) : un plugin ou évolutions transversales. Production : uniquement cifereca.plugin_api ; besoin métier/API → core, intégration GTK générique → coreui. Aucun import privé, duplication ou correction hors rôle.
 
-Rôle propriétaire unique : **`plugins`**.
-
-Le rôle couvre un plugin unique comme les évolutions transversales de plusieurs plugins.
-
-Le code de production d'un plugin ne dépend que de l'API publique `cifereca.plugin_api`.
-
-Ne pas corriger un manque du Core par import privé, duplication locale ou modification Core : ouvrir/transmettre une issue au rôle `core`.
-
-## Traces et diagnostics fournisseurs
-
-Règle obligatoire : **[contrat de journalisation](../../docs/LOGGING-CONTRACT.md)** et **[skill](../../.agents/skills/cifereca-logging/SKILL.md)**. Les plugins exposent tous leurs événements et détails effectivement produits via les contrats publics ; pas d'expurgation locale par listes de champs et pas d'effacement de cause, URL, status HTTP ou message. **Seule l'IHM Core** pseudonymise **login/mot de passe**. Les exports bruts restent intacts. Aucun upload automatique de journaux ni capture supplémentaire induite.
+Traces : [contrat canonique](../../docs/LOGGING-CONTRACT.md) et [skill logging](../../.agents/skills/cifereca-logging/SKILL.md) applicables aux changements concernés. Événements et détails effectivement produits via contrats publics, aucune expurgation locale, cause/URL/status/message conservés ; seul rendu Diagnostics pseudonymise login/mot de passe. Exports bruts intacts, aucun upload automatique ni capture induite.

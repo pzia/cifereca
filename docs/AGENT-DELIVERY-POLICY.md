@@ -60,7 +60,7 @@ Distinguer sans ambiguïté :
    risque l'exige.
 5. **E2E en CI/CD** : `cicd/merger` possède les runners, sélecteurs, gates,
    artefacts et l'exécution des scénarios d'acceptation déjà intégrés.
-   `core` et `plugins` créent/entretiennent les assertions propres à leurs
+   `core`, `coreui` et `plugins` créent/entretiennent les assertions propres à leurs
    changements et transmettent le routage nécessaire à `cicd`. Réutiliser
    `E2E Smoke`, `e2e/run.py` et les fixtures, sans nouveau workflow par
    parcours.
@@ -102,8 +102,8 @@ Distinguer sans ambiguïté :
     Une vérification absente ne rouvre pas automatiquement le ticket.
 11. **Rouvrir de manière fondée** : défaut avéré du **même contrat livré**
     → réouverture de l'issue ; nouveau besoin ou défaut indépendant →
-    nouvelle issue liée. Inclure reproduction, impact et preuve (logs
-    expurgés, capture ou scénario). Ne pas rouvrir par simple prudence.
+    nouvelle issue liée. Inclure reproduction, impact et preuve (logs selon
+    le contrat canonique, capture ou scénario). Ne pas rouvrir par simple prudence.
 12. **Sécurité et intégrité non négociables** : pour les risques de perte de
     données, opérations destructives, secrets, autorisations, migrations,
     provenance ou packaging, les contrôles nécessaires doivent être
@@ -149,7 +149,7 @@ routage/sentinelle dans une issue CI distincte si nécessaire.
 ```text
 backlog : triage / critères / rôle pilote
        ↓
-core ou plugins : correction bornée + preuves + PR
+core, coreui ou plugins : correction bornée + preuves + PR
        ↓
 cicd : vérification SHA / gates / E2E ciblés / merge
        ↓
