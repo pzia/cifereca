@@ -1251,7 +1251,8 @@ def test_broker_total_exposes_incomplete_24_event_page_through_report():
         def events(self, **kwargs):
             row = super().events(**kwargs)
             row["events"] = [
-                {"event_id": f"ref-{i}", "message": "ok"} for i in range(24)
+                {"source": "journal", "severity": "error", "status": "failed"}
+                for _ in range(24)
             ]
             row["total"] = 500
             return row
@@ -1259,6 +1260,7 @@ def test_broker_total_exposes_incomplete_24_event_page_through_report():
     model = FakeLLM(remote=True)
     preview = prepare_analysis(model, PagedBroker([]))
     assert preview["count"] == 24
+    assert preview["bytes"] == len(preview["prompt"].encode("utf-8")) <= 3000
     assert preview["total_available"] == 500
     assert preview["sample_truncated"] is True
     assert "500 événements disponibles" in preview["limitations"]
@@ -2589,4 +2591,55 @@ def test_analysis_discards_unattested_or_revoked_completion(replay, revocation):
     with pytest.raises(ValueError, match="consent_already_used"):
         analyze_with_consent(model, preview, approval_id=preview["approval_id"],
                              current=current, control=control)
+    assert model.calls == 1
+
+
+
+def test_empty_public_projection_is_not_evidence():
+    model = FakeLLM()
+    with pytest.raises(ValueError, match="no_diagnostic_events"):
+        prepare_analysis(model, FakeBroker([{"private": "not public evidence"}]))
+    assert model.calls == 0
+
+
+def test_empty_public_projection_does_not_inflate_sample_count():
+    model = FakeLLM()
+    preview = prepare_analysis(model, FakeBroker([event(), {"private": "not public evidence"}]))
+    assert preview["count"] == 1
+    assert preview["sample_truncated"] is True
+    assert model.calls == 0
+
+
+
+def test_inconsistent_broker_total_is_not_reported_as_known():
+    class InconsistentBroker(FakeBroker):
+        def events(self, **kwargs):
+            return {**super().events(**kwargs), "total": 0}
+
+    preview = prepare_analysis(FakeLLM(), InconsistentBroker([event()]))
+    assert preview["count"] == 1
+    assert preview["total_available"] is None
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_analysis_discards_completion_after_destination_change(replay):
+    class SwitchingModel(FakeLLM):
+        switched = False
+
+        def destination(self):
+            row = super().destination()
+            return {**row, "model": "changed-model"} if self.switched else row
+
+        def generate(self, request, *, control=None):
+            result = super().generate(request, control=control)
+            self.switched = True
+            return result
+
+    model = SwitchingModel()
+    preview = (prepare_replay_analysis(model, capability="loans",
+                                      outcome="inventory_different", reason=None, rows=4)
+               if replay else prepare_analysis(model, FakeBroker([event()])))
+    result = analyze_with_consent(model, preview, approval_id=preview["approval_id"],
+                                  current=lambda: True)
+    assert result == {"ok": False, "reason": "cancelled"}
     assert model.calls == 1

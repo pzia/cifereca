@@ -606,6 +606,7 @@ class DiagnosticsPagePlugin:
                     and sections.get_visible_child_name() == "capture",
                 )
                 page_root.connect("unmap", lambda *_: catalog.invalidate())
+                sections.connect("notify::visible-child-name", catalog.section_changed)
             page_root.cifereca_page_lifecycle_v1 = PageLifecycleV1(
                 clear_view, show_view, clear_view,
             )
