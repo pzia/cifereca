@@ -357,8 +357,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Run bounded nightly FLUX then reviewed STOCK queue
+      - name: Run explicitly selected nightly FLUX pilot or reviewed queue
         env:
+          BACKLOG_NIGHTLY_MODE: ${{ vars.BACKLOG_NIGHTLY_MODE }}
           BACKLOG_NIGHTLY_ENABLED: ${{ vars.BACKLOG_NIGHTLY_ENABLED }}
           BACKLOG_NIGHTLY_PROBE_ENABLED: ${{ vars.BACKLOG_NIGHTLY_PROBE_ENABLED }}
           BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
