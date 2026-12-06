@@ -22,7 +22,7 @@ from diagnostics_explorer import (
     normalize_diagnostic_domain, connection_provenance_label,
 )
 from diagnostics_selection import collect_filtered_selection, page_selection_ids
-from diagnostics_performance import PerformanceCapture, performance_bytes
+from diagnostics_performance import PerformanceCapture, performance_bytes, performance_coverage_label
 from diagnostics_support import (
     SupportReportExport, diagnostic_json_bytes, preserve_report_selection,
 )
@@ -494,6 +494,7 @@ class DiagnosticsPagePlugin:
         http_available = callable(getattr(broker, "http_trace_status", None))
         vault = self.context.broker("capture.vault")
         manual_catalog = getattr(vault, "manual_capture_catalog", None)
+        archive_available = callable(getattr(vault, "archive_http_trace", None))
 
         # Rebuilding a page revokes file actions belonging to its old widgets.
         # The shared Core capture itself deliberately remains untouched.
@@ -541,7 +542,8 @@ class DiagnosticsPagePlugin:
         reports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for key, title, content in (
             ("journals", "Journaux", journals_tab),
-            ("capture", "Captures" if callable(manual_catalog) or http_available else "Perfs", capture_tab),
+            ("capture", "Captures" if (callable(manual_catalog) or http_available
+                                      or archive_available) else "Perfs", capture_tab),
             ("system", "État système", system_tab),
             ("reports", "Rapports et vérifications", reports_tab),
         ):
@@ -550,6 +552,14 @@ class DiagnosticsPagePlugin:
         dismiss_dossier = getattr(host, "dismiss_agent_dossier", None)
         dossier_button = catalog = page_view = None
         replay_archive = None
+        if callable(manual_catalog) or http_available or archive_available:
+            capture_tab.append(Gtk.Label(
+                label="Captures : archives manuelles autorisées (Trace HTTP et producteurs "
+                      "autorisés dont Recorder), mesures locales PERF et preuves fournisseurs "
+                      "selon les capacités du Core. Le catalogue des archives n’est pas "
+                      "un inventaire exhaustif des captures ; Recorder reste autonome.",
+                xalign=0, wrap=True,
+            ))
         if callable(open_dossier) and callable(dismiss_dossier):
             exports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
             dossier_button = Gtk.Button(label="Dossier agents…", halign=Gtk.Align.START)
@@ -839,14 +849,12 @@ class DiagnosticsPagePlugin:
             folder=_readable_raw_export_folder, include_binary=capture_include_binary,
         )
 
-        if callable(getattr(vault, "archive_http_trace", None)):
+        if archive_available:
             from diagnostics_http_export import HTTPVaultArchive
-            archive_container = journals_tab
-            if catalog is not None:
-                archive_group = Gtk.Expander(label="Archives HTTP et preuves de rejeu")
-                archive_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-                archive_group.set_child(archive_container)
-                capture_tab.append(archive_group)
+            archive_group = Gtk.Expander(label="Archives HTTP et preuves de rejeu")
+            archive_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            archive_group.set_child(archive_container)
+            capture_tab.append(archive_group)
             self._http_vault_archive = HTTPVaultArchive(
                 archive_container, vault=vault, broker=broker, tasks=self.tasks, host=host,
                 current=lambda: self._page_root is page_root and self.diagnostics is broker,
@@ -1090,8 +1098,9 @@ class DiagnosticsPagePlugin:
                     button.set_sensitive(False)
                 return
             enabled = report["detailed_capture_enabled"]
-            capture_status.set_text("Capture en cours · locale" if enabled
-                                    else "Capture arrêtée · mesures locales")
+            capture_status.set_text(
+                ("Capture en cours · locale" if enabled else "Capture arrêtée · mesures locales")
+                + " · " + performance_coverage_label(report))
             capture_start.set_sensitive(not enabled)
             capture_stop.set_sensitive(enabled)
             capture_save.set_sensitive(True)

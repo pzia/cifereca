@@ -19,6 +19,20 @@ def performance_bytes(report):
     return data
 
 
+def performance_coverage_label(report):
+    """Describe only the already-read report; no collection or new authority."""
+    state = report.get("resource_window")
+    state = state.get("state") if type(state) is dict else None
+    state_label = {"active": "fenêtre active", "stopped": "fenêtre terminée",
+                   "not_started": "fenêtre non démarrée"}.get(
+                       state if type(state) is str else "", "fenêtre non attestée")
+    no_samples = report.get("no_samples")
+    samples = ("aucun échantillon de phase" if no_samples is True else
+               "échantillons de phase bornés" if no_samples is False else
+               "couverture des phases non attestée")
+    return f"Processus courant, {state_label} ; {samples}. RSS pic non mesuré."
+
+
 class PerformanceCapture:
     def __init__(self, host):
         self.host = host

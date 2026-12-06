@@ -1012,7 +1012,11 @@ def analyze_with_consent(
         LLMRequest(prompt, task="generate", system=system, max_output_tokens=384),
         control=control,
     )
-    if not response.ok:
+    # A completed transport does not renew revoked evidence or consent.
+    if ((current is not None and current() is not True)
+            or (control is not None and control.cancelled())):
+        return {"ok": False, "reason": "cancelled"}
+    if not response.ok or response.generated is not True:
         # Errors from the provider are not trusted presentation content.
         return {"ok": False, "reason": "unavailable"}
     if type(response.text) is not str or not response.text.strip():

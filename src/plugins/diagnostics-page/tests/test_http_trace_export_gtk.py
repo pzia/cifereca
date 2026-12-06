@@ -167,6 +167,63 @@ def test_real_diagnostics_native_http_export(tmp_path, monkeypatch):
         set_diagnostics_level(previous)
 
 
+@pytest.mark.parametrize("catalog", [False, True])
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("archive", [False, True])
+def test_capture_section_routes_optional_ports(catalog, trace, archive):
+    def forbidden(*args, **kwargs):
+        pytest.fail("implicit archive, catalog, or export")
+
+    broker = SelectionBroker()
+    broker.http_trace_status = (lambda: {"active": False, "include_binary": False}) if trace else None
+    vault = SimpleNamespace()
+    if catalog:
+        vault.manual_capture_catalog = forbidden
+    if archive:
+        vault.archive_http_trace = forbidden
+        vault.export_http_archive = forbidden
+        vault.sessions = forbidden
+
+    class VaultContext(Context):
+        def broker(self, name):
+            return vault if name == "capture.vault" else super().broker(name)
+
+    Gtk.init()
+    host, window = Host(), Gtk.Window()
+    host.window = window
+    plugin = page_module.DiagnosticsPagePlugin().activate(VaultContext(broker, SelectionTasks()))
+    try:
+        page = plugin._build(host)
+        window.set_child(page)
+        window.present()
+        spin_until(page.get_mapped)
+        stack = next(w for w in walk(page) if isinstance(w, Gtk.Stack)
+                     and w.get_name() == "diagnostics-sections")
+        capture = stack.get_child_by_name("capture")
+        assert stack.get_page(capture).get_title() == (
+            "Captures" if catalog or trace or archive else "Perfs")
+        groups = [w for w in walk(page) if isinstance(w, Gtk.Expander)
+                  and w.get_label() == "Archives HTTP et preuves de rejeu"]
+        assert len(groups) == int(archive)
+        stack.set_visible_child_name("capture")
+        if archive:
+            group, = groups
+            controller = plugin._http_vault_archive
+            assert group.get_parent() is capture
+            assert controller.save.get_parent() is group.get_child()
+            group.set_expanded(True)
+            spin_until(controller.save.get_mapped)
+            assert not controller.save.get_sensitive()
+            controller.rows.append("fixture", "Archive fictive")
+            controller.rows.set_active_id("fixture")
+            assert controller.export.get_sensitive() is trace
+        else:
+            assert plugin._http_vault_archive is None
+    finally:
+        plugin.deactivate()
+        window.destroy()
+
+
 def test_real_diagnostics_common_vault_restart(tmp_path, monkeypatch):
     from cifereca import http_trace
     from cifereca.core.capture_vault_service import CoreCaptureVault
@@ -220,6 +277,8 @@ def test_real_diagnostics_common_vault_restart(tmp_path, monkeypatch):
         plugin, window = mount(port)
         try:
             archive = plugin._http_vault_archive
+            reveal_diagnostics_section(archive.save)
+            spin_until(archive.save.get_mapped)
             assert not archive.save.get_sensitive() and not directory.exists()
             archive.save.emit("clicked")
             assert not directory.exists()
@@ -242,6 +301,8 @@ def test_real_diagnostics_common_vault_restart(tmp_path, monkeypatch):
         plugin, window = mount(port)
         try:
             archive = plugin._http_vault_archive
+            reveal_diagnostics_section(archive.list)
+            spin_until(archive.list.get_mapped)
             archive.list.emit("clicked")
             spin_until(lambda: archive.handle is None and archive.rows.get_active_id() == sid)
             checkbox = next(w for w in walk(window) if isinstance(w, Gtk.CheckButton)

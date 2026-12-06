@@ -2558,3 +2558,35 @@ def test_selected_log_gtk_control_requires_explicit_choice_and_preview():
     assert 'read_user_selected_log(selected_manual_log)' in code
     assert 'manual_log=manual,' in code
 
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("revocation", ["scope", "cancel", "not_generated"])
+def test_analysis_discards_unattested_or_revoked_completion(replay, revocation):
+    from types import SimpleNamespace
+
+    state = {"current": True, "cancelled": False}
+
+    class LateModel(FakeLLM):
+        def generate(self, request, *, control=None):
+            self.calls += 1
+            if revocation == "scope":
+                state["current"] = False
+            elif revocation == "cancel":
+                state["cancelled"] = True
+            return LLMResult(True, text="Hypothèse tardive", generated=revocation != "not_generated")
+
+    model = LateModel()
+    preview = (prepare_replay_analysis(model, capability="loans",
+                                      outcome="inventory_different", reason=None, rows=4)
+               if replay else prepare_analysis(model, FakeBroker([event()])))
+    current = lambda: state["current"]
+    control = SimpleNamespace(cancelled=lambda: state["cancelled"])
+    result = analyze_with_consent(model, preview, approval_id=preview["approval_id"],
+                                  current=current, control=control)
+    assert result == {"ok": False, "reason": "unavailable" if revocation == "not_generated" else "cancelled"}
+    assert model.calls == 1
+    with pytest.raises(ValueError, match="consent_already_used"):
+        analyze_with_consent(model, preview, approval_id=preview["approval_id"],
+                             current=current, control=control)
+    assert model.calls == 1
