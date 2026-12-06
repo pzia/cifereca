@@ -655,7 +655,7 @@ def prepare_analysis(
     # The Core can return a full, correctly bounded page with more matching
     # events beyond it. Do not mistake 24/500 for complete coverage.
     known_total = (
-        raw_total if type(raw_total) is int and 0 <= raw_total <= 1_000_000
+        raw_total if type(raw_total) is int and len(events) <= raw_total <= 1_000_000
         else None
     )
     broker_has_more = type(raw_total) is int and raw_total > len(events)
@@ -738,6 +738,8 @@ def prepare_analysis(
         if not isinstance(item, Mapping):
             continue
         row = _public_event_row(item)
+        if not row:
+            continue  # An empty projection is not an evidence occurrence.
         safe = redacted_detail(row)
         candidate = filtered + [safe]
         if _prompt_bytes(header + evidence_body(candidate, [], {})) > _MAX_PROMPT:

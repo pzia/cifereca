@@ -2590,3 +2590,30 @@ def test_analysis_discards_unattested_or_revoked_completion(replay, revocation):
         analyze_with_consent(model, preview, approval_id=preview["approval_id"],
                              current=current, control=control)
     assert model.calls == 1
+
+
+
+def test_empty_public_projection_is_not_evidence():
+    model = FakeLLM()
+    with pytest.raises(ValueError, match="no_diagnostic_events"):
+        prepare_analysis(model, FakeBroker([{"private": "not public evidence"}]))
+    assert model.calls == 0
+
+
+def test_empty_public_projection_does_not_inflate_sample_count():
+    model = FakeLLM()
+    preview = prepare_analysis(model, FakeBroker([event(), {"private": "not public evidence"}]))
+    assert preview["count"] == 1
+    assert preview["sample_truncated"] is True
+    assert model.calls == 0
+
+
+
+def test_inconsistent_broker_total_is_not_reported_as_known():
+    class InconsistentBroker(FakeBroker):
+        def events(self, **kwargs):
+            return {**super().events(**kwargs), "total": 0}
+
+    preview = prepare_analysis(FakeLLM(), InconsistentBroker([event()]))
+    assert preview["count"] == 1
+    assert preview["total_available"] is None
