@@ -104,11 +104,10 @@ class CapturedReadTransport(httpx.BaseTransport):
                             or entry["response_body"]["observed_bytes"] != entry["response_body"]["stored_bytes"]):
                         raise ReplayUnavailable("replay_incomplete")
                     headers = _headers(res["headers"])
-                    # Only a single attested Brotli encoding is supported.
-                    # Buffered HTTPX content is already decoded. Never guess
-                    # the representation from bytes or retry after failure.
+                    # Admit only a single supported encoding and an attested
+                    # representation. Never infer either from the body.
                     encodings = [v.lower().strip() for k, v in headers if k == b"content-encoding"]
-                    if len(encodings) > 1 or (encodings and encodings[0] not in (b"identity", b"br")):
+                    if len(encodings) > 1 or (encodings and encodings[0] not in (b"identity", b"br", b"gzip")):
                         raise ReplayUnavailable("replay_encoding")
                     encoding = "identity"
                     if encodings == [b"br"]:
@@ -116,6 +115,10 @@ class CapturedReadTransport(httpx.BaseTransport):
                         if representation not in ("transport_bytes", "httpx_buffered_content"):
                             raise ReplayUnavailable("replay_encoding")
                         encoding = "br" if representation == "transport_bytes" else "buffered-br"
+                    elif encodings == [b"gzip"]:
+                        if entry["response_body"].get("representation") != "transport_bytes":
+                            raise ReplayUnavailable("replay_encoding")
+                        encoding = "gzip"
                     status = res["status_code"]
                     if type(status) is not int or not 100 <= status <= 599:
                         raise ReplayUnavailable("replay_metadata")
@@ -183,9 +186,9 @@ class CapturedReadTransport(httpx.BaseTransport):
                 raise ReplayUnavailable("replay_metadata")
             content_type = content_types[0].decode("latin-1") if content_types else ""
             row = (method, url, status, content_type, b64encode(body).decode("ascii"))
-            # The worker alone decodes raw Brotli, under existing limits.
+            # The confined worker alone decodes compressed transport bytes.
             # The archive and its wire body are never rewritten.
-            entries.append((*row, "br") if encoding == "br" else row)
+            entries.append((*row, encoding) if encoding in ("br", "gzip") else row)
         return entries
 
     def require_complete(self):
