@@ -460,17 +460,18 @@ def test_installed_dossier_cli_route_before_core_startup(tmp_path, monkeypatch, 
 def test_dossier_cli_exports_canonical_journal_with_two_consents(tmp_path, monkeypatch, capsys, decision):
     import stat
 
-    from cifereca import cli, startup_revision
+    from cifereca import cli, paths, startup_revision
     from cifereca.core import diagnostic_journal
-    from cifereca.paths import log_file
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("Core runtime or unselected producer called")
 
     monkeypatch.setattr(cli.CiferecaCore, "open", forbidden)
     monkeypatch.setattr(startup_revision, "build_identity", forbidden)
+    monkeypatch.setattr(paths, "_home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    journal = log_file()
+    journal = paths.log_file()
     journal.write_text("2026-10-12 12:00:00,000 INFO cifereca active synthetic\n", encoding="utf-8")
     journal.with_suffix(".log.1").write_text(
         "2026-10-11 12:00:00,000 ERROR cifereca rotation synthetic\n", encoding="utf-8",
