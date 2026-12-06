@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from ..core.agent_dossier import _MAX_REPRODUCTION_BYTES, select_agent_dossier_sections
 from ..core.capture_vault import VaultError
 from ..plugin_api.page_lifecycle import PageViewContext
 from .agent_dossier_controller import AgentDossierController
@@ -75,16 +76,19 @@ class _DossierDialog:
         dialog.connect("response", callback)
         return dialog
 
-    def present(self, *, archives=None, selected_names=("versions", "contracts"), permitted=()):
+    def present(self, *, archives=None, selected_names=("versions", "contracts"), permitted=(),
+                reproduction=""):
         Gtk = self.Gtk
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         choices = {}
         sections = [("versions", "Versions Core installées"),
                     ("contracts", "Contrats et code public Core"),
                     ("context", "Status : profil entier, tous ses comptes"),
-                    ("journal", "Journal brut global : toutes les identités")]
+                    ("journal", "Journal brut global : toutes les identités"),
+                    ("configuration", "Réglages techniques de Diagnostics")]
         scopes = [("context", "J’autorise la lecture du Status du profil entier"),
-                  ("journal", "J’autorise la lecture du journal global non expurgé")]
+                  ("journal", "J’autorise la lecture du journal global non expurgé"),
+                  ("configuration", "J’autorise la lecture des réglages Diagnostics")]
         picker = None
         if archives:
             sections.append(("captures", "Archive HTTP manuelle choisie"))
@@ -135,10 +139,43 @@ class _DossierDialog:
             else:
                 box.append(Gtk.Label(label="Aucune archive HTTP terminée de 16 Mio au plus", xalign=0))
 
+        notes_group = Gtk.Expander(label="Notes de reproduction")
+        notes_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        notes_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
+        notes_buffer = notes_view.get_buffer()
+        notes_buffer.set_text(reproduction)
+        notes_scroll = Gtk.ScrolledWindow()
+        notes_scroll.set_min_content_height(72)
+        notes_scroll.set_child(notes_view)
+        choices["reproduction"] = notes_check = Gtk.CheckButton(label="Inclure les notes saisies")
+        notes_hint = Gtk.Label(label="Étapes, résultat attendu et observé · 16 Kio maximum", xalign=0, wrap=True)
+        for child in (notes_hint, notes_scroll, notes_check):
+            notes_box.append(child)
+        notes_group.set_child(notes_box)
+        notes_group.set_expanded(bool(reproduction))
+        box.append(notes_group)
+
+        def notes_text():
+            return notes_buffer.get_text(*notes_buffer.get_bounds(), False)
+
+        def valid_notes(text):
+            return bool(text.strip()) and len(text.encode("utf-8")) <= _MAX_REPRODUCTION_BYTES
+
+        notes_check.set_sensitive(valid_notes(reproduction))
+        notes_check.set_active(notes_check.get_sensitive() and "reproduction" in selected_names)
+
         def changed(*_):
             if self.widget is dialog and self.current():
                 self.controller.invalidate()
 
+        def notes_changed(*_):
+            changed()
+            admitted = valid_notes(notes_text())
+            notes_check.set_sensitive(admitted)
+            if not admitted:
+                notes_check.set_active(False)
+
+        notes_buffer.connect("changed", notes_changed)
         for check in choices.values():
             check.connect("toggled", changed)
 
@@ -147,7 +184,8 @@ class _DossierDialog:
                 return
             self.controller.invalidate()
             allowed = {"versions", "contracts"} | {name for name, check in scope.items() if check.get_active()}
-            from ..core.agent_dossier import select_agent_dossier_sections
+            if notes_check.get_sensitive():
+                allowed.add("reproduction")
             chosen = select_agent_dossier_sections(tuple(sorted(allowed)), preset=preset)
             for name, check in choices.items():
                 check.set_active(name in chosen)
@@ -173,7 +211,9 @@ class _DossierDialog:
                         raise VaultError("agent_dossier_invalid_scope")
                     archive_id = archives[index - 1].capture_id
                 self.choose(names, scope["context"].get_active(), scope["journal"].get_active(),
-                            manual_http_capture_id=archive_id)
+                            manual_http_capture_id=archive_id,
+                            configuration_confirmed=scope["configuration"].get_active(),
+                            reproduction_notes=notes_text() if "reproduction" in names else None)
             except Exception:
                 self.finish("Sélecteur de destination indisponible.")
 
@@ -186,12 +226,14 @@ class _DossierDialog:
                     return
                 selected_now = tuple(name for name, item in choices.items() if item.get_active())
                 permitted_now = tuple(name for name, item in scope.items() if item.get_active())
+                reproduction_now = notes_text()
                 try:
                     work = self.controller.begin_manual_http_list(owner_guard=self.guard.check)
                     self.widget = None
                     dialog.close()
                     self._submit(work, "Lecture des archives locales…", lambda rows: self.present(
                         archives=rows, selected_names=selected_now, permitted=permitted_now,
+                        reproduction=reproduction_now,
                     ))
                 except Exception:
                     self.finish("Catalogue des archives indisponible.")
@@ -205,7 +247,8 @@ class _DossierDialog:
         if self.stack.get_visible_child_name() != self.view.route or not self.current():
             self.close()
 
-    def choose(self, selected, identity_wide, global_journal, *, manual_http_capture_id=None):
+    def choose(self, selected, identity_wide, global_journal, *, manual_http_capture_id=None,
+               configuration_confirmed=False, reproduction_notes=None):
         Gtk = self.Gtk
         self.controller.invalidate()
         chooser = Gtk.FileChooserNative.new("Enregistrer le dossier agents", self.window,
@@ -236,6 +279,7 @@ class _DossierDialog:
                 serial, work = self.controller.begin_prepare(destination=Path(path), selected=selected,
                     identity_wide_confirmed=identity_wide, global_journal_confirmed=global_journal,
                     manual_http_capture_id=manual_http_capture_id,
+                    configuration_confirmed=configuration_confirmed, reproduction_notes=reproduction_notes,
                     owner_guard=self.guard.check)
                 self._submit(work, "Préparation du dossier…",
                     lambda result: self.review(self.controller.accept_prepared(serial, result)),

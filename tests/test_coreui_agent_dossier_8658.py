@@ -259,6 +259,15 @@ class Widget:
     def set_sensitive(self, value):
         self.sensitive = value
 
+    def get_sensitive(self):
+        return self.sensitive
+
+    def set_expanded(self, value):
+        self.expanded = value
+
+    def set_min_content_height(self, height):
+        self.height = height
+
     def close(self):
         self.closed = True
         if "response" in self.handlers:
@@ -285,6 +294,14 @@ class Widget:
 
     def set_text(self, text):
         self.text = text
+        if "changed" in self.handlers:
+            self.emit("changed")
+
+    def get_bounds(self):
+        return 0, len(self.text)
+
+    def get_text(self, start, end, _hidden):
+        return self.text[start:end]
 
 
 class Chooser(Widget):
@@ -309,7 +326,7 @@ class Chooser(Widget):
     show = Widget.present
 
 
-Gtk = SimpleNamespace(Box=Widget, CheckButton=Widget, Button=Widget, TextView=Widget,
+Gtk = SimpleNamespace(Box=Widget, CheckButton=Widget, Button=Widget, TextView=Widget, Label=Widget, Expander=Widget,
     ScrolledWindow=Widget, FileChooserNative=Chooser, Orientation=SimpleNamespace(VERTICAL=1),
     WrapMode=SimpleNamespace(WORD_CHAR=1), FileChooserAction=SimpleNamespace(SAVE=1),
     ResponseType=SimpleNamespace(ACCEPT=1))
@@ -549,6 +566,15 @@ def test_diagnostics_dialog_loads_metadata_then_requires_exact_archive_choice(ho
     try:
         assert open_agent_dossier(window, dispatcher.current_view("diagnostics"))
         session = window._agent_dossier_dialog
+        group = next(child for child in children(session.widget) if isinstance(child, Gtk.Expander)
+                     and child.get_label() == "Notes de reproduction")
+        group.set_expanded(True)
+        notes_box = group.get_child()
+        notes_check = notes_box.get_last_child()
+        notes_scroll = notes_box.get_first_child().get_next_sibling()
+        assert not notes_check.get_sensitive()
+        notes_scroll.get_child().get_buffer().set_text("Étape 1\nÉtape 2")
+        notes_check.set_active(True)
         load = next(child for child in children(session.widget) if isinstance(child, Gtk.Button)
                     and child.get_label() == "Lister les archives HTTP manuelles")
         assert calls == []
@@ -574,8 +600,11 @@ def test_diagnostics_dialog_loads_metadata_then_requires_exact_archive_choice(ho
         admissions = []
         session.choose = lambda *args, **kwargs: admissions.append((args, kwargs))
         session.widget.response("continue")
-        assert admissions[0][1] == {"manual_http_capture_id": second.capture_id}
-        assert "captures" in admissions[0][0][0] and calls == ["listed"]
+        assert admissions[0][1] == {
+            "manual_http_capture_id": second.capture_id, "configuration_confirmed": False,
+            "reproduction_notes": "Étape 1\nÉtape 2",
+        }
+        assert {"captures", "reproduction"} <= set(admissions[0][0][0]) and calls == ["listed"]
     finally:
         session = getattr(window, "_agent_dossier_dialog", None)
         if session is not None:
