@@ -165,6 +165,7 @@ def test_diagnostics_exports_uses_only_the_current_mounted_view():
 
 def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
     from cifereca.gui.page_lifecycle_controller import PageLifecycleDispatcher
+    from x11_input import X11Input
 
     reads, pending = [], []
 
@@ -213,6 +214,7 @@ def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
     host = Host()
     plugin = page_module.DiagnosticsPagePlugin().activate(CatalogContext(SelectionBroker(), CatalogTasks()))
     window = Gtk.Window()
+    window.set_default_size(1200, 780)
     host.window = window
     page = plugin._build(host)
     dispatcher = PageLifecycleDispatcher(lambda: True, pytest.fail)
@@ -221,11 +223,22 @@ def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
     dispatcher.show("diagnostics")
     window.set_child(page)
     window.present()
+    device = X11Input()
     try:
         spin_until(page.get_mapped)
         stack = next(node for node in walk(page)
                      if isinstance(node, Gtk.Stack) and node.get_name() == "diagnostics-sections")
-        stack.set_visible_child_name("capture")
+        switcher = next(node for node in walk(page) if isinstance(node, Gtk.StackSwitcher))
+
+        def select_tab(title, name):
+            tab = next(node for node in walk(switcher) if isinstance(node, Gtk.ToggleButton)
+                       and any(isinstance(label, Gtk.Label) and label.get_text() == title
+                               for label in walk(node)))
+            spin_until(lambda: tab.get_mapped() and tab.get_width() > 0)
+            device.click_widget(tab)
+            spin_until(lambda: stack.get_visible_child_name() == name)
+
+        select_tab("Captures", "capture")
         assert not pending and not reads
         assert any(isinstance(node, Gtk.Expander) and node.get_label() == "Archives HTTP et preuves de rejeu"
                    for node in walk(stack.get_visible_child()))
@@ -251,9 +264,29 @@ def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
         assert [line.split(" · ", 1)[0] for line in results.get_text().splitlines()] == [
             "ui.page.fixture", "ui.page.other", "Trace HTTP",
         ]
-        stack.set_visible_child_name("journals")
+        select_tab("Journaux", "journals")
         assert results.get_text() == ""
+        select_tab("Captures", "capture")
+        assert len(pending) == 2
+        device.click_widget(button)
+        spin_until(lambda: len(pending) == 3)
+        third = pending[-1]
+        select_tab("Journaux", "journals")
+        assert third.cancelled
+        select_tab("Captures", "capture")
+        assert len(pending) == 3
+        device.click_widget(button)
+        spin_until(lambda: len(pending) == 4)
+        third.complete()
+        while GLib.MainContext.default().iteration(False):
+            pass
+        assert not button.get_sensitive()
+        assert results.get_text() == "Lecture du catalogue…"
+        pending[-1].complete()
+        spin_until(button.get_sensitive)
+        assert "Trace HTTP" in results.get_text()
     finally:
+        device.close()
         dispatcher.dispose()
         plugin.deactivate()
         window.destroy()

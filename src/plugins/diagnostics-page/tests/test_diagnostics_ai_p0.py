@@ -1251,7 +1251,8 @@ def test_broker_total_exposes_incomplete_24_event_page_through_report():
         def events(self, **kwargs):
             row = super().events(**kwargs)
             row["events"] = [
-                {"event_id": f"ref-{i}", "message": "ok"} for i in range(24)
+                {"source": "journal", "severity": "error", "status": "failed"}
+                for _ in range(24)
             ]
             row["total"] = 500
             return row
@@ -1259,6 +1260,7 @@ def test_broker_total_exposes_incomplete_24_event_page_through_report():
     model = FakeLLM(remote=True)
     preview = prepare_analysis(model, PagedBroker([]))
     assert preview["count"] == 24
+    assert preview["bytes"] == len(preview["prompt"].encode("utf-8")) <= 3000
     assert preview["total_available"] == 500
     assert preview["sample_truncated"] is True
     assert "500 événements disponibles" in preview["limitations"]
