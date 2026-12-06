@@ -488,6 +488,8 @@ class DiagnosticsPagePlugin:
         if broker is None:
             raise RuntimeError("plugin Diagnostics non activé")
         journal_available = callable(getattr(broker, "export_raw_journal", None))
+        vault = self.context.broker("capture.vault")
+        manual_catalog = getattr(vault, "manual_capture_catalog", None)
 
         # Rebuilding a page revokes file actions belonging to its old widgets.
         # The shared Core capture itself deliberately remains untouched.
@@ -535,44 +537,60 @@ class DiagnosticsPagePlugin:
         reports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for key, title, content in (
             ("journals", "Journaux", journals_tab),
-            ("capture", "Perfs", capture_tab),
+            ("capture", "Captures" if callable(manual_catalog) else "Perfs", capture_tab),
             ("system", "État système", system_tab),
             ("reports", "Rapports et vérifications", reports_tab),
         ):
             sections.add_titled(content, key, title)
         open_dossier = getattr(host, "open_agent_dossier", None)
         dismiss_dossier = getattr(host, "dismiss_agent_dossier", None)
+        dossier_button = catalog = page_view = None
         if callable(open_dossier) and callable(dismiss_dossier):
             exports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
             dossier_button = Gtk.Button(label="Dossier agents…", halign=Gtk.Align.START)
             dossier_button.set_sensitive(False)
             exports_tab.append(dossier_button)
             sections.add_titled(exports_tab, "exports", "Exports")
-            dossier_view = None
-
-            def clear_dossier_view(*_args):
-                nonlocal dossier_view
-                previous, dossier_view = dossier_view, None
-                dossier_button.set_sensitive(False)
-                if previous is not None:
-                    dismiss_dossier(previous)
-
-            def show_dossier_view(view):
-                nonlocal dossier_view
-                clear_dossier_view()
-                if view.is_current() and self._page_root is page_root and self.diagnostics is broker:
-                    dossier_view = view
-                    dossier_button.set_sensitive(True)
 
             def request_dossier(_button):
-                if (dossier_view is not None and dossier_view.is_current()
-                        and self._page_root is page_root and self.diagnostics is broker):
-                    if not open_dossier(dossier_view):
-                        host.toast("Dossier agents indisponible pour cette vue")
+                if current_view() and not open_dossier(page_view):
+                    host.toast("Dossier agents indisponible pour cette vue")
 
             dossier_button.connect("clicked", request_dossier)
+
+        if dossier_button is not None or callable(manual_catalog):
+            def current_view():
+                return (page_view is not None and page_view.is_current()
+                        and self._page_root is page_root and self.diagnostics is broker)
+
+            def clear_view(*_args):
+                nonlocal page_view
+                previous, page_view = page_view, None
+                if catalog is not None:
+                    catalog.invalidate()
+                if dossier_button is not None:
+                    dossier_button.set_sensitive(False)
+                    if previous is not None:
+                        dismiss_dossier(previous)
+
+            def show_view(view):
+                nonlocal page_view
+                clear_view()
+                page_view = view
+                if dossier_button is not None:
+                    dossier_button.set_sensitive(current_view())
+
+            if callable(manual_catalog):
+                from diagnostics_capture_catalog import ManualCaptureCatalog
+
+                catalog = ManualCaptureCatalog(
+                    capture_tab, read=manual_catalog, tasks=self.tasks, gtk=Gtk, glib=GLib,
+                    current=lambda: current_view() and page_root.get_mapped()
+                    and sections.get_visible_child_name() == "capture",
+                )
+                page_root.connect("unmap", lambda *_: catalog.invalidate())
             page_root.cifereca_page_lifecycle_v1 = PageLifecycleV1(
-                clear_dossier_view, show_dossier_view, clear_dossier_view,
+                clear_view, show_view, clear_view,
             )
         sections.set_visible_child_name("journals")
         switcher = Gtk.StackSwitcher()
@@ -813,11 +831,16 @@ class DiagnosticsPagePlugin:
             folder=_readable_raw_export_folder, include_binary=journals_include_binary,
         )
 
-        vault = self.context.broker("capture.vault")
         if callable(getattr(vault, "archive_http_trace", None)):
             from diagnostics_http_export import HTTPVaultArchive
+            archive_container = journals_tab
+            if catalog is not None:
+                archive_group = Gtk.Expander(label="Archives HTTP et preuves de rejeu")
+                archive_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                archive_group.set_child(archive_container)
+                capture_tab.append(archive_group)
             self._http_vault_archive = HTTPVaultArchive(
-                journals_tab, vault=vault, broker=broker, tasks=self.tasks, host=host,
+                archive_container, vault=vault, broker=broker, tasks=self.tasks, host=host,
                 current=lambda: self._page_root is page_root and self.diagnostics is broker,
                 folder=_readable_raw_export_folder, gtk=Gtk, gio=Gio, glib=GLib,
             )
@@ -1085,6 +1108,8 @@ class DiagnosticsPagePlugin:
             scroll.get_vadjustment().set_value(0)
             if sections.get_visible_child_name() == "capture":
                 render_capture()
+            elif catalog is not None:
+                catalog.invalidate()
 
         sections.connect("notify::visible-child-name", section_changed)
 
