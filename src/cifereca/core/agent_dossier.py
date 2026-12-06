@@ -288,14 +288,33 @@ def prepare_installed_agent_dossier(
 
 
 def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: Path) -> int:
-    """Review a local installed-metadata export and obtain fresh confirmation."""
+    """Review local evidence without starting the Core or activating plugins."""
     plan = None
     active = True
     try:
         destination = destination.absolute()
-        plan = prepare_installed_agent_dossier(
-            selected, destination=destination, is_current=lambda: active,
-        )
+        if "journal" in selected:
+            from ..paths import log_file
+            from .diagnostic_journal import export_raw_journal
+
+            chosen = select_agent_dossier_sections(
+                ("versions", "contracts", "journal"), selected=selected,
+            )
+            if input(
+                "Le journal brut est global (toutes les identités) et peut contenir des credentials. "
+                "Saisir JOURNAL pour autoriser sa lecture locale : "
+            ) != "JOURNAL":
+                print('{"status":"cancelled"}')
+                return 2
+            plan = prepare_runtime_agent_dossier(
+                authorized=chosen, selected=chosen, destination=destination,
+                is_current=lambda: active, global_journal_authorized=True,
+                read_global_journal=lambda: export_raw_journal(log_file(create=False)),
+            )
+        else:
+            plan = prepare_installed_agent_dossier(
+                selected, destination=destination, is_current=lambda: active,
+            )
         review = plan.review()
         print(json.dumps(review, ensure_ascii=True, sort_keys=True, indent=2))
         # The random review ID binds the response to this invocation, even
@@ -384,10 +403,10 @@ def _status_json_value(value):
     raise TypeError("invalid status value")
 
 
-def _journal_section(diagnostics):
+def _journal_section(read_global_journal):
     # The canonical raw export is global, never an identity/account filter.
     try:
-        raw = diagnostics.export_raw_journal()
+        raw = read_global_journal()
     except ValueError as exc:
         if str(exc) in ("journal_empty", "journal_export_limit"):
             return "unavailable", {}
@@ -470,7 +489,7 @@ def _reproduction_section(notes):
 def prepare_runtime_agent_dossier(
     *, authorized: tuple[str, ...], destination: Path, is_current,
     selected=None, preset=None, identity_id=None, identity_wide_authorized=False,
-    global_journal_authorized=False, status=None, diagnostics=None,
+    global_journal_authorized=False, status=None, diagnostics=None, read_global_journal=None,
     manual_http_capture_id=None, capture_vault=None,
     configuration=None, reproduction_notes=None,
     commit_guard=None,
@@ -490,8 +509,11 @@ def prepare_runtime_agent_dossier(
     if ("context" in chosen and (identity_wide_authorized is not True
             or type(identity_id) is not str or not identity_id or status is None)):
         raise VaultError("agent_dossier_invalid_scope")
-    if "journal" in chosen and (global_journal_authorized is not True or diagnostics is None):
-        raise VaultError("agent_dossier_invalid_scope")
+    if "journal" in chosen:
+        if read_global_journal is None:
+            read_global_journal = getattr(diagnostics, "export_raw_journal", None)
+        if global_journal_authorized is not True or not callable(read_global_journal):
+            raise VaultError("agent_dossier_invalid_scope")
     if "captures" in chosen and (type(manual_http_capture_id) is not str
             or _CAPTURE_ID.fullmatch(manual_http_capture_id) is None or capture_vault is None):
         raise VaultError("agent_dossier_invalid_scope")
@@ -553,7 +575,7 @@ def prepare_runtime_agent_dossier(
     # same authorization generation; their timestamps remain the original ones.
     _require_current(current)
     if "journal" in chosen:
-        sections["journal"] = _journal_section(diagnostics)
+        sections["journal"] = _journal_section(read_global_journal)
     if "captures" in chosen:
         _require_current(current)
         sections["captures"] = _manual_http_capture_section(
