@@ -1790,3 +1790,91 @@ class SearchPreferencesReceiptTest(unittest.TestCase):
             report.symlink_to(target)
             self.assertNotIn("search_preferences_mainwindow_cache_only",
                              module.safe_summary(source)["results"][0])
+
+
+def test_bulk_focus_checkpoint_exports_only_closed_failure_codes():
+    module = _module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        scenario = "diagnostics-1366"
+        report = root / scenario / scenario / "screen.json"
+        report.parent.mkdir(parents=True)
+        source = root / "summary.json"
+        source.write_text(json.dumps([{"scenario": scenario, "returncode": 1}]))
+        codes = ("focus_snapshot", "button_precondition", "window_active",
+                 "other_toplevels", "window_present", "x11_activation",
+                 "grab_focus", "focus_verification", "focus_timeout",
+                 "activation_guard", "xtest_space")
+        for code in codes + (True, 1, None, [], {}, "PRIVATE_TOKEN"):
+            report.write_text(json.dumps({
+                "stage": "P0_2140_bulk_fixture", "bulk_focus_checkpoint": code,
+            }))
+            result = module.safe_summary(source)["results"][0]
+            if type(code) is str and code in codes:
+                assert result["bulk_focus_checkpoint"] == code
+            else:
+                assert "bulk_focus_checkpoint" not in result
+        report.write_text(json.dumps({
+            "stage": "P0_2140_wait_57_errors", "bulk_focus_checkpoint": "grab_focus",
+        }))
+        assert "bulk_focus_checkpoint" not in module.safe_summary(source)["results"][0]
+        source.write_text(json.dumps([{"scenario": scenario, "returncode": 0}]))
+        report.write_text(json.dumps({
+            "stage": "P0_2140_bulk_fixture", "bulk_focus_checkpoint": "grab_focus",
+        }))
+        assert "bulk_focus_checkpoint" not in module.safe_summary(source)["results"][0]
+
+
+def test_bulk_focus_helper_preserves_guards_and_native_exception_checkpoint():
+    import ast
+    from types import SimpleNamespace as NS
+
+    path = ROOT / "e2e/diagnostics_page_probe.py"
+    node = next(node for node in ast.parse(path.read_text()).body
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "_acquire_bulk_keyboard_focus")
+    for scenario in ("unmapped", "insensitive", "foreign_root", "other_window",
+                     "activate", "focus_success", "focus_false", "native_exception"):
+        marks, calls = [], []
+        window = NS(is_active=lambda: scenario not in ("other_window", "activate"),
+                    present=lambda: calls.append("present"))
+
+        def grab():
+            calls.append("grab")
+            if scenario == "native_exception":
+                raise RuntimeError("synthetic")
+
+        button = NS(get_mapped=lambda: scenario != "unmapped",
+                    get_sensitive=lambda: scenario != "insensitive",
+                    get_root=lambda: object() if scenario == "foreign_root" else window,
+                    grab_focus=grab, has_focus=lambda: scenario == "focus_success")
+        gtk = NS(Window=NS(list_toplevels=lambda: (
+            [window, NS(get_mapped=lambda: True)] if scenario == "other_window"
+            else [window]
+        )))
+        namespace = {"Gtk": gtk}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+        acquire = namespace["_acquire_bulk_keyboard_focus"]
+        try:
+            result = acquire(window, button, lambda: calls.append("activate"), marks.append)
+        except RuntimeError:
+            assert scenario == "native_exception"
+            assert marks == ["button_precondition", "window_active", "grab_focus"]
+            assert calls == ["grab"]
+            continue
+        assert scenario != "native_exception"
+        assert result is (scenario == "focus_success")
+        if scenario in ("unmapped", "insensitive", "foreign_root"):
+            assert marks == ["button_precondition"]
+            assert calls == []
+        elif scenario == "other_window":
+            assert marks == ["button_precondition", "window_active", "other_toplevels"]
+            assert calls == []
+        elif scenario == "activate":
+            assert marks == ["button_precondition", "window_active", "other_toplevels",
+                             "window_present", "x11_activation"]
+            assert calls == ["present", "activate"]
+        else:
+            assert marks == ["button_precondition", "window_active", "grab_focus",
+                             "focus_verification"]
+            assert calls == ["grab"]
