@@ -2171,8 +2171,15 @@ class DiagnosticsPagePlugin:
             nonlocal ai_preview, ai_generation
             if ai_preview is None:
                 return
-            current = ai_replay_current
-            if current is not None and not current():
+            replay_current = ai_replay_current
+            token = ai_generation
+
+            def current():
+                return token == ai_generation and (
+                    replay_current is None or replay_current() is True
+                )
+
+            if not current():
                 invalidate_ai()
                 return
             selected = ai_preview
@@ -2180,7 +2187,6 @@ class DiagnosticsPagePlugin:
             ai_send.set_sensitive(False)
             ai_prepare.set_sensitive(False)
             ai_status.set_text("Analyse IA en cours (requête autorisée)…")
-            token = ai_generation
             try:
                 handle = self.tasks.submit(
                     lambda control: analyze_with_consent(
