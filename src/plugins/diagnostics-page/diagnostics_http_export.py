@@ -706,6 +706,9 @@ class ProviderEvidenceArchive:
         self.handle = None
         self.tokens = {}
         self.replay_receipts = {}
+        self.analysis_receipt = None
+        self.analysis_button = None
+        self.on_analysis_revoked = None
         self.receipt_journal = _ProviderReceiptJournal()
         self.rows = gtk.ComboBoxText()
         self.status = gtk.Label(label="Preuves fournisseurs de l’identité active", xalign=0, wrap=True)
@@ -829,6 +832,35 @@ class ProviderEvidenceArchive:
         self.exporter.invalidate()
         if self.bundle_exporter is not None:
             self.bundle_exporter.invalidate()
+        self.clear_replay_analysis()
+
+    def install_replay_analysis(self, container, gtk, *, prepare, revoke):
+        if self.replay_button is None:
+            return
+        self.on_analysis_revoked = revoke
+        self.analysis_button = gtk.Button(label="Prévisualiser l’analyse IA du résultat de rejeu")
+        self.analysis_button.set_sensitive(False)
+        container.insert_child_after(self.analysis_button, self.replay_button)
+
+        def clicked(_button):
+            receipt = self.analysis_receipt
+            token = self._selected()
+            if receipt is None or token != receipt[0]:
+                return
+
+            def current():
+                return self.analysis_receipt is receipt and self._valid(token)
+
+            if current():
+                prepare(receipt[1], current)
+
+        self.analysis_button.connect("clicked", clicked)
+
+    def clear_replay_analysis(self):
+        self.analysis_receipt = None
+        if self.analysis_button is not None:
+            self.analysis_button.set_sensitive(False)
+            self.on_analysis_revoked()
 
     def _controls(self):
         token = self._selected()
@@ -976,10 +1008,11 @@ class ProviderEvidenceArchive:
 
         def execute(control):
             if control.cancelled() or not self._valid(token):
-                return {"outcome": "unknown"}
-            return self.vault.replay_provider_health(
+                return None
+            result = self.vault.replay_provider_health(
                 token.scope, token.capability, token.evidence_ref,
                 token.capture_id, token.generation, confirmed=True)
+            return None if control.cancelled() else result
 
         try:
             self.handle = self.tasks.submit(execute, label="Rejeu local de preuve fournisseur",
@@ -994,27 +1027,31 @@ class ProviderEvidenceArchive:
 
         def completed(handle):
             outcome = "unknown"
+            receipt = None
             try:
                 result = handle.result()
-                outcome = result.get("outcome")
-                if type(outcome) is not str:
-                    outcome = "unknown"
+                if result is None:
+                    raise RuntimeError("cancelled")
+                reported = result.get("outcome")
+                outcome = reported if type(reported) is str and reported in _REPLAY_OUTCOMES else "unknown"
                 message = {
                     "equal": "Rejeu conforme à la référence métier initiale.",
                     "different": "Écart métier au rejeu ; cause non établie.",
                     "inventory_equal": "Inventaire descriptif conforme (identifiants, titres, supports) ; enrichissement non comparé.",
                     "inventory_different": "Écart d’inventaire descriptif ; cause non établie, enrichissement non comparé.",
                 }.get(outcome, "Rejeu non qualifiable : preuve ou parseur insuffisant.")
-                if outcome in ("equal", "different", "inventory_equal", "inventory_different"):
-                    count = result.get("rows")
-                    if type(count) is int and 0 <= count <= 10000:
-                        message += f" {count} ligne(s) comparée(s)."
-                outcome = outcome if outcome in _REPLAY_OUTCOMES else "unknown"
+                count = result.get("rows")
+                if outcome == "unknown" or type(count) is not int or not 0 <= count <= 10000:
+                    count = None
+                if count is not None:
+                    message += f" {count} ligne(s) comparée(s)."
                 reason = _replay_reason(result) if outcome == "unknown" else None
                 if reason is not None:
                     message = "Rejeu non qualifiable : " + _REPLAY_REASONS[reason] + "."
                 emit("terminal", outcome, error=reason,
-                     count=result.get("rows") if outcome != "unknown" else None)
+                     count=count)
+                if token.capability in _RECIPE_LABELS and type(reported) is str and reported == outcome:
+                    receipt = (token, (token.capability, outcome, reason, count))
             except Exception as exc:
                 outcome = "unknown"
                 emit("terminal", "refused", error=_receipt_error(exc))
@@ -1028,7 +1065,10 @@ class ProviderEvidenceArchive:
                 valid = self._valid(token) and self._selected() == token
                 if hasattr(self, "replay_receipts"):
                     if valid:
-                        self.replay_receipts[token] = outcome if outcome in _REPLAY_OUTCOMES else "unknown"
+                        self.replay_receipts[token] = outcome
+                        if self.analysis_button is not None and receipt is not None:
+                            self.analysis_receipt = receipt
+                            self.analysis_button.set_sensitive(True)
                     else:
                         self.refresh()
                 self._controls()
@@ -1041,6 +1081,7 @@ class ProviderEvidenceArchive:
 
     def close(self):
         self.closed = True
+        self.clear_replay_analysis()
         self.exporter.close()
         if self.bundle_exporter is not None:
             self.bundle_exporter.close()

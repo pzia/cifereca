@@ -864,8 +864,54 @@ def prepare_analysis(
     }
 
 
+def prepare_replay_analysis(llm: Any, *, capability: str, outcome: str,
+                            reason: str | None, rows: int | None) -> dict[str, Any]:
+    """Prepare a preview from a local comparison receipt only."""
+    from diagnostics_http_export import _RECIPE_LABELS, _REPLAY_OUTCOMES, _REPLAY_REASONS
+
+    if (type(capability) is not str or capability not in _RECIPE_LABELS
+            or type(outcome) is not str or outcome not in _REPLAY_OUTCOMES
+            or (reason is not None and (outcome != "unknown" or type(reason) is not str
+                                       or reason not in _REPLAY_REASONS))
+            or (rows is not None and (outcome == "unknown" or type(rows) is not int
+                                     or not 0 <= rows <= 10000))):
+        raise ValueError("invalid_diagnostics_replay_receipt")
+
+    receipt = {"capability": capability, "outcome": outcome}
+    if reason is not None:
+        receipt["reason"] = reason
+    if rows is not None:
+        receipt["rows"] = rows
+    destination = llm_destination(llm)
+    scope = {
+        "source": "local_replay", "module": "", "severity": "", "since": None,
+        "include_snapshot": False, "include_support_report": False,
+    }
+    prompt = (
+        "Analyse uniquement le résultat synthétique d’un rejeu local hors réseau. "
+        "Propose des hypothèses et des vérifications non destructives. "
+        "Un résultat inventory_* compare uniquement l’inventaire descriptif. "
+        "Un résultat unknown ne permet pas de conclure. Aucun événement à citer.\n"
+        + json.dumps(receipt, sort_keys=True)
+    )
+    provenance = {
+        "count": 0, "structured_count": 0, "manual_lines": 0, "support_fields": 0,
+        "total_available": None, "sample_truncated": False, "source_states": (),
+        "chars": len(prompt), "bytes": _prompt_bytes(prompt), "generated": False,
+        "limitations": "Un résultat de rejeu local. Aucune causalité établie.",
+    }
+    refs = ()
+    approval = _OneUseApproval(_fingerprint(prompt, destination, refs, scope, provenance))
+    return {
+        "prompt": prompt, "destination": destination, "scope": scope,
+        "approval_id": approval.token, "_approval_state": approval,
+        "evidence_refs": refs, **provenance,
+    }
+
+
 def analyze_with_consent(
     llm: Any, preview: Mapping[str, Any], *, approval_id: str, control: Any = None,
+    current: Any = None,
 ) -> dict[str, Any]:
     """No approve token => no LLM call. Does not cache prompts or answers."""
     if not isinstance(preview, Mapping):
@@ -892,6 +938,7 @@ def analyze_with_consent(
         or ("user_log_selected" in scope and scope["user_log_selected"] is not True)
         or type(scope.get("include_snapshot")) is not bool
         or type(scope.get("include_support_report")) is not bool
+        or (scope["source"] == "local_replay" and not callable(current))
     ):
         raise ValueError("explicit_consent_required")
     try:
@@ -905,10 +952,16 @@ def analyze_with_consent(
     if not isinstance(approval_id, str) or approval_id != preview.get("approval_id"):
         raise ValueError("explicit_consent_required")
     gate.consume(approval_id, fingerprint)
-    if control is not None and control.cancelled():
+    if ((current is not None and current() is not True)
+            or (control is not None and control.cancelled())):
         return {"ok": False, "reason": "cancelled"}
+    system = _SYSTEM
+    if scope["source"] == "local_replay":
+        system = ("Réponds en français. Analyse le résultat de comparaison fourni. "
+                  "Sépare observations, hypothèses non prouvées et vérifications non destructives. "
+                  "N’invente ni événements, ni référence, ni cause.")
     response = llm.generate(
-        LLMRequest(prompt, task="generate", system=_SYSTEM, max_output_tokens=384),
+        LLMRequest(prompt, task="generate", system=system, max_output_tokens=384),
         control=control,
     )
     if not response.ok:
