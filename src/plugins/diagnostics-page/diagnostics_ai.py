@@ -87,6 +87,17 @@ def assisted_search_signals(question: str) -> tuple[str, ...]:
     return (matched + codes)[:_MAX_SEARCH_SIGNALS]
 
 
+def _public_log_signals(line: str) -> dict[str, str]:
+    if len(line) > 1024:
+        return {}
+    signals = {}
+    for match in _USER_LOG_TOKEN.finditer(line):
+        key, value = match.group("key", "value")
+        if value in _USER_LOG_SIGNALS[key]:
+            signals[key] = value
+    return signals
+
+
 def read_user_selected_log(path: str) -> dict[str, Any]:
     """Read ONE explicitly selected regular file, once, with strict limits.
 
@@ -121,14 +132,7 @@ def read_user_selected_log(path: str) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     recognized = 0
     for number, line in enumerate(lines, start=1):
-        # Oversized hostile lines are not candidates for token extraction.
-        if len(line) > 1024:
-            continue
-        signals: dict[str, str] = {}
-        for match in _USER_LOG_TOKEN.finditer(line):
-            key, value = match.group("key"), match.group("value")
-            if value in _USER_LOG_SIGNALS[key]:
-                signals[key] = value
+        signals = _public_log_signals(line)
         if not signals:
             continue
         recognized += 1
@@ -349,15 +353,9 @@ _PUBLIC_EVENT_LEVELS = frozenset({
 })
 
 
-def _public_event_row(item: Mapping[str, Any], *, include_message: bool) -> dict[str, str]:
-    """Minimise Core event metadata again at the model transmission edge.
-
-    The real Core emits a closed vocabulary. A malformed or substituted
-    broker must not turn a free-form module, status, source or event ID into
-    a person's name in an LLM prompt. Messages have their separate Core
-    redaction contract and receive full redaction before size limiting.
-    """
-    row: dict[str, str] = {}
+def _public_event_row(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Project Core event provenance and public operational values for the model."""
+    row: dict[str, Any] = {}
     stamp = item.get("timestamp")
     if type(stamp) is str and len(stamp) <= 40:
         try:
@@ -381,6 +379,7 @@ def _public_event_row(item: Mapping[str, Any], *, include_message: bool) -> dict
     for field, allowed in (
         ("severity", _PUBLIC_EVENT_LEVELS),
         ("status", _PUBLIC_EVENT_STATUSES),
+        ("operation", _STRUCTURED_TOP_LEVEL),
     ):
         value = item.get(field)
         if type(value) is str and value.casefold() in allowed:
@@ -393,9 +392,14 @@ def _public_event_row(item: Mapping[str, Any], *, include_message: bool) -> dict
     ):
         # IDs without an attested source and date cannot be cited as evidence.
         row["event_id"] = event_id
+    detail = _public_structured_detail(item.get("detail"))
+    if detail:
+        row["detail"] = detail
     message = item.get("message")
-    if include_message and type(message) is str:
-        row["message"] = message
+    if type(message) is str:
+        signals = _public_log_signals(message)
+        if signals:
+            row["message_signals"] = signals
     return row
 
 
@@ -733,7 +737,7 @@ def prepare_analysis(
     for item in events[:_MAX_EVENTS]:
         if not isinstance(item, Mapping):
             continue
-        row = _public_event_row(item, include_message=not search_signals)
+        row = _public_event_row(item)
         safe = redacted_detail(row)
         candidate = filtered + [safe]
         if _prompt_bytes(header + evidence_body(candidate, [], {})) > _MAX_PROMPT:
