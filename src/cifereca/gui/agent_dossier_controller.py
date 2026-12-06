@@ -10,9 +10,10 @@ from __future__ import annotations
 from pathlib import Path
 from threading import get_ident
 
-from ..core.agent_dossier import prepare_runtime_agent_dossier, select_agent_dossier_sections
+from ..core.agent_dossier import _RUNTIME_MAX_BYTES, prepare_runtime_agent_dossier, select_agent_dossier_sections
 from ..core.capture_vault import VaultError
 from ..core.source_context import source_context_epoch
+from ..plugin_api.capture_vault import CaptureScope, CaptureSummary
 from .page_lifecycle_controller import _coordinates
 
 
@@ -81,8 +82,41 @@ class AgentDossierController:
         self._closed = True
         return cancelled
 
+    def _manual_http_port(self):
+        if self._route != "diagnostics":
+            raise VaultError("agent_dossier_invalid_scope")
+        factory = getattr(self._manager.broker("capture.vault"), "for_plugin", None)
+        port = factory("ui.page.diagnostics") if callable(factory) else None
+        if port is None:
+            raise VaultError("agent_dossier_stale")
+        return port
+
+    def begin_manual_http_list(self, *, owner_guard):
+        self.invalidate()
+        if not self._current():
+            raise VaultError("agent_dossier_stale")
+        vault = self._manual_http_port()
+        serial = self._serial
+
+        def current():
+            return self._serial == serial and self._current()
+
+        def work():
+            if owner_guard(current) is not True:
+                raise VaultError("agent_dossier_stale")
+            scope = CaptureScope()
+            choices = tuple(row for row in vault.sessions(scope)
+                            if type(row) is CaptureSummary and row.scope == scope
+                            and row.state == "completed" and 0 < row.payload_bytes <= _RUNTIME_MAX_BYTES)
+            if owner_guard(current) is not True:
+                raise VaultError("agent_dossier_stale")
+            return choices
+
+        return work
+
     def begin_prepare(self, *, destination: Path, selected=None, preset=None,
                       identity_wide_confirmed=False, global_journal_confirmed=False,
+                      manual_http_capture_id=None,
                       owner_guard=lambda check: check()):
         """Read only admitted producers after the shell obtains scope choices.
 
@@ -100,6 +134,8 @@ class AgentDossierController:
             authorized.append("context")
         if global_journal_confirmed:
             authorized.append("journal")
+        if manual_http_capture_id is not None:
+            authorized.append("captures")
         chosen = select_agent_dossier_sections(tuple(authorized), selected=selected, preset=preset)
         serial = self._serial
 
@@ -117,6 +153,7 @@ class AgentDossierController:
 
         status = self._manager.broker("status") if "context" in chosen else None
         diagnostics = self._manager.broker("diagnostics") if "journal" in chosen else None
+        capture_vault = self._manual_http_port() if "captures" in chosen else None
         identity_id = self._view.identity_id
         allowed = tuple(authorized)
 
@@ -127,6 +164,7 @@ class AgentDossierController:
                 identity_wide_authorized=identity_wide_confirmed,
                 global_journal_authorized=global_journal_confirmed,
                 status=status, diagnostics=diagnostics, commit_guard=commit_guard,
+                manual_http_capture_id=manual_http_capture_id, capture_vault=capture_vault,
             )
             try:
                 review = plan.review()

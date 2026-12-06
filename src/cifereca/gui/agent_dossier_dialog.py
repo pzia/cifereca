@@ -75,25 +75,35 @@ class _DossierDialog:
         dialog.connect("response", callback)
         return dialog
 
-    def present(self):
+    def present(self, *, archives=None, selected_names=("versions", "contracts"), permitted=()):
         Gtk = self.Gtk
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         choices = {}
-        for name, label in (("versions", "Versions Core installées"),
-                            ("contracts", "Contrats et code public Core"),
-                            ("context", "Status : profil entier, tous ses comptes"),
-                            ("journal", "Journal brut global : toutes les identités")):
+        sections = [("versions", "Versions Core installées"),
+                    ("contracts", "Contrats et code public Core"),
+                    ("context", "Status : profil entier, tous ses comptes"),
+                    ("journal", "Journal brut global : toutes les identités")]
+        scopes = [("context", "J’autorise la lecture du Status du profil entier"),
+                  ("journal", "J’autorise la lecture du journal global non expurgé")]
+        picker = None
+        if archives:
+            sections.append(("captures", "Archive HTTP manuelle choisie"))
+            scopes.append(("captures", "J’autorise l’inclusion de cette archive brute globale"))
+            picker = Gtk.DropDown.new_from_strings([
+                "Choisir une archive HTTP",
+                *(f"{row.saved_at} · {self.GLib.format_size(row.payload_bytes)}" for row in archives),
+            ])
+        for name, label in sections:
             choices[name] = Gtk.CheckButton(label=label)
+            choices[name].set_active(name in selected_names)
             box.append(choices[name])
-        choices["versions"].set_active(True)
-        choices["contracts"].set_active(True)
         # Sensitive scopes require independent opt-in, not a preset.
         scope = {}
-        for name, label in (("context", "J’autorise la lecture du Status du profil entier"),
-                            ("journal", "J’autorise la lecture du journal global non expurgé")):
+        for name, label in scopes:
             check = scope[name] = Gtk.CheckButton(label=label)
+            check.set_active(name in permitted)
             box.append(check)
-            choices[name].set_sensitive(False)
+            choices[name].set_sensitive(check.get_active())
             if name == "context" and not self.view.identity_id:
                 check.set_sensitive(False)
 
@@ -106,6 +116,24 @@ class _DossierDialog:
                     choices[section].set_active(False)
 
             check.connect("toggled", toggled)
+
+        load_archives = None
+        if self.view.route == "diagnostics":
+            if picker is not None:
+                box.append(picker)
+                scope["captures"].set_sensitive(False)
+
+                def archive_changed(*_):
+                    self.controller.invalidate()
+                    scope["captures"].set_active(False)
+                    scope["captures"].set_sensitive(1 <= picker.get_selected() <= len(archives))
+
+                picker.connect("notify::selected", archive_changed)
+            elif archives is None:
+                load_archives = Gtk.Button(label="Lister les archives HTTP manuelles")
+                box.append(load_archives)
+            else:
+                box.append(Gtk.Label(label="Aucune archive HTTP terminée de 16 Mio au plus", xalign=0))
 
         def changed(*_):
             if self.widget is dialog and self.current():
@@ -138,14 +166,38 @@ class _DossierDialog:
                 self.finish("Aucune section sélectionnée.")
                 return
             try:
-                self.choose(names, scope["context"].get_active(), scope["journal"].get_active())
+                archive_id = None
+                if "captures" in names:
+                    index = picker.get_selected()
+                    if not scope["captures"].get_active() or not 1 <= index <= len(archives):
+                        raise VaultError("agent_dossier_invalid_scope")
+                    archive_id = archives[index - 1].capture_id
+                self.choose(names, scope["context"].get_active(), scope["journal"].get_active(),
+                            manual_http_capture_id=archive_id)
             except Exception:
                 self.finish("Sélecteur de destination indisponible.")
 
         dialog = self._dialog("Dossier agents", "Export local uniquement. Les données brutes peuvent "
             "contenir des identifiants et mots de passe. Choisissez les portées et sections avant lecture.",
             "Choisir la destination", selected, box)
-        if self.stack is not None:
+        if load_archives is not None:
+            def list_archives(_button):
+                if self.widget is not dialog or not self.current():
+                    return
+                selected_now = tuple(name for name, item in choices.items() if item.get_active())
+                permitted_now = tuple(name for name, item in scope.items() if item.get_active())
+                try:
+                    work = self.controller.begin_manual_http_list(owner_guard=self.guard.check)
+                    self.widget = None
+                    dialog.close()
+                    self._submit(work, "Lecture des archives locales…", lambda rows: self.present(
+                        archives=rows, selected_names=selected_now, permitted=permitted_now,
+                    ))
+                except Exception:
+                    self.finish("Catalogue des archives indisponible.")
+
+            load_archives.connect("clicked", list_archives)
+        if self.stack is not None and self.stack_signal is None:
             self.stack_signal = self.stack.connect("notify::visible-child-name", self._navigation)
         dialog.present()
 
@@ -153,7 +205,7 @@ class _DossierDialog:
         if self.stack.get_visible_child_name() != self.view.route or not self.current():
             self.close()
 
-    def choose(self, selected, identity_wide, global_journal):
+    def choose(self, selected, identity_wide, global_journal, *, manual_http_capture_id=None):
         Gtk = self.Gtk
         self.controller.invalidate()
         chooser = Gtk.FileChooserNative.new("Enregistrer le dossier agents", self.window,
@@ -183,6 +235,7 @@ class _DossierDialog:
             try:
                 serial, work = self.controller.begin_prepare(destination=Path(path), selected=selected,
                     identity_wide_confirmed=identity_wide, global_journal_confirmed=global_journal,
+                    manual_http_capture_id=manual_http_capture_id,
                     owner_guard=self.guard.check)
                 self._submit(work, "Préparation du dossier…",
                     lambda result: self.review(self.controller.accept_prepared(serial, result)),
