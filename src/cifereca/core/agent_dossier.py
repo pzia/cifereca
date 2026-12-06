@@ -34,6 +34,7 @@ _README = (
     "Les empreintes vérifient les octets, pas l'identité ni la causalité.\n"
     "Le journal brut, si sélectionné, est global (toutes les identités), pas filtré par compte.\n"
     "L'archive HTTP manuelle choisie est globale et ne couvre que les échanges instrumentés.\n"
+    "La configuration couvre les réglages Diagnostics sélectionnés. Les notes de reproduction sont déclaratives.\n"
     "Les données peuvent contenir des credentials : vérifier avant tout partage.\n"
     "Aucun téléchargement, rejeu ou transfert n'est effectué par la composition.\n"
 ).encode("utf-8")
@@ -319,8 +320,9 @@ def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: P
             plan.revoke()
 
 
-_RUNTIME_SECTIONS = _INSTALLED_SECTIONS | {"context", "journal", "captures"}
+_RUNTIME_SECTIONS = _INSTALLED_SECTIONS | {"context", "journal", "captures", "configuration", "reproduction"}
 _RUNTIME_MAX_BYTES = 16 * 1024 * 1024
+_MAX_REPRODUCTION_BYTES = 16 * 1024
 _CAPTURE_ID = re.compile(r"[0-9a-f]{32}\Z")
 _PRESETS = {
     "technical": frozenset({"versions", "contracts", "context"}),
@@ -429,11 +431,48 @@ def _manual_http_capture_section(vault, capture_id, *, include_binary):
     return "partial", {"manual-http-archive.zip": payload}
 
 
+def _diagnostics_configuration_section(config):
+    from ..http_trace import http_capture_include_binary
+    from ..logging_utils import diagnostics_level
+    from .capture_vault_service import DEFAULT_RETENTION_DAYS, DEFAULT_VOLUME_BYTES, validate_retention_policy
+
+    if not callable(getattr(config, "get", None)):
+        return "unavailable", {}
+    try:
+        days, volume = validate_retention_policy(
+            config.get("diagnostics.capture_retention_days", DEFAULT_RETENTION_DAYS),
+            config.get("diagnostics.capture_retention_bytes", DEFAULT_VOLUME_BYTES),
+        )
+        snapshot = {
+            "schema": "cifereca.diagnostics-settings/1",
+            "diagnostics_level_effective": diagnostics_level(),
+            "http_capture_include_binary_configured": http_capture_include_binary(config),
+            "capture_retention_days": days,
+            "capture_retention_bytes": volume,
+        }
+    except Exception:
+        return "unavailable", {}
+    return "partial", {"diagnostics-settings.json": json.dumps(snapshot, sort_keys=True).encode("utf-8")}
+
+
+def _reproduction_section(notes):
+    if type(notes) is not str or len(notes) > _MAX_REPRODUCTION_BYTES or not notes.strip() or "\x00" in notes:
+        raise VaultError("agent_dossier_reproduction_invalid")
+    try:
+        payload = notes.encode("utf-8")
+    except UnicodeError:
+        raise VaultError("agent_dossier_reproduction_invalid") from None
+    if len(payload) > _MAX_REPRODUCTION_BYTES:
+        raise VaultError("agent_dossier_reproduction_invalid")
+    return "partial", {"user-notes.txt": payload}
+
+
 def prepare_runtime_agent_dossier(
     *, authorized: tuple[str, ...], destination: Path, is_current,
     selected=None, preset=None, identity_id=None, identity_wide_authorized=False,
     global_journal_authorized=False, status=None, diagnostics=None,
     manual_http_capture_id=None, capture_vault=None,
+    configuration=None, reproduction_notes=None,
     commit_guard=None,
 ) -> _AgentDossierPlan:
     """Compose through existing passive Core ports, not a new collector.
@@ -459,6 +498,11 @@ def prepare_runtime_agent_dossier(
     _require_current(is_current)
     generation = None
     sections = {}
+    if "reproduction" in chosen:
+        sections["reproduction"] = _reproduction_section(reproduction_notes)
+    if "configuration" in chosen:
+        sections["configuration"] = _diagnostics_configuration_section(configuration)
+        _require_current(is_current)
     trace = None
     if "captures" in chosen:
         from ..http_trace import HTTP_TRACE

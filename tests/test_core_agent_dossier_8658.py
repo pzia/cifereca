@@ -77,6 +77,58 @@ def test_dossier_uses_common_budgets_and_preserves_empty_state():
         ]
 
 
+def test_dossier_freezes_selected_settings_and_user_reproduction(tmp_path):
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+    from cifereca.logging_utils import diagnostics_level
+
+    calls = []
+    values = {"diagnostics.http_capture_include_binary": False,
+              "diagnostics.capture_retention_days": 12,
+              "diagnostics.capture_retention_bytes": 16 * 1024 * 1024}
+
+    class Config:
+        def get(self, name, default):
+            calls.append(name)
+            return values[name]
+
+    notes = "  Ouvrir Diagnostics\nObserver l’état.\n"
+    destination = tmp_path / "agents.zip"
+    plan = prepare_runtime_agent_dossier(
+        authorized=("configuration", "reproduction"), preset="all", destination=destination,
+        is_current=lambda: True, configuration=Config(), reproduction_notes=notes,
+    )
+    review = plan.review()
+    assert set(calls) == values.keys()
+    assert not destination.exists()
+    values["diagnostics.capture_retention_days"] = 30
+    _publish_plan(plan, review)
+    with ZipFile(destination) as archive:
+        assert json.loads(archive.read("sections/configuration/diagnostics-settings.json")) == {
+            "schema": "cifereca.diagnostics-settings/1", "diagnostics_level_effective": diagnostics_level(),
+            "http_capture_include_binary_configured": False, "capture_retention_days": 12,
+            "capture_retention_bytes": 16 * 1024 * 1024,
+        }
+        assert archive.read("sections/reproduction/user-notes.txt") == notes.encode("utf-8")
+    assert [row["coverage"] for row in review["manifest"]["sections"]] == ["partial", "partial"]
+
+
+@pytest.mark.parametrize("notes", [None, " ", "trace\0raw", "é" * 8300])
+def test_dossier_invalid_reproduction_is_rejected_before_settings_read(tmp_path, notes):
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    class Config:
+        def get(self, name, default):
+            pytest.fail("invalid notes must be rejected before collecting settings")
+
+    with pytest.raises(VaultError, match="agent_dossier_reproduction_invalid"):
+        prepare_runtime_agent_dossier(
+            authorized=("configuration", "reproduction"), preset="all",
+            destination=tmp_path / "agents.zip", is_current=lambda: True,
+            configuration=Config(), reproduction_notes=notes,
+        )
+    assert not list(tmp_path.iterdir())
+
+
 def _prepare_plan(tmp_path, *, is_current=lambda: True):
     from cifereca.core.agent_dossier import prepare_agent_dossier
 
