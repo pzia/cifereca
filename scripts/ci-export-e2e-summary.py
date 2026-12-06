@@ -677,6 +677,21 @@ def _native_abort_diagnosis(source: Path, scenario: str, code: int) -> dict:
                         name = phase.decode("ascii")
                         if name in _MAINTENANCE_ABORT_PHASES:
                             result["maintenance_native_last_phase"] = name
+        if scenario in {
+            "book-detail-960", "book-detail-1280", "book-detail-1300",
+            "book-detail-1366", "book-detail-1600", "book-detail-1700",
+        }:
+            stages = _BOOK_DETAIL_STAGES | {
+                "preflight", "core_setup", "shutdown",
+                "verify_catalogue_tie_cover_gtk", "verify_first", "verify_second",
+                "start_plugin_scroll", "start_synthetic_plugin_scroll",
+            }
+            prefix = b"CIFERECA_E2E_BOOK_DETAIL_PHASE:"
+            for line in tail.splitlines():
+                if line.startswith(prefix):
+                    phase = line.removeprefix(prefix)
+                    if phase.isascii() and phase.decode("ascii") in stages:
+                        result["book_detail_native_last_phase"] = phase.decode("ascii")
         markers = (
             ("allocator_abort_marker", (b"malloc():", b"double free or corruption",
                                         b"free(): invalid pointer", b"corrupted size vs.")),

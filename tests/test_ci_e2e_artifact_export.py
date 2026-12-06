@@ -696,6 +696,36 @@ class BulkFailureDiagnosisTests(unittest.TestCase):
 
 
 class NativeAbortDiagnosisTests(unittest.TestCase):
+    def test_book_detail_native_checkpoint_requires_abort_and_closed_phase(self):
+        module = _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scenario = "book-detail-1600"
+            folder = root / scenario / scenario
+            folder.mkdir(parents=True)
+            source = root / "summary.json"
+            log = folder / "stderr.log"
+            prefix = "CIFERECA_E2E_BOOK_DETAIL_PHASE:"
+            source.write_text(json.dumps([{"scenario": scenario, "returncode": 134}]))
+            log.write_text(prefix + "preflight\n" + prefix + "verify_second\n"
+                           + prefix + "PRIVATE_TOKEN\n" + "prefix " + prefix + "shutdown\n")
+            out = module.safe_summary(source)["results"][0]
+            self.assertEqual(out["book_detail_native_last_phase"], "verify_second")
+            self.assertEqual(out["native_failure_kind"], "unclassified_native_abort")
+            self.assertNotIn("PRIVATE_TOKEN", repr(out))
+            for stage in ("activation", "callback_other", "core_setup", "shutdown"):
+                log.write_text(prefix + stage + "\n")
+                self.assertEqual(module.safe_summary(source)["results"][0]["book_detail_native_last_phase"], stage)
+            for invalid in ("PRIVATE_TOKEN", "activation extra", "activation\x00", "é"):
+                log.write_text(prefix + invalid + "\n")
+                self.assertNotIn("book_detail_native_last_phase", module.safe_summary(source)["results"][0])
+            log.write_text(prefix + "shutdown\n")
+            for code in (0, 1):
+                source.write_text(json.dumps([{"scenario": scenario, "returncode": code}]))
+                self.assertNotIn("book_detail_native_last_phase", module.safe_summary(source)["results"][0])
+            self.assertEqual(module._native_abort_diagnosis(source, scenario, -6)["book_detail_native_last_phase"], "shutdown")
+            self.assertNotIn("book_detail_native_last_phase", module._native_abort_diagnosis(source, "diagnostics-1366", 134))
+
     def test_only_closed_native_markers_are_published(self):
         module = _module()
         with tempfile.TemporaryDirectory() as tmp:

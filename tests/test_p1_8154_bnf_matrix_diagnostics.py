@@ -70,4 +70,5 @@ def test_missing_or_foreign_restart_report(tmp_path):
         failed_bnf_reason="child_timeout")
     assert receipt.read_title_failure(tmp_path, "bnf-covers-1366", SHA) == {
         "failed_bnf_reason": "report_unavailable"}
-    assert receipt.read_title_failure(tmp_path, "book-detail-1366", SHA) == {}
+    assert receipt.read_title_failure(tmp_path, "book-detail-1366", SHA) == {
+        "failed_generic_report_state": "unavailable"}
