@@ -1699,6 +1699,8 @@ class MainWindow(Adw.ApplicationWindow):
     def _show_library_entries(self, entries: list[dict[str, Any]]) -> None:
         self._library_entries_cache = list(entries)
         self._render_library(entries)
+        if self.view_stack.get_visible_child_name() == "readers":
+            self._render_readers()
         # The independently refreshed Library may now attest a local loan
         # Placement that was unavailable when the loan list first rendered.
         # Rebind that same SourceKey's cover, not only its on-click detail.

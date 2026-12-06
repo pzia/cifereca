@@ -30,6 +30,7 @@ _SCHEMA = "reader-import-ready.v1"
 
 def _named_pin(path, expected_size, expected_digest):
     """Pin a stable named regular file via no-follow parent descriptors."""
+    from .device_usb_import_stream import _hash_exact
     fd = _private_dir(path.parent, private=False)
     try:
         leaf = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
@@ -39,7 +40,7 @@ def _named_pin(path, expected_size, expected_digest):
                     or before.st_mode & 0o077 or before.st_size != expected_size
                     or before.st_nlink not in (1, 2)):
                 raise ValueError("reader_final_file_unverified")
-            digest = sha256(stream.read(expected_size + 1)).hexdigest()
+            digest = _hash_exact(stream, expected_size)
             after = os.fstat(stream.fileno())
             named = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
             if (digest != expected_digest or _file_stamp(before) != _file_stamp(after)
@@ -85,19 +86,31 @@ def _transition(storage, op, witness, status, data, *, context_current, transact
 
 
 def _write_candidate(directory, temporary, content, current):
+    from .device_usb_import_stream import _ReaderStream
+    streamed = type(content) is _ReaderStream
+    if streamed:
+        size, digest = content.entry.size, content.entry.sha256
+    else:
+        size, digest = len(content), sha256(content).hexdigest()
     fd = _private_dir(directory, private=False)
     try:
         if not current():
             raise ValueError("reader_final_context_changed")
+        if streamed:
+            content.check_destination(fd, library=True)
+            content.check_space(0, 1)
         out = os.open(temporary.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                       0o600, dir_fd=fd)
         with os.fdopen(out, "wb") as stream:
-            stream.write(content)
+            if streamed:
+                content.copy(stream, current)
+            else:
+                stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
             written = os.fstat(stream.fileno())
         os.fsync(fd)
-        pin, links = _named_pin(temporary, len(content), sha256(content).hexdigest())
+        pin, links = _named_pin(temporary, size, digest)
         if links != 1 or pin != list(_file_stamp(written)) or not current():
             raise ValueError("reader_final_candidate_changed")
         return pin
@@ -169,19 +182,32 @@ def finalize_staged_reader_import(plan, *, stage_root, content, shared_lock,
     from ..locking import InterProcessLock
     from ..paths import acquisition_lock_file
     from .device_usb_import_staging import _Plan, _source, _stable
-    from .device_usb_inventory_review import _review_bytes
+    from .device_usb_import_stream import _ReaderStream
+    from .device_usb_inventory_review import _review_bytes, _review_epub_stream
+    from .device_usb_managed_scan import MAX_SELECTED_BYTES
     if (type(plan) is not _Plan or not plan._claimed[0]
             or type(shared_lock) is not InterProcessLock
             or shared_lock.path != acquisition_lock_file(create=False)
             or not shared_lock.consumer_current() or not callable(context_current)
             or not callable(transaction_guard) or context_current() is not True
-            or type(content) is not bytes or len(content) != plan.entry.size
-            or sha256(content).hexdigest() != plan.entry.sha256
             or plan.entry.format_hint not in ("epub", "kepub")
             or plan.review.protection != "not_detected"
-            or _review_bytes(content, plan.entry.format_hint) != plan.review
             or _stable(plan.inventory, plan.entry) != plan.operation_id):
         raise ValueError("reader_final_not_admitted")
+    large_content = None
+    if type(content) is _ReaderStream and content.entry is plan.entry and content.lease is shared_lock:
+        content.verify()
+        review = _review_epub_stream(content.stream, plan.entry.format_hint)
+        if not content.current():
+            raise ValueError("reader_final_stream_changed")
+        large_content = content
+    elif (type(content) is bytes and len(content) == plan.entry.size <= MAX_SELECTED_BYTES
+          and sha256(content).hexdigest() == plan.entry.sha256):
+        review = _review_bytes(content, plan.entry.format_hint)
+    else:
+        raise ValueError("reader_final_bytes_unverified")
+    if review != plan.review:
+        raise ValueError("reader_final_review_changed")
     storage = plan.storage
     owner, digest = plan.inventory.identity_id, plan.entry.sha256
     profile = plan.scope.identity_root
@@ -192,7 +218,8 @@ def finalize_staged_reader_import(plan, *, stage_root, content, shared_lock,
             or plan.mountpoint.is_relative_to(profile)):
         raise ValueError("reader_final_profile_unverified")
     def current():
-        return shared_lock.consumer_current() and context_current() is True
+        return (shared_lock.consumer_current() and context_current() is True
+                and (large_content is None or large_content.current()))
     def guard(db):
         # Same durable migration fence as LibraryService's acquisition path.
         migration = db.execute("SELECT value FROM metadata WHERE key=?",
@@ -225,6 +252,8 @@ def finalize_staged_reader_import(plan, *, stage_root, content, shared_lock,
         # Only the selected profile, never an arbitrary caller-supplied path.
         fd = _private_dir(profile, private=False)
         try:
+            if large_content is not None:
+                large_content.check_destination(fd, library=True)
             try:
                 os.mkdir("manual", 0o700, dir_fd=fd)
                 os.fsync(fd)
@@ -247,6 +276,13 @@ def finalize_staged_reader_import(plan, *, stage_root, content, shared_lock,
             or type(final.get("prepared_pin")) is not list or len(final["prepared_pin"]) != 5
             or any(type(n) is not int or n < 0 for n in final["prepared_pin"])):
         raise ValueError("reader_final_journal_unverified")
+    if large_content is not None:
+        fd = _private_dir(target_dir, private=False)
+        try:
+            large_content.check_destination(fd, library=True)
+            large_content.check_space(0, 0)
+        finally:
+            os.close(fd)
     if witness[6] == _PREPARED:
         pin = _expose(temporary, target, final["prepared_pin"], plan.entry.size, digest, current)
         data = dict(data, final=dict(final, pin=pin))
@@ -257,7 +293,8 @@ def finalize_staged_reader_import(plan, *, stage_root, content, shared_lock,
     # The canonical writer performs exact file/scope checks and commits the
     # Artifact/Placement/manual OriginLink + journal status atomically.
     return _commit_reader_manual_placement(storage, library_root=library, path=target,
-        operation_id=op, shared_lock=shared_lock, context_current=current, transaction_guard=guard)
+        operation_id=op, shared_lock=shared_lock, context_current=current,
+        transaction_guard=guard, _reader_stream=large_content)
 
 
 def reader_import_visible(storage, path: Path, operation_id: str) -> bool:

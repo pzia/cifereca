@@ -712,6 +712,13 @@ def main() -> int:
             button.emit("clicked")
             wait(lambda: not dialog.get_mapped())
 
+        def click_response(dialog, label):
+            button = wait(lambda: next((widget for widget in walk(dialog)
+                if isinstance(widget, Gtk.Button) and widget.get_mapped()
+                and widget.get_label() == label), None))
+            button.emit("clicked")
+            wait(lambda: not dialog.get_mapped())
+
         def sync_dialog():
             sync = header("reader-sync-delta")
             wait(sync.get_sensitive)
@@ -945,6 +952,25 @@ def main() -> int:
             report.pop("closed_copy_result", None)
             report["checks"]["native_real_copy_observe_progress_across_navigation"] = True
 
+            second_payload = payload + b"\n"
+            second_digest = sha256(second_payload).hexdigest()
+            second_artifact = "sha256:" + second_digest
+            second_local = root / "second.epub"
+            second_local.write_bytes(second_payload)
+            db.artifact_put({
+                "artifact_id": second_artifact, "sha256": second_digest,
+                "size": len(second_payload), "media_format": "epub",
+                "metadata": {"artifact_kind": "file"},
+            })
+            second_placement = db.placement_put({
+                "artifact_id": second_artifact, "path": str(second_local),
+                "identity_id": "alice", "provider_id": "local",
+                "source_item_id": "reader-book-2", "state": "present", "metadata": {},
+            })
+            second_entry = dict(entry, key="reader-book-2", title="Deuxième livre fictif",
+                                artifact_id=second_artifact, placement_id=second_placement)
+            window._show_library_entries([entry, second_entry])
+
             phase[0] = "native_idempotence"
             stat_before = final.stat()
             sync = header("reader-sync-delta")
@@ -962,17 +988,112 @@ def main() -> int:
             remove.emit("clicked")
             wish_dialog = getattr(window, "_reader_intent_dialog", None)
             assert isinstance(wish_dialog, Adw.MessageDialog)
-            wish_dialog.emit("response", "remove")
+            click_response(wish_dialog, "Enregistrer le souhait")
             assert intent()["desired_state"] == "remove" and final.exists()
             dialog = sync_dialog()
             assert "1 retrait(s)" in dialog.get_body()
             assert final.exists()
-            dialog.emit("response", "sync")
+            click_response(dialog, "Synchroniser")
             wait(lambda: not getattr(window, "_reader_sync_active", False))
             assert not final.exists() and intent()["observed_state"] == "missing"
             assert local.read_bytes() == payload and third.read_bytes() == b"untouched"
             assert db.device_placements(device_id="reader-b") == []
             report["checks"]["native_confirmed_remove_preserves_source_and_third_party"] = True
+
+            phase[0] = "native_second_lot"
+            route = window._route_display_token
+            generation = window._reader_selection_generation
+            assert window.readers_page.select_key("reader-book-2")
+
+            def mapped_keep():
+                found = intent_actions("keep")
+                if len(found) != 1:
+                    return None
+                button = found[0]
+                if not button.get_mapped():
+                    bar = window.readers_page.detail.action_scroll
+                    if button.get_parent() is getattr(bar, "overflow_box", None):
+                        bar.overflow_popover.popup()
+                return button if button.get_mapped() else None
+
+            wait(mapped_keep).emit("clicked")
+            second_intent = db.device_placement_get(device, second_artifact)
+            assert second_intent["desired_state"] == "keep"
+            second_final = target_root / second_intent["target_relative_path"]
+            dialog = sync_dialog()
+            assert "1 envoi(s), 0 retrait(s)" in dialog.get_body()
+            assert not final.exists() and not second_final.exists()
+            click_response(dialog, "Synchroniser")
+            wait(lambda: not getattr(window, "_reader_sync_active", False))
+            assert second_final.read_bytes() == second_payload
+            assert db.device_placement_get(device, second_artifact)["observed_state"] == "present"
+            assert "1 copié(s), 0 retiré(s)" in window._reader_status_label.get_text()
+            assert not final.exists() and intent()["observed_state"] == "missing"
+            assert local.read_bytes() == payload and second_local.read_bytes() == second_payload
+            assert third.read_bytes() == b"untouched"
+            assert window._route_display_token is route
+            assert window._reader_selection_generation == generation
+            report["checks"]["native_second_lot_same_page_and_destination"] = True
+
+            phase[0] = "native_no_delta_after_second_lot"
+            second_stamp = second_final.stat()
+            sync = header("reader-sync-delta")
+            wait(sync.get_sensitive)
+            sync.emit("clicked")
+            wait(lambda: sync.get_sensitive()
+                 and "Aucune opération admissible à confirmer" in window._reader_status_label.get_text())
+            assert getattr(window, "_reader_sync_dialog", None) is None
+            assert not final.exists()
+            assert (second_final.stat().st_ino, second_final.stat().st_mtime_ns) == (
+                second_stamp.st_ino, second_stamp.st_mtime_ns)
+            report["checks"]["native_repeat_after_second_lot_has_no_delta"] = True
+
+            phase[0] = "native_inventory_reopen"
+            files = {"first.epub": payload, "second.kepub.epub": second_payload,
+                     "third.pdf": b"%PDF-1.4 fixture"}
+            for name, content in files.items():
+                (target_root / name).write_bytes(content)
+            inventory = header("reader-existing-inventory")
+            refresh = header("reader-local-refresh")
+            examine = header("reader-usb-dry-run")
+            assert len({button.get_tooltip_text() for button in (inventory, refresh, examine, sync)}) == 4
+            inventory.emit("clicked")
+            first_inventory = dialog_with_heading("Livres présents sur la liseuse")
+            assert "4 fichier(s)" in first_inventory.get_body()
+            refresh.emit("clicked")
+            assert first_inventory.get_mapped()
+            click_response(first_inventory, "Fermer")
+            examine.emit("clicked")
+            wait(lambda: examine.get_sensitive() and "Aperçu USB" in window._reader_status_label.get_text())
+            inventory.emit("clicked")
+            new_inventory = dialog_with_heading("Livres présents sur la liseuse", exclude=first_inventory)
+            assert "4 fichier(s)" in new_inventory.get_body()
+            click_response(new_inventory, "Fermer")
+            assert all((target_root / name).read_bytes() == content for name, content in files.items())
+            report["checks"]["native_inventory_after_refresh_inspection_and_sync"] = True
+
+            phase[0] = "native_reader_identity_empty"
+            for file in (local, second_local):
+                receipt = core.library.catalog_index_path(file, identity_id="alice", provider_id="local")
+                assert receipt["status"] == "indexed"
+            identities = [identity.identity_id for identity in core.library.identities]
+            reader_route = window._route_display_token
+            window.identity_dropdown.set_selected(identities.index("bob"))
+            assert window._reader_scope_identity == "bob"
+            assert window._reader_device_ids == ("reader-b",)
+            assert window.readers_page.store.get_n_items() == 0
+            assert window.readers_page.selection.get_selected_item() is None
+            wait(lambda: getattr(window, "_library_loaded_generation", None) == window._identity_context_generation)
+            assert not window._reader_items
+            window.identity_dropdown.set_selected(identities.index("alice"))
+            assert window._reader_scope_identity == "alice"
+            assert window.readers_page.store.get_n_items() == 0
+            wait(lambda: getattr(window, "_library_loaded_generation", None) == window._identity_context_generation)
+            assert {item.artifact_id for item in window._reader_items.values()} == {
+                artifact_id, second_artifact,
+            }
+            assert window._route_display_token is reader_route
+            report["checks"]["native_profile_selector_clears_and_reprojects_readers"] = True
 
             # Owner-approved USB fixture: detect two disposable filesystem
             # roots instead of emulating a physical block device/udev. Reuse
@@ -1135,8 +1256,34 @@ def main() -> int:
                 bob_entry = dict(entry, key="bob-reader-book", identity_id="bob",
                                  placement_id=bob_placement)
                 phase[0] = "native_usb_b_profile"
-                switch_profile("bob", bob_entry)
+                receipt = core.library.catalog_index_path(bob_source, identity_id="bob", provider_id="local")
+                assert receipt["status"] == "indexed"
+                delayed = []
+                real_submit = window.runner.submit
+
+                def hold_library(label, work, *callbacks, **kwargs):
+                    if kwargs.get("kind") == "library":
+                        ok, err = callbacks
+                        return real_submit(label, work, lambda rows: delayed.append((ok, rows)), err, **kwargs)
+                    return real_submit(label, work, *callbacks, **kwargs)
+
+                with patch.object(window.runner, "submit", side_effect=hold_library):
+                    window.refresh_library(False)
+                    wait(lambda: delayed)
+                old_callback, old_rows = delayed.pop()
+                assert {row["identity_id"] for row in old_rows} == {"alice"}
+                active_route = window._route_display_token
+                window.identity_dropdown.set_selected(identities.index("bob"))
+                assert window._reader_scope_identity == "bob"
+                assert not window._reader_items
+                old_callback(old_rows)
+                assert not window._reader_items
+                wait(lambda: getattr(window, "_library_loaded_generation", None) == window._identity_context_generation)
+                assert window._route_display_token is active_route
+                assert len(window._reader_items) == 1
+                assert next(iter(window._reader_items.values())).placement_id == bob_placement
                 assert window._reader_device_ids == ("reader-b",)
+                report["checks"]["native_profile_selector_ignores_late_alice_library_callback"] = True
                 select_reader("reader-b")
                 assert db.placement_get(bob_placement)["identity_id"] == "bob"
                 phase[0] = "native_usb_b_naming_dialog"

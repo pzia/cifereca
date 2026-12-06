@@ -263,14 +263,14 @@ def test_selector_restricts_intentions_to_selected_device(tmp_path):
     host._reader_device_dropdown.set_selected(1)
     host._reader_device_dropdown.trigger()
     assert host._reader_selected_device_id == "reader-alice-2"
-    assert host.readers_page.rows[0].meta.startswith("À retirer")
+    assert host.readers_page.rows[0].meta.startswith("Souhait : retrait")
     host._reader_filter_dropdown.set_selected(1)
     host._reader_filter_dropdown.trigger()
     assert host.readers_page.rows == []
     host._reader_filter_dropdown.set_selected(2)
     host._reader_filter_dropdown.trigger()
     assert len(host.readers_page.rows) == 1
-    assert "à retirer" in host._reader_status_label.label
+    assert "1 souhait(s) de retrait" in host._reader_status_label.label
 
 
 def test_book_detail_uses_generic_panel_and_exact_current_local_placement(tmp_path):

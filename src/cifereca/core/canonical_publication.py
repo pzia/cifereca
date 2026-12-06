@@ -518,7 +518,7 @@ class ManualReaderPublication:
 
 def _commit_reader_manual_placement(
     storage, *, library_root, path, operation_id, shared_lock,
-    context_current, transaction_guard,
+    context_current, transaction_guard, _reader_stream=None,
 ):
     """Private B-commit for an already journaled independent reader copy.
 
@@ -529,6 +529,8 @@ def _commit_reader_manual_placement(
     """
     from ..locking import InterProcessLock
     from ..paths import acquisition_lock_file
+    from .device_usb_import_stream import _ReaderStream, _reader_stream_size
+    from .device_usb_managed_scan import MAX_SELECTED_BYTES
 
     def current():
         return (type(shared_lock) is InterProcessLock
@@ -565,11 +567,20 @@ def _commit_reader_manual_placement(
         fmt, size = source["format_hint"], source["size"]
         if (data.get("schema") != "reader-import-ready.v1"
                 or source["identity_id"] != owner or source["sha256"] != digest
-                or type(size) is not int or not 0 < size <= 16 * 1024 * 1024
+                or type(size) is not int or size <= 0
                 or fmt not in ("epub", "kepub") or source["observed_format"] != "epub"
                 or source["protection"] != "not_detected"
                 or type(digest) is not str or len(digest) != 64
                 or any(c not in "0123456789abcdef" for c in digest)):
+            raise ValueError("reader_publication_source_unverified")
+        if size > MAX_SELECTED_BYTES and (
+            not _reader_stream_size(size, fmt)
+            or type(_reader_stream) is not _ReaderStream or _reader_stream.lease is not shared_lock
+            or _reader_stream.operation_id != operation_id
+            or _reader_stream.entry.size != size or _reader_stream.entry.sha256 != digest
+            or _reader_stream.entry.relative_path != source["relative_path"]
+            or _reader_stream.entry.format_hint != fmt or not _reader_stream.current()
+        ):
             raise ValueError("reader_publication_source_unverified")
         coordinates = (owner, source["device_id"], source["fingerprint"],
                        source["relative_path"], digest, size, fmt)

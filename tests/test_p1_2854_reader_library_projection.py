@@ -59,7 +59,7 @@ def test_old_sqlite_present_never_claims_current_device_presence():
     assert row.current_presence == "unknown"
     assert row.last_known == "present"
     assert row.last_observed_at == 1600000000
-    assert row.label == "À mettre · présence à vérifier"
+    assert row.label == "Souhait : présence · dernier état : présent (à revérifier)"
     assert "confidential" not in repr(snapshot)
 
 
