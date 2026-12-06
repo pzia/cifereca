@@ -1050,6 +1050,43 @@ def _opening_source_phase_outcomes(self, accounts, outcomes, reasons, failed_con
     }
 
 
+def _record_opening_identity_receipt(logger, *, run_id, identity_id, status, detail):
+    """Publish the persisted identity phase through the existing canonical journal."""
+    from ..diagnostic_task_context import diagnostic_task_reference
+    from ..diagnostics import _core_journal_record
+    from .diagnostic_source_sync import CANONICAL_EXECUTION_STATUSES
+
+    receipt = detail.get("source_phase_outcomes")
+    fields = {
+        "schema_version": 1,
+        "operation_kind": "opening_sync",
+        "phase": "identity_persisted",
+        "run_ref": run_id,
+        "scope_kind": "identity_run",
+        "identity_id": identity_id,
+        "account_scope": "not_attested",
+        "source_receipt_coverage": "unknown",
+    }
+    if receipt is not None:
+        fields["source_phase_outcomes"] = receipt
+        fields["source_receipt_coverage"] = "truncated" if receipt["truncated"] else "retained_groups"
+    if "error" in detail:
+        fields["identity_failure_code"] = detail["error"]
+    execution = detail.get("canonical_execution")
+    if (type(execution) is dict and set(execution) == set(CANONICAL_EXECUTION_STATUSES)
+            and all(type(count) is int and count >= 0 for count in execution.values())):
+        fields["canonical_execution"] = execution
+    reference = diagnostic_task_reference()
+    if reference is not None:
+        fields["task_ref"] = reference
+    severity = {"partial": logging.WARNING, "failed": logging.ERROR}.get(status, logging.INFO)
+    outcome = {"success": "réussie", "partial": "partielle", "failed": "échouée"}.get(status, "inconnue")
+    message = f"Synchronisation d’ouverture · phase identité {outcome}"
+    logger.log(severity, "%s", message, extra=_core_journal_record(
+        "SYNC", "opening sync identity", status, message, fields,
+    ))
+
+
 def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None=None, *, deep: bool=False, logger) -> dict[str, Any]:
     from ..brokers import SynchronizationBrokerImpl
     from ..plugin_api import Cancelled
@@ -1590,6 +1627,13 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
             "started_at": started, "finished_at": finished, "new_acquisitions": new_acquisitions,
             "attention_required": attention, "errors": errors, "detail": detail,
         })
+        try:
+            _record_opening_identity_receipt(
+                logger, run_id=run_id, identity_id=identity.identity_id, status=status, detail=detail,
+            )
+        except Exception:
+            # A diagnostic observer must never change a persisted sync outcome.
+            pass
         summary = {"identity_id": identity.identity_id, "label": identity.label, "status": status,
                    "new_acquisitions": new_acquisitions, "attention_required": attention, "errors": errors, **detail}
         summaries.append(summary)
