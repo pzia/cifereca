@@ -21,7 +21,7 @@ from threading import Event, RLock
 from .capture_key import CaptureKey
 from .periodic import PeriodicCoordinator
 from .capture_vault import EncryptedCaptureVault, VaultError, MAX_FILE, MAX_SESSIONS
-from ..plugin_api.capture_vault import CaptureScope, CaptureSummary, CapturedSession
+from ..plugin_api.capture_vault import CaptureCatalogEntry, CaptureScope, CaptureSummary, CapturedSession
 
 _ALLOWED = frozenset(("ui.page.browser-recorder", "ui.page.diagnostics"))
 _STATES = frozenset(("recording", "completed", "interrupted"))
@@ -438,6 +438,37 @@ class CoreCaptureVault:
         if producer not in _ALLOWED or self._authorize_scope(producer, scope) is not True:
             raise VaultError("vault_scope_denied")
 
+    def _capture_summaries_locked(self, scope, producers, *, include_labels):
+        storage = self._storage
+        if not storage.path.exists() and not storage.path.is_symlink():
+            return ()
+        rows = []
+        fd = storage._open_dir(create=False)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            ids = storage.list_ids()
+            if not ids:
+                return ()
+            key = self._key()
+            pending = storage._reserved_ids(fd) | self._failed_archives.keys()
+            for capture_id in ids:
+                if capture_id in pending:
+                    continue
+                stored = storage.open(capture_id, key)
+                try:
+                    summary = stored.summary
+                    if stored.producer not in producers or summary.scope != scope:
+                        continue
+                    if include_labels:
+                        label, until = _metadata(storage.get_label(capture_id, key))
+                        summary = replace(summary, label=label, pinned_until=until)
+                    rows.append((stored.producer, summary))
+                finally:
+                    storage._release(stored)
+        finally:
+            os.close(fd)
+        return tuple(sorted(rows, key=lambda row: (row[1].saved_at, row[1].capture_id), reverse=True))
+
 
 class _Port:
     def __init__(self, service, producer, *, current=lambda: True):
@@ -491,23 +522,9 @@ class _Port:
         self._check(scope)
         with self._service._lock:
             self._check(scope)
-            ids = self._service._storage.list_ids()
-            if not ids:
-                return ()
-            key = self._service._key()
-            rows = []
-            pending = set(self._service._storage.pending_ids()) | set(self._service._failed_archives)
-            for sid in ids:
-                if sid in pending:
-                    continue
-                stored = self._service._storage.open(sid, key)
-                try:
-                    if stored.producer == self._producer and stored.summary.scope == scope:
-                        label, until = _metadata(self._service._storage.get_label(sid, key))
-                        rows.append(replace(stored.summary, label=label, pinned_until=until))
-                finally:
-                    self._service._storage._release(stored)
-            return tuple(sorted(rows, key=lambda row: (row.saved_at, row.capture_id), reverse=True))
+            return tuple(row for _, row in self._service._capture_summaries_locked(
+                scope, (self._producer,), include_labels=True,
+            ))
 
     def read(self, scope, capture_id):
         return self._read(scope, capture_id)
@@ -582,6 +599,25 @@ class _Port:
 
 class _DiagnosticsPort(_Port):
     """Only Diagnostics can archive the opt-in process-wide HTTP Trace."""
+
+    def manual_capture_catalog(self):
+        scope = CaptureScope()
+        service = self._service
+        recorder = "ui.page.browser-recorder"
+        self._check(scope)
+        with service._lock:
+            self._check(scope)
+            producers = {self._producer}
+            if service._authorize_scope(recorder, scope) is True:
+                producers.add(recorder)
+            rows = service._capture_summaries_locked(scope, producers, include_labels=False)
+            self._check(scope)
+            if recorder in producers and service._authorize_scope(recorder, scope) is not True:
+                producers.remove(recorder)
+            return tuple(
+                CaptureCatalogEntry(producer, row.capture_id, row.state, row.saved_at, row.payload_bytes)
+                for producer, row in rows if producer in producers
+            )
 
     def archive_http_trace(self, *, consented=False):
         if consented is not True:
