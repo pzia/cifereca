@@ -229,3 +229,17 @@ def test_changed_root_fixtures_replay_plugin_consumers_in_pr_ci():
     assert 'plugin_replay" != "none"' in workflow
     assert 'git diff --name-status --no-renames "$BASE_SHA...$HEAD_SHA" -- tests/' in workflow
     assert "plugin_scope_all=true" in workflow
+
+def test_plugin_architecture_guard_runs_even_when_core_is_skipped():
+    source = WORKFLOW.read_text(encoding="utf-8")
+    begin = "      - name: Check Browser Recorder plugin boundary\n"
+    assert source.count(begin) == 1
+    step = source.split(begin, 1)[1].split("\n      - ", 1)[0].strip()
+    assert step.splitlines() == [
+        "if: steps.scope.outputs.plugins == 'true'",
+        "        run: python -m unittest tests.test_ci_plugin_selection.PluginSelectionTests."
+        "test_browser_recorder_modules_have_no_other_plugin_consumers",
+    ]
+    assert source.index("      - uses: actions/setup-python@v6\n") < source.index(begin)
+    assert source.index(begin) < source.index("      - name: Run Core tests\n")
+
