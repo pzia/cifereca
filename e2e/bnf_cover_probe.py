@@ -297,6 +297,7 @@ def main() -> int:
             try:
                 callback()
             except Exception:
+                report["bnf_wait_failure"] = "callback_exception"
                 fail()  # No raw URL, file or token in public failure artifacts.
             return False
         GLib.timeout_add(milliseconds, safe)
@@ -313,6 +314,7 @@ def main() -> int:
             if predicate():
                 then()
             elif monotonic() >= deadline:
+                report["bnf_wait_failure"] = "predicate_timeout"
                 fail()
             else:
                 later(110, poll)

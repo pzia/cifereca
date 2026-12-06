@@ -72,3 +72,19 @@ def test_missing_or_foreign_restart_report(tmp_path):
         "failed_bnf_reason": "report_unavailable"}
     assert receipt.read_title_failure(tmp_path, "book-detail-1366", SHA) == {
         "failed_generic_report_state": "unavailable"}
+
+
+@pytest.mark.parametrize("reason", ["predicate_timeout", "callback_exception"])
+def test_closed_wait_failure(reason):
+    report = dict(git_sha=SHA, status="FAIL", last_stage="first_detail",
+                  bnf_phase="cold", bnf_wait_failure=reason)
+    assert closed_failure(report, SHA)["failed_bnf_wait_failure"] == reason
+    restart_failure(report, "child_timeout")
+    assert "failed_bnf_wait_failure" not in closed_failure(report, SHA)
+
+
+@pytest.mark.parametrize("bad", [None, [], {}, True, "PRIVATE_TOKEN"])
+def test_wait_failure_rejects_untrusted_values(bad):
+    report = dict(git_sha=SHA, status="FAIL", last_stage="first_detail",
+                  bnf_wait_failure=bad)
+    assert "failed_bnf_wait_failure" not in closed_failure(report, SHA)

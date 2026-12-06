@@ -48,6 +48,7 @@ def restart_failure(report, reason, restarted=None, returncode=None):
     report["bnf_failure_reason"] = reason
     report["last_stage"] = "canonical_epub_interprocess_restart"
     report.pop("synthetic_title_failure", None)
+    report.pop("bnf_wait_failure", None)
     if (type(restarted) is dict and restarted.get("git_sha") == report.get("git_sha")
             and restarted.get("status") in ("FAIL", "RUNNING")):
         stage = closed_stage(restarted.get("last_stage"))
@@ -80,6 +81,9 @@ def closed_failure(report, sha):
     reason = report.get("bnf_failure_reason")
     if reason in REASONS:
         result["failed_bnf_reason"] = reason
+    wait_failure = report.get("bnf_wait_failure")
+    if type(wait_failure) is str and wait_failure in ("predicate_timeout", "callback_exception"):
+        result["failed_bnf_wait_failure"] = wait_failure
     code = closed_exit(report.get("bnf_child_exit"))
     if code is not None:
         result["failed_bnf_child_exit"] = code
