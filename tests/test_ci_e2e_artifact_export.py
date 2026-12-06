@@ -1141,10 +1141,14 @@ def test_plugin_scroll_failure_exports_only_closed_fixture_checkpoint():
 
 
 def test_p0_5376_bulk_focus_public_evidence_is_closed_boolean_only():
+    for scenario in ("diagnostics-1366", "diagnostics-large-1600"):
+        _check_bulk_focus_public_evidence(scenario)
+
+
+def _check_bulk_focus_public_evidence(scenario):
     module = _module()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        scenario = "diagnostics-large-1600"
         report = root / scenario / scenario / "screen.json"
         report.parent.mkdir(parents=True)
         source = root / "summary.json"
@@ -1228,6 +1232,53 @@ def test_p0_5376_diagnostics_file_selector_timeout_exports_only_closed_booleans(
 
 class DiagnosticsFocusAndFileChooserPrivacyTests(unittest.TestCase):
     """Execute the closed-evidence guards under unittest discover in CI."""
+
+    def test_bulk_focus_acquisition_preserves_native_guards(self):
+        import ast
+        from types import SimpleNamespace
+
+        path = ROOT / "e2e/diagnostics_page_probe.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "_acquire_bulk_keyboard_focus")
+        windows = []
+        calls = []
+        namespace = {"Gtk": SimpleNamespace(Window=SimpleNamespace(list_toplevels=lambda: windows))}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), namespace)
+        acquire = namespace[helper.name]
+        state = SimpleNamespace(active=False, mapped=True, sensitive=True, focused=False)
+        window = SimpleNamespace(is_active=lambda: state.active,
+                                 present=lambda: calls.append("present"))
+        windows.append(window)
+        button = SimpleNamespace(get_mapped=lambda: state.mapped,
+                                 get_sensitive=lambda: state.sensitive,
+                                 get_root=lambda: window,
+                                 grab_focus=lambda: calls.append("grab_focus") or True,
+                                 has_focus=lambda: state.focused)
+        activate = lambda: calls.append("activate")
+        other = SimpleNamespace(get_mapped=lambda: True)
+        windows.append(other)
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, [])
+        windows.remove(other)
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, ["present", "activate"])
+        calls.clear()
+        state.active = True
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, ["grab_focus"])
+        calls.clear()
+        state.focused = True
+        self.assertIs(acquire(window, button, activate), True)
+        self.assertEqual(calls, ["grab_focus"])
+        calls.clear()
+        for attr in ("mapped", "sensitive"):
+            setattr(state, attr, False)
+            self.assertIs(acquire(window, button, activate), False)
+            setattr(state, attr, True)
+        button.get_root = lambda: object()
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, [])
 
     def test_bulk_focus_allowlist_is_enforced(self):
         test_p0_5376_bulk_focus_public_evidence_is_closed_boolean_only()

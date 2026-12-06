@@ -141,7 +141,7 @@ def _failed_diagnostic(source: Path, scenario: str) -> dict:
         # #5376: a bulk button may fail the 4s real GTK focus retry,
         # independently of the preceding refresh. Exact boolean-only data.
         focus = data.get("bulk_focus_observation")
-        if (scenario == "diagnostics-large-1600"
+        if (scenario in {"diagnostics-1366", "diagnostics-large-1600"}
                 and stage == "P0_2140_bulk_fixture"
                 and type(focus) is dict
                 and set(focus) == {
