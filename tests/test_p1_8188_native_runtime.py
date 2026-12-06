@@ -24,6 +24,8 @@ from tests.test_p1_8188_storage_publication import _write_valid_epub
 
 @pytest.fixture
 def native_service(tmp_path, monkeypatch):
+    # Only canonicalize the disposable test base, never a product root.
+    tmp_path = tmp_path.resolve(strict=True)
     for key in ('DATA', 'CACHE', 'CONFIG', 'STATE'):
         monkeypatch.setenv('XDG_'+key+'_HOME', str(tmp_path/key.lower()))
     data_dir().chmod(0o700)
@@ -31,6 +33,7 @@ def native_service(tmp_path, monkeypatch):
     config = Config(tmp_path/'config.json')
     library = tmp_path/'library'
     config.set('library.directory', str(library))
+    config.set('kobo_backup.directory', '')
     config.set('identities', [{'id':'alice','label':'Alice','directory_name':'alice'},
                               {'id':'bob','label':'Bob','directory_name':'bob'}])
     config.set('providers.accounts', [])
@@ -301,11 +304,43 @@ def test_large_reader_import_uses_one_canonical_commit(native_service, monkeypat
     assert not lock.exists()
     with InterProcessLock(acquisition_lock_file(), consumer=True):
         assert broker.prepare_existing_import(**request) is None
+    # Separate the exact root guard predicates, without printing paths.
+    # No scope or root authority is replaced; inspect the real broker result.
+    scope = broker._scope("alice", "reader-A")
+    assert scope is not None
+    roots = tuple(dict.fromkeys(
+        path for owner in service.config.identities()
+        for path in stream.configured_identity_roots(
+            service.config, owner["id"])[owner["id"]]
+    ))
+    canonical = {
+        "scope_in_roots": scope.identity_root in roots,
+        "profile_roots": all(path.resolve() == path for path in roots),
+        "data": data_dir(create=False).resolve() == data_dir(create=False),
+        "state": state_dir(create=False).resolve() == state_dir(create=False),
+    }
+    assert all(canonical.values()), canonical
+
+    # A symlinked state root must still fail before opening a stream.
+    alias = reader.parent / "state-alias"
+    alias.symlink_to(state_dir().parent, target_is_directory=True)
+    with monkeypatch.context() as linked:
+        linked.setenv("XDG_STATE_HOME", str(alias))
+        with pytest.raises(ValueError, match="^reader_stream_roots_unverified$"):
+            with stream._open_reader_stream(broker, scope, reader, inventory, entry):
+                pytest.fail("symlinked state root admitted")
+        assert broker.review_existing(**request).status == "stream_unavailable"
+        assert broker.prepare_existing_import(**request) is None
+        assert not service.storage.acquisitions()
+
     # These are disposable fixture roots, not product permission changes.
-    # A group-writable destination or state root must remain inadmissible.
-    for root in (service.library_dir() / "alice", state_dir()):
+    # Prove the specific permission refusal, not an earlier unrelated refusal.
+    for root in (scope.identity_root, state_dir()):
         root.chmod(0o775)
         try:
+            with pytest.raises(ValueError, match="^reader_stage_directory_unverified$"):
+                with stream._open_reader_stream(broker, scope, reader, inventory, entry):
+                    pytest.fail("group-writable root admitted")
             assert broker.review_existing(**request).status == "stream_unavailable"
             assert broker.prepare_existing_import(**request) is None
             assert not service.storage.acquisitions()
