@@ -510,9 +510,11 @@ def prepare_runtime_agent_dossier(
             or type(identity_id) is not str or not identity_id or status is None)):
         raise VaultError("agent_dossier_invalid_scope")
     if "journal" in chosen:
+        if global_journal_authorized is not True:
+            raise VaultError("agent_dossier_invalid_scope")
         if read_global_journal is None:
             read_global_journal = getattr(diagnostics, "export_raw_journal", None)
-        if global_journal_authorized is not True or not callable(read_global_journal):
+        if not callable(read_global_journal):
             raise VaultError("agent_dossier_invalid_scope")
     if "captures" in chosen and (type(manual_http_capture_id) is not str
             or _CAPTURE_ID.fullmatch(manual_http_capture_id) is None or capture_vault is None):
