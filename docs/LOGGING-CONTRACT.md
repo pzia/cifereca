@@ -30,7 +30,7 @@ Ce cadrage ne modifie **pas** la fidélité du journal brut, de la recherche, de
 
 ## Application par les agents
 
-[AGENTS.md](../AGENTS.md) ; [Core](../.agents/roles/core.md) ; [Plugins](../.agents/roles/plugins.md) ; [skill commun](../.agents/skills/cifereca-logging/SKILL.md) ; [frontières](PLUGIN-BOUNDARIES.md).
+[AGENTS.md](../AGENTS.md) ; [Core](../.agents/roles/core.md) ; [CoreUI](../.agents/roles/coreui.md) ; [Plugins](../.agents/roles/plugins.md) ; [skill commun](../.agents/skills/cifereca-logging/SKILL.md) ; [frontières](PLUGIN-BOUNDARIES.md).
 
 Les anciennes descriptions de [DIAGNOSTICS_EVENT_FEED.md](DIAGNOSTICS_EVENT_FEED.md) et de [DIAGNOSTICS_EXPLORER.md](DIAGNOSTICS_EXPLORER.md) documentent le fonctionnement hérité : **elles ne dérogent pas à cette consigne**.
 
