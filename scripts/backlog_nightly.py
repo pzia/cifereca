@@ -303,13 +303,16 @@ def run_pilot(env, current, *, token, stage, clock, now):
         return
     core.require(request["main_sha"] == current, "nightly pilot main drift")
 
+    def require_window():
+        moment = clock()
+        core.require(in_window(moment) and moment.astimezone(ZONE).date().isoformat() == request["date"],
+                     "nightly pilot window elapsed")
+
     def verify():
         core.require(latest_pilot(read) == selection, "nightly pilot selection drift")
         delegation.verify_comment(read, comment)
         core.main_guard(read, current)
-        moment = clock()
-        core.require(in_window(moment) and moment.astimezone(ZONE).date().isoformat() == request["date"],
-                     "nightly pilot window elapsed")
+        require_window()
 
     verify()
     if not enough(read, flow.FLOW_STANDING_MAX_API_REQUESTS):
@@ -326,12 +329,16 @@ def run_pilot(env, current, *, token, stage, clock, now):
     core.require(stage.remote_head(CURSOR) == revision, "nightly pilot cursor drift")
     core.require(enough(read, flow.FLOW_STANDING_MAX_API_REQUESTS),
                  "nightly pilot quota insufficient after claim")
+    # The final remote ref observation may itself cross the closing boundary.
+    require_window()
     fapi = core.WriteAPI(token)
 
     def accept(rows):
         emit("NIGHTLY_FLOW_OBSERVATIONS", results=rows)
         return True
 
+    # No new remote operation between the final admission check and FLUX.
+    require_window()
     result = flow.run_flow(env, current, now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                            engine=core, api=fapi, stage=stage, accept=accept)
     core.require(result["status"] in ("FLOW_CURSOR_PROPOSAL", "FLOW_BUDGET_DEFERRED")

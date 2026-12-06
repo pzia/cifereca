@@ -48,8 +48,11 @@ BACKLOG_DELEGATED_AUTHORITY, modifiée uniquement par le propriétaire.
 Réception de la cohorte historique : #8564/7403581251 (8/8 purgés).
 Le chemin ci-dessous est **inactif tant que le propriétaire n'a pas activé
 `BACKLOG_NIGHTLY_ENABLED=true` après qualification**. Ne pas configurer le
-switch pour un essai non reçu. Aucun PAT, droit Actions supplémentaire,
-dispatch récursif, nouveau workflow ou writer de corpus.
+switch pour un essai non reçu. Le propriétaire doit en outre choisir
+explicitement `BACKLOG_NIGHTLY_MODE=pilot` (premier passage FLUX seul)
+ou `queue` (ordonnanceur général) ; toute autre valeur ou absence refuse
+le départ. Aucun PAT, droit Actions supplémentaire, dispatch récursif,
+nouveau workflow ou writer de corpus.
 
 - Le tick existant H:24 UTC est une opportunité, pas une garantie. L'horloge
   réelle du runner, convertie avec Europe/Paris (DST), autorise le départ
@@ -60,8 +63,8 @@ dispatch récursif, nouveau workflow ou writer de corpus.
   le switch est actif, les anciens jobs mutateurs directs sont exclus,
   y compris fermeture FLUX et dispatch ; le FLUX nominal rattrape par
   curseur. Les audits manuels en lecture seule restent disponibles.
-  Un seul job enchaîne FLUX, revues de purge FLUX, au plus une campagne
-  STOCK, puis revues de purge STOCK. Au plus trois lots délégués par tick
+  En mode `queue` uniquement, un seul job enchaîne FLUX, revues de purge
+  FLUX, au plus une campagne STOCK, puis revues de purge STOCK. Au plus trois lots délégués par tick
   et 12 min de départs ; la limite native de 300 requêtes par lot (360
   pour FLUX V2), les réserves, le quota réel et les gardes restent intacts.
   La mesure en log est le nombre de requêtes REST du port, distinct des
@@ -109,6 +112,60 @@ dispatch récursif, nouveau workflow ou writer de corpus.
   le nouveau main, sans commande locale. Ne pas réécrire les anciennes
   revues ou purger sur main périmé. Aucun rebind automatique n'est admis.
 
+### Pilote FLUX one-shot (après qualification et arbitrage explicite)
+
+Le mode `pilot` n'exécute qu'une invocation native de FLUX V2 (au plus cinq
+candidats, pas nécessairement une mutation). Aucun plan délégué, purge ou
+STOCK ; les trois variables BACKLOG_FLOW_PURGE_ENABLED, BACKLOG_STOCK_ENABLED
+et BACKLOG_STOCK_PURGE_ENABLED doivent valoir exactement false. L'autorité
+FLUX nominale et tous ses gardes restent inchangés.
+
+Le commentaire OWNER immuable sur #8564 doit avoir exactement le format
+ci-dessous (exemple non opérationnel) :
+
+```text
+BACKLOG-NIGHTLY-PILOT v1
+{"main_sha":"<main exact>","date":"<YYYY-MM-DD Paris>"}
+```
+
+La dernière autorisation propriétaire seule est retenue, sans repli. Tout
+plan nocturne propriétaire préexistant est incompatible avec le pilote.
+La date est celle du départ effectif à Paris, dans la fenêtre 03:00–05:40 ;
+un SHA périmé est refusé. Un curseur nightly-cursor-v1 déjà présent interdit
+tout nouveau pilote, quelle que soit sa phase ou la date demandée.
+
+Après vérifications de provenance, de main, de quota et de sélection, le
+bail CAS crée le curseur nocturne avec phase running, reason
+pilot-flux-one-shot et empreinte de l'autorisation. Le reçu CLAIMED atteste
+le bail relu. Les contrôles sont renouvelés après acquisition ; la date
+et l'heure sont revérifiées après la dernière observation distante de la
+ref et immédiatement avant l'appel natif. Un refus ou une perte de reçu
+après acquisition laisse le bail consommé ; aucun second passage, même
+sans mutation attestée. Un retour natif accepté produit DONE, qui atteste
+la consommation, pas nécessairement une mutation de corpus. Une erreur
+ou interruption conserve running ; ne pas effacer le curseur ni basculer
+en queue pour contourner ce marqueur. Toute évolution ultérieure exige
+une décision et une réconciliation distinctes.
+
+Budget : 360 requêtes REST FLUX + 300 observation au plus, réserve de
+quota 20, job 20 min. Les opérations Git sont distinctes. Les événements
+NIGHTLY_PILOT_CLAIMED, NIGHTLY_FLOW_OBSERVATIONS, NIGHTLY_FLOW et
+NIGHTLY_PILOT_DONE, les journaux natifs, les empreintes des refs et les
+compteurs permettent la réception. Le passage est expiré logiquement
+après la fenêtre/date ou consommation du bail ; aucun changement
+automatique de variables ni reprise des writers historiques.
+
+Après arbitrage seulement, vérifier les variables et l'absence de job
+mutateur déjà admis ; sélectionner pilot, mettre les trois switches
+purge/STOCK à false, puis passer BACKLOG_NIGHTLY_ENABLED à true pendant
+que BACKLOG_NIGHTLY_PROBE_ENABLED est encore true. Ensuite seulement,
+passer PROBE_ENABLED à false. Pour revenir à la sonde, mettre
+BACKLOG_NIGHTLY_PROBE_ENABLED à true avant de mettre BACKLOG_NIGHTLY_ENABLED
+à false. Ne jamais laisser les deux switches false pendant cette transition ;
+un job déjà admis n'est pas révoqué rétroactivement. Ne restaurer aucun
+switch de purge/STOCK automatiquement. Aucun switch n'est configuré par
+le présent correctif.
+
 ### Sonde réelle non mutatrice avant activation
 
 Après fusion et réception main, publier sur #8564 un commentaire OWNER immuable
@@ -139,8 +196,8 @@ historique (main_sha exact) reste strict, sans migration implicite. Le
 dernier commentaire OWNER des deux versions est seul sélectionné, sans
 repli si invalide ; une modification ou dérive de sélection est refusée.
 Les plans et demandes mutatrices conservent leurs liaisons SHA exactes.
-Désactiver le switch de sonde après réception avant tout arbitrage writer.
-Aucun switch n'est configuré par cette PR.
+Conserver le switch de sonde jusqu'à l'arbitrage writer, puis respecter
+l'ordre de bascule ci-dessus. Aucun switch n'est configuré par cette PR.
 
 ### Réception nécessaire avant exploitation
 

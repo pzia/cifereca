@@ -533,6 +533,49 @@ def test_pilot_window_elapsed_after_claim_consumes_without_writer(monkeypatch):
     native.assert_not_called()
 
 
+def test_pilot_last_remote_head_crosses_closing_boundary(monkeypatch):
+    native = pilot_ports(monkeypatch)
+    stage = Stage()
+    before = dt.datetime(2026, 12, 4, 4, 39, 59, tzinfo=dt.timezone.utc)
+    after = before + dt.timedelta(seconds=1)
+    moment = before
+    original = stage.remote_head
+
+    def late_remote_head(key):
+        nonlocal moment
+        revision = original(key)
+        if revision is not None:
+            moment = after
+        return revision
+
+    stage.remote_head = late_remote_head
+    with pytest.raises(core.Refusal, match="pilot window elapsed"):
+        nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: moment)
+    assert [s["phase"] for s in stage.writes] == ["running"]
+    core.WriteAPI.assert_not_called()
+    native.assert_not_called()
+    nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    assert len(stage.writes) == 1
+    core.WriteAPI.assert_not_called()
+    native.assert_not_called()
+
+
+def test_pilot_rechecks_window_immediately_before_native_flow(monkeypatch):
+    native = pilot_ports(monkeypatch)
+    stage = Stage()
+    before = dt.datetime(2026, 12, 4, 4, 39, 59, tzinfo=dt.timezone.utc)
+    after = before + dt.timedelta(seconds=1)
+    clock = Mock(side_effect=[before, before, before, before, after])
+    with pytest.raises(core.Refusal, match="pilot window elapsed"):
+        nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=clock)
+    assert [s["phase"] for s in stage.writes] == ["running"]
+    core.WriteAPI.assert_called_once()
+    native.assert_not_called()
+    nightly.run(pilot_env(), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    assert len(stage.writes) == 1
+    native.assert_not_called()
+
+
 def test_missing_nightly_mode_never_defaults_to_general_writer(monkeypatch):
     native = pilot_ports(monkeypatch)
     stage = Stage()
