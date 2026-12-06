@@ -229,3 +229,17 @@ def test_changed_root_fixtures_replay_plugin_consumers_in_pr_ci():
     assert 'plugin_replay" != "none"' in workflow
     assert 'git diff --name-status --no-renames "$BASE_SHA...$HEAD_SHA" -- tests/' in workflow
     assert "plugin_scope_all=true" in workflow
+
+def test_plugin_changes_keep_cross_plugin_guard_outside_full_core():
+    source = WORKFLOW.read_text(encoding="utf-8")
+    # Plugin runtime changes activate the scope even without Core changes.
+    assert "if plugin_runtime_changes; then\n            plugins=true\n          fi" in source
+    assert 'echo "plugins=$plugins"' in source
+    assert 'echo "core_mode=$core_mode"' in source
+    name = "      - name: Check Browser Recorder plugin isolation\n"
+    assert source.count(name) == 1
+    step = source.split(name, 1)[1].split("\n      - name:", 1)[0]
+    assert "if: steps.scope.outputs.plugins == 'true' && steps.scope.outputs.core_mode != 'full'" in step
+    assert "run: python3 -m unittest -v tests.test_ci_plugin_selection.PluginSelectionTests.test_browser_recorder_modules_have_no_other_plugin_consumers" in step
+    assert "continue-on-error" not in step
+    assert (ROOT / "tests/test_ci_plugin_selection.py").is_file()

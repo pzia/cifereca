@@ -317,6 +317,12 @@ jobs:
         if: steps.scope.outputs.httpx_boundary == 'true'
         run: python3 scripts/ci_plugin_httpx_boundary.py
 
+      # Cross-plugin architecture is a Core test over plugin files. Plugin-only
+      # and targeted Core scopes must not miss it; full Core already runs it.
+      - name: Check Browser Recorder plugin isolation
+        if: steps.scope.outputs.plugins == 'true' && steps.scope.outputs.core_mode != 'full'
+        run: python3 -m unittest -v tests.test_ci_plugin_selection.PluginSelectionTests.test_browser_recorder_modules_have_no_other_plugin_consumers
+
       - name: Stream branch cleanup safety tests (local bare Git)
         if: steps.scope.outputs.branch_cleanup == 'true'
         run: |
