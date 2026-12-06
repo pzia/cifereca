@@ -20,6 +20,30 @@ def walk(widget):
         child = child.get_next_sibling()
 
 
+def _observe_native_search_holdings(window, remote, original, outcome, phase, observations):
+    """Observe only the exact synthetic occurrence; never change delivery."""
+    def wrapped(selected_id, item, payload, *, context=None):
+        stage = phase.get("stage")
+        if item is not remote or stage not in ("before_replay", "late_replay"):
+            return original(selected_id, item, payload, context=context)
+        page = window.search_page
+        header = getattr(page.detail, "_last_header_cover", lambda: None)()
+        row = page.selection.get_selected_item()
+        generation = window._search_detail_request_context()
+        observations[f"holdings_{outcome}_{stage}"] = True
+        result = original(selected_id, item, payload, context=context)
+        current = getattr(page.detail, "_last_header_cover", lambda: None)()
+        if stage == "late_replay" and header is not None and current is not None and current is not header:
+            observations["holdings_replaced_header_during_replay"] = True
+            if (row is not None and page.selection.get_selected_item() is row
+                    and window._search_detail_request_context() == generation):
+                observations["holdings_replaced_header_same_context"] = True
+                if header is phase.get("expected_cover"):
+                    observations["holdings_replaced_expected_header"] = True
+        return result
+    return wrapped
+
+
 def verify_local_notice_c_views(window, later, capture, report, complete, *, late_audit=None,
                                 settled_capture=False):
     """One retained C, three completed test Origins, six real GTK list/detail views.
@@ -299,6 +323,8 @@ def verify_local_notice_c_views(window, later, capture, report, complete, *, lat
         callback_patch = state.pop("canonical_native_callback_patch", None)
         if callback_patch is not None:
             callback_patch.stop()
+        for observer in reversed(state.pop("canonical_native_holdings_observers", [])):
+            observer.stop()
         saved_native = state.pop("canonical_native_saved", {})
         for name, value in saved_native.items():
             setattr(window, name, value)
@@ -1758,6 +1784,16 @@ epub_metadata._publish_cover(data, "png")
                                             source_credential=source[2], source_account_id=source[3],
                                             owned=False, downloadable=False, download_url=None, metadata={},
                                         )
+                                        observations = {}
+                                        report["local_c_search_aba_observations"] = observations
+                                        holdings_phase = {"stage": "before_replay"}
+                                        observers = state["canonical_native_holdings_observers"] = []
+                                        for name, outcome in (("_apply_search_detail", "success"),
+                                                              ("_search_detail_error", "error")):
+                                            observer = patch.object(window, name, new=_observe_native_search_holdings(
+                                                window, remote, getattr(window, name), outcome, holdings_phase, observations))
+                                            observer.start()
+                                            observers.append(observer)
                                         # The public plugin port must not return the private
                                         # EPUB proof or a private DocumentRef to Recommendations.
                                         host = _UiHost(window)
@@ -1991,8 +2027,19 @@ epub_metadata._publish_cover(data, "png")
                                                 callback, source_changed = callbacks.pop(retired)
                                                 # A late missing result must not clear the NEW pixels,
                                                 # and an old source event must not rebind the new lease.
+                                                observe_detail = route == "search" and variant == "detail"
+                                                if observe_detail:
+                                                    holdings_phase.update(stage="late_replay", expected_cover=cover)
+                                                    observations["header_same_before_replay"] = (
+                                                        getattr(page.detail, "_last_header_cover", lambda: None)() is cover)
                                                 callback(None)
+                                                if observe_detail:
+                                                    observations["header_same_after_missing"] = (
+                                                        getattr(page.detail, "_last_header_cover", lambda: None)() is cover)
                                                 source_changed()
+                                                if observe_detail:
+                                                    observations["header_same_after_source"] = (
+                                                        getattr(page.detail, "_last_header_cover", lambda: None)() is cover)
                                                 late_count += 1
 
                                                 def after_late():
@@ -2000,6 +2047,20 @@ epub_metadata._publish_cover(data, "png")
                                                     if route == "search":
                                                         report["local_c_stage"] = f"native_epub_exact_search_{variant}_late_aba"
                                                     covers = mapped_covers(variant)
+                                                    if observe_detail:
+                                                        holdings_phase.clear()
+                                                        observations["mapped_header_same_after_idle"] = (
+                                                            len(covers) == 1 and covers[0] is cover)
+                                                        observations["row_same_after_idle"] = (
+                                                            page.selection.get_selected_item() is row)
+                                                        observations["restored_lease_same_after_idle"] = (
+                                                            cover._request is restored)
+                                                        observations["restored_lease_current_after_idle"] = (
+                                                            restored.still_current is True)
+                                                        observations["retired_lease_current_after_idle"] = (
+                                                            retired.still_current is True)
+                                                        observations["texture_same_after_idle"] = (
+                                                            cover.picture.get_paintable() is texture)
                                                     assert len(covers) != 0
                                                     assert len(covers) == 1
                                                     assert covers[0] is cover

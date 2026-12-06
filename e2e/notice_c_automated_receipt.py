@@ -129,6 +129,31 @@ def closed_local_c_failure(report, sha):
     if type(stage) is not str or stage not in stages:
         return {}
     result = {"failed_local_c_stage": stage}
+    if stage == "native_epub_exact_search_detail_late_aba":
+        observations = report.get("local_c_search_aba_observations")
+        if type(observations) is dict:
+            closed = {
+                name: observations[name] for name in (
+                    "holdings_success_before_replay",
+                    "holdings_error_before_replay",
+                    "holdings_success_late_replay",
+                    "holdings_error_late_replay",
+                    "holdings_replaced_header_during_replay",
+                    "holdings_replaced_header_same_context",
+                    "holdings_replaced_expected_header",
+                    "header_same_before_replay",
+                    "header_same_after_missing",
+                    "header_same_after_source",
+                    "mapped_header_same_after_idle",
+                    "row_same_after_idle",
+                    "restored_lease_same_after_idle",
+                    "restored_lease_current_after_idle",
+                    "retired_lease_current_after_idle",
+                    "texture_same_after_idle",
+                ) if type(observations.get(name)) is bool
+            }
+            if closed:
+                result["failed_local_c_search_aba_observations"] = closed
     code = report.get("local_c_failure_code")
     if type(code) is not str or code not in {"assertion", "runtime"}:
         return result
