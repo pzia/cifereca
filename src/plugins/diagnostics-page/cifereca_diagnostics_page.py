@@ -10,7 +10,8 @@ from cifereca.plugin_api import UiPageContribution
 from cifereca.plugin_api.page_lifecycle import PageLifecycleV1
 from cifereca.plugin_api.version_inventory import version_inventory
 from diagnostics_ai import (
-    llm_destination, prepare_analysis, prepare_replay_analysis, analyze_with_consent, export_analysis_json,
+    _MAX_QUESTION_CHARS, analyze_with_consent, assisted_search_signals, export_analysis_json,
+    llm_destination, prepare_analysis, prepare_replay_analysis,
 )
 from diagnostics_explorer import (
     SOURCES, SEVERITIES, PERIODS, PAGE_SIZE, fetch_explorer_page,
@@ -925,6 +926,12 @@ class DiagnosticsPagePlugin:
         )
         ai_notice.set_wrap(True)
         reports_tab.append(ai_notice)
+        ai_question = Gtk.Entry(placeholder_text="Exemple : pourquoi la synchronisation échoue ?",
+                                max_length=_MAX_QUESTION_CHARS)
+        question_label = Gtk.Label(label="Question de recherche assistée (facultative)", xalign=0)
+        question_label.set_mnemonic_widget(ai_question)
+        reports_tab.append(question_label)
+        reports_tab.append(ai_question)
         ai_snapshot = Gtk.CheckButton(
             label="Inclure les diagnostics structurés Core (lecture seule)"
         )
@@ -1987,6 +1994,12 @@ class DiagnosticsPagePlugin:
             except (ValueError, TypeError, IndexError) as exc:
                 ai_status.set_text("Destination IA indisponible : " + type(exc).__name__)
                 return
+            question = ai_question.get_text().strip()
+            search_signals = assisted_search_signals(question)
+            if question and not search_signals:
+                invalidate_ai()
+                ai_status.set_text("Aucun terme technique reconnu. Essayez une opération ou un code HTTP.")
+                return
             ai_generation += 1
             token = ai_generation
             ai_preview = None
@@ -2016,7 +2029,7 @@ class DiagnosticsPagePlugin:
                     since=explorer_since(selected_period),
                     include_snapshot=selected_snapshot,
                     include_support_report=selected_support_report,
-                    manual_log=manual,
+                    manual_log=manual, search_signals=search_signals,
                 )
 
             try:
@@ -2104,6 +2117,10 @@ class DiagnosticsPagePlugin:
             )
             if source_warnings:
                 coverage_warning += "Sources limitées : " + "; ".join(source_warnings) + ". "
+            assisted_search_status = (
+                "La question est représentée par les signaux techniques affichés dans l’aperçu. "
+                if scope.get("assisted_search") else ""
+            )
             ai_status.set_text(
                 f"{locality} · {dest['provider']} · modèle {dest['model']} · "
                 f"hôte {dest['host']} · {preview['count']} événements, "
@@ -2123,6 +2140,7 @@ class DiagnosticsPagePlugin:
                 f"rapport support : {'oui' if scope['include_support_report'] else 'non'} · "
                 f"journal manuel : {'oui' if scope.get('user_log_selected') else 'non'}. "
                 + coverage_warning
+                + assisted_search_status
                 + "Le modèle produit des hypothèses, jamais une preuve."
             )
             ai_input.get_buffer().set_text(preview["prompt"])
@@ -2274,6 +2292,7 @@ class DiagnosticsPagePlugin:
         provider_filter.connect("changed", invalidate_ai)
         ai_snapshot.connect("toggled", invalidate_ai)
         ai_support_report.connect("toggled", invalidate_ai)
+        ai_question.connect("changed", invalidate_ai)
 
         if replay_archive is not None and self.llm is not None:
             def revoke_replay_ai():
