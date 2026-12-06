@@ -16,7 +16,7 @@ from cifereca.diagnostics import Diagnostics
 from cifereca.services import LibraryService
 from cifereca.storage import Storage
 from cifereca.plugins.manager import PluginManager
-from cifereca.paths import data_dir
+from cifereca.paths import data_dir, state_dir
 from cifereca.catalog import LocalCatalog
 from cifereca.core.device_usb_managed_scan import _file_stamp
 from tests.test_p1_8188_storage_publication import _write_valid_epub
@@ -27,6 +27,7 @@ def native_service(tmp_path, monkeypatch):
     for key in ('DATA', 'CACHE', 'CONFIG', 'STATE'):
         monkeypatch.setenv('XDG_'+key+'_HOME', str(tmp_path/key.lower()))
     data_dir().chmod(0o700)
+    state_dir().chmod(0o700)
     config = Config(tmp_path/'config.json')
     library = tmp_path/'library'
     config.set('library.directory', str(library))
@@ -37,7 +38,9 @@ def native_service(tmp_path, monkeypatch):
     service = LibraryService(config, storage, Diagnostics())
     service.select_identity('alice')
     for owner in service.identities:
-        (library/owner.directory_name).mkdir(parents=True, exist_ok=True)
+        profile = library / owner.directory_name
+        profile.mkdir(parents=True, exist_ok=True)
+        profile.chmod(0o700)
     manager = PluginManager(brokers=build_public_brokers(service), disable_plugins=True)
     service.attach_plugin_manager(manager)
     reader = tmp_path/'reader'; reader.mkdir()
@@ -298,7 +301,47 @@ def test_large_reader_import_uses_one_canonical_commit(native_service, monkeypat
     assert not lock.exists()
     with InterProcessLock(acquisition_lock_file(), consumer=True):
         assert broker.prepare_existing_import(**request) is None
-    assert broker.review_existing(**request).status == "review"
+    # These are disposable fixture roots, not product permission changes.
+    # A group-writable destination or state root must remain inadmissible.
+    for root in (service.library_dir() / "alice", state_dir()):
+        root.chmod(0o775)
+        try:
+            assert broker.review_existing(**request).status == "stream_unavailable"
+            assert broker.prepare_existing_import(**request) is None
+            assert not service.storage.acquisitions()
+        finally:
+            root.chmod(0o700)
+
+    # Preserve the broker verdict, but report a bounded reason if review fails.
+    # The broker imports the function from the stream module inside its method.
+    from contextlib import contextmanager
+    import re
+    import stat
+
+    reasons = []
+    original_open = stream._open_reader_stream
+
+    @contextmanager
+    def observed_open(*args, **kwargs):
+        try:
+            with original_open(*args, **kwargs) as content:
+                yield content
+        except (OSError, ValueError, RuntimeError) as exc:
+            reason = exc.args[0] if exc.args else None
+            safe_reason = (reason if isinstance(reason, str)
+                           and re.fullmatch(r"reader_[a-z0-9_]{1,80}", reason)
+                           else None)
+            reasons.append((type(exc).__name__, getattr(exc, "errno", None), safe_reason))
+            raise
+
+    modes = {name: oct(stat.S_IMODE(path.stat().st_mode)) for name, path in (
+        ("data", data_dir(create=False)), ("state", state_dir(create=False)),
+        ("profile", service.library_dir() / "alice"),
+    )}
+    with monkeypatch.context() as observation:
+        observation.setattr(stream, "_open_reader_stream", observed_open)
+        result = broker.review_existing(**request)
+    assert result is not None and result.status == "review", (modes, reasons, result and result.status)
     admission = broker.prepare_existing_import(**request)
     assert admission is not None
     assert not service.storage.acquisitions()
