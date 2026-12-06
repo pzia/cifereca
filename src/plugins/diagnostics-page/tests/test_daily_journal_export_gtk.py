@@ -107,8 +107,9 @@ def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
 
     def read_catalog():
         reads.append(True)
-        return (SimpleNamespace(producer_id="ui.page.browser-recorder", state="completed",
-                                saved_at="2026-12-05T13:00:00+00:00", payload_bytes=512),)
+        return tuple(SimpleNamespace(producer_id=producer, state="completed",
+                                     saved_at="2026-12-05T13:00:00+00:00", payload_bytes=512)
+                     for producer in ("ui.page.fixture", "ui.page.other", "ui.page.diagnostics"))
 
     class CatalogContext(Context):
         def broker(self, name):
@@ -184,7 +185,9 @@ def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
         assert results.get_text() == "Lecture du catalogue…"
         second.complete()
         spin_until(button.get_sensitive)
-        assert results.get_text().startswith("Browser Recorder ·")
+        assert [line.split(" · ", 1)[0] for line in results.get_text().splitlines()] == [
+            "ui.page.fixture", "ui.page.other", "Trace HTTP",
+        ]
         stack.set_visible_child_name("journals")
         assert results.get_text() == ""
     finally:

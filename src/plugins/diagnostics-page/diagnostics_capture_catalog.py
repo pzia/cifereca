@@ -5,10 +5,8 @@ from diagnostics_explorer import local_timestamp_label
 
 
 class ManualCaptureCatalog:
-    _PRODUCERS = {
-        "ui.page.diagnostics": "Trace HTTP",
-        "ui.page.browser-recorder": "Browser Recorder",
-    }
+    # Only this plugin's own producer has a local display label.
+    _PRODUCERS = {"ui.page.diagnostics": "Trace HTTP"}
     _STATES = {
         "completed": "Terminée",
         "recording": "En cours",
@@ -58,7 +56,7 @@ class ManualCaptureCatalog:
             return False
         try:
             lines = [
-                f"{self._PRODUCERS[row.producer_id]} · {local_timestamp_label(row.saved_at)} · "
+                f"{self._PRODUCERS.get(row.producer_id, row.producer_id)} · {local_timestamp_label(row.saved_at)} · "
                 f"{self._STATES[row.state]} · {self.glib.format_size(row.payload_bytes)}"
                 for row in handle.result()
             ]
