@@ -36,6 +36,17 @@ class CapturedSession:
     payload: bytes
 
 
+@dataclass(frozen=True, repr=False)
+class CaptureCatalogEntry:
+    """Metadata of an authorized manual archive, without payload access."""
+
+    producer_id: str
+    capture_id: str
+    state: str
+    saved_at: str
+    payload_bytes: int
+
+
 @runtime_checkable
 class CaptureWriter(Protocol):
     @property
@@ -88,6 +99,13 @@ class DiagnosticsHealthBundleBroker(Protocol):
     def export_provider_health_bundle(self, scope: CaptureScope, selections: tuple,
                                       destination: str, *, confirmed: bool = False,
                                       expected_binary: bool | None = None) -> int: ...
+
+
+@runtime_checkable
+class DiagnosticsCaptureCatalogBroker(Protocol):
+    """Optional read-only index of process-wide, unbound manual archives."""
+
+    def manual_capture_catalog(self) -> tuple[CaptureCatalogEntry, ...]: ...
 
 
 @runtime_checkable

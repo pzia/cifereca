@@ -19,6 +19,72 @@ def service(tmp_path):
                             authorize_scope=lambda p, s: s in (SCOPE_A, SCOPE_B))
 
 
+def test_diagnostics_catalog_lists_only_authorized_manual_capture_metadata(tmp_path):
+    manual = CaptureScope()
+    allowed = {RECORDER, DIAGNOSTICS}
+    core = CoreCaptureVault(tmp_path / "vault", tmp_path / "secrets",
+                            authorize_scope=lambda producer, scope: producer in allowed)
+    try:
+        recorder = core.for_plugin(RECORDER)
+        diagnostics = core.for_plugin(DIAGNOSTICS)
+        assert not hasattr(recorder, "manual_capture_catalog")
+        assert diagnostics.manual_capture_catalog() == ()
+        assert not (tmp_path / "vault").exists() and not (tmp_path / "secrets").exists()
+
+        browser = recorder.begin(manual, "local-recorder", consented=True)
+        browser.save(b"private recorder payload", "completed", force=True)
+        recorder.set_label(manual, browser.capture_id, "private label")
+        http = diagnostics.begin(manual, "local-http", consented=True)
+        http.save(b"private HTTP payload", "completed", force=True)
+        private = diagnostics.begin(SCOPE_A, "private-account-http", consented=True)
+        private.save(b"private account payload", "completed", force=True)
+
+        rows = {row.capture_id: row for row in diagnostics.manual_capture_catalog()}
+        assert set(rows) == {browser.capture_id, http.capture_id}
+        assert rows[browser.capture_id].producer_id == RECORDER
+        assert rows[http.capture_id].producer_id == DIAGNOSTICS
+        assert rows[http.capture_id].state == "completed"
+        assert rows[http.capture_id].payload_bytes == len(b"private HTTP payload")
+        assert all(not hasattr(rows[browser.capture_id], attr)
+                   for attr in ("label", "payload", "source_session_ref", "scope"))
+        assert {row.capture_id for row in diagnostics.sessions(manual)} == {http.capture_id}
+        with pytest.raises(VaultError, match="vault_scope_denied"):
+            diagnostics.read(manual, browser.capture_id)
+
+        allowed.remove(RECORDER)
+        assert [row.capture_id for row in diagnostics.manual_capture_catalog()] == [http.capture_id]
+        (tmp_path / "secrets" / "key").unlink()
+        with pytest.raises(VaultError, match="vault_key_unavailable"):
+            diagnostics.manual_capture_catalog()
+        assert not (tmp_path / "secrets" / "key").exists()
+    finally:
+        core.close()
+
+
+def test_manual_capture_catalog_refuses_revocation_during_scan(tmp_path, monkeypatch):
+    scope = CaptureScope()
+    generation = 1
+    core = CoreCaptureVault(tmp_path / "vault", tmp_path / "secrets",
+                            authorize_scope=lambda _producer, candidate: candidate == scope)
+    try:
+        diagnostics = core.for_activation(DIAGNOSTICS, current=lambda: generation == 1)
+        writer = diagnostics.begin(scope, "local-http", consented=True)
+        writer.save(b"fixture", "completed", force=True)
+        original_open = core._storage.open
+
+        def rebind_after_open(*args, **kwargs):
+            nonlocal generation
+            stored = original_open(*args, **kwargs)
+            generation = 3  # previous identity restored, activation lease still obsolete
+            return stored
+
+        monkeypatch.setattr(core._storage, "open", rebind_after_open)
+        with pytest.raises(VaultError, match="vault_activation_expired"):
+            diagnostics.manual_capture_catalog()
+    finally:
+        core.close()
+
+
 def test_scoped_broker_restart_and_fail_closed_key_loss(tmp_path):
     core = service(tmp_path)
     assert core.for_plugin("provider.fixture") is None

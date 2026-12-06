@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from http.server import ThreadingHTTPServer
+from importlib.util import find_spec
+from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -145,6 +148,92 @@ class EditorialHttpServiceTests(unittest.TestCase):
             changed = EditorialFakeApp(directory, 20261009, rebuild=True)
             self.assertNotEqual(changed.manifest["files"]["optimizer-valid.epub"],
                                 before["optimizer-valid.epub"])
+
+    @unittest.skipUnless(os.environ.get("DISPLAY") and find_spec("gi"), "GTK4/Xvfb runtime required")
+    def test_gtk_criticism_refresh_and_reopened_cache_with_simulated_feed(self):
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import GLib, Gtk
+        from cifereca.plugin_api import BookRef
+        from criticism_page import CriticismPage
+
+        with tempfile.TemporaryDirectory() as tmp, Serving(
+            EditorialFakeApp(Path(tmp) / "service", plugin_scenarios.SEED)
+        ) as server:
+            requests = []
+            response_path = "/criticism/rss.xml"
+
+            def fetch(url):
+                requests.append(url)
+                self.assertEqual(url, PUBLIC_FEED_BASE + "/criticism/rss.xml")
+                _, body = server.fake_fetch(PUBLIC_FEED_BASE + response_path)
+                return url, body
+
+            def submit(operation, **_kwargs):
+                result = operation(SimpleNamespace(cancelled=lambda: False))
+                handle = SimpleNamespace(result=lambda: result, cancel=lambda: None)
+                handle.add_done_callback = lambda done: done(handle)
+                return handle
+
+            book_data = plugin_scenarios.criticism_records()["book"]
+            book = BookRef("simulated-review", book_data["title"], tuple(book_data["authors"]),
+                           identifiers=book_data["identifiers"])
+            host = SimpleNamespace(action_context=lambda: SimpleNamespace(book=book),
+                                   navigate=lambda _route: None)
+            source = FeedSource(PUBLIC_FEED_BASE + "/criticism/rss.xml", fetch=fetch)
+            tasks = SimpleNamespace(submit=submit)
+            primary = Path(tmp) / "primary"
+
+            def open_page(directory):
+                context = SimpleNamespace(
+                    data_directory=directory, config={},
+                    services=lambda *_args, **_kwargs: (SimpleNamespace(service=source),),
+                    broker=lambda name: {"tasks": tasks}[name],
+                )
+                page = CriticismPage().activate(context)
+                self.addCleanup(page.deactivate)
+                page.from_book(host)
+                return page, page.build(host)
+
+            def refresh(page):
+                self.assertTrue(page.view.refresh_button.get_sensitive())
+                page.view.refresh_button.emit("clicked")
+                main_context = GLib.MainContext.default()
+                while main_context.pending():
+                    main_context.iteration(False)
+
+            page, widget = open_page(primary)
+            window = Gtk.Window()
+            self.addCleanup(window.destroy)
+            window.set_child(widget)
+            window.present()
+            self.assertEqual(requests, [])
+            self.assertIsInstance(page.view.results.get_first_child(), Gtk.Label)
+
+            refresh(page)
+            self.assertIsInstance(page.view.results.get_first_child(), Gtk.Box)
+            self.assertEqual(page.store.index.matches_for(book)[0].status, "confirmed")
+            self.assertTrue(page.store.path.is_file())
+            cached, _ = open_page(primary)
+            self.assertIsInstance(cached.view.results.get_first_child(), Gtk.Box)
+            foreign, _ = open_page(Path(tmp) / "foreign")
+            self.assertIsInstance(foreign.view.results.get_first_child(), Gtk.Label)
+            self.assertEqual(len(requests), 1)
+
+            response_path = "/criticism/invalid.xml"
+            refresh(page)
+            self.assertIn("1 source(s) en échec", page.view.status.get_text())
+            after_failure, _ = open_page(primary)
+            self.assertEqual(after_failure.store.index.articles(), cached.store.index.articles())
+            self.assertIsInstance(page.view.results.get_first_child(), Gtk.Box)
+
+            response_path = "/criticism/empty.xml"
+            refresh(page)
+            self.assertIsInstance(page.view.results.get_first_child(), Gtk.Label)
+            cleared, _ = open_page(primary)
+            self.assertEqual(cleared.store.index.articles(), ())
+            self.assertFalse(foreign.store.path.exists())
+            self.assertEqual(len(requests), 3)
 
 
 if __name__ == "__main__":
