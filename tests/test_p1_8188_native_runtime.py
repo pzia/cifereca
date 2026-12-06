@@ -278,6 +278,7 @@ def test_large_reader_import_uses_one_canonical_commit(native_service, monkeypat
     from hashlib import file_digest
     from cifereca.core import device_usb_import_finalization as finalization
     from cifereca.core import device_usb_import_stream as stream
+    from cifereca.core.library_audit_roots import configured_identity_roots
     from cifereca.locking import InterProcessLock
     from cifereca.paths import acquisition_lock_file
 
@@ -310,7 +311,7 @@ def test_large_reader_import_uses_one_canonical_commit(native_service, monkeypat
     assert scope is not None
     roots = tuple(dict.fromkeys(
         path for owner in service.config.identities()
-        for path in stream.configured_identity_roots(
+        for path in configured_identity_roots(
             service.config, owner["id"])[owner["id"]]
     ))
     canonical = {
@@ -491,3 +492,32 @@ def test_large_reader_stream_zip_inflation_boundary(tmp_path, extra_byte):
     with source.open("rb") as file:
         result = _review_epub_stream(file, "epub")
     assert result.status == ("archive_unverified" if extra_byte else "review")
+
+
+def test_reader_stream_uses_restored_root_authority(native_service, monkeypatch):
+    """An import during a fixture patch must not retain its root authority."""
+    from importlib.util import module_from_spec, spec_from_file_location
+    from cifereca.core import device_usb_import_stream as stream, library_audit_roots
+
+    service, _, broker, reader, source, _ = native_service
+    _pad_epub_to(source, 32 * 1024 * 1024)
+    binding = dict(identity_id="alice", device_id="reader-A", mountpoint=reader,
+                   expected_profile_epoch=service._account_context_epoch)
+    inventory = broker.inventory_existing(**binding)
+    entry, = inventory.entries
+    scope = broker._scope("alice", "reader-A")
+    assert scope is not None
+    spec = spec_from_file_location("cifereca.core._reader_stream_import_order_test", stream.__file__)
+    isolated = module_from_spec(spec)
+    with monkeypatch.context() as patched:
+        patched.setattr(library_audit_roots, "configured_identity_roots",
+                        lambda config, owner: {owner: (reader.parent / "stale" / owner,)})
+        spec.loader.exec_module(isolated)
+    # The real root guard must pass; stop at the next guard without disk I/O.
+    def stop_at_disk(fd):
+        raise ValueError("reader_test_disk_boundary")
+    monkeypatch.setattr(isolated, "_direct_disk", stop_at_disk)
+    with pytest.raises(ValueError, match="^reader_test_disk_boundary$"):
+        with isolated._open_reader_stream(broker, scope, reader, inventory, entry):
+            pytest.fail("disk boundary bypassed")
+    assert not service.storage.acquisitions()

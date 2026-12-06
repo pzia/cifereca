@@ -13,7 +13,6 @@ from ..paths import acquisition_lock_file, data_dir, state_dir
 from .device_usb_import_paths import reader_import_operation_for_path, reserved_reader_import_path
 from .device_usb_managed_scan import MAX_SELECTED_BYTES, _capture_reader_entry, _file_stamp
 from .device_usb_mount import _fd_mount_id, _sysfs_is_usb
-from .library_audit_roots import configured_identity_roots
 
 _MIB = 1024 * 1024
 _MAX_STREAM = 64 * _MIB
@@ -235,6 +234,7 @@ class _ReaderStream:
 def _open_reader_stream(broker, scope, mountpoint, inventory, entry, *, lease=None, current=None):
     """Qualify before creating an anonymous spool; the borrowed lease is worker-only."""
     from .device_usb_import_staging import _overlaps, _private_dir, _stable
+    from .library_audit_roots import configured_identity_roots
 
     if not _reader_stream_size(entry.size, entry.format_hint):
         raise ValueError("reader_stream_size_unavailable")
