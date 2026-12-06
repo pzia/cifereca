@@ -327,3 +327,56 @@ def test_native_search_holdings_observer_preserves_delivery(outcome):
     with pytest.raises(RuntimeError, match="fixture failure"):
         wrapped("fixture", remote, payload)
     assert observations == {f"holdings_{outcome}_late_replay": True}
+
+
+@pytest.mark.parametrize("case", ["current", "stale", "foreign_payload", "changed_row",
+                                  "changed_context", "no_replacement", "error", "late_replay"])
+def test_native_search_aba_requires_current_gtk_holdings_delivery(case):
+    import ast
+
+    path = Path(__file__).resolve().parents[1] / "e2e/notice_c_local_views_contract.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = {"_observe_native_search_holdings", "_native_search_holdings_delivered"}
+    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert len(helpers) == 2
+    namespace = {}
+    exec(compile(ast.Module(body=helpers, type_ignores=[]), str(path), "exec"), namespace)
+    remote, cover, replacement, row, payload = (object() for _ in range(5))
+    state = SimpleNamespace(row=row, context=(1, 2, 3, "fixture"))
+    panel = SimpleNamespace(_last_header_cover=lambda: cover)
+    window = SimpleNamespace(
+        search_page=SimpleNamespace(detail=panel, selection=SimpleNamespace(
+            get_selected_item=lambda: state.row)),
+        _search_detail_request_context=lambda: state.context,
+    )
+    delivery = {"payload": payload}
+    phase = {"stage": "late_replay" if case == "late_replay" else "before_replay"}
+    ready = namespace["_native_search_holdings_delivered"]
+    calls = []
+
+    def render(selected_id, item, value, *, context=None):
+        calls.append((selected_id, item, value, context))
+        assert not ready(window, row, cover, delivery)
+        if case != "no_replacement":
+            panel._last_header_cover = lambda: replacement
+        if case == "changed_row":
+            state.row = object()
+        if case == "changed_context":
+            state.context = (2, 2, 3, "fixture")
+
+    wrapped = namespace["_observe_native_search_holdings"](
+        window, remote, render, "error" if case == "error" else "success",
+        phase, {}, delivery=delivery,
+    )
+    # N2 may already have painted; no worker result can arm ABA until
+    # the exact current GTK renderer returns on the same row and context.
+    assert not ready(window, row, cover, delivery)
+    value = object() if case == "foreign_payload" else payload
+    context = (0, 2, 3, "fixture") if case == "stale" else state.context
+    wrapped("fixture", remote, value, context=context)
+    assert calls == [("fixture", remote, value, context)]
+    assert ready(window, row, replacement, delivery) is (case == "current")
+    if case == "current":
+        assert not ready(window, row, cover, delivery)
+        state.context = (2, 2, 3, "fixture")
+        assert not ready(window, row, replacement, delivery)
