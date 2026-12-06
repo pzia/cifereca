@@ -155,6 +155,17 @@ def _failed_diagnostic(source: Path, scenario: str) -> dict:
                     "button_focused", "toplevel_focus_is_button",
                 )
             }
+        focus_checkpoint = data.get("bulk_focus_checkpoint")
+        if (scenario in {"diagnostics-1366", "diagnostics-large-1600"}
+                and stage == "P0_2140_bulk_fixture"
+                and type(focus_checkpoint) is str
+                and focus_checkpoint in {
+                    "focus_snapshot", "button_precondition", "window_active",
+                    "other_toplevels", "window_present", "x11_activation",
+                    "grab_focus", "focus_verification", "focus_timeout",
+                    "activation_guard", "xtest_space",
+                }):
+            result["bulk_focus_checkpoint"] = focus_checkpoint
         chooser = data.get("capture_file_selection_timeout")
         if (scenario == "diagnostics-1366"
                 and type(chooser) is dict

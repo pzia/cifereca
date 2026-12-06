@@ -1790,3 +1790,36 @@ class SearchPreferencesReceiptTest(unittest.TestCase):
             report.symlink_to(target)
             self.assertNotIn("search_preferences_mainwindow_cache_only",
                              module.safe_summary(source)["results"][0])
+
+
+def test_bulk_focus_checkpoint_exports_only_closed_failure_codes():
+    module = _module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        scenario = "diagnostics-1366"
+        report = root / scenario / scenario / "screen.json"
+        report.parent.mkdir(parents=True)
+        source = root / "summary.json"
+        source.write_text(json.dumps([{"scenario": scenario, "returncode": 1}]))
+        codes = ("focus_snapshot", "button_precondition", "window_active",
+                 "other_toplevels", "window_present", "x11_activation",
+                 "grab_focus", "focus_verification", "focus_timeout",
+                 "activation_guard", "xtest_space")
+        for code in codes + (True, 1, None, [], {}, "PRIVATE_TOKEN"):
+            report.write_text(json.dumps({
+                "stage": "P0_2140_bulk_fixture", "bulk_focus_checkpoint": code,
+            }))
+            result = module.safe_summary(source)["results"][0]
+            if type(code) is str and code in codes:
+                assert result["bulk_focus_checkpoint"] == code
+            else:
+                assert "bulk_focus_checkpoint" not in result
+        report.write_text(json.dumps({
+            "stage": "P0_2140_wait_57_errors", "bulk_focus_checkpoint": "grab_focus",
+        }))
+        assert "bulk_focus_checkpoint" not in module.safe_summary(source)["results"][0]
+        source.write_text(json.dumps([{"scenario": scenario, "returncode": 0}]))
+        report.write_text(json.dumps({
+            "stage": "P0_2140_bulk_fixture", "bulk_focus_checkpoint": "grab_focus",
+        }))
+        assert "bulk_focus_checkpoint" not in module.safe_summary(source)["results"][0]
