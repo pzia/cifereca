@@ -97,3 +97,52 @@ def test_refresh_never_prepares_or_sends_an_llm_request_implicitly():
         assert "prepare_ai(" not in source
         assert "send_ai(" not in source
         assert "analyze_with_consent(" not in source
+
+
+
+def _queued_send(replay):
+    """Compile the real send callback in a minimal closure, not a copy."""
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    send = next(fn for fn in ast.walk(tree)
+                if isinstance(fn, ast.FunctionDef) and fn.name == "send_ai")
+    wrapper = ast.parse("""
+def make_send(self, ai_replay_current, analyze_with_consent, invalidate_ai, widgets):
+    ai_preview = {"approval_id": "test"}
+    ai_generation = 0
+    ai_send, ai_prepare, ai_status, ai_export, ai_export_json = widgets
+    def advance():
+        nonlocal ai_generation
+        ai_generation += 1
+    return send_ai, advance
+""")
+    wrapper.body[0].body.insert(-1, send)
+    namespace = {}
+    exec(compile(ast.fix_missing_locations(wrapper), str(SOURCE), "exec"), namespace)
+    service = Mock()
+    analyze = Mock(side_effect=lambda llm, preview, *, approval_id, control, current: current())
+    revoke = Mock()
+    replay_current = Mock(return_value=True) if replay else None
+    send, advance = namespace["make_send"](
+        service, replay_current, analyze, revoke, [Mock() for _ in range(5)],
+    )
+    send(None)
+    service.tasks.submit.assert_called_once()
+    worker = service.tasks.submit.call_args.args[0]
+    return worker, advance, replay_current, analyze
+
+
+def test_queued_journal_analysis_keeps_generation_guard():
+    worker, advance, _, analyze = _queued_send(False)
+    analyze.assert_not_called()
+    advance()
+    assert worker(Mock()) is False
+
+
+def test_queued_replay_analysis_keeps_generation_and_archive_guards():
+    worker, advance, archive, _ = _queued_send(True)
+    assert worker(Mock()) is True
+    archive.return_value = False
+    assert worker(Mock()) is False
+    archive.return_value = True
+    advance()
+    assert worker(Mock()) is False

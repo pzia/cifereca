@@ -342,3 +342,99 @@ def test_real_gtk_daily_journal_zip_cancel_then_accept(tmp_path, monkeypatch):
     finally:
         plugin.deactivate()
         window.destroy()
+
+
+@pytest.mark.parametrize("width", [1280, 1366])
+def test_canonical_journal_rotation_search_geometry(tmp_path, width, record_property):
+    """Measure canonical lookup separately from GTK delivery, on fixed synthetic logs."""
+    from cifereca.core.diagnostic_journal import query_journal
+
+    active = tmp_path / "cifereca.log"
+    active.write_text("".join(
+        f"2026-10-12 12:{i // 60:02d}:{i % 60:02d},000 INFO cifereca [Worker] active {i}\n"
+        for i in range(70)), encoding="utf-8")
+    (tmp_path / "cifereca.log.1").write_text("".join(
+        f"2026-10-11 12:{i // 60:02d}:{i % 60:02d},000 ERROR cifereca [Worker] rotation-needle {i}\n"
+        for i in range(60)), encoding="utf-8")
+
+    class CanonicalBroker(SelectionBroker):
+        def __init__(self):
+            super().__init__()
+            self.receipts = []
+
+        def export_raw_journal(self):
+            pytest.fail("implicit raw export")
+
+        def events(self, **query):
+            assert query["source"] == "journal"
+            start = monotonic()
+            result = query_journal(active, **{
+                key: query[key] for key in ("search", "module", "severity", "provider_id",
+                                            "limit", "offset", "sort_order") if key in query
+            })
+            self.receipts.append((dict(query), result, (monotonic() - start) * 1000))
+            return result
+
+    Gtk.init()
+    broker, host = CanonicalBroker(), Host()
+    plugin = page_module.DiagnosticsPagePlugin().activate(Context(broker, SelectionTasks()))
+    window = Gtk.Window()
+    window.set_default_size(width, 900)
+    host.window = window
+    try:
+        page = plugin._build(host)
+        window.set_child(page)
+        window.present()
+        spin_until(page.get_mapped)
+        stack = next(node for node in walk(page)
+                     if isinstance(node, Gtk.Stack) and node.get_name() == "diagnostics-sections")
+        journal = stack.get_child_by_name("journals")
+        stack.set_visible_child_name("journals")
+        search = next(node for node in walk(journal) if isinstance(node, Gtk.Entry)
+                      and node.get_placeholder_text() == "Rechercher dans tous les événements")
+        advanced = next(node for node in walk(journal) if isinstance(node, Gtk.Expander)
+                        and node.get_label() == "Filtres avancés")
+        next_button = next(node for node in walk(journal) if isinstance(node, Gtk.Button)
+                           and node.get_label() == "Suivant")
+        spin_until(lambda: bool(broker.receipts) and next_button.get_sensitive()
+                   and search.get_mapped() and search.get_width() > 0)
+        assert broker.receipts[-1][1]["total"] == 130
+        assert not advanced.get_expanded()
+        assert search.get_mapped()
+        assert search.get_width() <= journal.get_width()
+        ok, bounds = search.compute_bounds(window)
+        assert ok and bounds.get_x() >= 0
+        assert bounds.get_x() + bounds.get_width() <= window.get_width()
+        record_property("requested_width", width)
+        record_property("allocated_width", window.get_width())
+        record_property("search_width", search.get_width())
+        record_property("search_top", round(bounds.get_y(), 2))
+
+        start = monotonic()
+        before = len(broker.receipts)
+        search.set_text("rotation-needle")
+        spin_until(lambda: len(broker.receipts) > before
+                   and broker.receipts[-1][0].get("search") == "rotation-needle"
+                   and next_button.get_sensitive())
+        query, first, lookup_ms = broker.receipts[-1]
+        assert len(broker.receipts) == before + 1
+        assert query["offset"] == 0 and first["total"] == 60 and len(first["events"]) == 50
+        record_property("canonical_lookup_ms", round(lookup_ms, 2))
+        record_property("search_to_delivery_ms", round((monotonic() - start) * 1000, 2))
+        start = monotonic()
+        before = len(broker.receipts)
+        next_button.emit("clicked")
+        spin_until(lambda: len(broker.receipts) > before
+                   and broker.receipts[-1][0]["offset"] == 50
+                   and not next_button.get_sensitive())
+        _, second, lookup_ms = broker.receipts[-1]
+        assert len(broker.receipts) == before + 1
+        assert second["total"] == 60 and len(second["events"]) == 10
+        assert not ({row["event_id"] for row in first["events"]}
+                    & {row["event_id"] for row in second["events"]})
+        record_property("second_lookup_ms", round(lookup_ms, 2))
+        record_property("second_delivery_ms", round((monotonic() - start) * 1000, 2))
+        assert broker.checks == 0
+    finally:
+        plugin.deactivate()
+        window.destroy()

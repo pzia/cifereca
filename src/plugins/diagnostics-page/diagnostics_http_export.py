@@ -927,8 +927,11 @@ class ProviderEvidenceArchive:
                 if len(loans) == 1:
                     self.rows.set_active_id(loans[0])
             self.status.set_label(
-                f"{len(self.tokens)} preuves privées disponibles ; choisir une observation dans la liste."
-                if self.tokens else "Aucune preuve privée pour la sélection. Choisir un compte et lancer sa recette avec Trace.")
+                f"{len(self.tokens)} observations privées sélectionnables ; "
+                f"{sum(bool(token.capture_id) for token in self.tokens.values())} référence(s) d’archive. "
+                "La référence ne garantit ni la présence du contenu ni un rejeu possible."
+                if self.tokens else "Aucune observation privée sélectionnable ; "
+                "couverture non exhaustive. Choisir un compte et lancer sa recette avec Trace.")
 
         except Exception:
             self.tokens.clear()
