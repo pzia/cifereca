@@ -14,7 +14,7 @@ def test_exact_receipt(tmp_path):
                        "status": "PASS", "families": _expected()}
 
 
-@pytest.mark.parametrize("mutation", ["missing", "bool", "float", "short", "extra", "duplicate", "guards", "calls"])
+@pytest.mark.parametrize("mutation", ["missing", "bool", "float", "short", "extra", "duplicate", "guards", "calls", "xtest", "xtest_stable"])
 def test_reject_incomplete_or_untrusted_receipt(tmp_path, mutation):
     value = _expected()
     family = value["two_profiles"]
@@ -32,6 +32,10 @@ def test_reject_incomplete_or_untrusted_receipt(tmp_path, mutation):
         family["guards"].pop()
     elif mutation == "calls":
         family["borrow_submissions"] = 1
+    elif mutation == "xtest":
+        family["xtest_cancellations"]["recommendations"] = 1
+    elif mutation == "xtest_stable":
+        family["xtest_stable_confirmation_cancelled"] = False
     line = PREFIX + json.dumps(value)
     if mutation == "duplicate":
         line += "\n" + line

@@ -23,6 +23,8 @@ def _expected():
             "simulated_online_responses": 21,
             "supplier_calls": 0,
             "borrow_submissions": 0,
+            "xtest_cancellations": {surface: 2 for surface in ("search", "recommendations", "online")},
+            "xtest_stable_confirmation_cancelled": True,
         }
         for family in ("two_profiles", "one_profile_two_accounts")
     }

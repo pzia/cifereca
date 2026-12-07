@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src/plugins/recommendations"))
+sys.path.insert(0, str(ROOT / "environnements/openai-chat-debian"))
 
 
 def checkpoint(stage):
@@ -42,6 +43,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk
+from x11_input import X11Input
 
 from cifereca.brokers import CatalogBrokerImpl
 from cifereca.config import Config
@@ -278,8 +280,9 @@ def family(app, root, same_profile):
     checkpoint("seed")
     service, config, diagnostics, manager, accounts, sessions, c = seed(root, same_profile)
     checkpoint("window")
-    window = None
+    window = device = None
     try:
+        device = X11Input()
         # Construct the ordinary recovery shell, then attach the synthetic
         # provider capability inventory used by the real discovery worker.
         window = MainWindow(app, config, service, diagnostics)
@@ -403,7 +406,29 @@ def family(app, root, same_profile):
             await_state(page.detail.get_mapped, "detail not mapped")
             return page, index
 
-        def choose(panel, count):
+        # Targeted physical XTEST on the affected action, including the
+        # formerly suppressed empty-group scope, once per surface and roster
+        # size. All adversarial ABA replays remain direct signals on purpose.
+        def physical_click(button):
+            def allocated_target():
+                if not button.get_mapped() or not button.is_sensitive():
+                    return False
+                if button.get_width() <= 0 or button.get_height() <= 0:
+                    return False
+                x, y = device.widget_point(button)
+                return 0 <= x < 1366 and 0 <= y < 900
+
+            await_state(allocated_target, "XTEST target not allocated")
+            observed = []
+            handler = button.connect("clicked", lambda *_: observed.append(True))
+            try:
+                device.click_widget(button)
+                await_state(lambda: bool(observed), "XTEST click did not reach exact button")
+                assert observed == [True]
+            finally:
+                button.disconnect(handler)
+
+        def choose(panel, count, *, physical=False):
             # A prior consent must have closed its native window. A matching
             # heading alone is not proof that we found this invocation.
             assert getattr(window, "_cross_profile_borrow_pending", None) is None
@@ -413,7 +438,10 @@ def family(app, root, same_profile):
             assert button is not None
             await_state(button.get_mapped, "lender CTA not mapped")
             start = len(deliveries)
-            button.emit("clicked")
+            if physical:
+                physical_click(button)
+            else:
+                button.emit("clicked")
             await_state(lambda: any(l == "Vérification des sources prêteuses…"
                                     for l, _ in deliveries[start:]), "verification missing")
             heading = ("Choisir le profil prêteur" if count == 2
@@ -428,7 +456,7 @@ def family(app, root, same_profile):
                     assert all("choix" in label.lower() for label in labels)
             return dialog
 
-        def respond_native(dialog, response):
+        def respond_native(dialog, response, *, physical=False):
             # Adw.MessageDialog.response() emits only the signal; the actual
             # response button closes the window before emitting it. Select
             # the unique mapped native button, never a hidden narrow/wide
@@ -444,15 +472,19 @@ def family(app, root, same_profile):
                 assert len(buttons) <= 1
                 return buttons[0] if buttons else None
             button = await_state(target, "native response button not mapped")
-            button.emit("clicked")
+            if physical:
+                physical_click(button)
+            else:
+                button.emit("clicked")
             await_state(lambda: not dialog.get_mapped(), "native response did not close dialog")
 
-        def cancel(dialog):
-            respond_native(dialog, "cancel")
+        def cancel(dialog, *, physical=False):
+            respond_native(dialog, "cancel", physical=physical)
             await_state(lambda: getattr(window, "_cross_profile_borrow_pending", None) is None,
                         "dialog token not released")
 
         rows, cases, counts, cancellations = [], 0, dict.fromkeys(SURFACES, 0), 0
+        xtest_cancellations = dict.fromkeys(SURFACES, 0)
         with patch.object(search_controller, "progressive_online_search", side_effect=progressive):
             for count in range(3):
                 checkpoint("roster")
@@ -483,11 +515,13 @@ def family(app, root, same_profile):
                             # One native cancellation at each roster size
                             # and surface, including the formerly hidden group.
                             if key == "empty":
-                                cancel(choose(panel, count))
+                                cancel(choose(panel, count, physical=True), physical=True)
                                 cancellations += 1
+                                xtest_cancellations[surface] += 1
                         assert service.current_identity.identity_id == "default"
                         cases += 1
             assert cases == 63 and counts == dict.fromkeys(SURFACES, 14)
+            assert xtest_cancellations == dict.fromkeys(SURFACES, 2)
             # Reopen the real chooser and replay a response after each ABA.
             # Stable selection must open confirmation; all obsolete choices
             # must release the old token without opening a new confirmation.
@@ -496,7 +530,7 @@ def family(app, root, same_profile):
                 checkpoint("guard_" + stage)
                 scope(True, "empty")
                 page, index = show("search")
-                dialog = choose(page.detail, 2)
+                dialog = choose(page.detail, 2, physical=stage == "stable")
                 if stage == "selection":
                     page.selection.set_selected(Gtk.INVALID_LIST_POSITION)
                     page.selection.set_selected(index)
@@ -513,7 +547,7 @@ def family(app, root, same_profile):
                 elif stage == "disconnect":
                     sessions[1].connected = False
                 if stage == "stable":
-                    respond_native(dialog, "choice-1")
+                    respond_native(dialog, "choice-1", physical=True)
                 else:
                     # Deliberately replay the exact old response even if the
                     # route change has already unmapped the chooser. This is
@@ -523,7 +557,7 @@ def family(app, root, same_profile):
                 if stage == "stable":
                     confirmation = await_state(lambda: mapped_dialog(window, heading),
                                                "stable choice lost confirmation")
-                    cancel(confirmation)
+                    cancel(confirmation, physical=True)
                 else:
                     await_state(lambda: getattr(window, "_cross_profile_borrow_pending", None) is None,
                                 "obsolete token not released")
@@ -549,8 +583,12 @@ def family(app, root, same_profile):
             assert service.storage.entitlements() == [] and service.storage.acquisitions() == []
             return {"cases": cases, "mapped_cta": counts, "cancelled_dialogs": cancellations,
                     "guards": guards, "simulated_online_responses": len(remote_calls),
-                    "supplier_calls": 0, "borrow_submissions": 0}
+                    "supplier_calls": 0, "borrow_submissions": 0,
+                    "xtest_cancellations": xtest_cancellations,
+                    "xtest_stable_confirmation_cancelled": "stable" in guards}
     finally:
+        if device is not None:
+            device.close()
         if window is not None:
             window.close()
         service.close()
