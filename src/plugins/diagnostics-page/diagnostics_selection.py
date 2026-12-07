@@ -273,6 +273,16 @@ def collect_filtered_selection(
                               domain=verified_domain)
         if _redacted_page_fingerprint(reread) != first_page_fingerprint:
             raise ValueError("diagnostic selection changed during pagination")
+        # Coverage can deteriorate without a change in retained occurrences.
+        # Keep the most conservative observation across the entire scan.
+        statuses = source_summaries(current)
+        if not statuses or any(s["status"] not in {"available", "empty"} for s in statuses):
+            partial = True
+
+    # The final broker reread can itself outlive cancellation. Never pack a
+    # revoked selection, even if its first-page fingerprint still matches.
+    if cancelled is not None and cancelled():
+        raise ValueError("diagnostic selection cancelled")
 
     event_ids = frozenset(row["event_id"] for row in results)
     # The background-only bulk path validates *all* selected rows using
@@ -308,4 +318,6 @@ def collect_filtered_selection(
             raise ValueError("diagnostic selection exceeds 96 KB")
     except UnicodeError:
         raise ValueError("diagnostic selection contains invalid Unicode") from None
+    if cancelled is not None and cancelled():
+        raise ValueError("diagnostic selection cancelled")
     return FilteredSelection(event_ids, result, len(results), inspected, partial)
