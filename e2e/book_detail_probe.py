@@ -99,6 +99,13 @@ def main():
     if os.environ.get("GDK_BACKEND") != "x11" or not os.environ.get("DISPLAY"):
         raise SystemExit("Xvfb/GDK_BACKEND=x11 requis")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    # #8668: reuse this scenario's real GTK/Xvfb runtime. Keep the existing
+    # synthetic capture inventory (#4980) unchanged and execute only once.
+    if args.width == 1366 and not args.synthetic_matrix and not args.plugin_scroll_only:
+        subprocess.run(
+            [sys.executable, str(ROOT / "e2e/notice_c_lender_matrix.py")],
+            cwd=ROOT, check=True, timeout=150,
+        )
     # #5048: public documentary actions are provider-neutral, not grants.
     # Both real GTK detail rendering and this offline contract check must
     # preserve explicit link labels and reject delivery URLs.
