@@ -21,6 +21,23 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src/plugins/recommendations"))
 
+
+def checkpoint(stage):
+    print("CIFERECA_GTK_LENDER_STAGE:" + stage, flush=True)
+
+
+def _report_exception(kind, value, tb):
+    # This process contains exclusively synthetic inputs. Nevertheless only
+    # exact source coordinates, not arbitrary exception details, are public.
+    while tb is not None:
+        if Path(tb.tb_frame.f_code.co_filename).resolve() == Path(__file__).resolve():
+            print("CIFERECA_GTK_LENDER_FAILURE_LINE:" + str(tb.tb_lineno), flush=True)
+        tb = tb.tb_next
+    sys.__excepthook__(kind, value, None)
+
+
+sys.excepthook = _report_exception
+checkpoint("imports")
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -50,6 +67,8 @@ from cifereca.providers.base import (
 )
 from cifereca.services import LibraryService
 from cifereca.storage import Storage
+
+checkpoint("imports_complete")
 
 TITLE = "Même titre"
 SCOPES = (
@@ -256,7 +275,9 @@ def family(app, root, same_profile):
     from recommendations import RecommendationsPlugin
     from cifereca.gui import search_controller
 
+    checkpoint("seed")
     service, config, diagnostics, manager, accounts, sessions, c = seed(root, same_profile)
+    checkpoint("window")
     window = None
     try:
         # Construct the ordinary recovery shell, then attach the synthetic
@@ -295,6 +316,7 @@ def family(app, root, same_profile):
         window.runner.submit = submit
 
         # Use the same ranking port as the existing #4980 GTK witness.
+        checkpoint("ranking")
         broker = CatalogBrokerImpl(NS(storage=service.storage))
         class OfflineCatalogue:
             known_public_notices = broker.known_public_notices
@@ -313,6 +335,7 @@ def family(app, root, same_profile):
         ranked, = ranking.ranked
         assert known_public_c_binding_facts(ranked.item) == (c.document, c.epoch)
         assert ranking.network_batches == ranking.cache_batches == 0
+        checkpoint("recommendations_setup")
         plugin = RecommendationsPlugin().activate(NS(config={"exclude_owned": False}))
         widget = plugin.build(_UiHost(window))
         view = plugin._view
@@ -408,6 +431,7 @@ def family(app, root, same_profile):
         rows, cases, counts, cancellations = [], 0, dict.fromkeys(SURFACES, 0), 0
         with patch.object(search_controller, "progressive_online_search", side_effect=progressive):
             for count in range(3):
+                checkpoint("roster")
                 if count:
                     rows.append(retain(service, accounts[count-1], sessions[count-1]))
                 roster = service.possible_borrow_lenders_for_c_for_current_identity(
@@ -419,6 +443,7 @@ def family(app, root, same_profile):
                     assert len({r._account.credential_id for r in roster.rows}) == count
                 for surface in SURFACES:
                     for all_profiles, key in SCOPES:
+                        checkpoint(surface)
                         scope(all_profiles, key)
                         page, index = show(surface)
                         panel = page.detail
@@ -444,6 +469,7 @@ def family(app, root, same_profile):
             # must release the old token without opening a new confirmation.
             guards = []
             for stage in ("stable", "selection", "route", "group", "removed", "disconnect"):
+                checkpoint("guard_" + stage)
                 scope(True, "empty")
                 page, index = show("search")
                 dialog = choose(page.detail, 2)
@@ -478,6 +504,7 @@ def family(app, root, same_profile):
                 if stage == "disconnect":
                     sessions[1].connected = True
                 guards.append(stage)
+            checkpoint("final_checks")
             assert len(remote_calls) == 21
             assert not errors and not any(kind == "borrow" for _, kind in submitted)
             assert all(session.calls == 0 for session in sessions)
@@ -494,6 +521,7 @@ def family(app, root, same_profile):
 
 
 def main():
+    checkpoint("application")
     app = Adw.Application(
         application_id="org.cifereca.NoticeLenderMatrix",
         flags=Gio.ApplicationFlags.NON_UNIQUE,
@@ -506,6 +534,7 @@ def main():
             path = root / name
             path.mkdir()
             result[name] = family(app, path, same)
+    checkpoint("complete")
     print("CIFERECA_GTK_LENDER_MATRIX:" + json.dumps(result, sort_keys=True), flush=True)
 
 

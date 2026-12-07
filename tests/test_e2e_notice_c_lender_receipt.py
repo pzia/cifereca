@@ -59,3 +59,39 @@ def test_reject_duplicate_json_keys(tmp_path):
 def test_reject_invalid_checkout(tmp_path):
     with pytest.raises(ValueError):
         lender_matrix_receipt(PREFIX + json.dumps(_expected()), "", "bad", tmp_path / "probe.py")
+
+@pytest.mark.parametrize("exit_code", [1, 139, -11, None])
+def test_process_failure_overrides_complete_child_receipt(tmp_path, exit_code):
+    from e2e.notice_c_lender_receipt import lender_process_receipt
+    raw = PREFIX + json.dumps(_expected()) + "\nCIFERECA_GTK_LENDER_STAGE:complete"
+    result = lender_process_receipt(raw, "", SHA, tmp_path / "probe.py", exit_code)
+    assert result["status"] == "FAIL"
+    assert result["process_exit"] == exit_code
+    assert result["last_stage"] == "complete"
+    assert result["reason"] == "nonzero_after_receipt"
+    assert "families" not in result
+
+
+def test_process_checkpoints_and_lines_are_closed(tmp_path):
+    from e2e.notice_c_lender_receipt import lender_process_receipt
+    source = tmp_path / "probe.py"
+    source.write_text("def run():\n    assert False\n", encoding="utf-8")
+    raw = ("CIFERECA_GTK_LENDER_STAGE:window\n"
+           "CIFERECA_GTK_LENDER_STAGE:private_value\n"
+           "CIFERECA_GTK_LENDER_FAILURE_LINE:2\n"
+           "CIFERECA_GTK_LENDER_FAILURE_LINE:999")
+    result = lender_process_receipt(raw, "private text", SHA, source, 1)
+    assert result["status"] == "FAIL"
+    assert result["last_stage"] == "window"
+    assert result["source_lines"] == [2]
+    assert result["process_exit"] == 1
+    assert "private" not in json.dumps(result)
+
+
+def test_process_success_requires_complete_receipt(tmp_path):
+    from e2e.notice_c_lender_receipt import lender_process_receipt
+    source = tmp_path / "probe.py"
+    assert lender_process_receipt("", "", SHA, source, 0)["status"] == "FAIL"
+    result = lender_process_receipt(PREFIX + json.dumps(_expected()), "", SHA, source, 0)
+    assert result["status"] == "PASS"
+    assert result["families"] == _expected()

@@ -68,3 +68,48 @@ def lender_matrix_receipt(stdout: str, stderr: str, sha: str, source: Path) -> d
     return {**result, "status": "FAIL",
             "reason": "missing_receipt" if not matches else "invalid_receipt",
             "source_lines": _source_lines(stderr, source)}
+
+# Process status is independent of the child's claims. A native crash or a
+# timeout cannot be mistaken for an assertion, or a stale success receipt.
+_STAGES = frozenset({
+    "imports", "imports_complete", "application", "seed", "window", "ranking",
+    "recommendations_setup", "roster", "search", "recommendations", "online",
+    "guard_stable", "guard_selection", "guard_route", "guard_group",
+    "guard_removed", "guard_disconnect", "final_checks", "complete",
+})
+
+
+def lender_process_receipt(stdout: str, stderr: str, sha: str, source: Path,
+                           returncode: int | None) -> dict:
+    receipt = lender_matrix_receipt(stdout, stderr, sha, source)
+    stages = [value for value in re.findall(
+        r"(?m)^CIFERECA_GTK_LENDER_STAGE:([a-z_]+)$", stdout
+    ) if value in _STAGES]
+    receipt["last_stage"] = stages[-1] if stages else "not_observed"
+    if type(returncode) is int and -255 <= returncode <= 255:
+        receipt["process_exit"] = returncode
+    else:
+        receipt["process_exit"] = None
+    if returncode != 0:
+        if receipt["status"] == "PASS":
+            receipt.pop("families")
+            receipt["status"] = "FAIL"
+            receipt["reason"] = "nonzero_after_receipt"
+            receipt["source_lines"] = []
+        receipt["process_failure"] = (
+            "timeout" if returncode is None else "nonzero_exit"
+        )
+    if receipt["status"] == "FAIL":
+        try:
+            tree = ast.parse(source.read_text(encoding="utf-8"))
+            permitted = {n.lineno for n in ast.walk(tree)
+                         if isinstance(n, (ast.stmt, ast.expr))}
+            marked = [int(value) for value in re.findall(
+                r"(?m)^CIFERECA_GTK_LENDER_FAILURE_LINE:([0-9]{1,5})$", stdout
+            )]
+            lines = [line for line in marked if line in permitted]
+            if lines:
+                receipt["source_lines"] = lines[-4:]
+        except (OSError, ValueError, UnicodeError, RecursionError, SyntaxError):
+            pass
+    return receipt
