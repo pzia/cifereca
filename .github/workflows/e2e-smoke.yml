@@ -183,6 +183,8 @@ jobs:
 
       - name: Install GTK E2E runtime
         if: steps.select.outputs.count != '0'
+        env:
+          CIFERECA_GTK_ACCESSIBILITY: ${{ contains(steps.select.outputs.scenarios, 'diagnostics-1366') && '1' || '0' }}
         run: bash scripts/ci-install-gtk-e2e-runtime.sh
 
       - name: Prepare isolated E2E Python with plugin dependencies
@@ -303,6 +305,28 @@ jobs:
           ], plugins=[RequireCatalogue()]))
           PY
 
+      # #1313: the headless plugin job skips the three native Status tests.
+      # Exercise the existing four tests in the same real GTK campaign.
+      - name: Verify native Status scope and lifecycle
+        if: contains(steps.select.outputs.scenarios, 'diagnostics-1366')
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
+          PYTHONPATH=src:src/plugins/status-page dbus-run-session -- xvfb-run -a -s "-screen 0 1366x900x24" "$PY" - <<'PY'
+          import pytest
+
+          class RequireStatus:
+              def pytest_sessionfinish(self, session, exitstatus):
+                  reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+                  if reporter is None or reporter.stats.get("skipped") or len(reporter.stats.get("passed", [])) != 4:
+                      session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+          raise SystemExit(pytest.main([
+              "-v", "src/plugins/status-page/tests/test_status_page.py",
+          ], plugins=[RequireStatus()]))
+          PY
+
       - name: Replay impacted GTK/XTEST scenarios
         if: steps.select.outputs.count != '0'
         shell: bash
@@ -342,6 +366,23 @@ jobs:
               encoding="utf-8",
           )
           PY
+          exit "$status"
+
+      - name: Verify native Status and Diagnostics AT-SPI at scale 1 and 2
+        if: contains(steps.select.outputs.scenarios, 'diagnostics-1366')
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
+          status=0
+          for scale in 1 2; do
+            if ! PYTHONPATH=src:e2e:src/plugins/status-page:src/plugins/diagnostics-page \
+              GTK_A11Y=atspi NO_AT_BRIDGE=0 GDK_BACKEND=x11 GDK_SCALE="$scale" \
+              dbus-run-session -- xvfb-run -a -s "-screen 0 2732x1800x24" \
+              "$PY" e2e/observability_atspi_probe.py --scale "$scale"; then
+              status=1
+            fi
+          done
           exit "$status"
 
       - name: Prepare privacy-safe E2E verdicts
