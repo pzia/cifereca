@@ -126,3 +126,25 @@ def test_route_visibility_moves_tools_without_mutating_capture_or_service():
     assert all(g.visible is True for g in groups)
     assert not hasattr(window, "ui_perf")
     assert not hasattr(window, "service")
+
+
+def test_builtin_system_route_keeps_local_txt_perf_rescue_visible():
+    from cifereca.builtin_ui.system_page import SystemPages
+
+    class Group:
+        def set_visible(self, visible):
+            self.visible = visible
+
+    group = Group()
+    window = NS(_closed=False, _pages={"diagnostics": SystemPages().pages()[0]},
+                navigate=lambda route: None)
+    button = Button()
+    refresh = bind_diagnostics_page_link(
+        window, button, page_lifetime=SettingsPageLifetime(),
+        fallback_widgets=(group,),
+    )
+    assert refresh() is True and button.enabled and group.visible
+    window._pages["diagnostics"] = object()
+    assert refresh() is True and button.enabled and not group.visible
+    window._pages.clear()
+    assert refresh() is False and not button.enabled and group.visible

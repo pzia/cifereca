@@ -31,7 +31,7 @@ def build_settings_diagnostics_section(
     entry.add(open_page)
 
     rescue = Adw.PreferencesGroup()
-    rescue.set_title("Secours local · Diagnostics indisponible")
+    rescue.set_title("Secours local · Diagnostics spécialisé indisponible")
     note = Gtk.Label(
         label=("Activer Diagnostics dans Plugins pour consulter le journal. "
                "Le rapport TXT reste disponible sur demande ; d’autres données "

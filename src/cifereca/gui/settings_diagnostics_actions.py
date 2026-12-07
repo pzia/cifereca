@@ -7,6 +7,17 @@ from .settings_performance_actions import bind_settings_performance_actions
 from . import settings_diagnostics_refresh_controller
 
 
+def _has_specialized_diagnostics(window):
+    """The shipped SystemPages fallback lacks the standalone PERF tools."""
+    pages = getattr(window, "_pages", None)
+    if not isinstance(pages, dict) or "diagnostics" not in pages:
+        return False
+    from ..builtin_ui.system_page import SystemPages
+    page = pages["diagnostics"]
+    factory_owner = getattr(getattr(page, "factory", None), "__self__", None)
+    return not isinstance(factory_owner, SystemPages)
+
+
 def bind_diagnostics_page_link(window, button, *, page_lifetime, fallback_widgets=()):
     """Navigate only to a registered Diagnostics page; preserve Core fallback.
 
@@ -26,7 +37,7 @@ def bind_diagnostics_page_link(window, button, *, page_lifetime, fallback_widget
             return False
         enabled = available()
         for widget in fallback_widgets:
-            widget.set_visible(not enabled)
+            widget.set_visible(not _has_specialized_diagnostics(window))
         button.set_sensitive(enabled)
         button.set_tooltip_text(
             "Ouvrir la page Diagnostics : journaux et rapports"
@@ -66,13 +77,15 @@ def bind_settings_diagnostics(self, *, page_lifetime, diagnostic_ui,
     def refresh_controls():
         if not page_lifetime.alive or getattr(self, "_closed", False):
             return
-        if not refresh_diagnostics_link():
+        refresh_diagnostics_link()
+        if not _has_specialized_diagnostics(self):
             refresh_performance_status()
 
     def read_report():
         if not page_lifetime.alive or getattr(self, "_closed", False):
             return None
-        if refresh_diagnostics_link():
+        refresh_diagnostics_link()
+        if _has_specialized_diagnostics(self):
             return None
         from ..system_status import system_status
         return settings_diagnostics_refresh_controller.read_settings_support_report(
