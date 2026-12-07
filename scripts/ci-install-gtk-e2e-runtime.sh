@@ -16,6 +16,11 @@ required_packages=(
   python3-packaging
 )
 
+# Only the selected observability shard needs the external AT-SPI client.
+if [[ "${CIFERECA_GTK_ACCESSIBILITY:-0}" == 1 ]]; then
+  required_packages+=(at-spi2-core gir1.2-atspi-2.0)
+fi
+
 missing=()
 for package in "${required_packages[@]}"; do
   if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then

@@ -183,6 +183,8 @@ jobs:
 
       - name: Install GTK E2E runtime
         if: steps.select.outputs.count != '0'
+        env:
+          CIFERECA_GTK_ACCESSIBILITY: ${{ contains(steps.select.outputs.scenarios, 'diagnostics-1366') && '1' || '0' }}
         run: bash scripts/ci-install-gtk-e2e-runtime.sh
 
       - name: Prepare isolated E2E Python with plugin dependencies
@@ -324,6 +326,19 @@ jobs:
               "-v", "src/plugins/status-page/tests/test_status_page.py",
           ], plugins=[RequireStatus()]))
           PY
+
+      - name: Verify native Status and Diagnostics AT-SPI at scale 1 and 2
+        if: contains(steps.select.outputs.scenarios, 'diagnostics-1366')
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
+          for scale in 1 2; do
+            PYTHONPATH=src:e2e:src/plugins/status-page:src/plugins/diagnostics-page \
+              GTK_A11Y=atspi NO_AT_BRIDGE=0 GDK_BACKEND=x11 GDK_SCALE="$scale" \
+              dbus-run-session -- xvfb-run -a -s "-screen 0 2732x1800x24" \
+              "$PY" e2e/observability_atspi_probe.py --scale "$scale"
+          done
 
       - name: Replay impacted GTK/XTEST scenarios
         if: steps.select.outputs.count != '0'

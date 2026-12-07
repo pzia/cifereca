@@ -625,10 +625,13 @@ class DiagnosticsPagePlugin:
         action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
         refresh.set_tooltip_text("Actualiser les diagnostics")
+        refresh.update_property([Gtk.AccessibleProperty.LABEL], ["Actualiser les diagnostics"])
         copy = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
         copy.set_tooltip_text("Copier le diagnostic support expurgé")
+        copy.update_property([Gtk.AccessibleProperty.LABEL], ["Copier le diagnostic support expurgé"])
         check = Gtk.Button.new_from_icon_name("system-run-symbolic")
         check.set_tooltip_text("Vérifier les services configurés et runtimes")
+        check.update_property([Gtk.AccessibleProperty.LABEL], ["Vérifier les services configurés et runtimes"])
         action_row.append(refresh)
         action_row.append(check)
         action_row.append(copy)
@@ -695,6 +698,9 @@ class DiagnosticsPagePlugin:
         search_filter.set_tooltip_text(
             "Recherche côté Core sur toutes les rotations avant pagination ; Entrée pour actualiser"
         )
+        search_filter.update_property([Gtk.AccessibleProperty.LABEL], [
+            "Rechercher dans tous les événements" if journal_available else "Rechercher dans cette page"
+        ])
         if journal_available:
             journals_tab.append(search_filter)
 
@@ -713,11 +719,14 @@ class DiagnosticsPagePlugin:
             ["Tous niveaux", "Debug", "Info", "Avertissements", "Erreurs", "Critiques"]
         )
         severity_selector.set_tooltip_text("Niveau de gravité")
+        severity_selector.update_property([Gtk.AccessibleProperty.LABEL], ["Niveau de gravité"])
         period_selector = Gtk.DropDown.new_from_strings(
             ["Toutes périodes", "Dernière heure", "24 heures", "7 jours", "30 jours"]
         )
         period_selector.set_selected(0 if journal_available else 2)
         period_selector.set_tooltip_text("Période de la consultation")
+        period_selector.update_property([Gtk.AccessibleProperty.LABEL], ["Période de la consultation"])
+        source_selector.update_property([Gtk.AccessibleProperty.LABEL], ["Source des événements"])
         if not journal_available:
             advanced_box.append(source_selector)
         filters_top.append(severity_selector)
@@ -729,6 +738,7 @@ class DiagnosticsPagePlugin:
         module_filter.set_placeholder_text("Préfixe module (Entrée pour appliquer)")
         module_filter.set_hexpand(True)
         module_filter.set_tooltip_text("Filtre serveur sur le préfixe de module")
+        module_filter.update_property([Gtk.AccessibleProperty.LABEL], ["Filtre serveur sur le préfixe de module"])
         sort_latest = Gtk.CheckButton(label="Plus récents d’abord")
         sort_latest.set_active(True)
         filters_bottom.append(module_filter)
@@ -812,6 +822,7 @@ class DiagnosticsPagePlugin:
         journals_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         journals_refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
         journals_refresh.set_tooltip_text("Actualiser les journaux sans synchronisation")
+        journals_refresh.update_property([Gtk.AccessibleProperty.LABEL], ["Actualiser les journaux sans synchronisation"])
         journals_previous = Gtk.Button(label="Précédent")
         journals_next = Gtk.Button(label="Suivant")
         journals_copy = Gtk.Button(label="Copier la sélection")
@@ -1191,6 +1202,7 @@ class DiagnosticsPagePlugin:
             selector.set_tooltip_text("Représentation des mêmes données expurgées")
             copy_detail = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
             copy_detail.set_tooltip_text("Copier le détail expurgé actuellement affiché")
+            copy_detail.update_property([Gtk.AccessibleProperty.LABEL], ["Copier le détail expurgé actuellement affiché"])
             save_json = Gtk.Button(label="Enregistrer JSON…")
             save_json.set_tooltip_text("Exporter ce détail en JSON indenté expurgé vers un fichier local")
             controls.append(label)
@@ -1438,6 +1450,11 @@ class DiagnosticsPagePlugin:
                     summary = _safe_text(
                         f"{local_timestamp_label(row['timestamp'])} · {row['severity']} · {row['message']}"
                     )
+                    # Reuse the already sanitized visible summary, not a raw
+                    # event payload, so each selection has a distinct name.
+                    select.update_property([Gtk.AccessibleProperty.LABEL], [
+                        "Sélectionner cet événement · " + summary
+                    ])
                     event_label = Gtk.Label(label=summary, xalign=0)
                     event_label.set_wrap(True)
                     event_label.set_selectable(True)
