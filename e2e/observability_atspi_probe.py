@@ -57,9 +57,14 @@ def client(mode):
         # Do not let an unavailable sibling restart the entire tree.
         nonlocal journal_tab_seen, journal_panel_seen, node_count, bus_errors
         todo = deque([root])
+        panel_todo = deque()
         seen = set()
-        while todo and monotonic() < deadline:
-            node = todo.popleft()
+        while (todo or panel_todo) and monotonic() < deadline:
+            # Give the selected native panel its own bounded BFS, then
+            # resume the window tree for the global controls.
+            journal_complete = (role_mask & 120) == 120 and len(event_names) >= 2
+            queue = panel_todo if panel_todo and (not journal_complete or not todo) else todo
+            node = queue.popleft()
             if node is None or node in seen:
                 continue
             seen.add(node)
@@ -67,7 +72,10 @@ def client(mode):
             if node_count > 8000:
                 raise RuntimeError("tree_bound")
             try:
-                name, role = node.get_name(), node.get_role()
+                name = node.get_name()
+                role = (node.get_role() if name in expected or name == "Journaux"
+                        or (name and name.startswith("Sélectionner cet événement · "))
+                        else None)
             except GLib.Error:
                 bus_errors += 1
                 continue
@@ -82,9 +90,10 @@ def client(mode):
                             if relation.get_relation_type() == Atspi.RelationType.CONTROLLER_FOR:
                                 for i in range(relation.get_n_targets()):
                                     target = relation.get_target(i)
-                                    if target is not None and target.get_role() == Atspi.Role.PAGE_TAB_PANEL:
+                                    # GTK 4.14 maps TAB_PANEL to ATSPI_ROLE_PANEL.
+                                    if target is not None and target.get_role() == Atspi.Role.PANEL:
                                         journal_panel_seen = True
-                                        todo.appendleft(target)
+                                        panel_todo.append(target)
                 except GLib.Error:
                     bus_errors += 1
             try:
@@ -96,7 +105,7 @@ def client(mode):
                 if monotonic() >= deadline:
                     return
                 try:
-                    todo.append(node.get_child_at_index(i))
+                    queue.append(node.get_child_at_index(i))
                 except GLib.Error:
                     bus_errors += 1
 
