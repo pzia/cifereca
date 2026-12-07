@@ -49,6 +49,47 @@ def client(mode):
     event_names = set()
     journal_tab_seen = journal_panel_seen = False
     node_count = bus_errors = 0
+    filter_focus_mask = 0
+    focus_sources = deque(maxlen=16)
+    filter_names = {"Niveau de gravité", "Période de la consultation"}
+    listener = None
+
+    def on_focus(event, _data):
+        if event.detail1 and event.source is not None:
+            focus_sources.append(event.source)
+
+    if mode == DIAGNOSTICS:
+        listener = Atspi.EventListener.new(on_focus, None)
+        if not listener.register("object:state-changed:focused"):
+            raise RuntimeError("native_focus_listener")
+
+    def read_focus():
+        # GTK DropDown delegates focus to its internal toggle button.
+        # The focus event is native; its real accessible parent must be
+        # the expected COMBO_BOX. Never accept a similarly named button.
+        nonlocal name_mask, role_mask, filter_focus_mask, bus_errors
+        context = GLib.MainContext.default()
+        while monotonic() < deadline and context.pending():
+            context.iteration(False)
+        while focus_sources and monotonic() < deadline:
+            node = focus_sources.popleft()
+            candidates = 0
+            try:
+                for _ in range(32):
+                    if node is None or monotonic() >= deadline:
+                        break
+                    name = node.get_name()
+                    if name in filter_names and node.get_role() == Atspi.Role.COMBO_BOX:
+                        candidates |= 1 << keys.index(name)
+                    if name == TITLE:
+                        # Accept only controls in the actual synthetic window.
+                        name_mask |= candidates
+                        role_mask |= candidates
+                        filter_focus_mask |= candidates
+                        break
+                    node = node.get_parent()
+            except GLib.Error:
+                bus_errors += 1
 
     def walk(root):
         # GTK 4.14 exposes a GtkStackSwitcher tab's CONTROLS relation
@@ -60,6 +101,8 @@ def client(mode):
         panel_todo = deque()
         seen = set()
         while (todo or panel_todo) and monotonic() < deadline:
+            if listener is not None:
+                read_focus()
             # Give the selected native panel its own bounded BFS, then
             # resume the window tree for the global controls.
             journal_complete = (role_mask & 120) == 120 and len(event_names) >= 2
@@ -119,6 +162,7 @@ def client(mode):
             "journal_panel": journal_panel_seen,
             "nodes": min(node_count, 8000),
             "bus_errors": min(bus_errors, 8000),
+            "filter_focus": filter_focus_mask,
         }, sort_keys=True), flush=True)
 
     while monotonic() < deadline:
@@ -163,6 +207,11 @@ def client(mode):
             bus_errors += 1
         except RuntimeError:
             break
+        if listener is not None:
+            read_focus()
+            if role_mask == target_mask and len(event_names) >= 2:
+                publish()
+                return 0
         sleep(.1)
     publish()
     return 1
@@ -231,14 +280,31 @@ def parent(scale, desktop):
                 pass
             if condition():
                 return
-            sleep(.01)
+            # Synchronous AT-SPI requests are served by this GTK loop.
+            # Do not impose an extra 10ms latency on every D-Bus round trip.
+            sleep(.001)
         raise AssertionError("native_condition_timeout")
 
-    def verify(mode):
+    def verify(mode, focus_targets=()):
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
                                   "--client", mode],
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  text=True)
+        focus_timer = None
+        focus_index = 0
+
+        def next_focus():
+            nonlocal focus_index
+            target = focus_targets[focus_index % len(focus_targets)]
+            focus_index += 1
+            if target.get_mapped() and target.get_sensitive():
+                target.grab_focus()
+            return True
+
+        # Exercise the actual focus path repeatedly so registration races
+        # cannot hide either filter. No popup, query or selection is changed.
+        if focus_targets:
+            focus_timer = GLib.timeout_add(450, next_focus)
         try:
             try:
                 spin_until(lambda: child.poll() is not None)
@@ -255,12 +321,14 @@ def parent(scale, desktop):
             valid = (
                 type(receipt) is dict and set(receipt) == {
                     "root", "names", "roles", "events", "journal_tab",
-                    "journal_panel", "nodes", "bus_errors",
+                    "journal_panel", "nodes", "bus_errors", "filter_focus",
                 }
                 and all(type(receipt[k]) is bool for k in ("root", "journal_tab", "journal_panel"))
                 and all(type(receipt[k]) is int and 0 <= receipt[k] <= max_mask
                         for k in ("names", "roles"))
                 and type(receipt["events"]) is int and 0 <= receipt["events"] <= 2
+                and type(receipt["filter_focus"]) is int
+                and receipt["filter_focus"] in (0, 16, 32, 48)
                 and all(type(receipt[k]) is int and 0 <= receipt[k] <= 8000
                         for k in ("nodes", "bus_errors"))
             )
@@ -273,6 +341,8 @@ def parent(scale, desktop):
                 print(f"OBSERVABILITY_ATSPI: FAIL mode={mode} scale={scale}", flush=True)
                 raise AssertionError("external_atspi_contract")
         finally:
+            if focus_timer is not None:
+                GLib.source_remove(focus_timer)
             if child.poll() is None:
                 child.kill()
                 child.wait()
@@ -306,7 +376,11 @@ def parent(scale, desktop):
         assert broker.checks == 0
         if not desktop:
             assert window.get_scale_factor() == scale
-            verify(DIAGNOSTICS)
+            filters = tuple(next(w for w in walk(diag) if isinstance(w, Gtk.DropDown)
+                                 and w.get_tooltip_text() == label)
+                            for label in ("Niveau de gravité", "Période de la consultation"))
+            spin_until(lambda: all(w.get_mapped() and w.get_sensitive() for w in filters))
+            verify(DIAGNOSTICS, filters)
             print(f"OBSERVABILITY_ATSPI: PASS scale={scale} status=1 diagnostics=1")
             return
         # Human desktop recipe, never a PASS oracle. Observe actual monitor
