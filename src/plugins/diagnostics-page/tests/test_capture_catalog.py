@@ -45,3 +45,34 @@ def test_catalog_tab_leave_clears_completed_snapshot():
     controller.results = NS(set_text=lambda value: state.update(text=value))
     controller.section_changed(NS(get_visible_child_name=lambda: "journals"), None)
     assert state["text"] == ""
+
+
+def test_catalog_cancelled_queued_task_does_not_read_vault():
+    state = {"cancelled": False, "text": "", "sensitive": True}
+    queued, reads = [], []
+    controller = object.__new__(ManualCaptureCatalog)
+    controller.handle = None
+    controller.current = lambda: True
+    controller.read = lambda: reads.append(True) or ("fixture",)
+    controller.refresh = NS(set_sensitive=lambda value: state.update(sensitive=value))
+    controller.results = NS(set_text=lambda value: state.update(text=value))
+    controller.glib = NS(idle_add=lambda *_args: None)
+    handle = NS(cancel=lambda: state.update(cancelled=True),
+                add_done_callback=lambda _callback: None)
+    controller.tasks = NS(submit=lambda fn, **_kwargs: queued.append(fn) or handle)
+    control = NS(cancelled=lambda: state["cancelled"])
+
+    controller._request(None)
+    assert controller.handle is handle
+    assert len(queued) == 1
+    assert reads == []
+    controller.invalidate()
+    assert state["cancelled"]
+    assert queued[0](control) == ()
+    assert reads == []
+    assert controller.handle is None
+
+    state["cancelled"] = False
+    controller._request(None)
+    assert queued[1](control) == ("fixture",)
+    assert reads == [True]

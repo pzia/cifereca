@@ -42,8 +42,15 @@ class ManualCaptureCatalog:
             return
         self.refresh.set_sensitive(False)
         self.results.set_text("Lecture du catalogue…")
+        def read_current(control):
+            # The task may start after the tab or activation was revoked.
+            # Do not inspect GTK from the worker; Core checks its own scope.
+            if control is not None and control.cancelled():
+                return ()
+            return self.read()
+
         try:
-            handle = self.tasks.submit(lambda _control: self.read(),
+            handle = self.tasks.submit(read_current,
                                        label="Catalogue des captures", kind="diagnostics")
         except Exception:
             self.refresh.set_sensitive(True)
