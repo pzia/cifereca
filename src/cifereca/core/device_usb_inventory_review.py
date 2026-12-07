@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Mapping
+from typing import BinaryIO, Mapping
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 import zlib
@@ -39,7 +39,7 @@ def _labels(values: object) -> tuple[str, ...]:
 
 def _review_bytes(content: bytes, hint: str) -> ReaderDocumentReview:
     from ..artifact_inspection import inspect_artifact_content
-    from ..epub_metadata import MAX_XML, _bounded_directory, _read, _xml, inspect_epub
+    from ..epub_metadata import _xml
 
     expected = "epub" if hint == "kepub" else hint
     try:
@@ -47,36 +47,7 @@ def _review_bytes(content: bytes, hint: str) -> ReaderDocumentReview:
             if expected != "pdf":
                 return ReaderDocumentReview("format_mismatch", "pdf")
         elif content.startswith(b"PK"):
-            stream = BytesIO(content)
-            # Bound central directory allocation BEFORE ZipFile, then bound
-            # total decompression prior to the existing strict CRC validator.
-            _bounded_directory(stream)
-            with ZipFile(stream) as archive:
-                infos = archive.infolist()
-                names = {info.filename for info in infos}
-                if len(names) != len(infos) or any(info.flag_bits & 1 for info in infos):
-                    return ReaderDocumentReview("archive_unverified")
-                if sum(info.file_size for info in infos) > 128 * 1024 * 1024:
-                    return ReaderDocumentReview("archive_unverified")
-                if "META-INF/container.xml" not in names:
-                    return ReaderDocumentReview("format_unverified")
-                # The shared structural parser also reads these XML documents.
-                # Reject unsafe declarations before invoking it on reader bytes.
-                _read(archive, "mimetype", 100)
-                container = _xml(_read(archive, "META-INF/container.xml", MAX_XML))
-                roots = [node.get("full-path") for node in container.iter()
-                         if node.tag.rsplit("}", 1)[-1].casefold() == "rootfile"]
-                if len(roots) != 1 or not roots[0]:
-                    return ReaderDocumentReview("archive_unverified")
-                _xml(_read(archive, roots[0], MAX_XML))
-                # Never interpret a rights/license payload. A reported marker
-                # is enough to withhold metadata and future import admission.
-                if {"META-INF/rights.xml", "META-INF/license.lcpl"} & names:
-                    return ReaderDocumentReview("protection_reported", "epub", "reported")
-                if "META-INF/encryption.xml" in names:
-                    _xml(_read(archive, "META-INF/encryption.xml", 256 * 1024))
-            if expected != "epub":
-                return ReaderDocumentReview("format_mismatch", "epub")
+            return _review_epub_stream(BytesIO(content), hint)
         else:
             if len(content) > 2 * 1024 * 1024:
                 return ReaderDocumentReview("format_unverified")
@@ -90,16 +61,66 @@ def _review_bytes(content: bytes, hint: str) -> ReaderDocumentReview:
             return ReaderDocumentReview("format_unverified", result.media_format)
         if result.protected is True:
             return ReaderDocumentReview("protection_reported", result.media_format, "reported")
-        if expected == "pdf":
-            return ReaderDocumentReview("review", "pdf")
-        metadata = inspect_epub(BytesIO(content), metadata_only=True)
+        return ReaderDocumentReview("review", "pdf")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, NotImplementedError,
+            EOFError, OverflowError, BadZipFile, zlib.error, ElementTree.ParseError):
+        return ReaderDocumentReview("format_unverified")
+
+
+def _review_epub_stream(stream: BinaryIO, hint: str) -> ReaderDocumentReview:
+    """Review an already captured seekable stream without materializing it."""
+    from ..artifact_inspection import _epub_encryption_protected, _validate_epub_archive
+    from ..epub_metadata import MAX_XML, _bounded_directory, _read, _xml, inspect_epub
+
+    try:
+        stream.seek(0)
+        if stream.read(2) != b"PK":
+            return ReaderDocumentReview("format_unverified")
+        stream.seek(0)
+        # Bound central directory allocation BEFORE ZipFile, then bound
+        # total decompression prior to the existing strict CRC validator.
+        _bounded_directory(stream)
+        with ZipFile(stream) as archive:
+            infos = archive.infolist()
+            names = {info.filename for info in infos}
+            if len(names) != len(infos) or any(info.flag_bits & 1 for info in infos):
+                return ReaderDocumentReview("archive_unverified")
+            if sum(info.file_size for info in infos) > 128 * 1024 * 1024:
+                return ReaderDocumentReview("archive_unverified")
+            if "META-INF/container.xml" not in names:
+                return ReaderDocumentReview("format_unverified")
+            # The shared structural parser also reads these XML documents.
+            # Reject unsafe declarations before invoking it on reader bytes.
+            mime = _read(archive, "mimetype", 100).strip()
+            container = _xml(_read(archive, "META-INF/container.xml", MAX_XML))
+            roots = [node.get("full-path") for node in container.iter()
+                     if node.tag.rsplit("}", 1)[-1].casefold() == "rootfile"]
+            if len(roots) != 1 or not roots[0]:
+                return ReaderDocumentReview("archive_unverified")
+            _xml(_read(archive, roots[0], MAX_XML))
+            # Never interpret a rights/license payload. A reported marker
+            # is enough to withhold metadata and future import admission.
+            if {"META-INF/rights.xml", "META-INF/license.lcpl"} & names:
+                return ReaderDocumentReview("protection_reported", "epub", "reported")
+            if "META-INF/encryption.xml" in names:
+                _xml(_read(archive, "META-INF/encryption.xml", 256 * 1024))
+            if hint not in ("epub", "kepub"):
+                return ReaderDocumentReview("format_mismatch", "epub")
+            if mime and mime != b"application/epub+zip":
+                return ReaderDocumentReview("format_unverified")
+            if _validate_epub_archive(archive) is not None:
+                return ReaderDocumentReview("format_unverified", "epub")
+            if _epub_encryption_protected(archive):
+                return ReaderDocumentReview("protection_reported", "epub", "reported")
+        stream.seek(0)
+        metadata = inspect_epub(stream, metadata_only=True)
         if metadata.get("epub_status") != "ok":
             return ReaderDocumentReview("metadata_unverified", "epub")
         values = metadata.get("epub_metadata") or {}
         series = values.get("series") or []
         collections = [row.get("name") for row in series[:64] if type(row) is dict] if type(series) is list else []
         # EPUB metadata is descriptive, not a device collection or legal right.
-        return ReaderDocumentReview("review", "epub", "not_detected" if result.protected is False else "unknown",
+        return ReaderDocumentReview("review", "epub", "not_detected",
                                     _short(values.get("title")), _labels(values.get("authors")), _labels(collections))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, NotImplementedError,
             EOFError, OverflowError, BadZipFile, zlib.error, ElementTree.ParseError):

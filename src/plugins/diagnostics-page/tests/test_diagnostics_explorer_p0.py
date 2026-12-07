@@ -730,3 +730,52 @@ def test_explorer_without_source_explicitly_queries_canonical_journal():
         "since": None, "until": None, "limit": PAGE_SIZE,
         "offset": 0, "search": "échec",
     }]
+
+
+
+def test_opening_identity_rollup_header_uses_full_snapshot_and_retains_limits():
+    from diagnostics_explorer import opening_identity_rollup_label
+    summary = dict(observations=65, success=30, partial=29, failed=1, unknown=1,
+                   repeated=2, conflict=1, invalid=1)
+    payload = dict(status="partial", sources=[{"source": "journal"}], total=66,
+                   offset=50, opening_identity_rollup=summary)
+    header = explorer_header(payload, [event("one")])
+    assert "29 partielle(s)" in header
+    assert "65 observation(s)" in header
+    assert "pas missions complètes" in header
+    assert "couverture partielle" in header
+    assert "1 référence(s) contradictoire(s)" in header
+    for bad in (True, -1, "1", 1000001, 0):
+        invalid = dict(summary, success=bad)
+        assert opening_identity_rollup_label(dict(payload, opening_identity_rollup=invalid)) == ""
+    assert opening_identity_rollup_label({}) == ""
+
+
+def test_opening_mission_rollup_and_detail_do_not_infer_business_success():
+    from diagnostics_explorer import opening_mission_rollup_label, opening_mission_summary
+    summary = dict(observations=6, returned=2, busy=1, cancelled=0, failed=1,
+                   repeated=1, conflict=1, invalid=0)
+    payload = dict(status="partial", sources=[{"source": "journal"}], total=6,
+                   opening_mission_rollup=summary)
+    header = explorer_header(payload, [event("one")])
+    assert "2 retour(s)" in header and "pas succès métier" in header
+    assert "couverture partielle" in header
+    assert opening_mission_rollup_label(dict(payload, opening_mission_rollup=dict(summary, returned=True))) == ""
+    raw = dict(source="journal", module="SYNC", operation="opening sync mission", status="returned",
+               detail=dict(schema_version=1, operation_kind="opening_sync", phase="mission_terminal",
+                           scope_kind="opening_mission", account_scope="not_attested",
+                           adept_coverage="not_attested", mission_ref="opening:" + "a" * 32,
+                           execution_status="returned", mode="fast", identity_coverage="returned_rows",
+                           identity_counts=dict(success=1, partial=1, failed=0, cancelled=0, unknown=0),
+                           mirror_status="failed", library_projection_complete=False))
+    text = opening_mission_summary(raw)
+    assert "succès métier non déduit" in text
+    assert "1 partielle(s)" in text and "Miroir : échoué" in text
+    assert "ADEPT non attestées" in text and "incomplète selon reçu" in text
+    raw["detail"]["identity_counts"]["success"] = True
+    raw["detail"]["mirror_status"] = "PRIVATE_MIRROR"
+    text = opening_mission_summary(raw)
+    assert "Bilan identité indisponible" in text and "Miroir : inconnu" in text
+    assert "PRIVATE" not in text
+    raw["detail"]["execution_status"] = "success"
+    assert opening_mission_summary(raw) is None

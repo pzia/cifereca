@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from diagnostics_performance import PerformanceCapture, performance_bytes
+from diagnostics_performance import PerformanceCapture, performance_bytes, performance_coverage_label
 
 
 def report(enabled=False):
@@ -58,3 +58,22 @@ def test_old_core_is_optional_and_export_preserves_complete_measurements():
 def test_invalid_nonfinite_or_oversized_snapshot_refused_without_partial_json(value):
     with pytest.raises((ValueError, TypeError)):
         performance_bytes(value)
+
+
+@pytest.mark.parametrize(("window", "no_samples", "state_label", "sample_label"), [
+    ("active", False, "fenêtre active", "échantillons de phase bornés"),
+    ("stopped", False, "fenêtre terminée", "échantillons de phase bornés"),
+    ("not_started", True, "fenêtre non démarrée", "aucun échantillon de phase"),
+    (None, None, "fenêtre non attestée", "couverture des phases non attestée"),
+    (["invalid"], 0, "fenêtre non attestée", "couverture des phases non attestée"),
+])
+def test_coverage_is_a_passive_description_of_existing_report(window, no_samples,
+                                                               state_label, sample_label):
+    value = report()
+    value["resource_window"] = {"state": window}
+    value["no_samples"] = no_samples
+    before = json.dumps(value)
+    label = performance_coverage_label(value)
+    assert state_label in label and sample_label in label
+    assert "Processus courant" in label and "RSS pic non mesuré" in label
+    assert json.dumps(value) == before

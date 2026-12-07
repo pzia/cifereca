@@ -41,6 +41,31 @@ def walk(widget):
         child = child.get_next_sibling()
 
 
+def _acquire_bulk_keyboard_focus(window, button, activate_toplevel, mark=lambda _code: None):
+    """Acquire real X11 keyboard focus without dismissing another window."""
+    mark("button_precondition")
+    if not button.get_mapped() or not button.get_sensitive() or button.get_root() is not window:
+        return False
+    mark("window_active")
+    if not window.is_active():
+        # grab_focus() can succeed internally while X11 sends keys elsewhere.
+        # This isolated Xvfb probe already has a native activation helper.
+        # Never steal focus from another mapped GTK toplevel or bypass a dialog.
+        mark("other_toplevels")
+        if any(other is not window and other.get_mapped() for other in Gtk.Window.list_toplevels()):
+            return False
+        mark("window_present")
+        window.present()
+        mark("x11_activation")
+        activate_toplevel()
+        # X11 focus delivery is asynchronous. Require another actual GTK tick.
+        return False
+    mark("grab_focus")
+    button.grab_focus()
+    mark("focus_verification")
+    return button.has_focus()
+
+
 class Broker:
     def __init__(self):
         self.event_queries = []
@@ -972,7 +997,13 @@ def main():
         outer.set_value(max(0, min(float(bounds.get_y()) - 60,
                                  outer.get_upper() - outer.get_page_size())))
 
+        def mark_focus(code):
+            if report.get("stage") == "P0_2140_bulk_fixture":
+                report["bulk_focus_checkpoint"] = code
+                save()
+
         def focus_timeout():
+            mark_focus("focus_timeout")
             # Publish only the closed synthetic GTK state during the known
             # bulk-selection stage; no label, title, geometry or private data.
             if report.get("stage") == "P0_2140_bulk_fixture":
@@ -1001,10 +1032,11 @@ def main():
                 # entering the native grab_focus() call. A GI exception in
                 # that call bypasses on_timeout; the prior report then had
                 # wait_line=1004 but no privacy-safe evidence explaining it.
-                # The CI exporter already restricts these five booleans to
-                # the failing diagnostics-large-1600 bulk-fixture stage.
+                # The CI exporter restricts these five booleans to the
+                # failing 1366/1600 bulk-fixture stage.
                 # No labels, event text, GTK reprs or screenshots are exported.
                 if report.get("stage") == "P0_2140_bulk_fixture":
+                    mark_focus("focus_snapshot")
                     report["bulk_focus_observation"] = {
                         "button_mapped": bool(button.get_mapped()),
                         "button_sensitive": bool(button.get_sensitive()),
@@ -1012,14 +1044,22 @@ def main():
                         "button_focused": bool(button.has_focus()),
                         "toplevel_focus_is_button": window[0].get_focus() is button,
                     }
-                if not button.get_mapped():
-                    return False
-                button.grab_focus()
-                return button.has_focus()
+                    save()
+                return _acquire_bulk_keyboard_focus(
+                    window[0], button, activate_x11_test_window, mark_focus,
+                )
             until(acquired_focus, activate, seconds=4, on_timeout=focus_timeout)
         def activate():
+            mark_focus("activation_guard")
+            assert window[0].is_active()
+            assert button.get_root() is window[0]
+            assert button.get_mapped() and button.get_sensitive()
             assert button.has_focus()
+            mark_focus("xtest_space")
             press("space")
+            report.pop("bulk_focus_checkpoint", None)
+            report.pop("bulk_focus_observation", None)
+            save()
             later(done, 100)
         later(focused, 100)
 

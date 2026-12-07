@@ -22,7 +22,7 @@ from diagnostics_explorer import (
     normalize_diagnostic_domain, connection_provenance_label,
 )
 from diagnostics_selection import collect_filtered_selection, page_selection_ids
-from diagnostics_performance import PerformanceCapture, performance_bytes
+from diagnostics_performance import PerformanceCapture, performance_bytes, performance_coverage_label
 from diagnostics_support import (
     SupportReportExport, diagnostic_json_bytes, preserve_report_selection,
 )
@@ -491,8 +491,10 @@ class DiagnosticsPagePlugin:
         if broker is None:
             raise RuntimeError("plugin Diagnostics non activé")
         journal_available = callable(getattr(broker, "export_raw_journal", None))
+        http_available = callable(getattr(broker, "http_trace_status", None))
         vault = self.context.broker("capture.vault")
         manual_catalog = getattr(vault, "manual_capture_catalog", None)
+        archive_available = callable(getattr(vault, "archive_http_trace", None))
 
         # Rebuilding a page revokes file actions belonging to its old widgets.
         # The shared Core capture itself deliberately remains untouched.
@@ -540,7 +542,8 @@ class DiagnosticsPagePlugin:
         reports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for key, title, content in (
             ("journals", "Journaux", journals_tab),
-            ("capture", "Captures" if callable(manual_catalog) else "Perfs", capture_tab),
+            ("capture", "Captures" if (callable(manual_catalog) or http_available
+                                      or archive_available) else "Perfs", capture_tab),
             ("system", "État système", system_tab),
             ("reports", "Rapports et vérifications", reports_tab),
         ):
@@ -549,6 +552,14 @@ class DiagnosticsPagePlugin:
         dismiss_dossier = getattr(host, "dismiss_agent_dossier", None)
         dossier_button = catalog = page_view = None
         replay_archive = None
+        if callable(manual_catalog) or http_available or archive_available:
+            capture_tab.append(Gtk.Label(
+                label="Captures : archives manuelles autorisées (Trace HTTP et producteurs "
+                      "autorisés dont Recorder), mesures locales PERF et preuves fournisseurs "
+                      "selon les capacités du Core. Le catalogue des archives n’est pas "
+                      "un inventaire exhaustif des captures ; Recorder reste autonome.",
+                xalign=0, wrap=True,
+            ))
         if callable(open_dossier) and callable(dismiss_dossier):
             exports_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
             dossier_button = Gtk.Button(label="Dossier agents…", halign=Gtk.Align.START)
@@ -595,6 +606,7 @@ class DiagnosticsPagePlugin:
                     and sections.get_visible_child_name() == "capture",
                 )
                 page_root.connect("unmap", lambda *_: catalog.invalidate())
+                sections.connect("notify::visible-child-name", catalog.section_changed)
             page_root.cifereca_page_lifecycle_v1 = PageLifecycleV1(
                 clear_view, show_view, clear_view,
             )
@@ -826,32 +838,31 @@ class DiagnosticsPagePlugin:
             "Peut contenir mots de passe, cookies, tokens et URLs privées."
         )
         advanced_box.append(journals_raw_export)
-        journals_include_binary = Gtk.CheckButton(label="Inclure les contenus binaires dans les captures HTTP")
-        journals_tab.append(journals_include_binary)
-        journals_http_export = Gtk.Button(label="Exporter les échanges HTTP…")
-        journals_tab.append(journals_http_export)
+        capture_include_binary = Gtk.CheckButton(label="Inclure les contenus binaires dans les captures HTTP")
+        capture_http_export = Gtk.Button(label="Exporter les échanges HTTP…")
+        if http_available:
+            capture_tab.append(capture_include_binary)
+            capture_tab.append(capture_http_export)
         from diagnostics_http_export import HTTPTraceExport
         self._http_trace_export = HTTPTraceExport(
-            journals_http_export, broker=broker, tasks=self.tasks, host=host,
+            capture_http_export, broker=broker, tasks=self.tasks, host=host,
             current=lambda: self._page_root is page_root and self.diagnostics is broker,
-            folder=_readable_raw_export_folder, include_binary=journals_include_binary,
+            folder=_readable_raw_export_folder, include_binary=capture_include_binary,
         )
 
-        if callable(getattr(vault, "archive_http_trace", None)):
+        if archive_available:
             from diagnostics_http_export import HTTPVaultArchive
-            archive_container = journals_tab
-            if catalog is not None:
-                archive_group = Gtk.Expander(label="Archives HTTP et preuves de rejeu")
-                archive_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-                archive_group.set_child(archive_container)
-                capture_tab.append(archive_group)
+            archive_group = Gtk.Expander(label="Archives HTTP et preuves de rejeu")
+            archive_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            archive_group.set_child(archive_container)
+            capture_tab.append(archive_group)
             self._http_vault_archive = HTTPVaultArchive(
                 archive_container, vault=vault, broker=broker, tasks=self.tasks, host=host,
                 current=lambda: self._page_root is page_root and self.diagnostics is broker,
                 folder=_readable_raw_export_folder, gtk=Gtk, gio=Gio, glib=GLib,
             )
             archive_exporter = self._http_vault_archive.exporter
-            journals_include_binary.connect("toggled", lambda *_: archive_exporter.invalidate())
+            capture_include_binary.connect("toggled", lambda *_: archive_exporter.invalidate())
             replay_archive = self._http_vault_archive.private
 
         # FlowBox wraps four actions even in narrow 760px windows.
@@ -1088,8 +1099,9 @@ class DiagnosticsPagePlugin:
                     button.set_sensitive(False)
                 return
             enabled = report["detailed_capture_enabled"]
-            capture_status.set_text("Capture en cours · locale" if enabled
-                                    else "Capture arrêtée · mesures locales")
+            capture_status.set_text(
+                ("Capture en cours · locale" if enabled else "Capture arrêtée · mesures locales")
+                + " · " + performance_coverage_label(report))
             capture_start.set_sensitive(not enabled)
             capture_stop.set_sensitive(enabled)
             capture_save.set_sensitive(True)
@@ -1469,6 +1481,13 @@ class DiagnosticsPagePlugin:
                             f"{reconciliation['note']}"
                         )
                         extra = Gtk.Label(label=content, xalign=0)
+                        extra.set_wrap(True)
+                        extra.set_selectable(True)
+                        extra.add_css_class("dim-label")
+                        item.append(extra)
+                    opening_summary = row.get("opening_identity_summary") or row.get("opening_mission_summary")
+                    if opening_summary:
+                        extra = Gtk.Label(label=_safe_text(opening_summary), xalign=0)
                         extra.set_wrap(True)
                         extra.set_selectable(True)
                         extra.add_css_class("dim-label")
@@ -2153,8 +2172,15 @@ class DiagnosticsPagePlugin:
             nonlocal ai_preview, ai_generation
             if ai_preview is None:
                 return
-            current = ai_replay_current
-            if current is not None and not current():
+            replay_current = ai_replay_current
+            token = ai_generation
+
+            def current():
+                return token == ai_generation and (
+                    replay_current is None or replay_current() is True
+                )
+
+            if not current():
                 invalidate_ai()
                 return
             selected = ai_preview
@@ -2162,7 +2188,6 @@ class DiagnosticsPagePlugin:
             ai_send.set_sensitive(False)
             ai_prepare.set_sensitive(False)
             ai_status.set_text("Analyse IA en cours (requête autorisée)…")
-            token = ai_generation
             try:
                 handle = self.tasks.submit(
                     lambda control: analyze_with_consent(

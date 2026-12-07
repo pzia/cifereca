@@ -48,12 +48,20 @@ class Dialog:
         self.callbacks = {}
         self.presented = False
         self.close_response = None
+        self.default_response = None
+        self.modal = False
 
     def add_response(self, key, label):
         self.responses[key] = label
 
     def set_close_response(self, key):
         self.close_response = key
+
+    def set_default_response(self, key):
+        self.default_response = key
+
+    def set_modal(self, modal):
+        self.modal = modal
 
     def connect(self, name, callback):
         self.callbacks[name] = callback

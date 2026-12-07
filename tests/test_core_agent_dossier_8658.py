@@ -77,6 +77,58 @@ def test_dossier_uses_common_budgets_and_preserves_empty_state():
         ]
 
 
+def test_dossier_freezes_selected_settings_and_user_reproduction(tmp_path):
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+    from cifereca.logging_utils import diagnostics_level
+
+    calls = []
+    values = {"diagnostics.http_capture_include_binary": False,
+              "diagnostics.capture_retention_days": 12,
+              "diagnostics.capture_retention_bytes": 16 * 1024 * 1024}
+
+    class Config:
+        def get(self, name, default):
+            calls.append(name)
+            return values[name]
+
+    notes = "  Ouvrir Diagnostics\nObserver l’état.\n"
+    destination = tmp_path / "agents.zip"
+    plan = prepare_runtime_agent_dossier(
+        authorized=("configuration", "reproduction"), preset="all", destination=destination,
+        is_current=lambda: True, configuration=Config(), reproduction_notes=notes,
+    )
+    review = plan.review()
+    assert set(calls) == values.keys()
+    assert not destination.exists()
+    values["diagnostics.capture_retention_days"] = 30
+    _publish_plan(plan, review)
+    with ZipFile(destination) as archive:
+        assert json.loads(archive.read("sections/configuration/diagnostics-settings.json")) == {
+            "schema": "cifereca.diagnostics-settings/1", "diagnostics_level_effective": diagnostics_level(),
+            "http_capture_include_binary_configured": False, "capture_retention_days": 12,
+            "capture_retention_bytes": 16 * 1024 * 1024,
+        }
+        assert archive.read("sections/reproduction/user-notes.txt") == notes.encode("utf-8")
+    assert [row["coverage"] for row in review["manifest"]["sections"]] == ["partial", "partial"]
+
+
+@pytest.mark.parametrize("notes", [None, " ", "trace\0raw", "é" * 8300])
+def test_dossier_invalid_reproduction_is_rejected_before_settings_read(tmp_path, notes):
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    class Config:
+        def get(self, name, default):
+            pytest.fail("invalid notes must be rejected before collecting settings")
+
+    with pytest.raises(VaultError, match="agent_dossier_reproduction_invalid"):
+        prepare_runtime_agent_dossier(
+            authorized=("configuration", "reproduction"), preset="all",
+            destination=tmp_path / "agents.zip", is_current=lambda: True,
+            configuration=Config(), reproduction_notes=notes,
+        )
+    assert not list(tmp_path.iterdir())
+
+
 def _prepare_plan(tmp_path, *, is_current=lambda: True):
     from cifereca.core.agent_dossier import prepare_agent_dossier
 
@@ -402,6 +454,61 @@ def test_installed_dossier_cli_route_before_core_startup(tmp_path, monkeypatch, 
     monkeypatch.setattr("builtins.input", confirm)
     assert cli.main(args) == 0
     assert (tmp_path / "agents.zip").is_file()
+
+
+@pytest.mark.parametrize("decision", ["refuse_read", "refuse_publish", "accept"])
+def test_dossier_cli_exports_canonical_journal_with_two_consents(tmp_path, monkeypatch, capsys, decision):
+    import stat
+
+    from cifereca import cli, paths, startup_revision
+    from cifereca.core import diagnostic_journal
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Core runtime or unselected producer called")
+
+    monkeypatch.setattr(cli.CiferecaCore, "open", forbidden)
+    monkeypatch.setattr(startup_revision, "build_identity", forbidden)
+    monkeypatch.setattr(paths, "_home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    journal = paths.log_file()
+    journal.write_text("2026-10-12 12:00:00,000 INFO cifereca active synthetic\n", encoding="utf-8")
+    journal.with_suffix(".log.1").write_text(
+        "2026-10-11 12:00:00,000 ERROR cifereca rotation synthetic\n", encoding="utf-8",
+    )
+    original = diagnostic_journal.export_raw_journal
+    expected = original(journal)
+    reads = []
+
+    def export_raw_journal(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(diagnostic_journal, "export_raw_journal", export_raw_journal)
+    target = tmp_path / "agents.zip"
+
+    def consent(prompt):
+        assert not target.exists()
+        if "JOURNAL" in prompt:
+            assert "toutes les identités" in prompt and "credentials" in prompt
+            assert not reads
+            return "" if decision == "refuse_read" else "JOURNAL"
+        assert reads == [journal]
+        review = json.loads(capsys.readouterr().out)
+        member, = review["manifest"]["sections"][0]["members"]
+        assert member["sha256"] == sha256(expected).hexdigest()
+        return review["review_id"] if decision == "accept" else "wrong"
+
+    monkeypatch.setattr("builtins.input", consent)
+    code = cli.main(["agent-dossier", "--section", "journal", "--output", str(target)])
+    if decision == "accept":
+        assert code == 0
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        with ZipFile(target) as bundle:
+            assert bundle.read("sections/journal/global-retained-journal.json") == expected
+    else:
+        assert code == 2 and not target.exists()
+    assert reads == ([] if decision == "refuse_read" else [journal])
 
 
 def _status_fixture(identity="fixture-A", epoch=0, *, foreign=False):

@@ -34,6 +34,7 @@ _README = (
     "Les empreintes vérifient les octets, pas l'identité ni la causalité.\n"
     "Le journal brut, si sélectionné, est global (toutes les identités), pas filtré par compte.\n"
     "L'archive HTTP manuelle choisie est globale et ne couvre que les échanges instrumentés.\n"
+    "La configuration couvre les réglages Diagnostics sélectionnés. Les notes de reproduction sont déclaratives.\n"
     "Les données peuvent contenir des credentials : vérifier avant tout partage.\n"
     "Aucun téléchargement, rejeu ou transfert n'est effectué par la composition.\n"
 ).encode("utf-8")
@@ -287,14 +288,33 @@ def prepare_installed_agent_dossier(
 
 
 def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: Path) -> int:
-    """Review a local installed-metadata export and obtain fresh confirmation."""
+    """Review local evidence without starting the Core or activating plugins."""
     plan = None
     active = True
     try:
         destination = destination.absolute()
-        plan = prepare_installed_agent_dossier(
-            selected, destination=destination, is_current=lambda: active,
-        )
+        if "journal" in selected:
+            from ..paths import log_file
+            from .diagnostic_journal import export_raw_journal
+
+            chosen = select_agent_dossier_sections(
+                ("versions", "contracts", "journal"), selected=selected,
+            )
+            if input(
+                "Le journal brut est global (toutes les identités) et peut contenir des credentials. "
+                "Saisir JOURNAL pour autoriser sa lecture locale : "
+            ) != "JOURNAL":
+                print('{"status":"cancelled"}')
+                return 2
+            plan = prepare_runtime_agent_dossier(
+                authorized=chosen, selected=chosen, destination=destination,
+                is_current=lambda: active, global_journal_authorized=True,
+                read_global_journal=lambda: export_raw_journal(log_file(create=False)),
+            )
+        else:
+            plan = prepare_installed_agent_dossier(
+                selected, destination=destination, is_current=lambda: active,
+            )
         review = plan.review()
         print(json.dumps(review, ensure_ascii=True, sort_keys=True, indent=2))
         # The random review ID binds the response to this invocation, even
@@ -319,8 +339,9 @@ def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: P
             plan.revoke()
 
 
-_RUNTIME_SECTIONS = _INSTALLED_SECTIONS | {"context", "journal", "captures"}
+_RUNTIME_SECTIONS = _INSTALLED_SECTIONS | {"context", "journal", "captures", "configuration", "reproduction"}
 _RUNTIME_MAX_BYTES = 16 * 1024 * 1024
+_MAX_REPRODUCTION_BYTES = 16 * 1024
 _CAPTURE_ID = re.compile(r"[0-9a-f]{32}\Z")
 _PRESETS = {
     "technical": frozenset({"versions", "contracts", "context"}),
@@ -382,10 +403,10 @@ def _status_json_value(value):
     raise TypeError("invalid status value")
 
 
-def _journal_section(diagnostics):
+def _journal_section(read_global_journal):
     # The canonical raw export is global, never an identity/account filter.
     try:
-        raw = diagnostics.export_raw_journal()
+        raw = read_global_journal()
     except ValueError as exc:
         if str(exc) in ("journal_empty", "journal_export_limit"):
             return "unavailable", {}
@@ -429,11 +450,48 @@ def _manual_http_capture_section(vault, capture_id, *, include_binary):
     return "partial", {"manual-http-archive.zip": payload}
 
 
+def _diagnostics_configuration_section(config):
+    from ..http_trace import http_capture_include_binary
+    from ..logging_utils import diagnostics_level
+    from .capture_vault_service import DEFAULT_RETENTION_DAYS, DEFAULT_VOLUME_BYTES, validate_retention_policy
+
+    if not callable(getattr(config, "get", None)):
+        return "unavailable", {}
+    try:
+        days, volume = validate_retention_policy(
+            config.get("diagnostics.capture_retention_days", DEFAULT_RETENTION_DAYS),
+            config.get("diagnostics.capture_retention_bytes", DEFAULT_VOLUME_BYTES),
+        )
+        snapshot = {
+            "schema": "cifereca.diagnostics-settings/1",
+            "diagnostics_level_effective": diagnostics_level(),
+            "http_capture_include_binary_configured": http_capture_include_binary(config),
+            "capture_retention_days": days,
+            "capture_retention_bytes": volume,
+        }
+    except Exception:
+        return "unavailable", {}
+    return "partial", {"diagnostics-settings.json": json.dumps(snapshot, sort_keys=True).encode("utf-8")}
+
+
+def _reproduction_section(notes):
+    if type(notes) is not str or len(notes) > _MAX_REPRODUCTION_BYTES or not notes.strip() or "\x00" in notes:
+        raise VaultError("agent_dossier_reproduction_invalid")
+    try:
+        payload = notes.encode("utf-8")
+    except UnicodeError:
+        raise VaultError("agent_dossier_reproduction_invalid") from None
+    if len(payload) > _MAX_REPRODUCTION_BYTES:
+        raise VaultError("agent_dossier_reproduction_invalid")
+    return "partial", {"user-notes.txt": payload}
+
+
 def prepare_runtime_agent_dossier(
     *, authorized: tuple[str, ...], destination: Path, is_current,
     selected=None, preset=None, identity_id=None, identity_wide_authorized=False,
-    global_journal_authorized=False, status=None, diagnostics=None,
+    global_journal_authorized=False, status=None, diagnostics=None, read_global_journal=None,
     manual_http_capture_id=None, capture_vault=None,
+    configuration=None, reproduction_notes=None,
     commit_guard=None,
 ) -> _AgentDossierPlan:
     """Compose through existing passive Core ports, not a new collector.
@@ -451,14 +509,24 @@ def prepare_runtime_agent_dossier(
     if ("context" in chosen and (identity_wide_authorized is not True
             or type(identity_id) is not str or not identity_id or status is None)):
         raise VaultError("agent_dossier_invalid_scope")
-    if "journal" in chosen and (global_journal_authorized is not True or diagnostics is None):
-        raise VaultError("agent_dossier_invalid_scope")
+    if "journal" in chosen:
+        if global_journal_authorized is not True:
+            raise VaultError("agent_dossier_invalid_scope")
+        if read_global_journal is None:
+            read_global_journal = getattr(diagnostics, "export_raw_journal", None)
+        if not callable(read_global_journal):
+            raise VaultError("agent_dossier_invalid_scope")
     if "captures" in chosen and (type(manual_http_capture_id) is not str
             or _CAPTURE_ID.fullmatch(manual_http_capture_id) is None or capture_vault is None):
         raise VaultError("agent_dossier_invalid_scope")
     _require_current(is_current)
     generation = None
     sections = {}
+    if "reproduction" in chosen:
+        sections["reproduction"] = _reproduction_section(reproduction_notes)
+    if "configuration" in chosen:
+        sections["configuration"] = _diagnostics_configuration_section(configuration)
+        _require_current(is_current)
     trace = None
     if "captures" in chosen:
         from ..http_trace import HTTP_TRACE
@@ -509,7 +577,7 @@ def prepare_runtime_agent_dossier(
     # same authorization generation; their timestamps remain the original ones.
     _require_current(current)
     if "journal" in chosen:
-        sections["journal"] = _journal_section(diagnostics)
+        sections["journal"] = _journal_section(read_global_journal)
     if "captures" in chosen:
         _require_current(current)
         sections["captures"] = _manual_http_capture_section(

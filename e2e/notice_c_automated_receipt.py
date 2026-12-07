@@ -129,6 +129,31 @@ def closed_local_c_failure(report, sha):
     if type(stage) is not str or stage not in stages:
         return {}
     result = {"failed_local_c_stage": stage}
+    if stage == "native_epub_exact_search_detail_late_aba":
+        observations = report.get("local_c_search_aba_observations")
+        if type(observations) is dict:
+            closed = {
+                name: observations[name] for name in (
+                    "holdings_success_before_replay",
+                    "holdings_error_before_replay",
+                    "holdings_success_late_replay",
+                    "holdings_error_late_replay",
+                    "holdings_replaced_header_during_replay",
+                    "holdings_replaced_header_same_context",
+                    "holdings_replaced_expected_header",
+                    "header_same_before_replay",
+                    "header_same_after_missing",
+                    "header_same_after_source",
+                    "mapped_header_same_after_idle",
+                    "row_same_after_idle",
+                    "restored_lease_same_after_idle",
+                    "restored_lease_current_after_idle",
+                    "retired_lease_current_after_idle",
+                    "texture_same_after_idle",
+                ) if type(observations.get(name)) is bool
+            }
+            if closed:
+                result["failed_local_c_search_aba_observations"] = closed
     code = report.get("local_c_failure_code")
     if type(code) is not str or code not in {"assertion", "runtime"}:
         return result
@@ -147,7 +172,77 @@ def closed_local_c_failure(report, sha):
     return result
 
 
-from bnf_matrix_diagnostics import closed_failure as closed_bnf_failure
+from bnf_matrix_diagnostics import closed_failure as closed_bnf_failure, closed_exit
+
+
+def closed_generic_probe_failure(report, sha, scenario):
+    """Classify an exact synthetic report, without copying its payload."""
+    if scenario not in ("book-detail-1366", "book-detail-1600"):
+        return {}
+    width = int(scenario.rsplit("-", 1)[1])
+    if (type(report) is not dict or report.get("git_sha") != sha
+            or report.get("scenario") != "book-detail-gtk"
+            or type(report.get("width")) is not int or report["width"] != width):
+        return {"failed_generic_report_state": "identity_invalid"}
+    status = report.get("status")
+    if type(status) is not str or status not in ("FAIL", "RUNNING", "PASS"):
+        return {"failed_generic_report_state": "status_invalid"}
+    result = {"failed_generic_report_state": status}
+    # A PASS report does not override the failed runner. It may indicate a
+    # failure after capture; do not attach an old checkpoint to it.
+    if status == "PASS":
+        return result
+    capture = report.get("capture_failure_phase")
+    if type(capture) is str and capture in ("imagegrab", "display_geometry", "png_write"):
+        result["failed_generic_capture_phase"] = capture
+    try:
+        tree = ast.parse((ROOT / "e2e/book_detail_probe.py").read_text(encoding="utf-8"))
+        # Reuse the producer's reviewed literal vocabulary without importing GTK.
+        for node in tree.body:
+            if (isinstance(node, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "_PUBLIC_STAGE_CODES" for t in node.targets)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name) and node.value.func.id == "frozenset"
+                    and len(node.value.args) == 1 and not node.value.keywords):
+                allowed = ast.literal_eval(node.value.args[0])
+                stage = report.get("public_stage")
+                if type(allowed) in (list, tuple, set) and type(stage) is str and stage in allowed:
+                    result["failed_generic_public_stage"] = stage
+                break
+        lines = {node.lineno for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "later"}
+        line = report.get("callback_line")
+        if type(line) is int and line in lines:
+            result["failed_generic_callback_line"] = line
+    except (OSError, ValueError, SyntaxError, TypeError, RecursionError):
+        pass
+    return result
+
+
+def closed_generic_runner_failure(target, scenario, returncode):
+    """Separate the wrapper exit from the probe's already recorded exit."""
+    if scenario not in ("book-detail-1366", "book-detail-1600"):
+        return {}
+    result = {"failed_generic_runner_summary": "unavailable"}
+    code = closed_exit(returncode)
+    if code is not None:
+        result["failed_generic_runner_exit"] = code
+    try:
+        if target.is_symlink():
+            return result
+        rows = json.loads(generic.read_regular(target / "summary.json", 1024 * 1024))
+    except (generic.ReviewError, OSError, ValueError, RecursionError):
+        return result
+    result["failed_generic_runner_summary"] = "invalid"
+    if (type(rows) is not list or len(rows) != 1 or type(rows[0]) is not dict
+            or rows[0].get("scenario") != scenario):
+        return result
+    # Zero is not evidence of a failed probe. Keep the wrapper exit and
+    # distinguish an inconsistent summary instead of guessing at its cause.
+    code = closed_exit(rows[0].get("returncode"))
+    if code is not None:
+        result.update(failed_generic_runner_summary="observed", failed_generic_probe_exit=code)
+    return result
 
 
 def read_title_failure(target, scenario, sha):
@@ -155,13 +250,16 @@ def read_title_failure(target, scenario, sha):
         report = json.loads(generic.read_regular(target / scenario / "screen.json", 8 * 1024 * 1024))
         result = closed_title_failure(report, sha)
         if scenario.startswith("book-detail-"):
+            result.update(closed_generic_probe_failure(report, sha, scenario))
             result.update(closed_local_c_failure(report, sha))
         elif scenario == "bnf-covers-1366":
             result.update(closed_bnf_failure(report, sha))
         return result
-    except (generic.ReviewError, OSError, ValueError):
+    except (generic.ReviewError, OSError, ValueError, RecursionError):
         if scenario == "bnf-covers-1366":
             return {"failed_bnf_reason": "report_unavailable"}
+        if scenario in ("book-detail-1366", "book-detail-1600"):
+            return {"failed_generic_report_state": "unavailable"}
         return {}
 
 
@@ -226,8 +324,9 @@ def run(python, expected_sha):
                         cwd=ROOT, stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL, timeout=180, check=False)
                     if result.returncode:
-                        raise MatrixFailure(f"{family}_{theme}_{width}",
-                                            read_title_failure(target, scenario, sha))
+                        diagnostic = read_title_failure(target, scenario, sha)
+                        diagnostic.update(closed_generic_runner_failure(target, scenario, result.returncode))
+                        raise MatrixFailure(f"{family}_{theme}_{width}", diagnostic)
             return verify(root, sha)
     finally:
         os.umask(old)

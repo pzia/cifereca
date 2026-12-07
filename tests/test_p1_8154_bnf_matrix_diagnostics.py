@@ -70,4 +70,45 @@ def test_missing_or_foreign_restart_report(tmp_path):
         failed_bnf_reason="child_timeout")
     assert receipt.read_title_failure(tmp_path, "bnf-covers-1366", SHA) == {
         "failed_bnf_reason": "report_unavailable"}
-    assert receipt.read_title_failure(tmp_path, "book-detail-1366", SHA) == {}
+    assert receipt.read_title_failure(tmp_path, "book-detail-1366", SHA) == {
+        "failed_generic_report_state": "unavailable"}
+
+
+@pytest.mark.parametrize("reason", ["predicate_timeout", "callback_exception"])
+def test_closed_wait_failure(reason):
+    report = dict(git_sha=SHA, status="FAIL", last_stage="first_detail",
+                  bnf_phase="cold", bnf_wait_failure=reason)
+    assert closed_failure(report, SHA)["failed_bnf_wait_failure"] == reason
+    restart_failure(report, "child_timeout")
+    assert "failed_bnf_wait_failure" not in closed_failure(report, SHA)
+
+
+@pytest.mark.parametrize("bad", [None, [], {}, True, "PRIVATE_TOKEN"])
+def test_wait_failure_rejects_untrusted_values(bad):
+    report = dict(git_sha=SHA, status="FAIL", last_stage="first_detail",
+                  bnf_wait_failure=bad)
+    assert "failed_bnf_wait_failure" not in closed_failure(report, SHA)
+
+
+@pytest.mark.parametrize("stop", range(6))
+def test_first_detail_observation_preserves_short_circuit(stop):
+    from bnf_matrix_diagnostics import FIRST_DETAIL_KEYS, observe_first_detail
+    calls = []
+    def predicate(i):
+        calls.append(i)
+        return i != stop
+    report = dict(git_sha=SHA, status="FAIL", last_stage="first_detail", bnf_phase="cold")
+    assert observe_first_detail(report, tuple(lambda i=i: predicate(i) for i in range(5))) is (stop == 5)
+    assert calls == list(range(min(stop + 1, 5)))
+    expected = {FIRST_DETAIL_KEYS[i]: i != stop for i in calls}
+    import json
+    report = json.loads(json.dumps(report, sort_keys=True))
+    assert closed_failure(report, SHA)["failed_bnf_first_detail_observations"] == expected
+    restart_failure(report, "child_timeout")
+    assert "failed_bnf_first_detail_observations" not in closed_failure(report, SHA)
+
+
+@pytest.mark.parametrize("bad", [{"widget": 1}, {"private": True}, {"widget": False, "identity": True}, {"identity": False}])
+def test_first_detail_observations_reject_invalid_prefix(bad):
+    report = dict(git_sha=SHA, status="FAIL", last_stage="first_detail", bnf_phase="cold", bnf_first_detail_observations=bad)
+    assert "failed_bnf_first_detail_observations" not in closed_failure(report, SHA)

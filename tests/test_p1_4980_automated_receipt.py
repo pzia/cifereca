@@ -242,3 +242,190 @@ def test_native_pixel_failure_distinguishes_low_contrast_and_unpainted():
         with pytest.raises(AssertionError) as error:
             check_pixels(crop, foreground)
         assert failure_code(error.value) == code
+
+
+def test_native_search_aba_observations_are_closed():
+    stage = "native_epub_exact_search_detail_late_aba"
+    report = dict(git_sha=SHA, status="FAIL", local_c_stage=stage,
+                  local_c_failure_code="assertion",
+                  local_c_search_aba_observations={
+                      "holdings_replaced_expected_header": True,
+                      "mapped_header_same_after_idle": False,
+                      "row_same_after_idle": 1,
+                      "texture_same_after_idle": "PRIVATE_TOKEN",
+                      "private": "PRIVATE_TOKEN",
+                  })
+    result = receipt.closed_local_c_failure(report, SHA)
+    assert result["failed_local_c_search_aba_observations"] == {
+        "holdings_replaced_expected_header": True,
+        "mapped_header_same_after_idle": False,
+    }
+    assert "PRIVATE_TOKEN" not in repr(result)
+    assert receipt.closed_local_c_failure(report, "f" * 40) == {}
+    report["status"] = "PASS"
+    assert receipt.closed_local_c_failure(report, SHA) == {}
+    report["status"] = "FAIL"
+    report["local_c_stage"] = "native_epub_exact_search_list_late_aba"
+    assert "failed_local_c_search_aba_observations" not in receipt.closed_local_c_failure(report, SHA)
+    report["local_c_stage"] = stage
+    for invalid in (None, True, 1, [], "PRIVATE_TOKEN", {"row_same_after_idle": []}):
+        report["local_c_search_aba_observations"] = invalid
+        assert "failed_local_c_search_aba_observations" not in receipt.closed_local_c_failure(report, SHA)
+
+
+@pytest.mark.parametrize("outcome", ["success", "error"])
+def test_native_search_holdings_observer_preserves_delivery(outcome):
+    import ast
+
+    path = Path(__file__).resolve().parents[1] / "e2e/notice_c_local_views_contract.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                  and node.name == "_observe_native_search_holdings")
+    namespace = {}
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), namespace)
+    remote, other, cover, replacement, row, payload, returned = (object() for _ in range(7))
+    selected = SimpleNamespace(row=row)
+    panel = SimpleNamespace(_last_header_cover=lambda: cover)
+    page = SimpleNamespace(detail=panel, selection=SimpleNamespace(
+        get_selected_item=lambda: selected.row))
+    window = SimpleNamespace(search_page=page, _search_detail_request_context=lambda: (1, 2, 3, "fixture"))
+    observations, calls = {}, []
+    phase = {"stage": "before_replay"}
+
+    def original(selected_id, item, value, *, context=None):
+        calls.append((selected_id, item, value, context))
+        panel._last_header_cover = lambda: replacement
+        return returned
+
+    wrapped = namespace[helper.name](window, remote, original, outcome, phase, observations)
+    assert wrapped("fixture", other, payload, context=(1, 2)) is returned
+    assert observations == {}
+    assert wrapped("fixture", remote, payload, context=(1, 2)) is returned
+    assert observations == {f"holdings_{outcome}_before_replay": True}
+    phase.update(stage="late_replay", expected_cover=cover)
+    panel._last_header_cover = lambda: cover
+    assert wrapped("fixture", remote, payload, context=(1, 2)) is returned
+    assert observations == {
+        f"holdings_{outcome}_before_replay": True,
+        f"holdings_{outcome}_late_replay": True,
+        "holdings_replaced_header_during_replay": True,
+        "holdings_replaced_header_same_context": True,
+        "holdings_replaced_expected_header": True,
+    }
+    assert calls == [("fixture", other, payload, (1, 2))] + [
+        ("fixture", remote, payload, (1, 2))] * 2
+    observations.clear()
+    phase.clear()
+    assert wrapped("fixture", remote, payload) is returned
+    assert observations == {}
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("fixture failure")
+
+    phase.update(stage="late_replay", expected_cover=cover)
+    wrapped = namespace[helper.name](window, remote, failing, outcome, phase, observations)
+    with pytest.raises(RuntimeError, match="fixture failure"):
+        wrapped("fixture", remote, payload)
+    assert observations == {f"holdings_{outcome}_late_replay": True}
+
+
+@pytest.mark.parametrize("case", ["current", "stale", "foreign_payload", "changed_row",
+                                  "changed_context", "no_replacement", "error", "late_replay"])
+def test_native_search_aba_requires_current_gtk_holdings_delivery(case):
+    import ast
+
+    path = Path(__file__).resolve().parents[1] / "e2e/notice_c_local_views_contract.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = {"_observe_native_search_holdings", "_native_search_holdings_delivered"}
+    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert len(helpers) == 2
+    namespace = {}
+    exec(compile(ast.Module(body=helpers, type_ignores=[]), str(path), "exec"), namespace)
+    remote, cover, replacement, row, payload = (object() for _ in range(5))
+    state = SimpleNamespace(row=row, context=(1, 2, 3, "fixture"))
+    panel = SimpleNamespace(_last_header_cover=lambda: cover)
+    window = SimpleNamespace(
+        search_page=SimpleNamespace(detail=panel, selection=SimpleNamespace(
+            get_selected_item=lambda: state.row)),
+        _search_detail_request_context=lambda: state.context,
+    )
+    delivery = {"payload": payload}
+    phase = {"stage": "late_replay" if case == "late_replay" else "before_replay"}
+    ready = namespace["_native_search_holdings_delivered"]
+    calls = []
+
+    def render(selected_id, item, value, *, context=None):
+        calls.append((selected_id, item, value, context))
+        assert not ready(window, row, cover, delivery)
+        if case != "no_replacement":
+            panel._last_header_cover = lambda: replacement
+        if case == "changed_row":
+            state.row = object()
+        if case == "changed_context":
+            state.context = (2, 2, 3, "fixture")
+
+    wrapped = namespace["_observe_native_search_holdings"](
+        window, remote, render, "error" if case == "error" else "success",
+        phase, {}, delivery=delivery,
+    )
+    # N2 may already have painted; no worker result can arm ABA until
+    # the exact current GTK renderer returns on the same row and context.
+    assert not ready(window, row, cover, delivery)
+    value = object() if case == "foreign_payload" else payload
+    context = (0, 2, 3, "fixture") if case == "stale" else state.context
+    wrapped("fixture", remote, value, context=context)
+    assert calls == [("fixture", remote, value, context)]
+    assert ready(window, row, replacement, delivery) is (case == "current")
+    if case == "current":
+        assert not ready(window, row, cover, delivery)
+        state.context = (2, 2, 3, "fixture")
+        assert not ready(window, row, replacement, delivery)
+
+
+@pytest.mark.parametrize("status", ["FAIL", "RUNNING", "PASS"])
+def test_generic_checkpoint_exact_report(tmp_path, monkeypatch, status):
+    probe = tmp_path / "e2e/book_detail_probe.py"
+    probe.parent.mkdir()
+    probe.write_text('_PUBLIC_STAGE_CODES = frozenset(["search_initial"])\nlater(1, fn)\n')
+    monkeypatch.setattr(receipt, "ROOT", tmp_path)
+    report = dict(git_sha=SHA, scenario="book-detail-gtk", width=1366, status=status,
+                  public_stage="search_initial", callback_line=2,
+                  capture_failure_phase="imagegrab", error="PRIVATE_TOKEN")
+    result = receipt.closed_generic_probe_failure(report, SHA, "book-detail-1366")
+    expected = {"failed_generic_report_state": status}
+    if status != "PASS":
+        expected.update(failed_generic_public_stage="search_initial",
+                        failed_generic_callback_line=2, failed_generic_capture_phase="imagegrab")
+    assert result == expected
+    assert receipt.closed_generic_probe_failure(report, "f" * 40, "book-detail-1366") == {
+        "failed_generic_report_state": "identity_invalid"}
+    assert receipt.closed_generic_probe_failure(report, SHA, "book-detail-1600") == {
+        "failed_generic_report_state": "identity_invalid"}
+    report.update(status="FAIL", public_stage="PRIVATE_TOKEN", callback_line=True,
+                  capture_failure_phase=["PRIVATE_TOKEN"])
+    assert receipt.closed_generic_probe_failure(report, SHA, "book-detail-1366") == {
+        "failed_generic_report_state": "FAIL"}
+    report["status"] = ["PRIVATE_TOKEN"]
+    assert receipt.closed_generic_probe_failure(report, SHA, "book-detail-1366") == {
+        "failed_generic_report_state": "status_invalid"}
+
+
+@pytest.mark.parametrize("code", [-6, 134, 1, 0, True, 999, "PRIVATE_TOKEN"])
+def test_generic_runner_exit_is_closed(tmp_path, code):
+    import json
+    scenario = "book-detail-1366"
+    result = receipt.closed_generic_runner_failure(tmp_path, scenario, 250)
+    assert result == {"failed_generic_runner_exit": 250, "failed_generic_runner_summary": "unavailable"}
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps([dict(scenario=scenario, returncode=code, stderr="PRIVATE_TOKEN")]))
+    expected = {"failed_generic_runner_exit": 250, "failed_generic_runner_summary": "invalid"}
+    if type(code) is int and -255 <= code <= 255 and code:
+        expected.update(failed_generic_runner_summary="observed", failed_generic_probe_exit=code)
+    assert receipt.closed_generic_runner_failure(tmp_path, scenario, 250) == expected
+    assert receipt.closed_generic_runner_failure(tmp_path, "bnf-covers-1366", 250) == {}
+    summary.write_text(json.dumps([dict(scenario="book-detail-1600", returncode=134)]))
+    assert receipt.closed_generic_runner_failure(tmp_path, scenario, 250) == {
+        "failed_generic_runner_exit": 250, "failed_generic_runner_summary": "invalid"}
+    summary.write_text("PRIVATE_TOKEN")
+    assert receipt.closed_generic_runner_failure(tmp_path, scenario, 250) == {
+        "failed_generic_runner_exit": 250, "failed_generic_runner_summary": "unavailable"}

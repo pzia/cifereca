@@ -31,6 +31,73 @@ class SafeE2EExportTests(unittest.TestCase):
     def write(self, rows):
         self.source.write_text(json.dumps(rows), encoding="utf-8")
 
+    def test_maintenance_timeout_kind_and_declaration_observations_are_closed(self):
+        for width in (920, 1024, 1280, 1366, 1600, 1728):
+            scenario = f"maintenance-tools-{width}"
+            folder = self.root / scenario / scenario
+            folder.mkdir(parents=True)
+            report = folder / "screen.json"
+            self.write([{"scenario": scenario, "returncode": 1}])
+            data = {"checks": {"native_declaration_audit_done": True}}
+            for field, expected in (
+                ("native_declaration_audit_validated", "declaration_audit_validated"),
+                ("native_declaration_right_ready", "declaration_right_ready"),
+                ("native_declaration_snapshot_ready", "declaration_snapshot_ready"),
+                ("native_declaration_host_presented", "declaration_host_presented"),
+                ("native_declaration_host_mapped", "declaration_host_mapped"),
+                ("native_declaration_controller_presented", "declaration_controller_presented"),
+                ("native_declaration_expander_target_ready", "declaration_expander_target_ready"),
+                ("native_declaration_expander_pointer_dispatched", "declaration_expander_pointer_dispatched"),
+            ):
+                data["checks"][field] = True
+                report.write_text(json.dumps(data))
+                row = self.module.safe_summary(self.source)["results"][0]
+                self.assertEqual(row["maintenance_last_safe_checkpoint"], expected)
+                self.assertNotIn("maintenance_timeout_kind", row)
+            for kind in ("global_watchdog", "predicate_deadline"):
+                data["maintenance_timeout_kind"] = kind
+                data["checks"]["native_declaration_expanded_observed"] = True
+                data["checks"]["native_declaration_closed_after_open"] = True
+                data["checks"]["PRIVATE"] = True
+                report.write_text(json.dumps(data))
+                row = self.module.safe_summary(self.source)["results"][0]
+                self.assertEqual(row["maintenance_timeout_kind"], kind)
+                self.assertEqual(row["maintenance_declaration_expander_observation"],
+                                 {"expanded_observed": True, "closed_after_open": True})
+                self.assertNotIn("PRIVATE", repr(row))
+            for invalid in (None, True, 1, [], {}, "PRIVATE"):
+                data["maintenance_timeout_kind"] = invalid
+                data["checks"]["native_declaration_expanded_observed"] = invalid
+                data["checks"]["native_declaration_closed_after_open"] = 1
+                # True is itself a legitimate observation; all other types are not.
+                report.write_text(json.dumps(data))
+                row = self.module.safe_summary(self.source)["results"][0]
+                self.assertNotIn("maintenance_timeout_kind", row)
+                if invalid is True:
+                    self.assertEqual(row["maintenance_declaration_expander_observation"],
+                                     {"expanded_observed": True})
+                else:
+                    self.assertNotIn("maintenance_declaration_expander_observation", row)
+            data["maintenance_timeout_kind"] = "global_watchdog"
+            report.write_text(json.dumps(data))
+            self.write([{"scenario": scenario, "returncode": 0}])
+            row = self.module.safe_summary(self.source)["results"][0]
+            self.assertNotIn("maintenance_timeout_kind", row)
+            self.assertNotIn("maintenance_declaration_expander_observation", row)
+
+    def test_maintenance_timeout_observations_do_not_cross_scenario_boundary(self):
+        scenario = "maintenance-origin-1366"
+        folder = self.root / scenario / scenario
+        folder.mkdir(parents=True)
+        self.write([{"scenario": scenario, "returncode": 1}])
+        (folder / "screen.json").write_text(json.dumps({
+            "checks": {"native_declaration_expanded_observed": True},
+            "maintenance_timeout_kind": "global_watchdog",
+        }))
+        row = self.module.safe_summary(self.source)["results"][0]
+        self.assertNotIn("maintenance_timeout_kind", row)
+        self.assertNotIn("maintenance_declaration_expander_observation", row)
+
     def test_book_detail_checkpoint_contract_matches_real_probe(self):
         # This unittest runs in E2E Smoke before GTK installation, including
         # exporter-only changes for which the Core test scope is empty.
@@ -629,6 +696,36 @@ class BulkFailureDiagnosisTests(unittest.TestCase):
 
 
 class NativeAbortDiagnosisTests(unittest.TestCase):
+    def test_book_detail_native_checkpoint_requires_abort_and_closed_phase(self):
+        module = _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scenario = "book-detail-1600"
+            folder = root / scenario / scenario
+            folder.mkdir(parents=True)
+            source = root / "summary.json"
+            log = folder / "stderr.log"
+            prefix = "CIFERECA_E2E_BOOK_DETAIL_PHASE:"
+            source.write_text(json.dumps([{"scenario": scenario, "returncode": 134}]))
+            log.write_text(prefix + "preflight\n" + prefix + "verify_second\n"
+                           + prefix + "PRIVATE_TOKEN\n" + "prefix " + prefix + "shutdown\n")
+            out = module.safe_summary(source)["results"][0]
+            self.assertEqual(out["book_detail_native_last_phase"], "verify_second")
+            self.assertEqual(out["native_failure_kind"], "unclassified_native_abort")
+            self.assertNotIn("PRIVATE_TOKEN", repr(out))
+            for stage in ("activation", "callback_other", "core_setup", "shutdown"):
+                log.write_text(prefix + stage + "\n")
+                self.assertEqual(module.safe_summary(source)["results"][0]["book_detail_native_last_phase"], stage)
+            for invalid in ("PRIVATE_TOKEN", "activation extra", "activation\x00", "é"):
+                log.write_text(prefix + invalid + "\n")
+                self.assertNotIn("book_detail_native_last_phase", module.safe_summary(source)["results"][0])
+            log.write_text(prefix + "shutdown\n")
+            for code in (0, 1):
+                source.write_text(json.dumps([{"scenario": scenario, "returncode": code}]))
+                self.assertNotIn("book_detail_native_last_phase", module.safe_summary(source)["results"][0])
+            self.assertEqual(module._native_abort_diagnosis(source, scenario, -6)["book_detail_native_last_phase"], "shutdown")
+            self.assertNotIn("book_detail_native_last_phase", module._native_abort_diagnosis(source, "diagnostics-1366", 134))
+
     def test_only_closed_native_markers_are_published(self):
         module = _module()
         with tempfile.TemporaryDirectory() as tmp:
@@ -696,6 +793,50 @@ class NativeAbortDiagnosisTests(unittest.TestCase):
                 out = module.safe_summary(source)["results"][0]
                 self.assertNotIn("maintenance_failure_line", out)
                 self.assertNotIn("maintenance_last_safe_checkpoint", out)
+
+    def test_maintenance_timeout_paths_keep_distinct_deadlines_without_gtk(self):
+        import ast
+        from types import SimpleNamespace
+
+        path = ROOT / "e2e/maintenance_tools_probe.py"
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "_maintenance_watchdog_expired")
+        namespace = {}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), namespace)
+        for status in ("RUNNING", "PASS", "FAIL"):
+            report, failures = {"status": status}, []
+            self.assertIs(namespace[helper.name](report, failures.append), False)
+            if status == "RUNNING":
+                self.assertEqual(report["maintenance_timeout_kind"], "global_watchdog")
+                self.assertEqual(len(failures), 1)
+                self.assertIsInstance(failures[0], TimeoutError)
+            else:
+                self.assertEqual(report, {"status": status})
+                self.assertEqual(failures, [])
+        self.assertIn("48, lambda: _maintenance_watchdog_expired(report, fail),", source)
+        until = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                     and node.name == "until" and any(arg.arg == "timeout" for arg in node.args.kwonlyargs))
+        self.assertEqual(ast.literal_eval(until.args.kw_defaults[0]), 6.0)
+        pending, report, clock = [], {}, [0.0]
+        scope = {"monotonic": lambda: clock[0], "later": lambda callback, _delay: pending.append(callback),
+                 "args": SimpleNamespace(guided_only=None), "report": report}
+        exec(compile(ast.Module(body=[until], type_ignores=[]), str(path), "exec"), scope)
+        scope["until"](lambda: False, lambda: self.fail("unexpected callback"))
+        clock[0] = 6.0
+        with self.assertRaisesRegex(AssertionError, "GTK maintenance operation timed out"):
+            pending.pop(0)()
+        self.assertEqual(report, {"maintenance_timeout_kind": "predicate_deadline"})
+        pending.clear()
+        report.clear()
+        called = []
+        clock[0] = 0.0
+        scope["until"](lambda: True, lambda: called.append(True))
+        clock[0] = 6.0
+        pending.pop(0)()
+        self.assertEqual(called, [True])
+        self.assertEqual(report, {})
 
     def test_maintenance_probe_reports_innermost_own_frame_without_gtk_import(self):
         import ast
@@ -1000,10 +1141,14 @@ def test_plugin_scroll_failure_exports_only_closed_fixture_checkpoint():
 
 
 def test_p0_5376_bulk_focus_public_evidence_is_closed_boolean_only():
+    for scenario in ("diagnostics-1366", "diagnostics-large-1600"):
+        _check_bulk_focus_public_evidence(scenario)
+
+
+def _check_bulk_focus_public_evidence(scenario):
     module = _module()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        scenario = "diagnostics-large-1600"
         report = root / scenario / scenario / "screen.json"
         report.parent.mkdir(parents=True)
         source = root / "summary.json"
@@ -1087,6 +1232,53 @@ def test_p0_5376_diagnostics_file_selector_timeout_exports_only_closed_booleans(
 
 class DiagnosticsFocusAndFileChooserPrivacyTests(unittest.TestCase):
     """Execute the closed-evidence guards under unittest discover in CI."""
+
+    def test_bulk_focus_acquisition_preserves_native_guards(self):
+        import ast
+        from types import SimpleNamespace
+
+        path = ROOT / "e2e/diagnostics_page_probe.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "_acquire_bulk_keyboard_focus")
+        windows = []
+        calls = []
+        namespace = {"Gtk": SimpleNamespace(Window=SimpleNamespace(list_toplevels=lambda: windows))}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), namespace)
+        acquire = namespace[helper.name]
+        state = SimpleNamespace(active=False, mapped=True, sensitive=True, focused=False)
+        window = SimpleNamespace(is_active=lambda: state.active,
+                                 present=lambda: calls.append("present"))
+        windows.append(window)
+        button = SimpleNamespace(get_mapped=lambda: state.mapped,
+                                 get_sensitive=lambda: state.sensitive,
+                                 get_root=lambda: window,
+                                 grab_focus=lambda: calls.append("grab_focus") or True,
+                                 has_focus=lambda: state.focused)
+        activate = lambda: calls.append("activate")
+        other = SimpleNamespace(get_mapped=lambda: True)
+        windows.append(other)
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, [])
+        windows.remove(other)
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, ["present", "activate"])
+        calls.clear()
+        state.active = True
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, ["grab_focus"])
+        calls.clear()
+        state.focused = True
+        self.assertIs(acquire(window, button, activate), True)
+        self.assertEqual(calls, ["grab_focus"])
+        calls.clear()
+        for attr in ("mapped", "sensitive"):
+            setattr(state, attr, False)
+            self.assertIs(acquire(window, button, activate), False)
+            setattr(state, attr, True)
+        button.get_root = lambda: object()
+        self.assertIs(acquire(window, button, activate), False)
+        self.assertEqual(calls, [])
 
     def test_bulk_focus_allowlist_is_enforced(self):
         test_p0_5376_bulk_focus_public_evidence_is_closed_boolean_only()
@@ -1598,3 +1790,91 @@ class SearchPreferencesReceiptTest(unittest.TestCase):
             report.symlink_to(target)
             self.assertNotIn("search_preferences_mainwindow_cache_only",
                              module.safe_summary(source)["results"][0])
+
+
+def test_bulk_focus_checkpoint_exports_only_closed_failure_codes():
+    module = _module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        scenario = "diagnostics-1366"
+        report = root / scenario / scenario / "screen.json"
+        report.parent.mkdir(parents=True)
+        source = root / "summary.json"
+        source.write_text(json.dumps([{"scenario": scenario, "returncode": 1}]))
+        codes = ("focus_snapshot", "button_precondition", "window_active",
+                 "other_toplevels", "window_present", "x11_activation",
+                 "grab_focus", "focus_verification", "focus_timeout",
+                 "activation_guard", "xtest_space")
+        for code in codes + (True, 1, None, [], {}, "PRIVATE_TOKEN"):
+            report.write_text(json.dumps({
+                "stage": "P0_2140_bulk_fixture", "bulk_focus_checkpoint": code,
+            }))
+            result = module.safe_summary(source)["results"][0]
+            if type(code) is str and code in codes:
+                assert result["bulk_focus_checkpoint"] == code
+            else:
+                assert "bulk_focus_checkpoint" not in result
+        report.write_text(json.dumps({
+            "stage": "P0_2140_wait_57_errors", "bulk_focus_checkpoint": "grab_focus",
+        }))
+        assert "bulk_focus_checkpoint" not in module.safe_summary(source)["results"][0]
+        source.write_text(json.dumps([{"scenario": scenario, "returncode": 0}]))
+        report.write_text(json.dumps({
+            "stage": "P0_2140_bulk_fixture", "bulk_focus_checkpoint": "grab_focus",
+        }))
+        assert "bulk_focus_checkpoint" not in module.safe_summary(source)["results"][0]
+
+
+def test_bulk_focus_helper_preserves_guards_and_native_exception_checkpoint():
+    import ast
+    from types import SimpleNamespace as NS
+
+    path = ROOT / "e2e/diagnostics_page_probe.py"
+    node = next(node for node in ast.parse(path.read_text()).body
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "_acquire_bulk_keyboard_focus")
+    for scenario in ("unmapped", "insensitive", "foreign_root", "other_window",
+                     "activate", "focus_success", "focus_false", "native_exception"):
+        marks, calls = [], []
+        window = NS(is_active=lambda: scenario not in ("other_window", "activate"),
+                    present=lambda: calls.append("present"))
+
+        def grab():
+            calls.append("grab")
+            if scenario == "native_exception":
+                raise RuntimeError("synthetic")
+
+        button = NS(get_mapped=lambda: scenario != "unmapped",
+                    get_sensitive=lambda: scenario != "insensitive",
+                    get_root=lambda: object() if scenario == "foreign_root" else window,
+                    grab_focus=grab, has_focus=lambda: scenario == "focus_success")
+        gtk = NS(Window=NS(list_toplevels=lambda: (
+            [window, NS(get_mapped=lambda: True)] if scenario == "other_window"
+            else [window]
+        )))
+        namespace = {"Gtk": gtk}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+        acquire = namespace["_acquire_bulk_keyboard_focus"]
+        try:
+            result = acquire(window, button, lambda: calls.append("activate"), marks.append)
+        except RuntimeError:
+            assert scenario == "native_exception"
+            assert marks == ["button_precondition", "window_active", "grab_focus"]
+            assert calls == ["grab"]
+            continue
+        assert scenario != "native_exception"
+        assert result is (scenario == "focus_success")
+        if scenario in ("unmapped", "insensitive", "foreign_root"):
+            assert marks == ["button_precondition"]
+            assert calls == []
+        elif scenario == "other_window":
+            assert marks == ["button_precondition", "window_active", "other_toplevels"]
+            assert calls == []
+        elif scenario == "activate":
+            assert marks == ["button_precondition", "window_active", "other_toplevels",
+                             "window_present", "x11_activation"]
+            assert calls == ["present", "activate"]
+        else:
+            assert marks == ["button_precondition", "window_active", "grab_focus",
+                             "focus_verification"]
+            assert calls == ["grab"]

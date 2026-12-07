@@ -5,10 +5,8 @@ from diagnostics_explorer import local_timestamp_label
 
 
 class ManualCaptureCatalog:
-    _PRODUCERS = {
-        "ui.page.diagnostics": "Trace HTTP",
-        "ui.page.browser-recorder": "Browser Recorder",
-    }
+    # Only this plugin's own producer has a local display label.
+    _PRODUCERS = {"ui.page.diagnostics": "Trace HTTP"}
     _STATES = {
         "completed": "Terminée",
         "recording": "En cours",
@@ -33,13 +31,26 @@ class ManualCaptureCatalog:
         self.refresh.set_sensitive(True)
         self.results.set_text("")
 
+    def section_changed(self, stack, _param):
+        # Leaving the tab revokes both the visible snapshot and pending read.
+        # Returning to the same tab cannot revive a previous handle (ABA).
+        if stack.get_visible_child_name() != "capture":
+            self.invalidate()
+
     def _request(self, _button):
         if not self.current() or self.handle is not None:
             return
         self.refresh.set_sensitive(False)
         self.results.set_text("Lecture du catalogue…")
+        def read_current(control):
+            # The task may start after the tab or activation was revoked.
+            # Do not inspect GTK from the worker; Core checks its own scope.
+            if control is not None and control.cancelled():
+                return ()
+            return self.read()
+
         try:
-            handle = self.tasks.submit(lambda _control: self.read(),
+            handle = self.tasks.submit(read_current,
                                        label="Catalogue des captures", kind="diagnostics")
         except Exception:
             self.refresh.set_sensitive(True)
@@ -58,7 +69,7 @@ class ManualCaptureCatalog:
             return False
         try:
             lines = [
-                f"{self._PRODUCERS[row.producer_id]} · {local_timestamp_label(row.saved_at)} · "
+                f"{self._PRODUCERS.get(row.producer_id, row.producer_id)} · {local_timestamp_label(row.saved_at)} · "
                 f"{self._STATES[row.state]} · {self.glib.format_size(row.payload_bytes)}"
                 for row in handle.result()
             ]

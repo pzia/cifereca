@@ -49,7 +49,7 @@ def prepare_existing_import(broker, *, identity_id, device_id, mountpoint,
         generation = getattr(manager, 'registry_generation', -1)
         epoch = source_context_epoch(service)
         plan = prepare_reader_import(broker, identity_id=identity_id, device_id=device_id,
-            mountpoint=mountpoint, inventory=inventory, entry=entry)
+            mountpoint=mountpoint, inventory=inventory, entry=entry, _allow_stream=True)
         if (type(plan) is not _Plan or type(expected_profile_epoch) is not int
                 or plan.scope.epoch != expected_profile_epoch
                 or plan.scope.identity is not identity

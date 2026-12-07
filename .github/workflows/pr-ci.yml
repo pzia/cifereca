@@ -359,6 +359,12 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      # This architectural test scans plugin sources, so a plugin-only PR
+      # must not depend on the Core suite being selected to enforce it.
+      - name: Check Browser Recorder plugin boundary
+        if: steps.scope.outputs.plugins == 'true'
+        run: python -m unittest tests.test_ci_plugin_selection.PluginSelectionTests.test_browser_recorder_modules_have_no_other_plugin_consumers
+
       - name: Install Core test dependencies
         if: steps.scope.outputs.core == 'true'
         env:

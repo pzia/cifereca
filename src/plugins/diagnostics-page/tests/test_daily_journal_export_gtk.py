@@ -47,6 +47,69 @@ def spin_until(condition, seconds=8):
     raise AssertionError("GTK event did not complete")
 
 
+def test_journals_show_opening_identity_scope_and_observed_source_reasons():
+    class OpeningBroker(SelectionBroker):
+        def events(self, **query):
+            self.event_queries.append(dict(query))
+            return {"total": 1, "offset": 0, "next_offset": None, "sources": [], "events": [{
+                "source": "journal", "module": "SYNC", "operation": "opening sync identity",
+                "event_id": "a" * 20, "timestamp": "2026-12-06T10:00:00+00:00",
+                "message": "Synchronisation d’ouverture · phase identité partielle",
+                "severity": "warning", "status": "partial",
+                "detail": {
+                    "schema_version": 1, "operation_kind": "opening_sync", "phase": "identity_persisted",
+                    "scope_kind": "identity_run", "account_scope": "not_attested", "identity_id": "alpha",
+                    "source_receipt_coverage": "truncated",
+                    "source_phase_outcomes": {"items": [
+                        {"provider_id": "fixture", "status": "partial", "count": 2,
+                         "reasons": ["canonical_pending"]},
+                    ], "truncated": 1},
+                },
+            }]}
+
+    Gtk.init()
+    host = Host()
+    plugin = page_module.DiagnosticsPagePlugin().activate(Context(OpeningBroker(), SelectionTasks()))
+    window = Gtk.Window()
+    host.window = window
+    try:
+        page = plugin._build(host)
+        window.set_child(page)
+        window.present()
+        spin_until(page.get_mapped)
+        stack = next(node for node in walk(page)
+                     if isinstance(node, Gtk.Stack) and node.get_name() == "diagnostics-sections")
+        stack.set_visible_child_name("journals")
+        refresh = next(node for node in walk(stack.get_visible_child()) if isinstance(node, Gtk.Button)
+                       and node.get_tooltip_text() == "Actualiser les journaux sans synchronisation")
+        refresh.emit("clicked")
+
+        def group():
+            return next((node for node in walk(page) if isinstance(node, Gtk.Expander)
+                         and (node.get_label() or "").startswith("SYNC · journal")), None)
+
+        spin_until(group)
+        group().set_expanded(True)
+
+        def summary():
+            return next((node for node in walk(page) if isinstance(node, Gtk.Label)
+                         and node.get_text().startswith("Phase identité persistée")), None)
+
+        spin_until(summary)
+        label = reveal_diagnostics_section(summary())
+        spin_until(label.get_mapped)
+        text = label.get_text()
+        assert "portée compte non attestée" in text
+        assert "Identité locale · alpha" in text
+        assert "fixture · partielle · 2 source(s) · canonical_pending" in text
+        assert "1 source(s) omise(s)" in text
+        assert any(isinstance(node, Gtk.Expander) and node.get_label() == "Détails expurgés"
+                   for node in walk(stack.get_visible_child()))
+    finally:
+        plugin.deactivate()
+        window.close()
+
+
 def test_diagnostics_exports_uses_only_the_current_mounted_view():
     from cifereca.gui.page_lifecycle_controller import PageLifecycleDispatcher
 
@@ -102,13 +165,15 @@ def test_diagnostics_exports_uses_only_the_current_mounted_view():
 
 def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
     from cifereca.gui.page_lifecycle_controller import PageLifecycleDispatcher
+    from x11_input import X11Input
 
     reads, pending = [], []
 
     def read_catalog():
         reads.append(True)
-        return (SimpleNamespace(producer_id="ui.page.browser-recorder", state="completed",
-                                saved_at="2026-12-05T13:00:00+00:00", payload_bytes=512),)
+        return tuple(SimpleNamespace(producer_id=producer, state="completed",
+                                     saved_at="2026-12-05T13:00:00+00:00", payload_bytes=512)
+                     for producer in ("ui.page.fixture", "ui.page.other", "ui.page.diagnostics"))
 
     class CatalogContext(Context):
         def broker(self, name):
@@ -149,6 +214,7 @@ def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
     host = Host()
     plugin = page_module.DiagnosticsPagePlugin().activate(CatalogContext(SelectionBroker(), CatalogTasks()))
     window = Gtk.Window()
+    window.set_default_size(1200, 780)
     host.window = window
     page = plugin._build(host)
     dispatcher = PageLifecycleDispatcher(lambda: True, pytest.fail)
@@ -157,11 +223,22 @@ def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
     dispatcher.show("diagnostics")
     window.set_child(page)
     window.present()
+    device = X11Input()
     try:
         spin_until(page.get_mapped)
         stack = next(node for node in walk(page)
                      if isinstance(node, Gtk.Stack) and node.get_name() == "diagnostics-sections")
-        stack.set_visible_child_name("capture")
+        switcher = next(node for node in walk(page) if isinstance(node, Gtk.StackSwitcher))
+
+        def select_tab(title, name):
+            tab = next(node for node in walk(switcher) if isinstance(node, Gtk.ToggleButton)
+                       and any(isinstance(label, Gtk.Label) and label.get_text() == title
+                               for label in walk(node)))
+            spin_until(lambda: tab.get_mapped() and tab.get_width() > 0)
+            device.click_widget(tab)
+            spin_until(lambda: stack.get_visible_child_name() == name)
+
+        select_tab("Captures", "capture")
         assert not pending and not reads
         assert any(isinstance(node, Gtk.Expander) and node.get_label() == "Archives HTTP et preuves de rejeu"
                    for node in walk(stack.get_visible_child()))
@@ -184,10 +261,32 @@ def test_capture_catalog_refresh_is_explicit_and_discards_late_results():
         assert results.get_text() == "Lecture du catalogue…"
         second.complete()
         spin_until(button.get_sensitive)
-        assert results.get_text().startswith("Browser Recorder ·")
-        stack.set_visible_child_name("journals")
+        assert [line.split(" · ", 1)[0] for line in results.get_text().splitlines()] == [
+            "ui.page.fixture", "ui.page.other", "Trace HTTP",
+        ]
+        select_tab("Journaux", "journals")
         assert results.get_text() == ""
+        select_tab("Captures", "capture")
+        assert len(pending) == 2
+        device.click_widget(button)
+        spin_until(lambda: len(pending) == 3)
+        third = pending[-1]
+        select_tab("Journaux", "journals")
+        assert third.cancelled
+        select_tab("Captures", "capture")
+        assert len(pending) == 3
+        device.click_widget(button)
+        spin_until(lambda: len(pending) == 4)
+        third.complete()
+        while GLib.MainContext.default().iteration(False):
+            pass
+        assert not button.get_sensitive()
+        assert results.get_text() == "Lecture du catalogue…"
+        pending[-1].complete()
+        spin_until(button.get_sensitive)
+        assert "Trace HTTP" in results.get_text()
     finally:
+        device.close()
         dispatcher.dispose()
         plugin.deactivate()
         window.destroy()
@@ -273,6 +372,102 @@ def test_real_gtk_daily_journal_zip_cancel_then_accept(tmp_path, monkeypatch):
             assert meta["event_count"] == 1
             assert raw["events"][0]["message"] == "today-private-token=FAKE"
             assert meta["date_local"] == today.date().isoformat()
+    finally:
+        plugin.deactivate()
+        window.destroy()
+
+
+@pytest.mark.parametrize("width", [1280, 1366])
+def test_canonical_journal_rotation_search_geometry(tmp_path, width, record_property):
+    """Measure canonical lookup separately from GTK delivery, on fixed synthetic logs."""
+    from cifereca.core.diagnostic_journal import query_journal
+
+    active = tmp_path / "cifereca.log"
+    active.write_text("".join(
+        f"2026-10-12 12:{i // 60:02d}:{i % 60:02d},000 INFO cifereca [Worker] active {i}\n"
+        for i in range(70)), encoding="utf-8")
+    (tmp_path / "cifereca.log.1").write_text("".join(
+        f"2026-10-11 12:{i // 60:02d}:{i % 60:02d},000 ERROR cifereca [Worker] rotation-needle {i}\n"
+        for i in range(60)), encoding="utf-8")
+
+    class CanonicalBroker(SelectionBroker):
+        def __init__(self):
+            super().__init__()
+            self.receipts = []
+
+        def export_raw_journal(self):
+            pytest.fail("implicit raw export")
+
+        def events(self, **query):
+            assert query["source"] == "journal"
+            start = monotonic()
+            result = query_journal(active, **{
+                key: query[key] for key in ("search", "module", "severity", "provider_id",
+                                            "limit", "offset", "sort_order") if key in query
+            })
+            self.receipts.append((dict(query), result, (monotonic() - start) * 1000))
+            return result
+
+    Gtk.init()
+    broker, host = CanonicalBroker(), Host()
+    plugin = page_module.DiagnosticsPagePlugin().activate(Context(broker, SelectionTasks()))
+    window = Gtk.Window()
+    window.set_default_size(width, 900)
+    host.window = window
+    try:
+        page = plugin._build(host)
+        window.set_child(page)
+        window.present()
+        spin_until(page.get_mapped)
+        stack = next(node for node in walk(page)
+                     if isinstance(node, Gtk.Stack) and node.get_name() == "diagnostics-sections")
+        journal = stack.get_child_by_name("journals")
+        stack.set_visible_child_name("journals")
+        search = next(node for node in walk(journal) if isinstance(node, Gtk.Entry)
+                      and node.get_placeholder_text() == "Rechercher dans tous les événements")
+        advanced = next(node for node in walk(journal) if isinstance(node, Gtk.Expander)
+                        and node.get_label() == "Filtres avancés")
+        next_button = next(node for node in walk(journal) if isinstance(node, Gtk.Button)
+                           and node.get_label() == "Suivant")
+        spin_until(lambda: bool(broker.receipts) and next_button.get_sensitive()
+                   and search.get_mapped() and search.get_width() > 0)
+        assert broker.receipts[-1][1]["total"] == 130
+        assert not advanced.get_expanded()
+        assert search.get_mapped()
+        assert search.get_width() <= journal.get_width()
+        ok, bounds = search.compute_bounds(window)
+        assert ok and bounds.get_x() >= 0
+        assert bounds.get_x() + bounds.get_width() <= window.get_width()
+        record_property("requested_width", width)
+        record_property("allocated_width", window.get_width())
+        record_property("search_width", search.get_width())
+        record_property("search_top", round(bounds.get_y(), 2))
+
+        start = monotonic()
+        before = len(broker.receipts)
+        search.set_text("rotation-needle")
+        spin_until(lambda: len(broker.receipts) > before
+                   and broker.receipts[-1][0].get("search") == "rotation-needle"
+                   and next_button.get_sensitive())
+        query, first, lookup_ms = broker.receipts[-1]
+        assert len(broker.receipts) == before + 1
+        assert query["offset"] == 0 and first["total"] == 60 and len(first["events"]) == 50
+        record_property("canonical_lookup_ms", round(lookup_ms, 2))
+        record_property("search_to_delivery_ms", round((monotonic() - start) * 1000, 2))
+        start = monotonic()
+        before = len(broker.receipts)
+        next_button.emit("clicked")
+        spin_until(lambda: len(broker.receipts) > before
+                   and broker.receipts[-1][0]["offset"] == 50
+                   and not next_button.get_sensitive())
+        _, second, lookup_ms = broker.receipts[-1]
+        assert len(broker.receipts) == before + 1
+        assert second["total"] == 60 and len(second["events"]) == 10
+        assert not ({row["event_id"] for row in first["events"]}
+                    & {row["event_id"] for row in second["events"]})
+        record_property("second_lookup_ms", round(lookup_ms, 2))
+        record_property("second_delivery_ms", round((monotonic() - start) * 1000, 2))
+        assert broker.checks == 0
     finally:
         plugin.deactivate()
         window.destroy()

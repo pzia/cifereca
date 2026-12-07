@@ -116,7 +116,7 @@ class AgentDossierController:
 
     def begin_prepare(self, *, destination: Path, selected=None, preset=None,
                       identity_wide_confirmed=False, global_journal_confirmed=False,
-                      manual_http_capture_id=None,
+                      manual_http_capture_id=None, configuration_confirmed=False, reproduction_notes=None,
                       owner_guard=lambda check: check()):
         """Read only admitted producers after the shell obtains scope choices.
 
@@ -127,7 +127,8 @@ class AgentDossierController:
         self.invalidate()
         if not self._current():
             raise VaultError("agent_dossier_stale")
-        if type(identity_wide_confirmed) is not bool or type(global_journal_confirmed) is not bool:
+        if any(type(confirmation) is not bool for confirmation in (
+                identity_wide_confirmed, global_journal_confirmed, configuration_confirmed)):
             raise VaultError("agent_dossier_invalid_scope")
         authorized = ["versions", "contracts"]
         if identity_wide_confirmed and self._view.identity_id:
@@ -136,6 +137,10 @@ class AgentDossierController:
             authorized.append("journal")
         if manual_http_capture_id is not None:
             authorized.append("captures")
+        if configuration_confirmed:
+            authorized.append("configuration")
+        if reproduction_notes is not None:
+            authorized.append("reproduction")
         chosen = select_agent_dossier_sections(tuple(authorized), selected=selected, preset=preset)
         serial = self._serial
 
@@ -154,6 +159,7 @@ class AgentDossierController:
         status = self._manager.broker("status") if "context" in chosen else None
         diagnostics = self._manager.broker("diagnostics") if "journal" in chosen else None
         capture_vault = self._manual_http_port() if "captures" in chosen else None
+        configuration = getattr(self._service, "config", None) if "configuration" in chosen else None
         identity_id = self._view.identity_id
         allowed = tuple(authorized)
 
@@ -165,6 +171,7 @@ class AgentDossierController:
                 global_journal_authorized=global_journal_confirmed,
                 status=status, diagnostics=diagnostics, commit_guard=commit_guard,
                 manual_http_capture_id=manual_http_capture_id, capture_vault=capture_vault,
+                configuration=configuration, reproduction_notes=reproduction_notes,
             )
             try:
                 review = plan.review()

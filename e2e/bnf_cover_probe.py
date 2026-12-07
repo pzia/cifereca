@@ -41,6 +41,7 @@ from cifereca.plugin_api import CatalogSearchBatch, CatalogSearchSummary
 import cifereca_bnf_pret as bnf
 from cifereca_bnf_pret_web import ORIGIN, parse_detail, parse_search_page
 from x11_input import X11Input
+from bnf_matrix_diagnostics import observe_first_detail
 
 COVERS = (
     "https://covers.feedbooks.net/item/synthetic-alpha.jpg?size=medium&t=1762000000",
@@ -297,6 +298,7 @@ def main() -> int:
             try:
                 callback()
             except Exception:
+                report["bnf_wait_failure"] = "callback_exception"
                 fail()  # No raw URL, file or token in public failure artifacts.
             return False
         GLib.timeout_add(milliseconds, safe)
@@ -313,6 +315,7 @@ def main() -> int:
             if predicate():
                 then()
             elif monotonic() >= deadline:
+                report["bnf_wait_failure"] = "predicate_timeout"
                 fail()
             else:
                 later(110, poll)
@@ -357,11 +360,13 @@ def main() -> int:
         capture("01-bnf-search-two-covers")
         window.search_page.selection.set_selected(0)
         await_condition(
-            "first_detail", lambda: bool(selected_detail())
-            and applied_details and applied_details[-1] == RESOURCES[0]
-            and selected_detail()[0].get_mapped()
-            and selected_detail()[0]._url == COVERS[0]
-            and selected_detail()[0].picture.get_paintable() is not None,
+            "first_detail", lambda: observe_first_detail(report, (
+                lambda: bool(selected_detail()),
+                lambda: bool(applied_details and applied_details[-1] == RESOURCES[0]),
+                lambda: selected_detail()[0].get_mapped(),
+                lambda: selected_detail()[0]._url == COVERS[0],
+                lambda: selected_detail()[0].picture.get_paintable() is not None,
+            )),
             second_detail,
         )
 

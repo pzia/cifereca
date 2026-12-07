@@ -141,7 +141,7 @@ def _failed_diagnostic(source: Path, scenario: str) -> dict:
         # #5376: a bulk button may fail the 4s real GTK focus retry,
         # independently of the preceding refresh. Exact boolean-only data.
         focus = data.get("bulk_focus_observation")
-        if (scenario == "diagnostics-large-1600"
+        if (scenario in {"diagnostics-1366", "diagnostics-large-1600"}
                 and stage == "P0_2140_bulk_fixture"
                 and type(focus) is dict
                 and set(focus) == {
@@ -155,6 +155,17 @@ def _failed_diagnostic(source: Path, scenario: str) -> dict:
                     "button_focused", "toplevel_focus_is_button",
                 )
             }
+        focus_checkpoint = data.get("bulk_focus_checkpoint")
+        if (scenario in {"diagnostics-1366", "diagnostics-large-1600"}
+                and stage == "P0_2140_bulk_fixture"
+                and type(focus_checkpoint) is str
+                and focus_checkpoint in {
+                    "focus_snapshot", "button_precondition", "window_active",
+                    "other_toplevels", "window_present", "x11_activation",
+                    "grab_focus", "focus_verification", "focus_timeout",
+                    "activation_guard", "xtest_space",
+                }):
+            result["bulk_focus_checkpoint"] = focus_checkpoint
         chooser = data.get("capture_file_selection_timeout")
         if (scenario == "diagnostics-1366"
                 and type(chooser) is dict
@@ -546,6 +557,12 @@ def _failed_maintenance_checkpoint(source: Path, scenario: str) -> dict:
             ("local_inspection_epoch_revokes_window_and_sources_unchanged", "inspection_complete"),
             ("native_declaration_started", "declaration_started"),
             ("native_declaration_audit_done", "declaration_audit"),
+            ("native_declaration_audit_validated", "declaration_audit_validated"),
+            ("native_declaration_right_ready", "declaration_right_ready"),
+            ("native_declaration_snapshot_ready", "declaration_snapshot_ready"),
+            ("native_declaration_host_presented", "declaration_host_presented"),
+            ("native_declaration_host_mapped", "declaration_host_mapped"),
+            ("native_declaration_controller_presented", "declaration_controller_presented"),
             ("native_declaration_dialog_open", "declaration_dialog"),
             ("native_declaration_right_row_found", "declaration_right_row"),
             ("native_declaration_right_row_clicked", "declaration_right_clicked"),
@@ -554,6 +571,8 @@ def _failed_maintenance_checkpoint(source: Path, scenario: str) -> dict:
             ("native_declaration_one_file_available", "declaration_one_file"),
             ("native_declaration_core_pair_admissible", "declaration_core_pair"),
             ("native_declaration_right_selected", "declaration_right"),
+            ("native_declaration_expander_target_ready", "declaration_expander_target_ready"),
+            ("native_declaration_expander_pointer_dispatched", "declaration_expander_pointer_dispatched"),
             ("native_declaration_expander_open", "declaration_expander"),
             ("native_declaration_preview_dialog", "declaration_preview"),
             ("native_declaration_committed", "declaration_committed"),
@@ -579,6 +598,17 @@ def _failed_maintenance_checkpoint(source: Path, scenario: str) -> dict:
             if checks.get(field) is True:
                 reached = label
         result = {"maintenance_last_safe_checkpoint": reached}
+        timeout_kind = data.get("maintenance_timeout_kind")
+        if type(timeout_kind) is str and timeout_kind in ("global_watchdog", "predicate_deadline"):
+            result["maintenance_timeout_kind"] = timeout_kind
+        observation = {
+            label: True for field, label in (
+                ("native_declaration_expanded_observed", "expanded_observed"),
+                ("native_declaration_closed_after_open", "closed_after_open"),
+            ) if checks.get(field) is True
+        }
+        if observation:
+            result["maintenance_declaration_expander_observation"] = observation
         predicate = data.get("maintenance_preview_predicate")
         fields = ("confirmation", "width", "height", "content_width",
                   "content_height", "page_size")
@@ -658,6 +688,21 @@ def _native_abort_diagnosis(source: Path, scenario: str, code: int) -> dict:
                         name = phase.decode("ascii")
                         if name in _MAINTENANCE_ABORT_PHASES:
                             result["maintenance_native_last_phase"] = name
+        if scenario in {
+            "book-detail-960", "book-detail-1280", "book-detail-1300",
+            "book-detail-1366", "book-detail-1600", "book-detail-1700",
+        }:
+            stages = _BOOK_DETAIL_STAGES | {
+                "preflight", "core_setup", "shutdown",
+                "verify_catalogue_tie_cover_gtk", "verify_first", "verify_second",
+                "start_plugin_scroll", "start_synthetic_plugin_scroll",
+            }
+            prefix = b"CIFERECA_E2E_BOOK_DETAIL_PHASE:"
+            for line in tail.splitlines():
+                if line.startswith(prefix):
+                    phase = line.removeprefix(prefix)
+                    if phase.isascii() and phase.decode("ascii") in stages:
+                        result["book_detail_native_last_phase"] = phase.decode("ascii")
         markers = (
             ("allocator_abort_marker", (b"malloc():", b"double free or corruption",
                                         b"free(): invalid pointer", b"corrupted size vs.")),

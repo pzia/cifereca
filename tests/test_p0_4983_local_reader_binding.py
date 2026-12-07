@@ -170,10 +170,14 @@ def test_pseudo_reader_real_copy_observe_remove_without_provider(tmp_path, monke
     request_reader_sync(host, object(), Adw=adw)
     host.runner.advance()
     assert dialogs[-1].presented and final.exists()
+    assert dialogs[-1].close_response == dialogs[-1].default_response == "cancel"
+    assert dialogs[-1].modal is True
     dialogs[-1].answer("cancel")
     assert not host.runner.jobs and final.exists()
     request_reader_sync(host, object(), Adw=adw)
     host.runner.advance()
+    assert dialogs[-1].close_response == dialogs[-1].default_response == "cancel"
+    assert dialogs[-1].modal is True
     dialogs[-1].answer("sync")
     assert final.exists()
     host.runner.advance()

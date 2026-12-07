@@ -655,7 +655,7 @@ def prepare_analysis(
     # The Core can return a full, correctly bounded page with more matching
     # events beyond it. Do not mistake 24/500 for complete coverage.
     known_total = (
-        raw_total if type(raw_total) is int and 0 <= raw_total <= 1_000_000
+        raw_total if type(raw_total) is int and len(events) <= raw_total <= 1_000_000
         else None
     )
     broker_has_more = type(raw_total) is int and raw_total > len(events)
@@ -738,6 +738,8 @@ def prepare_analysis(
         if not isinstance(item, Mapping):
             continue
         row = _public_event_row(item)
+        if not row:
+            continue  # An empty projection is not an evidence occurrence.
         safe = redacted_detail(row)
         candidate = filtered + [safe]
         if _prompt_bytes(header + evidence_body(candidate, [], {})) > _MAX_PROMPT:
@@ -1012,9 +1014,20 @@ def analyze_with_consent(
         LLMRequest(prompt, task="generate", system=system, max_output_tokens=384),
         control=control,
     )
-    if not response.ok:
+    # A completed transport does not renew revoked evidence or consent.
+    if ((current is not None and current() is not True)
+            or (control is not None and control.cancelled())):
+        return {"ok": False, "reason": "cancelled"}
+    if not response.ok or response.generated is not True:
         # Errors from the provider are not trusted presentation content.
         return {"ok": False, "reason": "unavailable"}
+    # The configured destination may have changed while generation was running.
+    try:
+        destination_current = llm_destination(llm)
+    except ValueError:
+        return {"ok": False, "reason": "unavailable"}
+    if destination_current != destination:
+        return {"ok": False, "reason": "cancelled"}
     if type(response.text) is not str or not response.text.strip():
         return {"ok": False, "reason": "invalid_llm_response"}
     from cifereca_diagnostics_page import redacted_ai_response

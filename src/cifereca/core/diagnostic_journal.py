@@ -269,6 +269,65 @@ def _events(log_path: Path):
     return events, gaps, active_missing
 
 
+def _opening_identity_rollup(events: list[dict[str, Any]]) -> dict[str, int] | None:
+    """Count retained identity-phase receipts, not complete sync missions."""
+    return _opening_receipt_rollup(events, mission=False)
+
+
+def _opening_mission_rollup(events: list[dict[str, Any]]) -> dict[str, int] | None:
+    """Count terminal observations only, never infer a complete business success."""
+    return _opening_receipt_rollup(events, mission=True)
+
+
+def _opening_receipt_rollup(events: list[dict[str, Any]], *, mission: bool) -> dict[str, int] | None:
+    statuses = ("returned", "busy", "cancelled", "failed") if mission else (
+        "success", "partial", "failed", "unknown",
+    )
+    counts = dict.fromkeys(("observations", *statuses, "repeated", "conflict", "invalid"), 0)
+    operation = "opening sync mission" if mission else "opening sync identity"
+    phase = "mission_terminal" if mission else "identity_persisted"
+    scope = "opening_mission" if mission else "identity_run"
+    ref_key = "mission_ref" if mission else "run_ref"
+    pattern = r"opening:[0-9a-f]{32}" if mission else r"sync:[0-9a-f]{32}"
+    runs = {}
+    for event in events:
+        if (event.get("source") != "journal" or event.get("module") != "SYNC"
+                or event.get("operation") != operation):
+            continue
+        counts["observations"] += 1
+        detail = event.get("detail")
+        if (type(detail) is not dict or type(detail.get("schema_version")) is not int
+                or detail["schema_version"] != 1 or detail.get("operation_kind") != "opening_sync"
+                or detail.get("phase") != phase or detail.get("scope_kind") != scope
+                or detail.get("account_scope") != "not_attested"
+                or type(detail.get(ref_key)) is not str
+                or re.fullmatch(pattern, detail[ref_key]) is None):
+            counts["invalid"] += 1
+            continue
+        ref = detail[ref_key]
+        status = event.get("status")
+        if mission and (status not in statuses or detail.get("execution_status") != status
+                        or detail.get("mode") not in ("fast", "deep")
+                        or detail.get("adept_coverage") != "not_attested"):
+            counts["invalid"] += 1
+            continue
+        outcome = status if status in statuses else "unknown"
+        try:
+            signature = (outcome, status, json.dumps(detail, sort_keys=True, ensure_ascii=True, allow_nan=False))
+        except (ValueError, TypeError, RecursionError):
+            counts["invalid"] += 1
+            continue
+        if ref not in runs:
+            runs[ref] = signature
+        else:
+            counts["repeated"] += 1
+            if runs[ref] != signature:
+                runs[ref] = None
+    for signature in runs.values():
+        counts["conflict" if signature is None else signature[0]] += 1
+    return counts if counts["observations"] else None
+
+
 def query_journal(
     log_path: Path, *, search: str = "", module: str = "",
     severity: str = "", provider_id: str = "",
@@ -368,7 +427,11 @@ def query_journal(
     if events:
         source_state["first_event"] = min(row["timestamp"] for row in events)
         source_state["last_event"] = max(row["timestamp"] for row in events)
+    opening_identity_rollup = _opening_identity_rollup(matched)
+    opening_mission_rollup = _opening_mission_rollup(matched)
     return {
+        **({"opening_mission_rollup": opening_mission_rollup} if opening_mission_rollup is not None else {}),
+        **({"opening_identity_rollup": opening_identity_rollup} if opening_identity_rollup is not None else {}),
         "status": state,
         "sources": [source_state],
         "total": len(matched),

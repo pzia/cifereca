@@ -405,6 +405,12 @@ def sanitized_rows(payload: Mapping[str, Any], *, search: str = "",
         # operational projection and must never inherit arbitrary detail.
         if include_detail is True and "detail" in raw:
             safe["detail"] = redacted_detail(raw["detail"])
+            opening = opening_identity_summary(raw)
+            if opening is not None:
+                safe["opening_identity_summary"] = opening
+            mission = opening_mission_summary(raw)
+            if mission is not None:
+                safe["opening_mission_summary"] = mission
         results.append(safe)
     def chronological_key(row: dict[str, str]) -> tuple[datetime, str]:
         try:
@@ -426,6 +432,102 @@ def sanitized_rows(payload: Mapping[str, Any], *, search: str = "",
         # Historic feeds had only a local page ordering contract.
         results.sort(key=chronological_key, reverse=newest_first)
     return results
+
+
+def opening_identity_summary(event: Mapping[str, Any]) -> str | None:
+    """Explain a single persisted opening phase, keeping its event available."""
+    detail = event.get("detail")
+    if (event.get("source") != "journal" or event.get("module") != "SYNC"
+            or event.get("operation") != "opening sync identity" or not isinstance(detail, Mapping)
+            or type(detail.get("schema_version")) is not int or detail["schema_version"] != 1
+            or detail.get("operation_kind") != "opening_sync" or detail.get("phase") != "identity_persisted"
+            or detail.get("scope_kind") != "identity_run" or detail.get("account_scope") != "not_attested"):
+        return None
+    lines = ["Phase identité persistée · portée compte non attestée"]
+    scope = detail.get("identity_id")
+    if type(scope) is str and scope:
+        lines.append(f"Identité locale · {scope[:160]}")
+    receipt = detail.get("source_phase_outcomes")
+    if not isinstance(receipt, Mapping) or not isinstance(receipt.get("items"), (list, tuple)):
+        lines.append("Bilan par source indisponible")
+        return "\n".join(lines)
+    groups = receipt["items"]
+    for group in groups[:6]:
+        if not isinstance(group, Mapping):
+            continue
+        provider, status = group.get("provider_id"), group.get("status")
+        count, reasons = group.get("count"), group.get("reasons")
+        if (type(provider) is not str or type(status) is not str or type(count) is not int
+                or not isinstance(reasons, (list, tuple))):
+            continue
+        outcome = {"success": "réussie", "partial": "partielle", "failed": "échouée"}.get(status, "inconnue")
+        observed = ", ".join(reason[:100] for reason in reasons[:8] if type(reason) is str)
+        if len(reasons) > 8:
+            observed += "…"
+        lines.append(f"{provider[:90]} · {outcome} · {count} source(s)"
+                     + (f" · {observed}" if observed else " · aucun motif observé"))
+    if not groups:
+        lines.append("Aucun groupe de sources dans le reçu")
+    if len(groups) > 6:
+        lines.append(f"{len(groups) - 6} groupe(s) supplémentaire(s) dans le détail de l’événement")
+    truncated = receipt.get("truncated")
+    if type(truncated) is int and truncated > 0:
+        lines.append(f"Reçu tronqué à la source · {truncated} source(s) omise(s)")
+    return "\n".join(lines)
+
+
+def opening_mission_summary(event: Mapping[str, Any]) -> str | None:
+    """Present observed terminal facts only on explicit detailed inspection."""
+    detail = event.get("detail")
+    statuses = {
+        "returned": "retour normal (succès métier non déduit)",
+        "busy": "refusée : verrou occupé",
+        "cancelled": "annulée", "failed": "interrompue par une erreur",
+    }
+    status = event.get("status")
+    if (event.get("source") != "journal" or event.get("module") != "SYNC"
+            or event.get("operation") != "opening sync mission"
+            or not isinstance(detail, Mapping)
+            or type(detail.get("schema_version")) is not int or detail["schema_version"] != 1
+            or detail.get("operation_kind") != "opening_sync"
+            or detail.get("phase") != "mission_terminal"
+            or detail.get("scope_kind") != "opening_mission"
+            or detail.get("account_scope") != "not_attested"
+            or detail.get("adept_coverage") != "not_attested"
+            or type(status) is not str or status not in statuses
+            or detail.get("execution_status") != status
+            or detail.get("mode") not in ("fast", "deep")
+            or type(detail.get("mission_ref")) is not str
+            or re.fullmatch(r"opening:[0-9a-f]{32}", detail["mission_ref"]) is None):
+        return None
+    lines = [f"Mission · {statuses[status]}",
+             "Portée compte et couverture ADEPT non attestées"]
+    if status != "returned":
+        return "\n".join(lines)
+    counts = detail.get("identity_counts")
+    keys = ("success", "partial", "failed", "cancelled", "unknown")
+    if (detail.get("identity_coverage") == "returned_rows"
+            and type(counts) is dict and set(counts) == set(keys)
+            and all(type(value) is int and 0 <= value <= 64 for value in counts.values())
+            and sum(counts.values()) <= 64):
+        lines.append("Identités retournées : " + ", ".join(
+            f"{counts[key]} {label}" for key, label in zip(
+                keys, ("réussie(s)", "partielle(s)", "échouée(s)", "annulée(s)", "inconnue(s)"),
+            )))
+    else:
+        lines.append("Bilan identité indisponible")
+    mirror = detail.get("mirror_status")
+    mirror_labels = {
+        "inventory_only": "inventaire uniquement", "partial": "partiel",
+        "failed": "échoué", "blocked": "bloqué", "not_run": "non exécuté",
+        "unknown": "inconnu",
+    }
+    lines.append("Miroir : " + (mirror_labels.get(mirror, "inconnu") if type(mirror) is str else "inconnu"))
+    complete = detail.get("library_projection_complete")
+    lines.append("Projection bibliothèque : " + (
+        "complète selon reçu" if complete is True else "incomplète selon reçu" if complete is False
+        else "non attestée"))
+    return "\n".join(lines)
 
 
 def published_task_reference(row: Mapping[str, Any]) -> str | None:
@@ -762,6 +864,45 @@ def diagnostic_channel_caption(payload: Mapping[str, Any]) -> str:
     )
 
 
+def _validated_opening_rollup(summary: Any, statuses: set[str]) -> dict | None:
+    fields = statuses | {"observations", "repeated", "conflict", "invalid"}
+    if (type(summary) is not dict or set(summary) != fields
+            or any(type(value) is not int or not 0 <= value <= 1000000 for value in summary.values())
+            or not summary["observations"]
+            or sum(summary[key] for key in fields - {"observations"}) != summary["observations"]):
+        return None
+    return summary
+
+
+def opening_identity_rollup_label(payload: Mapping[str, Any]) -> str:
+    """The broker's full filtered snapshot, never a count of the visible page."""
+    summary = _validated_opening_rollup(payload.get("opening_identity_rollup"),
+                                        {"success", "partial", "failed", "unknown"})
+    if summary is None:
+        return ""
+    coverage = " · couverture partielle" if payload.get("status") == "partial" else ""
+    return (f" · Phases identité (journal filtré retenu, pas missions complètes) : "
+            f"{summary['success']} réussie(s), {summary['partial']} partielle(s), "
+            f"{summary['failed']} échouée(s), {summary['unknown']} inconnue(s)"
+            f" · {summary['observations']} observation(s), {summary['repeated']} observation(s) supplémentaire(s) sur références répétées, "
+            f"{summary['conflict']} référence(s) contradictoire(s), {summary['invalid']} reçu(s) invalide(s)"
+            + coverage)
+
+
+def opening_mission_rollup_label(payload: Mapping[str, Any]) -> str:
+    summary = _validated_opening_rollup(payload.get("opening_mission_rollup"),
+                                        {"returned", "busy", "cancelled", "failed"})
+    if summary is None:
+        return ""
+    coverage = " · couverture partielle" if payload.get("status") == "partial" else ""
+    return (f" · Terminaux mission (journal filtré retenu, pas succès métier) : "
+            f"{summary['returned']} retour(s), {summary['busy']} verrou(s) occupé(s), "
+            f"{summary['cancelled']} annulation(s), {summary['failed']} erreur(s)"
+            f" · {summary['observations']} observation(s), {summary['repeated']} répétition(s), "
+            f"{summary['conflict']} référence(s) contradictoire(s), {summary['invalid']} reçu(s) invalide(s)"
+            + coverage)
+
+
 def explorer_header(payload: Mapping[str, Any], rows: list[dict[str, str]],
                     *, search: str = "") -> str:
     if not isinstance(payload, Mapping):
@@ -781,7 +922,7 @@ def explorer_header(payload: Mapping[str, Any], rows: list[dict[str, str]],
     if not payload.get("sources"):
         return "Canaux de diagnostic indisponibles — aucune donnée exploitable"
     suffix = " · recherche dans cette page uniquement" if search else ""
-    return f"{shown} événements affichés · {total} disponibles · page à partir de {offset + 1}{suffix}" + cover_failure_page_summary(rows)
+    return f"{shown} événements affichés · {total} disponibles · page à partir de {offset + 1}{suffix}" + cover_failure_page_summary(rows) + opening_identity_rollup_label(payload) + opening_mission_rollup_label(payload)
 
 
 def empty_observation(payload: Mapping[str, Any], *, period: str,
