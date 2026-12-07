@@ -285,3 +285,74 @@ def test_unqualified_selection_reads_only_canonical_journal():
     selected = canonical_selection(broker, mode="errors", period="all")
     assert selected.event_ids == frozenset({"diag-1"})
     assert json.loads(selected.export_json)["selection"]["source_filter"] == "journal"
+
+
+@pytest.mark.parametrize("source", ["app_log", "journal"])
+def test_cancel_during_final_reread_refuses_selection(source, monkeypatch):
+    import diagnostics_selection
+
+    broker = FakeBroker([{**event(1, "error"), "source": source}])
+    original = broker.events
+
+    def read(**filters):
+        result = original(**filters)
+        result["sources"] = [{"source": source, "status": "available"}]
+        return result
+
+    broker.events = read
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("revoked selection must not be packed")
+
+    monkeypatch.setattr(diagnostics_selection, "export_selected_events", forbidden)
+    with pytest.raises(ValueError, match="cancelled"):
+        canonical_selection(broker, source=source, mode="all",
+                            cancelled=lambda: len(broker.calls) == 2)
+    assert len(broker.calls) == 2
+
+
+def test_cancel_during_packing_refuses_completed_selection(monkeypatch):
+    import diagnostics_selection
+
+    broker = FakeBroker([event(1, "error")])
+    cancelled = False
+    original = diagnostics_selection.export_selected_events
+
+    def pack(*args, **kwargs):
+        nonlocal cancelled
+        result = original(*args, **kwargs)
+        cancelled = True
+        return result
+
+    monkeypatch.setattr(diagnostics_selection, "export_selected_events", pack)
+    with pytest.raises(ValueError, match="cancelled"):
+        collect_filtered_selection(broker, mode="all", cancelled=lambda: cancelled)
+    assert cancelled
+    assert len(broker.calls) == 2
+
+
+@pytest.mark.parametrize("source", ["app_log", "journal"])
+@pytest.mark.parametrize("initial, final, partial", [
+    ("available", "available", False),
+    ("available", "partial", True),
+    ("available", "unavailable", True),
+    ("partial", "available", True),
+    ("available", None, True),
+])
+def test_final_reread_coverage_is_conservative(source, initial, final, partial):
+    broker = FakeBroker([{**event(1, "error"), "source": source}])
+    original = broker.events
+
+    def read(**filters):
+        result = original(**filters)
+        status = initial if len(broker.calls) == 1 else final
+        result["sources"] = ([{"source": source, "status": status}]
+                             if status is not None else [])
+        return result
+
+    broker.events = read
+    selected = canonical_selection(broker, source=source, mode="all")
+    assert len(broker.calls) == 2
+    assert selected.count == 1
+    assert selected.partial_sources is partial
+    assert json.loads(selected.export_json)["selection"]["sources_partial_or_unavailable"] is partial

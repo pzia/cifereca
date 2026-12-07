@@ -282,6 +282,27 @@ jobs:
           raise SystemExit(pytest.main(["-v", "tests/test_consultation_capacity_native.py"], plugins=[RequireCapacity()]))
           PY
 
+      - name: Verify native Diagnostics shared catalogue and tab ABA
+        if: contains(steps.select.outputs.scenarios, 'diagnostics-1366')
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
+          "$PY" -m pip install --disable-pip-version-check "pytest>=8,<9" "cryptography>=42,<48"
+          PYTHONPATH=src:e2e:src/plugins/diagnostics-page dbus-run-session -- xvfb-run -a -s "-screen 0 1366x900x24" "$PY" - <<'PY'
+          import pytest
+
+          class RequireCatalogue:
+              def pytest_sessionfinish(self, session, exitstatus):
+                  reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+                  if reporter is None or reporter.stats.get("skipped") or len(reporter.stats.get("passed", [])) != 1:
+                      session.exitstatus = 1
+
+          raise SystemExit(pytest.main([
+              "-v", "e2e/test_diagnostics_native_catalogue.py::test_native_manual_catalogue_scope_and_tab_aba",
+          ], plugins=[RequireCatalogue()]))
+          PY
+
       - name: Replay impacted GTK/XTEST scenarios
         if: steps.select.outputs.count != '0'
         shell: bash
