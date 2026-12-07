@@ -369,6 +369,18 @@ def main():
                         frames.append(trace.tb_lineno)
                     trace = trace.tb_next
                 report["failure_line"] = frames[-1] if frames else 0
+                if report.get("stage") == "P0_2140_bulk_fixture":
+                    # Closed categories only: the public receipt never carries
+                    # exception messages or arbitrary class names.
+                    report["bulk_focus_exception_kind"] = (
+                        "assertion" if isinstance(exc, AssertionError) else
+                        "native_glib" if isinstance(exc, GLib.Error) else
+                        "runtime" if isinstance(exc, RuntimeError) else
+                        "type" if isinstance(exc, TypeError) else
+                        "value" if isinstance(exc, ValueError) else
+                        "os" if isinstance(exc, OSError) else "other"
+                    )
+                    save()
                 fail(f"{type(exc).__name__}: {exc}")
             return False
         return wrapped
@@ -1048,6 +1060,7 @@ def main():
                 return _acquire_bulk_keyboard_focus(
                     window[0], button, activate_x11_test_window, mark_focus,
                 )
+            mark_focus("focus_wait_scheduled")
             until(acquired_focus, activate, seconds=4, on_timeout=focus_timeout)
         def activate():
             mark_focus("activation_guard")
@@ -1057,9 +1070,9 @@ def main():
             assert button.has_focus()
             mark_focus("xtest_space")
             press("space")
-            report.pop("bulk_focus_checkpoint", None)
-            report.pop("bulk_focus_observation", None)
-            save()
+            # Preserve the last successful boundary until the receiving
+            # callback actually starts; scheduling is not delivery.
+            mark_focus("xtest_dispatched")
             later(done, 100)
         later(focused, 100)
 
@@ -1091,6 +1104,9 @@ def main():
 
     def wait_bulk_errors():
         report["stage"] = "P0_2140_wait_57_errors"
+        report.pop("bulk_focus_checkpoint", None)
+        report.pop("bulk_focus_observation", None)
+        report.pop("bulk_focus_exception_kind", None)
         until(lambda: selection_count(57), verify_bulk_errors)
 
     def selection_preview():
