@@ -1052,3 +1052,44 @@ def test_source_dossier_explicit_admission_and_frozen_bytes(tmp_path, monkeypatc
     plan = prepare_installed_agent_dossier(("source",), destination=tmp_path / "missing.zip",
                                           is_current=lambda: True)
     assert plan.review()["manifest"]["sections"][0]["coverage"] == "unavailable"
+
+
+def test_source_kit_refuses_hardlinks_and_ancestor_symlinks(tmp_path, monkeypatch):
+    from cifereca.core import capture_devkit
+
+    root = tmp_path / "installed"
+    root.mkdir()
+    secret = tmp_path / "private.txt"
+    secret.write_bytes(b"SECRET")
+    import os
+    os.link(secret, root / capture_devkit._DIAGNOSTIC_SOURCE_NAMES[0])
+    monkeypatch.setattr(capture_devkit, "__file__", str(root / "capture_devkit.py"))
+    assert capture_devkit.diagnostics_source_kit() == {}
+    (root / capture_devkit._DIAGNOSTIC_SOURCE_NAMES[1]).write_bytes(b"source")
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setattr(capture_devkit, "__file__", str(alias / "installed" / "capture_devkit.py"))
+    assert capture_devkit.diagnostics_source_kit() == {}
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_source_cli_headless_exact_review(tmp_path, monkeypatch, capsys, confirm):
+    from cifereca import cli
+    from cifereca.core import capture_devkit
+
+    monkeypatch.setattr(cli.CiferecaCore, "open", lambda *a, **k: pytest.fail("Core started"))
+    monkeypatch.setattr(capture_devkit, "diagnostics_source_kit",
+                        lambda: {"core/status.py": b"source", "source-coverage.json": b"{}"})
+    target = tmp_path / "source.zip"
+    def response(_):
+        assert not target.exists()
+        review = json.loads(capsys.readouterr().out)
+        assert review["manifest"]["sections"][0]["id"] == "source"
+        return review["review_id"] if confirm else ""
+    monkeypatch.setattr("builtins.input", response)
+    assert cli.main(["agent-dossier", "--section", "source", "--output", str(target)]) == (0 if confirm else 2)
+    assert target.exists() is confirm
+    if confirm:
+        with ZipFile(target) as archive:
+            assert archive.read("sections/source/core/status.py") == b"source"
+        assert target.stat().st_mode & 0o777 == 0o600

@@ -366,40 +366,24 @@ def diagnostics_source_kit() -> dict[str, bytes]:
     Missing/changed/symlinked sources are reported as omissions.
     """
     import os
-    import stat
+    from .installed_source_files import open_source_directory, read_source_file
 
     contents = {}
     missing = []
     total = 0
     try:
         # The installed directory is fixed by this module, not by a request.
-        directory = os.open(Path(__file__).parent,
-                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        directory = open_source_directory(Path(__file__).parent)
     except (OSError, AttributeError):
         return {}
     try:
         for name in _DIAGNOSTIC_SOURCE_NAMES:
             try:
-                # Reject links and special files before opening, and check
-                # again on the open descriptor (including a replacement race).
                 entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                if not stat.S_ISREG(entry.st_mode):
-                    raise ValueError("not_regular")
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                             dir_fd=directory)
-                with os.fdopen(fd, "rb") as stream:
-                    before = os.fstat(stream.fileno())
-                    if (not stat.S_ISREG(before.st_mode)
-                            or (before.st_dev, before.st_ino) != (entry.st_dev, entry.st_ino)
-                            or not 0 < before.st_size <= _MAX_SOURCE_BYTES):
-                        raise ValueError("invalid_source")
-                    data = stream.read(_MAX_SOURCE_BYTES + 1)
-                    after = os.fstat(stream.fileno())
-                    if (len(data) != before.st_size or b"\x00" in data
-                            or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-                            != (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-                            or total + len(data) > _MAX_KIT_BYTES):
-                        raise ValueError("invalid_source")
+                data = read_source_file(directory, name, entry,
+                                        min(_MAX_SOURCE_BYTES, _MAX_KIT_BYTES - total))
+                if not data:
+                    raise ValueError("empty_source")
             except (OSError, ValueError):
                 missing.append(name)
                 continue
