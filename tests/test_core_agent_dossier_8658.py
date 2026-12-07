@@ -938,3 +938,62 @@ def test_core_status_generation_current_is_passive_and_exact(monkeypatch):
     assert status.generation_current("A", ("fixture-runtime", 1, 2, 5, 4)) is True
     status._closed = True
     assert status.generation_current("A", ("fixture-runtime", 1, 2, 5, 4)) is False
+
+
+@pytest.mark.parametrize("state", ["active", "stopped", "not_started"])
+def test_runtime_performance_is_one_frozen_process_snapshot(tmp_path, state):
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+
+    report = {"schema": "cifereca.performance.phases/1",
+              "detailed_capture_enabled": state == "active",
+              "resource_window": {"state": state}, "no_samples": True, "remote_upload": False}
+    reads = []
+    def read():
+        reads.append(1)
+        return report
+    expected = json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2).encode()
+    dest = tmp_path / "agents.zip"
+    plan = prepare_runtime_agent_dossier(authorized=("data",), preset="all",
+        destination=dest, is_current=lambda: True, performance_authorized=True, read_performance=read)
+    review = plan.review()
+    assert review["manifest"]["sections"][0]["coverage"] == "partial"
+    report["no_samples"] = False
+    _publish_plan(plan, review)
+    with ZipFile(dest) as bundle:
+        assert bundle.read("sections/data/performance.json") == expected
+    assert reads == [1]
+
+
+@pytest.mark.parametrize("reader", [None, lambda: {}, lambda: {
+    "schema": "cifereca.performance.phases/1", "detailed_capture_enabled": False, "remote_upload": True},
+    lambda: {"schema": "cifereca.performance.phases/1", "detailed_capture_enabled": False,
+             "remote_upload": False, "large": "x" * 1_000_001}])
+def test_runtime_invalid_performance_is_unavailable(tmp_path, reader):
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+    plan = prepare_runtime_agent_dossier(authorized=("data",), preset="all",
+        destination=tmp_path / "agents.zip", is_current=lambda: True,
+        performance_authorized=True, read_performance=reader)
+    assert plan.review()["manifest"]["sections"][0] == {
+        "id": "data", "coverage": "unavailable", "members": []}
+
+
+def test_performance_scope_and_revocation(tmp_path):
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+    dest = tmp_path / "agents.zip"
+    def forbidden():
+        pytest.fail("unselected or unadmitted performance read")
+    with pytest.raises(VaultError, match="agent_dossier_invalid_scope"):
+        prepare_runtime_agent_dossier(authorized=("data",), preset="all", destination=dest,
+            is_current=lambda: True, read_performance=forbidden)
+    plan = prepare_runtime_agent_dossier(authorized=("versions", "data"), selected=("versions",),
+        destination=dest, is_current=lambda: True, performance_authorized=True, read_performance=forbidden)
+    assert "data" in plan.review()["manifest"]["not_selected"]
+    active = True
+    def revoked():
+        nonlocal active
+        active = False
+        return {}
+    with pytest.raises(VaultError, match="agent_dossier_stale"):
+        prepare_runtime_agent_dossier(authorized=("data",), preset="all", destination=dest,
+            is_current=lambda: active, performance_authorized=True, read_performance=revoked)
+    assert not dest.exists()

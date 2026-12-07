@@ -47,6 +47,9 @@ class JournalBroker(SelectionBroker):
         super().__init__()
         self.exports = 0
         self.zip_exports = 0
+        # First retain the native legacy JSON overwrite recipe; then exercise
+        # the optional modern writer on the same real page and chooser.
+        self.export_raw_journal_file = None
         self.raw_log = out / "synthetic-cifereca.log"
         now = datetime.now()
         yesterday = now - timedelta(days=1)
@@ -59,6 +62,10 @@ class JournalBroker(SelectionBroker):
     def export_raw_journal(self):
         self.exports += 1
         return _PAYLOAD
+
+    def export_raw_journal_file(self, destination, *, cancelled=None):
+        from cifereca.core.diagnostic_journal import write_raw_journal_file
+        return str(write_raw_journal_file(self.export_raw_journal, destination, cancelled=cancelled))
 
     def export_today_journal_zip(self, destination, *, cancelled=None):
         from cifereca.core.diagnostic_journal_zip import export_daily_journal_zip
@@ -285,8 +292,49 @@ def main():
         report["checks"]["accept_exact_raw_bytes_once"] = True
         report["checks"]["permissions_0600"] = True
         report["checks"]["raw_secrets_unchanged"] = True
-        # Continue with the NEW daily ZIP on the same mounted real GTK page.
-        # Historical JSON compatibility alone is not acceptance of #3649.
+        # The old broker still receives its original native overwrite test.
+        # The new broker must refuse an existing destination, not fall back.
+        del broker.export_raw_journal_file
+        target.write_bytes(b"EXISTING-SYNTHETIC")
+        later(lambda: start_private_json(True), 180)
+
+    def start_private_json(existing):
+        press(button(), lambda: press(button(), lambda: until(
+            lambda: plugin._raw_export_chooser is not None,
+            lambda: private_json_chooser(existing))))
+
+    def private_json_chooser(existing):
+        chooser = plugin._raw_export_chooser
+        assert isinstance(chooser, Gtk.FileChooserNative)
+        assert chooser.get_transient_for() is window[0]
+        assert chooser.get_modal() and chooser.get_action() == Gtk.FileChooserAction.SAVE
+        until(lambda: chooser.get_current_folder() is not None
+              and chooser.get_current_folder().get_path() == str(out)
+              and chooser.get_current_name() == target.name,
+              lambda: private_json_accept(chooser, existing))
+
+    def private_json_accept(chooser, existing):
+        selected = chooser.get_file()
+        assert selected is not None and selected.get_path() == str(target)
+        chooser.emit("response", Gtk.ResponseType.ACCEPT)
+        until(lambda: plugin._raw_export_chooser is None
+              and broker.exports == (2 if existing else 3),
+              lambda: private_json_done(existing), seconds=6)
+
+    def private_json_done(existing):
+        if existing:
+            assert target.read_bytes() == b"EXISTING-SYNTHETIC"
+            assert host.toasts[-1] in ("Export brut indisponible", "Export brut impossible ou annulé")
+            assert not list(out.glob(".cifereca-export-*"))
+            report["checks"]["private_json_no_overwrite_no_fallback"] = True
+            target.unlink()  # isolated synthetic fixture only
+            later(lambda: start_private_json(False), 180)
+            return
+        assert target.read_bytes() == _PAYLOAD
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        assert not list(out.glob(".cifereca-export-*"))
+        report["checks"]["private_json_exact_bytes_mode_0600"] = True
+        # Continue with the daily ZIP; its own assertions remain unchanged.
         later(start_zip, 180)
 
     def zip_button():

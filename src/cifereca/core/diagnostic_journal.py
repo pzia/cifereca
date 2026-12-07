@@ -533,6 +533,26 @@ def export_raw_journal(log_path: Path) -> bytes:
     return content
 
 
+def write_raw_journal_file(read_raw_journal, destination, *, cancelled=None):
+    """Publish canonical retained bytes unchanged via the common private writer."""
+    from .capture_export import _publish_private_zip
+
+    def ensure_live():
+        if cancelled is not None and cancelled():
+            raise InterruptedError("journal_export_cancelled")
+
+    output = Path(destination)
+    if not output.is_absolute() or not output.name or ".." in output.parts:
+        raise ValueError("journal_export_destination_invalid")
+    ensure_live()
+    content = read_raw_journal()
+    if type(content) is not bytes or not 0 < len(content) <= 12_000_000:
+        raise ValueError("journal_export_limit")
+    ensure_live()
+    _publish_private_zip(output, lambda stream: stream.write(content), before_publish=ensure_live)
+    return output
+
+
 def provider_health_correlated_journal(log_path, *, provider_id, evidence_refs):
     """Bounded exact correlation from the existing journal, never free-text search.
 

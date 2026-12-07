@@ -550,7 +550,7 @@ class DiagnosticsPagePlugin:
             sections.add_titled(content, key, title)
         open_dossier = getattr(host, "open_agent_dossier", None)
         dismiss_dossier = getattr(host, "dismiss_agent_dossier", None)
-        dossier_button = catalog = page_view = None
+        dossier_button = catalog = page_view = exports_tab = None
         replay_archive = None
         if callable(manual_catalog) or http_available or archive_available:
             capture_tab.append(Gtk.Label(
@@ -823,21 +823,21 @@ class DiagnosticsPagePlugin:
         journals_today_export = Gtk.Button(
             label="Exporter le journal brut du jour (ZIP)…"
         )
-        journals_tab.append(journals_today_export)
+        (journals_tab if exports_tab is None else exports_tab).append(journals_today_export)
         from diagnostics_today_export import DailyJournalExport
         self._daily_journal_export = DailyJournalExport(
             journals_today_export, broker=broker, tasks=self.tasks, host=host,
             current=lambda: self._page_root is page_root and self.diagnostics is broker,
             folder=_readable_raw_export_folder,
         )
-        # The historical all-retention JSON export remains available as an
-        # explicitly named advanced action, never confused with today's ZIP.
+        # Keep the existing consumer format distinct; use the central exports
+        # tab when the host supplies it, otherwise the historical entry.
         journals_raw_export = Gtk.Button(label="Exporter tout l’historique (JSON)…")
         journals_raw_export.set_tooltip_text(
             "Historique complet de la rétention, sans filtre ni masquage. "
             "Peut contenir mots de passe, cookies, tokens et URLs privées."
         )
-        advanced_box.append(journals_raw_export)
+        (advanced_box if exports_tab is None else exports_tab).append(journals_raw_export)
         capture_include_binary = Gtk.CheckButton(label="Inclure les contenus binaires dans les captures HTTP")
         capture_http_export = Gtk.Button(label="Exporter les échanges HTTP…")
         if http_available:
@@ -1820,6 +1820,12 @@ class DiagnosticsPagePlugin:
                         import os
                         if control.cancelled():
                             return False
+                        publish = getattr(broker, "export_raw_journal_file", None)
+                        if callable(publish):
+                            saved = publish(destination, cancelled=control.cancelled)
+                            return type(saved) is str and saved == destination
+                        # Installed older brokers keep their legacy contract;
+                        # never fall back following a failure of the new writer.
                         content = broker.export_raw_journal()
                         if type(content) is not bytes or len(content) > 12_000_000:
                             raise ValueError("journal_export_limit")

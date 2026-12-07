@@ -133,6 +133,13 @@ def test_diagnostics_exports_uses_only_the_current_mounted_view():
     button = next(widget for widget in walk(page)
                   if isinstance(widget, Gtk.Button) and widget.get_label() == "Dossier agents…")
     try:
+        stack = next(node for node in walk(page)
+                     if isinstance(node, Gtk.Stack) and node.get_name() == "diagnostics-sections")
+        exports = stack.get_child_by_name("exports")
+        for label in ("Exporter le journal brut du jour (ZIP)…", "Exporter tout l’historique (JSON)…"):
+            matches = [node for node in walk(page) if isinstance(node, Gtk.Button)
+                       and node.get_label() == label]
+            assert len(matches) == 1 and matches[0].get_parent() is exports
         button.emit("clicked")
         assert calls == []
         dispatcher.show("diagnostics")

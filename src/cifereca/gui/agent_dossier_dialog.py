@@ -85,10 +85,12 @@ class _DossierDialog:
                     ("contracts", "Contrats et code public Core"),
                     ("context", "Status : profil entier, tous ses comptes"),
                     ("journal", "Journal brut global : toutes les identités"),
-                    ("configuration", "Réglages techniques de Diagnostics")]
+                    ("configuration", "Réglages techniques de Diagnostics"),
+                    ("data", "PERF : mesures bornées du processus courant")]
         scopes = [("context", "J’autorise la lecture du Status du profil entier"),
                   ("journal", "J’autorise la lecture du journal global non expurgé"),
-                  ("configuration", "J’autorise la lecture des réglages Diagnostics")]
+                  ("configuration", "J’autorise la lecture des réglages Diagnostics"),
+                  ("data", "J’autorise la lecture des mesures PERF du processus courant")]
         picker = None
         if archives:
             sections.append(("captures", "Archive HTTP manuelle choisie"))
@@ -213,6 +215,7 @@ class _DossierDialog:
                 self.choose(names, scope["context"].get_active(), scope["journal"].get_active(),
                             manual_http_capture_id=archive_id,
                             configuration_confirmed=scope["configuration"].get_active(),
+                            performance_confirmed=scope["data"].get_active(),
                             reproduction_notes=notes_text() if "reproduction" in names else None)
             except Exception:
                 self.finish("Sélecteur de destination indisponible.")
@@ -248,7 +251,7 @@ class _DossierDialog:
             self.close()
 
     def choose(self, selected, identity_wide, global_journal, *, manual_http_capture_id=None,
-               configuration_confirmed=False, reproduction_notes=None):
+               configuration_confirmed=False, reproduction_notes=None, performance_confirmed=False):
         Gtk = self.Gtk
         self.controller.invalidate()
         chooser = Gtk.FileChooserNative.new("Enregistrer le dossier agents", self.window,
@@ -280,7 +283,7 @@ class _DossierDialog:
                     identity_wide_confirmed=identity_wide, global_journal_confirmed=global_journal,
                     manual_http_capture_id=manual_http_capture_id,
                     configuration_confirmed=configuration_confirmed, reproduction_notes=reproduction_notes,
-                    owner_guard=self.guard.check)
+                    performance_confirmed=performance_confirmed, owner_guard=self.guard.check)
                 self._submit(work, "Préparation du dossier…",
                     lambda result: self.review(self.controller.accept_prepared(serial, result)),
                     discard=lambda result: result[0].revoke())

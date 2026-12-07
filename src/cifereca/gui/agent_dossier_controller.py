@@ -117,7 +117,7 @@ class AgentDossierController:
     def begin_prepare(self, *, destination: Path, selected=None, preset=None,
                       identity_wide_confirmed=False, global_journal_confirmed=False,
                       manual_http_capture_id=None, configuration_confirmed=False, reproduction_notes=None,
-                      owner_guard=lambda check: check()):
+                      performance_confirmed=False, owner_guard=lambda check: check()):
         """Read only admitted producers after the shell obtains scope choices.
 
         Scope confirmation is distinct from the final ZIP confirmation. The
@@ -128,7 +128,7 @@ class AgentDossierController:
         if not self._current():
             raise VaultError("agent_dossier_stale")
         if any(type(confirmation) is not bool for confirmation in (
-                identity_wide_confirmed, global_journal_confirmed, configuration_confirmed)):
+                identity_wide_confirmed, global_journal_confirmed, configuration_confirmed, performance_confirmed)):
             raise VaultError("agent_dossier_invalid_scope")
         authorized = ["versions", "contracts"]
         if identity_wide_confirmed and self._view.identity_id:
@@ -141,11 +141,16 @@ class AgentDossierController:
             authorized.append("configuration")
         if reproduction_notes is not None:
             authorized.append("reproduction")
+        if performance_confirmed:
+            authorized.append("data")
         chosen = select_agent_dossier_sections(tuple(authorized), selected=selected, preset=preset)
         serial = self._serial
+        monitor = getattr(self._window, "ui_perf", None) if "data" in chosen else None
+        read_performance = getattr(monitor, "performance_report", None)
 
         def owner_current():
-            return self._serial == serial and self._current()
+            return (self._serial == serial and self._current()
+                    and ("data" not in chosen or getattr(self._window, "ui_perf", None) is monitor))
 
         def current():
             return owner_guard(owner_current)
@@ -172,6 +177,7 @@ class AgentDossierController:
                 status=status, diagnostics=diagnostics, commit_guard=commit_guard,
                 manual_http_capture_id=manual_http_capture_id, capture_vault=capture_vault,
                 configuration=configuration, reproduction_notes=reproduction_notes,
+                performance_authorized=performance_confirmed, read_performance=read_performance,
             )
             try:
                 review = plan.review()
