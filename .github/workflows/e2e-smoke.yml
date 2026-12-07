@@ -289,7 +289,7 @@ jobs:
           set -euo pipefail
           PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
           "$PY" -m pip install --disable-pip-version-check "pytest>=8,<9" "cryptography>=42,<48"
-          PYTHONPATH=src:src/plugins/diagnostics-page dbus-run-session -- xvfb-run -a -s "-screen 0 1366x900x24" "$PY" - <<'PY'
+          PYTHONPATH=src:e2e:src/plugins/diagnostics-page dbus-run-session -- xvfb-run -a -s "-screen 0 1366x900x24" "$PY" - <<'PY'
           import pytest
 
           class RequireCatalogue:
@@ -299,7 +299,7 @@ jobs:
                       session.exitstatus = 1
 
           raise SystemExit(pytest.main([
-              "-v", "src/plugins/diagnostics-page/tests/test_http_trace_export_gtk.py::test_native_manual_catalogue_scope_and_tab_aba",
+              "-v", "e2e/test_diagnostics_native_catalogue.py::test_native_manual_catalogue_scope_and_tab_aba",
           ], plugins=[RequireCatalogue()]))
           PY
 
