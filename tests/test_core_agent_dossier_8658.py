@@ -456,6 +456,61 @@ def test_installed_dossier_cli_route_before_core_startup(tmp_path, monkeypatch, 
     assert (tmp_path / "agents.zip").is_file()
 
 
+@pytest.mark.parametrize("decision", ["refuse_read", "refuse_publish", "accept"])
+def test_dossier_cli_exports_canonical_journal_with_two_consents(tmp_path, monkeypatch, capsys, decision):
+    import stat
+
+    from cifereca import cli, paths, startup_revision
+    from cifereca.core import diagnostic_journal
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Core runtime or unselected producer called")
+
+    monkeypatch.setattr(cli.CiferecaCore, "open", forbidden)
+    monkeypatch.setattr(startup_revision, "build_identity", forbidden)
+    monkeypatch.setattr(paths, "_home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    journal = paths.log_file()
+    journal.write_text("2026-10-12 12:00:00,000 INFO cifereca active synthetic\n", encoding="utf-8")
+    journal.with_suffix(".log.1").write_text(
+        "2026-10-11 12:00:00,000 ERROR cifereca rotation synthetic\n", encoding="utf-8",
+    )
+    original = diagnostic_journal.export_raw_journal
+    expected = original(journal)
+    reads = []
+
+    def export_raw_journal(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(diagnostic_journal, "export_raw_journal", export_raw_journal)
+    target = tmp_path / "agents.zip"
+
+    def consent(prompt):
+        assert not target.exists()
+        if "JOURNAL" in prompt:
+            assert "toutes les identités" in prompt and "credentials" in prompt
+            assert not reads
+            return "" if decision == "refuse_read" else "JOURNAL"
+        assert reads == [journal]
+        review = json.loads(capsys.readouterr().out)
+        member, = review["manifest"]["sections"][0]["members"]
+        assert member["sha256"] == sha256(expected).hexdigest()
+        return review["review_id"] if decision == "accept" else "wrong"
+
+    monkeypatch.setattr("builtins.input", consent)
+    code = cli.main(["agent-dossier", "--section", "journal", "--output", str(target)])
+    if decision == "accept":
+        assert code == 0
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+        with ZipFile(target) as bundle:
+            assert bundle.read("sections/journal/global-retained-journal.json") == expected
+    else:
+        assert code == 2 and not target.exists()
+    assert reads == ([] if decision == "refuse_read" else [journal])
+
+
 def _status_fixture(identity="fixture-A", epoch=0, *, foreign=False):
     from datetime import datetime, timezone
     from cifereca.plugin_api.capture_vault import CaptureScope

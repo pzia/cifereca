@@ -68,8 +68,8 @@ def database_file(*, create: bool = True) -> Path:
     return data_dir(create=create) / "library.sqlite3"
 
 
-def log_file() -> Path:
-    return log_dir() / "cifereca.log"
+def log_file(*, create: bool = True) -> Path:
+    return (log_dir() if create else state_dir(create=False)) / "cifereca.log"
 
 
 def downloads_dir() -> Path:
