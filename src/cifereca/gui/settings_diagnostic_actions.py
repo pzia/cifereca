@@ -14,8 +14,8 @@ from cifereca.plugin_api import prefer_downloads_for_save
 
 
 def build_settings_diagnostic_callbacks(
-    self, *, page_lifetime, refresh_text, diag_text, level_drop,
-    diag_switch, levels, Gtk, Gdk,
+    self, *, page_lifetime, read_report, refresh_controls, level_drop,
+    levels, Gtk, Gdk,
 ):
     def copy_text(_button=None) -> None:
         """Copie le diagnostic via un Gdk.ContentProvider GTK4 natif.
@@ -27,10 +27,13 @@ def build_settings_diagnostic_callbacks(
             """
         if not page_lifetime.alive:
             return
-        refresh_text()
-        buffer = diag_text.get_buffer()
-        start, end = buffer.get_bounds()
-        content = buffer.get_text(start, end, True)
+        try:
+            content = read_report()
+        except Exception:
+            self.show_error("Rapport de diagnostic indisponible", "Copie impossible")
+            return
+        if content is None:
+            return
         display = Gdk.Display.get_default()
         if not display:
             self.show_error("Aucun presse-papiers graphique disponible", "Copie impossible")
@@ -94,12 +97,15 @@ def build_settings_diagnostic_callbacks(
         """Enregistrer le texte affiché avec les pseudonymes GTK, pas l’export brut."""
         if not page_lifetime.alive:
             return
-        refresh_text()
-        buffer = diag_text.get_buffer()
-        start, end = buffer.get_bounds()
-        content = buffer.get_text(start, end, True)
+        try:
+            content = read_report()
+        except Exception:
+            self.show_error("Rapport de diagnostic indisponible", "Export impossible")
+            return
+        if content is None:
+            return
         chooser = Gtk.FileChooserNative.new(
-            "Exporter l’affichage (autres données sensibles possibles)",
+            "Exporter le rapport TXT (autres données sensibles possibles)",
             self,
             Gtk.FileChooserAction.SAVE,
             "Exporter",
@@ -158,18 +164,9 @@ def build_settings_diagnostic_callbacks(
             return
         try:
             self.service.save_diagnostic_preferences(enabled=True, level=levels[selected])
-            refresh_text()
+            refresh_controls()
         except Exception:
             self.show_error("Impossible d’enregistrer le niveau de diagnostic")
 
 
-    def clear_diagnostics(_button=None) -> None:
-        # The sole event history is the physical journal. "Clear display"
-        # must never silently delete a different in-memory collection while
-        # leaving disk evidence intact, nor erase the canonical journal.
-        if not page_lifetime.alive or getattr(self, "_closed", False):
-            return
-        diag_text.get_buffer().set_text("")
-        self.toast("Affichage effacé ; journal local conservé")
-
-    return copy_text, export_text, persist_diagnostics, clear_diagnostics
+    return copy_text, export_text, persist_diagnostics
