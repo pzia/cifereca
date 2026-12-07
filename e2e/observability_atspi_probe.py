@@ -7,6 +7,8 @@ GDK scale is not a dynamic multi-monitor or Orca speech receipt.
 from __future__ import annotations
 
 import argparse
+from collections import deque
+import json
 import os
 import subprocess
 import sys
@@ -24,6 +26,8 @@ def client(mode):
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi
     Atspi.init()
+    # Bound individual synchronous D-Bus calls as well as the entire client.
+    Atspi.set_timeout(1000, 1000)
     expected = ({
         "Vérifier localement": Atspi.Role.PUSH_BUTTON,
         "Diagnostics": Atspi.Role.PUSH_BUTTON,
@@ -37,43 +41,89 @@ def client(mode):
         "Copier la sélection": Atspi.Role.PUSH_BUTTON,
     })
 
+    deadline = monotonic() + 10
+    keys = tuple(expected)
+    target_mask = (1 << len(keys)) - 1
+    root_seen = False
+    name_mask = role_mask = 0
+    event_names = set()
+    exhausted = False
+
     def walk(root):
-        todo = [root]
+        # Breadth-first: navigation and filter controls precede the long
+        # report/event descendants. Stop as soon as the full contract holds.
+        todo = deque([root])
         count = 0
-        while todo:
-            node = todo.pop()
+        while todo and monotonic() < deadline:
+            node = todo.popleft()
             if node is None:
                 continue
             count += 1
             if count > 8000:
                 raise RuntimeError("tree_bound")
             yield node
-            for i in reversed(range(node.get_child_count())):
+            if monotonic() >= deadline:
+                return
+            for i in range(node.get_child_count()):
+                if monotonic() >= deadline:
+                    return
                 todo.append(node.get_child_at_index(i))
 
-    deadline = monotonic() + 10
+    def publish():
+        print(json.dumps({
+            "root": root_seen,
+            "names": name_mask,
+            "roles": role_mask,
+            "events": min(len(event_names), 2),
+        }, sort_keys=True), flush=True)
+
     while monotonic() < deadline:
         try:
-            root = next((node for node in walk(Atspi.get_desktop(0))
-                         if node.get_name() == TITLE), None)
+            # Search the actual registered application windows, not the
+            # descendants of unrelated applications on the desktop.
+            desktop = Atspi.get_desktop(0)
+            root = None
+            for i in range(desktop.get_child_count()):
+                if monotonic() >= deadline:
+                    break
+                app = desktop.get_child_at_index(i)
+                for j in range(app.get_child_count()):
+                    if monotonic() >= deadline:
+                        break
+                    window = app.get_child_at_index(j)
+                    if window is not None and window.get_name() == TITLE:
+                        root = window
+                        break
+                if root is not None:
+                    break
             if root is not None:
-                found = set()
-                event_names = set()
+                root_seen = True
+                name_mask = role_mask = 0
+                event_names.clear()
                 for node in walk(root):
-                    name, role = node.get_name(), node.get_role()
-                    if name in expected and role == expected[name]:
-                        found.add(name)
-                    if (mode == DIAGNOSTICS and role == Atspi.Role.CHECK_BOX
-                            and name and name.startswith("Sélectionner cet événement · ")
-                            and "Événement fictif" in name):
+                    name = node.get_name()
+                    if name in expected:
+                        bit = 1 << keys.index(name)
+                        name_mask |= bit
+                        if node.get_role() == expected[name]:
+                            role_mask |= bit
+                    if (mode == DIAGNOSTICS and name
+                            and name.startswith("Sélectionner cet événement · ")
+                            and "Événement fictif" in name
+                            and node.get_role() == Atspi.Role.CHECK_BOX):
                         event_names.add(name)
-                if found == set(expected) and (mode == STATUS or len(event_names) >= 2):
-                    return 0
+                    if role_mask == target_mask and (mode == STATUS or len(event_names) >= 2):
+                        publish()
+                        return 0
+                exhausted = True
         except Exception:
             # Registration and tree updates are asynchronous. Never publish
             # arbitrary labels, bus errors or fixture data.
             pass
+        if exhausted:
+            break
         sleep(.1)
+    publish()
     return 1
 
 
@@ -115,6 +165,11 @@ def parent(scale, desktop):
     status._show(PageViewContext("status", "synthetic-1313", None, 1, "show", lambda _: True))
     broker = SelectionBroker()
     broker.bulk = True
+    # This gate tests distinct accessible names, not journal volume. Keep
+    # two error and two critical rows plus the existing warning fixtures.
+    # The independent 50/10000-event replay guards remain untouched.
+    if not desktop:
+        broker.error_count = 2
     host = Host()
     host.window = window
     plugin = DiagnosticsPagePlugin().activate(Context(broker, SelectionTasks()))
@@ -141,10 +196,34 @@ def parent(scale, desktop):
     def verify(mode):
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
                                   "--client", mode],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True)
         try:
-            spin_until(lambda: child.poll() is not None)
-            if child.returncode != 0:
+            try:
+                spin_until(lambda: child.poll() is not None)
+            except AssertionError:
+                print(f"OBSERVABILITY_ATSPI: TIMEOUT mode={mode} scale={scale}", flush=True)
+                raise
+            stdout, _ = child.communicate()
+            # Only a fixed-shape numeric/boolean receipt may reach the log.
+            try:
+                receipt = json.loads(stdout)
+            except (ValueError, TypeError):
+                receipt = None
+            max_mask = 3 if mode == STATUS else 127
+            valid = (
+                type(receipt) is dict and set(receipt) == {"root", "names", "roles", "events"}
+                and type(receipt["root"]) is bool
+                and all(type(receipt[k]) is int and 0 <= receipt[k] <= max_mask
+                        for k in ("names", "roles"))
+                and type(receipt["events"]) is int and 0 <= receipt["events"] <= 2
+            )
+            if valid:
+                print(f"OBSERVABILITY_ATSPI: mode={mode} scale={scale} "
+                      + json.dumps(receipt, sort_keys=True), flush=True)
+            if (not valid or child.returncode != 0 or not receipt["root"]
+                    or receipt["names"] != max_mask or receipt["roles"] != max_mask
+                    or (mode == DIAGNOSTICS and receipt["events"] != 2)):
                 print(f"OBSERVABILITY_ATSPI: FAIL mode={mode} scale={scale}", flush=True)
                 raise AssertionError("external_atspi_contract")
         finally:
