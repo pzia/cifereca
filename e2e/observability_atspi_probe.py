@@ -47,7 +47,6 @@ def client(mode):
     root_seen = False
     name_mask = role_mask = 0
     event_names = set()
-    exhausted = False
 
     def walk(root):
         # Breadth-first: navigation and filter controls precede the long
@@ -115,13 +114,10 @@ def client(mode):
                     if role_mask == target_mask and (mode == STATUS or len(event_names) >= 2):
                         publish()
                         return 0
-                exhausted = True
         except Exception:
             # Registration and tree updates are asynchronous. Never publish
             # arbitrary labels, bus errors or fixture data.
             pass
-        if exhausted:
-            break
         sleep(.1)
     publish()
     return 1

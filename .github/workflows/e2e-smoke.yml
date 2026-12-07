@@ -374,12 +374,16 @@ jobs:
         run: |
           set -euo pipefail
           PY="$RUNNER_TEMP/cifereca-e2e-venv/bin/python"
+          status=0
           for scale in 1 2; do
-            PYTHONPATH=src:e2e:src/plugins/status-page:src/plugins/diagnostics-page \
+            if ! PYTHONPATH=src:e2e:src/plugins/status-page:src/plugins/diagnostics-page \
               GTK_A11Y=atspi NO_AT_BRIDGE=0 GDK_BACKEND=x11 GDK_SCALE="$scale" \
               dbus-run-session -- xvfb-run -a -s "-screen 0 2732x1800x24" \
-              "$PY" e2e/observability_atspi_probe.py --scale "$scale"
+              "$PY" e2e/observability_atspi_probe.py --scale "$scale"; then
+              status=1
+            fi
           done
+          exit "$status"
 
       - name: Prepare privacy-safe E2E verdicts
         if: always()
