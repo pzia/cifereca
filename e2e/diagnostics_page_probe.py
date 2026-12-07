@@ -672,17 +672,49 @@ def main():
 
     def capture_accept(exporter, target):
         assert exporter.dialog.get_file().get_path() == str(target)
-        exporter.dialog.emit("response", Gtk.ResponseType.ACCEPT)
-        until(lambda: exporter.cancellable is None, lambda: capture_saved(target))
+        report["stage"] = "P0_2139_perf_export"
+        expected = exporter.data
+        assert type(expected) is bytes and expected
+        toast_start = len(host.toasts)
 
-    def capture_saved(target):
-        data = json.loads(target.read_text())
+        def observe(code):
+            messages = host.toasts[toast_start:]
+            report["perf_export_checkpoint"] = code
+            report["perf_export_observation"] = {
+                "chooser_open": exporter.dialog is not None,
+                "write_pending": exporter.cancellable is not None,
+                "success_toast": exporter.success_message in messages,
+                "admission_error_toast": "Export impossible : choisir un fichier local accessible" in messages,
+                "write_error_toast": "Export impossible : écriture non terminée" in messages,
+            }
+            save()
+
+        observe("before_accept")
+        exporter.dialog.emit("response", Gtk.ResponseType.ACCEPT)
+        observe("after_accept")
+        until(lambda: exporter.cancellable is None,
+              lambda: capture_saved(target, expected, observe),
+              on_timeout=lambda: observe("completion_timeout"))
+
+    def capture_saved(target, expected, observe):
+        observe("completion_observed")
+        try:
+            raw = target.read_bytes()
+        except OSError:
+            observe("file_unreadable")
+            raise AssertionError("PERF fixture file unreadable") from None
+        if raw != expected:
+            observe("fixture_unchanged" if raw == b"CAPTURE-EXPORT-FIXTURE" else "bytes_mismatch")
+        assert raw == expected, "PERF export must preserve exact prepared bytes"
+        observe("bytes_exact")
+        data = json.loads(raw)
         assert data["schema"] == "cifereca.performance.phases/1"
         assert data["detailed_capture_enabled"] is False
         assert data["remote_upload"] is False
         assert "Mesures JSON enregistrées" in host.toasts
         assert broker.checks == 0 and plugin.llm is None
         report["checks"]["P0_2139_capture_keyboard_tabs_lifetime_and_local_json"] = True
+        observe("verified")
         # Fixture destination selected programmatically; opening the chooser,
         # tab/start/stop/save activation and actual private write are real GTK.
         tab_key("Rapports et vérifications", "reports", report_step)

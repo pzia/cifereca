@@ -44,7 +44,7 @@ _DIAGNOSTIC_STAGES = frozenset({
     "P0_2027_narrow_allocation_pending",
     "P0_2140_resize_selected_window_760", "P0_2140_narrow_window_minimum",
     "P0_2140_narrow_allocation_pending", "P0_2140_wait_57_errors",
-    "P0_2140_bulk_fixture",
+    "P0_2140_bulk_fixture", "P0_2139_perf_export",
 })
 
 
@@ -174,6 +174,21 @@ def _failed_diagnostic(source: Path, scenario: str) -> dict:
                 and exception_kind in {"assertion", "native_glib", "runtime",
                                        "type", "value", "os", "other"}):
             result["bulk_focus_exception_kind"] = exception_kind
+        if (scenario in {"diagnostics-1366", "diagnostics-large-1600"}
+                and stage == "P0_2139_perf_export"):
+            checkpoint = data.get("perf_export_checkpoint")
+            if type(checkpoint) is str and checkpoint in {
+                    "before_accept", "after_accept", "completion_timeout",
+                    "completion_observed", "file_unreadable", "fixture_unchanged",
+                    "bytes_mismatch", "bytes_exact", "verified",
+                }:
+                result["perf_export_checkpoint"] = checkpoint
+            observation = data.get("perf_export_observation")
+            if (type(observation) is dict and set(observation) == {
+                    "chooser_open", "write_pending", "success_toast",
+                    "admission_error_toast", "write_error_toast",
+                } and all(type(value) is bool for value in observation.values())):
+                result["perf_export_observation"] = observation
         chooser = data.get("capture_file_selection_timeout")
         if (scenario == "diagnostics-1366"
                 and type(chooser) is dict

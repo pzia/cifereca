@@ -42,12 +42,12 @@ def diagnostic_json_bytes(value):
 class SupportReportExport:
     def __init__(
         self, Gtk, Gio, button, parent, text, toast, *,
-        filename="cifereca-diagnostic-support.txt",
+        GLib, filename="cifereca-diagnostic-support.txt",
         title="Enregistrer le rapport support expurgé",
         success_message="Rapport support expurgé enregistré",
         prepare_bytes=support_report_bytes,
     ):
-        self.Gtk, self.Gio = Gtk, Gio
+        self.Gtk, self.Gio, self.GLib = Gtk, Gio, GLib
         self.button, self.parent, self.text, self.toast = button, parent, text, toast
         self.filename, self.title = filename, title
         self.success_message, self.prepare_bytes = success_message, prepare_bytes
@@ -86,8 +86,11 @@ class SupportReportExport:
             self.cancellable = self.Gio.Cancellable()
             dialog.destroy()
             self.dialog = None
-            destination.replace_contents_async(
-                self.data, None, False, self.Gio.FileCreateFlags.PRIVATE,
+            # Gio retains GBytes until completion, including after cancellation.
+            # The raw-array async API borrows caller memory; retaining Python
+            # bytes is not a guarantee of native marshalling-buffer lifetime.
+            destination.replace_contents_bytes_async(
+                self.GLib.Bytes.new(self.data), None, False, self.Gio.FileCreateFlags.PRIVATE,
                 self.cancellable, self.finished, None,
             )
         except Exception:

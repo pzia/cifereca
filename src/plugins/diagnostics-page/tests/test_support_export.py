@@ -28,6 +28,14 @@ class Dialog:
         return self.file
 
 
+class OwnedBytes:
+    def __init__(self, data):
+        self.data = bytes(data)
+
+
+GLib = SimpleNamespace(Bytes=SimpleNamespace(new=OwnedBytes))
+
+
 class Destination:
     def __init__(self, path="/tmp/support.txt", fail=False):
         self.path, self.fail, self.writes = path, fail, []
@@ -35,7 +43,7 @@ class Destination:
     def get_path(self):
         return self.path
 
-    def replace_contents_async(self, *args):
+    def replace_contents_bytes_async(self, *args):
         self.writes.append(args)
         self.callback = args[-2]
 
@@ -56,7 +64,7 @@ def exporter():
                           Cancellable=lambda: SimpleNamespace(cancel=lambda: None))
     export = SupportReportExport(gtk, gio,
         SimpleNamespace(set_sensitive=sensitive.append), lambda: None,
-        lambda: 'RAPPORT\ntoken=PRIVATE_TOKEN\nhttps://example.com/LOAN/private', messages.append)
+        lambda: 'RAPPORT\ntoken=PRIVATE_TOKEN\nhttps://example.com/LOAN/private', messages.append, GLib=GLib)
     return export, dialog, messages, sensitive
 
 
@@ -82,7 +90,8 @@ def test_local_export_is_async_private_and_reports_only_safe_status(fail):
     export.response(dialog, 1)
     assert len(destination.writes) == 1
     data, etag, backup, flags, cancellable, callback, user_data = destination.writes[0]
-    assert b"PRIVATE_TOKEN" in data and flags == 1 and backup is False
+    assert isinstance(data, OwnedBytes)
+    assert b"PRIVATE_TOKEN" in data.data and flags == 1 and backup is False
     assert messages == []  # Success is not announced before completion.
     callback(destination, None, user_data)
     assert "PRIVATE_WRITE_ERROR" not in repr(messages)
@@ -106,7 +115,10 @@ def test_deactivation_suppresses_late_success_and_further_export():
     destination = Destination()
     dialog.file = destination
     export.response(dialog, 1)
+    frozen = export.data
     export.close()
+    assert export.data is None
+    assert destination.writes[0][0].data == frozen
     destination.callback(destination, None, None)
     export.choose()
     assert messages == [] and export.dialog is None
@@ -165,7 +177,7 @@ def json_exporter(value):
                           Cancellable=lambda: SimpleNamespace(cancel=lambda: None))
     exporter = SupportReportExport(
         gtk, gio, SimpleNamespace(set_sensitive=sensitive.append),
-        lambda: None, lambda: value, messages.append,
+        lambda: None, lambda: value, messages.append, GLib=GLib,
         filename="cifereca-diagnostic.json",
         title="Enregistrer le détail JSON expurgé",
         success_message="Détail JSON expurgé enregistré",
@@ -188,8 +200,9 @@ def test_json_export_uses_local_private_async_write_and_exact_gtk_json():
     assert dialog.destroyed
     assert len(destination.writes) == 1
     data, etag, backup, flags, cancellable, callback, _ = destination.writes[0]
-    assert data == expected and json.loads(data)["nested"] == [0, None, False]
-    assert "SECRET" in data.decode("utf-8")
+    assert isinstance(data, OwnedBytes)
+    assert data.data == expected and json.loads(data.data)["nested"] == [0, None, False]
+    assert "SECRET" in data.data.decode("utf-8")
     assert backup is False and flags == 1 and etag is None
     assert not messages
     callback(destination, None, None)
