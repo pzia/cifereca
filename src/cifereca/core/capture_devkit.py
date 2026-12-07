@@ -347,3 +347,75 @@ def core_contract_kit() -> dict[str, bytes]:
         raise VaultError("core_kit_limit")
     contents["plugin-dev-kit/manifest.json"] = manifest_bytes
     return contents
+
+
+# Q21 #8658: a separate, closed selection of installed implementation
+# sources for investigating the shared observability pipeline. Do not grow
+# the public provider kit or infer provider/plugin code from account data.
+_DIAGNOSTIC_SOURCE_NAMES = (
+    "agent_dossier.py", "capture_export.py", "diagnostic_journal.py",
+    "diagnostic_journal_zip.py", "runtime_status.py", "status.py",
+)
+
+
+def diagnostics_source_kit() -> dict[str, bytes]:
+    """Read bounded, exact installed Core files, never a checkout or user path.
+
+    No module discovery/import, Git, recursive traversal, profile or capture
+    access. Disk bytes are not proof of the code already loaded by Python.
+    Missing/changed/symlinked sources are reported as omissions.
+    """
+    import os
+    import stat
+
+    contents = {}
+    missing = []
+    total = 0
+    try:
+        # The installed directory is fixed by this module, not by a request.
+        directory = os.open(Path(__file__).parent,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except (OSError, AttributeError):
+        return {}
+    try:
+        for name in _DIAGNOSTIC_SOURCE_NAMES:
+            try:
+                # Reject links and special files before opening, and check
+                # again on the open descriptor (including a replacement race).
+                entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if not stat.S_ISREG(entry.st_mode):
+                    raise ValueError("not_regular")
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=directory)
+                with os.fdopen(fd, "rb") as stream:
+                    before = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(before.st_mode)
+                            or (before.st_dev, before.st_ino) != (entry.st_dev, entry.st_ino)
+                            or not 0 < before.st_size <= _MAX_SOURCE_BYTES):
+                        raise ValueError("invalid_source")
+                    data = stream.read(_MAX_SOURCE_BYTES + 1)
+                    after = os.fstat(stream.fileno())
+                    if (len(data) != before.st_size or b"\x00" in data
+                            or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                            != (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                            or total + len(data) > _MAX_KIT_BYTES):
+                        raise ValueError("invalid_source")
+            except (OSError, ValueError):
+                missing.append(name)
+                continue
+            total += len(data)
+            contents["core/" + name] = data
+    finally:
+        os.close(directory)
+    if not contents:
+        return {}
+    contents["source-coverage.json"] = json.dumps({
+        "schema": "cifereca.diagnostics-source/1",
+        "scope": "installed_core_observability",
+        "provenance": "local_installed_file_bytes_not_loaded_code_attestation",
+        "included": sorted(contents),
+        "missing": missing,
+        "excluded": ["provider_implementation", "plugin_implementation",
+                     "coreui_implementation", "user_data", "checkout", "history"],
+    }, sort_keys=True).encode("utf-8")
+    return contents

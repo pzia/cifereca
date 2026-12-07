@@ -396,6 +396,7 @@ def test_dialog_review_precedes_write_and_presets_do_not_grant_scope(host, tmp_p
     controls["Tout inclure autorisé"].emit("clicked")
     assert not controls["Journal brut global : toutes les identités"].active
     assert not controls["Status : profil entier, tous ses comptes"].active
+    assert not controls["Source locale installée du Core observabilité"].active
     assert reads == []
     dest = tmp_path / "agents.zip"
     choose(session, dialog, str(dest))
@@ -602,7 +603,7 @@ def test_diagnostics_dialog_loads_metadata_then_requires_exact_archive_choice(ho
         session.widget.response("continue")
         assert admissions[0][1] == {
             "manual_http_capture_id": second.capture_id, "configuration_confirmed": False,
-            "performance_confirmed": False,
+            "performance_confirmed": False, "source_confirmed": False,
             "reproduction_notes": "Étape 1\nÉtape 2",
         }
         assert {"captures", "reproduction"} <= set(admissions[0][0][0]) and calls == ["listed"]
@@ -1001,4 +1002,32 @@ def test_assistant_performance_requires_opt_in_and_same_monitor(host, tmp_path):
     window.ui_perf = SimpleNamespace(performance_report=report)
     with pytest.raises(VaultError):
         publish(controller, review)
+    assert not dest.exists()
+
+
+def test_source_scope_is_explicit_and_does_not_read_on_selection(host, tmp_path, monkeypatch):
+    from cifereca.core import capture_devkit
+
+    reads = []
+    def source():
+        reads.append(True)
+        return {"core/status.py": b"fixture", "source-coverage.json": b"{}"}
+    monkeypatch.setattr(capture_devkit, "diagnostics_source_kit", source)
+    session, dialog, controls, _, _ = start(host)
+    section = controls["Source locale installée du Core observabilité"]
+    consent = controls["J’autorise la lecture du code Core observabilité installé"]
+    assert not section.active and not consent.active
+    consent.set_active(True)
+    controls["Tout inclure autorisé"].emit("clicked")
+    assert section.active and reads == []
+    consent.set_active(False)
+    assert not section.active and reads == []
+    consent.set_active(True)
+    section.set_active(True)
+    dest = tmp_path / "source.zip"
+    choose(session, dialog, str(dest))
+    assert reads == [True] and not dest.exists()
+    document = json.loads(session.widget.children[0].children[0].text)
+    assert {row["id"]: row["coverage"] for row in document["manifest"]["sections"]}["source"] == "partial"
+    session.close()
     assert not dest.exists()
