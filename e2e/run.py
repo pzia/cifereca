@@ -803,6 +803,40 @@ def main() -> int:
                     "--",
                     args.python, "-m", "cifereca", *scenario["args"],
                 ]
+            lender_failed = False
+            if name == "book-detail-1366" and not args.synthetic_matrix:
+                # #8668: independent GTK process and disposable XDG state.
+                # Preserve the ordinary book-detail verdict even if this
+                # synthetic contract fails before a screen.json exists.
+                from notice_c_lender_receipt import lender_process_receipt
+                sha = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+                ).strip()
+                lender_source = ROOT / "e2e/notice_c_lender_matrix.py"
+                with tempfile.TemporaryDirectory(prefix="cifereca-lenders-") as lender_tmp:
+                    lender_env = dict(env)
+                    lender_env.update(materialize_fixture(scenario["fixture"], Path(lender_tmp)))
+                    try:
+                        child = subprocess.run(
+                            [xvfb, "-a", "-s", "-screen 0 1366x900x24",
+                             args.python, str(lender_source)],
+                            cwd=ROOT, env=lender_env, check=False,
+                            capture_output=True, text=True, timeout=150,
+                        )
+                        receipt = lender_process_receipt(
+                            child.stdout or "", child.stderr or "", sha,
+                            lender_source, child.returncode,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        def decoded(value):
+                            return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
+                        receipt = lender_process_receipt(
+                            decoded(exc.stdout), decoded(exc.stderr), sha,
+                            lender_source, None,
+                        )
+                print("CIFERECA_GTK_LENDER_RECEIPT:" + json.dumps(
+                    receipt, sort_keys=True, allow_nan=False), flush=True)
+                lender_failed = receipt["status"] != "PASS"
             # Collect subprocess output in memory and scrub it before making
             # CI artifact files. Even failed GTK probes cannot persist raw logs.
             completed = subprocess.run(
@@ -811,6 +845,8 @@ def main() -> int:
             )
             output = completed.stdout or ""
             errors = completed.stderr or ""
+            if lender_failed and completed.returncode == 0:
+                completed.returncode = 1
             if name in {"modern-light-1366", "modern-light-1600"} and completed.returncode:
                 # Only an explicit fixed checkpoint emitted by the trusted
                 # probe may leave the private GTK sandbox. Never print stderr,

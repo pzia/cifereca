@@ -92,3 +92,34 @@ def test_replayed_chooser_response_does_not_cancel_selected_confirmation(monkeyp
     executed = args["service"].execute_normal_lender_borrow_for_current_identity
     executed.assert_called_once()
     assert executed.call_args.kwargs["captured_candidate"] is args["rows"][1]
+
+
+def test_public_visibility_does_not_change_contextual_filter_or_roster():
+    a, b = (NS(_account=NS(identity_id=owner)) for owner in ("a", "b"))
+    rows = (a, b)
+    for members in (frozenset(), frozenset({"a"}), frozenset({"a", "b"})):
+        scope = (object(), 0, "a", 0, 0, object(), members)
+        assert displayed_lenders(rows, scope, public=True) is rows
+        assert displayed_lenders(rows, scope) == tuple(
+            row for row in rows if row._account.identity_id in members)
+    assert displayed_lenders(rows, (object(), 0, "a", 0, 0, None, frozenset()),
+                             public=True) == ()
+    assert displayed_lenders((), None, public=True) == ()
+
+
+def test_public_scope_valid_empty_group_is_not_deleted_group(monkeypatch):
+    from cifereca.core.consultation_scope import ConsultationGroup, ConsultationKind, ConsultationScope
+    host = NS(_library_all_profiles=True)
+    scope = (object(), 0, "a", 0, 1, ConsultationScope(ConsultationKind.GROUP, "g"), frozenset())
+    live = [scope]
+    groups = {"g": ConsultationGroup("G", frozenset())}
+    host.config = NS(consultation_groups=lambda: groups)
+    monkeypatch.setattr("cifereca.gui.consultation_lenders._library_scope", lambda _: live[0])
+    assert lender_consultation_current(host, scope, public=True)
+    groups.clear()
+    assert not lender_consultation_current(host, scope, public=True)
+    groups["g"] = ConsultationGroup("G", frozenset())
+    live[0] = (*scope[:4], 3, *scope[5:])
+    assert not lender_consultation_current(host, scope, public=True)
+    live[0] = None
+    assert not lender_consultation_current(host, scope, public=True)

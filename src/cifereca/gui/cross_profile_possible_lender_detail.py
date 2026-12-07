@@ -55,6 +55,7 @@ def append_possible_lender_summary(panel, item: SearchResult, *,
         submit = window.runner.submit
         from .consultation_lenders import (
             capture_lender_consultation, lender_consultation_current, displayed_lenders,
+            public_lender_detail,
         )
         consultation = capture_lender_consultation(window)
         if (type(identity_id) is not str or not identity_id
@@ -138,7 +139,10 @@ def append_possible_lender_summary(panel, item: SearchResult, *,
                         or not roster_current()
                         or any(not lender_current(row, native) for row in rows)):
                     return
-                options = displayed_lenders(rows, consultation)
+                public = public_lender_detail(item, native, canonical_binding, identity_id)
+                if not lender_consultation_current(window, consultation, public=public):
+                    return
+                options = displayed_lenders(rows, consultation, public=public)
                 if not options:
                     panel._group("Emprunt sur et avec · information", [
                         ("Consultation", "Aucun compte prêteur observé dans cette vue."),
@@ -158,6 +162,8 @@ def append_possible_lender_summary(panel, item: SearchResult, *,
                 # GTK may synchronously notify and navigate during the group
                 # append. Never install a choice under a new route.
                 if (not scope_current() or not render_current()
+                        or not lender_consultation_current(window, consultation, public=public)
+                        or public_lender_detail(item, native, canonical_binding, identity_id) != public
                         or (callable(mapped) and not mapped())
                         or not roster_current()
                         or any(not lender_current(row, native) for row in rows)):
