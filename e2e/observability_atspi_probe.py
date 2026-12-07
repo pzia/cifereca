@@ -27,7 +27,6 @@ def client(mode):
     expected = ({
         "Vérifier localement": Atspi.Role.PUSH_BUTTON,
         "Diagnostics": Atspi.Role.PUSH_BUTTON,
-        "Plugins": Atspi.Role.PUSH_BUTTON,
     } if mode == STATUS else {
         "Actualiser les diagnostics": Atspi.Role.PUSH_BUTTON,
         "Copier le diagnostic support expurgé": Atspi.Role.PUSH_BUTTON,
@@ -83,9 +82,10 @@ def parent(scale, desktop):
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
     from gi.repository import Adw, Gdk, GLib, Gtk
-    from diagnostics_page_probe import Context, Host, SelectionBroker, SelectionTasks, walk
+    from diagnostics_page_probe import Context, Host, ImmediateHandle, SelectionBroker, SelectionTasks, walk
     from cifereca_diagnostics_page import DiagnosticsPagePlugin
     from cifereca_status_page import _StatusPage
+    from cifereca.plugin_api import StatusCapability, StatusSnapshot
     from cifereca.plugin_api.page_lifecycle import PageViewContext
 
     Adw.init()
@@ -94,16 +94,31 @@ def parent(scale, desktop):
     assert app.register(None)
     window = Gtk.ApplicationWindow(application=app, title=TITLE)
     window.set_default_size(1100, 760)
-    status = _StatusPage(SimpleNamespace(has_route=lambda _route: True),
-                         object(), object())
-    status._show(PageViewContext("status", None, None, 1, "show", lambda _: True))
+    switch = Gtk.Stack()
+
+    def snapshot(identity):
+        assert identity == "synthetic-1313"
+        return StatusSnapshot(identity, ("core", 1, 0, 0, 0), (
+            StatusCapability("storage", "storage.database", None,
+                             "file_present", "local", None, "unverified"),
+        ), (), False)
+
+    status_host = SimpleNamespace(
+        has_route=lambda route: route == "diagnostics",
+        navigate=lambda route: switch.set_visible_child_name(route),
+    )
+    status_tasks = SimpleNamespace(
+        submit=lambda work, **_kw: ImmediateHandle(
+            work(SimpleNamespace(cancelled=lambda: False))))
+    status = _StatusPage(status_host, SimpleNamespace(
+        snapshot=snapshot, check_local=snapshot, recipe_options=lambda: ()), status_tasks)
+    status._show(PageViewContext("status", "synthetic-1313", None, 1, "show", lambda _: True))
     broker = SelectionBroker()
     broker.bulk = True
     host = Host()
     host.window = window
     plugin = DiagnosticsPagePlugin().activate(Context(broker, SelectionTasks()))
     diag = plugin._build(host)
-    switch = Gtk.Stack()
     switch.add_titled(status.root, STATUS, "Status")
     switch.add_titled(diag, DIAGNOSTICS, "Diagnostics")
     bar = Gtk.StackSwitcher(stack=switch)
@@ -129,7 +144,9 @@ def parent(scale, desktop):
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             spin_until(lambda: child.poll() is not None)
-            assert child.returncode == 0, "external_atspi_contract"
+            if child.returncode != 0:
+                print(f"OBSERVABILITY_ATSPI: FAIL mode={mode} scale={scale}", flush=True)
+                raise AssertionError("external_atspi_contract")
         finally:
             if child.poll() is None:
                 child.kill()
@@ -138,7 +155,7 @@ def parent(scale, desktop):
     try:
         switch.set_visible_child_name(STATUS)
         window.present()
-        spin_until(status.root.get_mapped)
+        spin_until(lambda: status.root.get_mapped() and status.check.get_sensitive())
         if not desktop:
             assert window.get_scale_factor() == scale, "actual_gtk_scale"
             verify(STATUS)
@@ -165,10 +182,13 @@ def parent(scale, desktop):
             surface = window.get_surface()
             monitor = display.get_monitor_at_surface(surface) if surface is not None else None
             if monitor is not None:
-                state = (monitor, window.get_scale_factor(), display.get_monitors().get_n_items())
+                monitors = display.get_monitors()
+                count = monitors.get_n_items()
+                index = next((i for i in range(count) if monitors.get_item(i) == monitor), -1)
+                state = (index, window.get_scale_factor(), count)
                 if state != previous:
                     previous = state
-                    print(f"OBSERVABILITY_DESKTOP: outputs={state[2]} scale={state[1]}", flush=True)
+                    print(f"OBSERVABILITY_DESKTOP: outputs={count} index={index} scale={state[1]}", flush=True)
             return True
         loop = GLib.MainLoop()
         window.connect("close-request", lambda *_: (loop.quit(), True)[1])
