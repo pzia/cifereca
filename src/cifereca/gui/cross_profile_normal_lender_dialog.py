@@ -53,11 +53,13 @@ def present_normal_lender_choice(panel, *, item, rows, current, service,
         return False
     from .consultation_lenders import (
         capture_lender_consultation, lender_consultation_current, displayed_lenders,
+        public_lender_detail,
     )
     consultation = capture_lender_consultation(window)
-    if not lender_consultation_current(window, consultation):
+    public = public_lender_detail(item, native_roster, canonical_binding, identity_id)
+    if not lender_consultation_current(window, consultation, public=public):
         return False
-    options = displayed_lenders(rows, consultation)
+    options = displayed_lenders(rows, consultation, public=public)
     if not options:
         return False
     token = object()
@@ -82,7 +84,8 @@ def present_normal_lender_choice(panel, *, item, rows, current, service,
                 and getattr(window, "_route_display_token", None) is route
                 and getattr(window, "_identity_context_generation", None) == ui_identity
                 and getattr(window, "_account_context_generation", None) == ui_account
-                and lender_consultation_current(window, consultation))
+                and lender_consultation_current(window, consultation, public=public)
+                and public_lender_detail(item, native_roster, canonical_binding, identity_id) == public)
 
     def route_current():
         # This generation is plain owner state; no GTK read on the worker.
@@ -334,16 +337,19 @@ def append_normal_lender_action(panel, *, item, rows, visible, service,
                     and service._source_context_epoch == source_epoch
                     and window._identity_context_generation == ui_identity
                     and window._account_context_generation == ui_account
-                    and lender_consultation_current(window, consultation))
+                    and lender_consultation_current(window, consultation, public=public)
+                    and public_lender_detail(item, native_roster, canonical_binding, identity_id) == public)
         except Exception:
             return False
 
     from .consultation_lenders import (
         capture_lender_consultation, lender_consultation_current, displayed_lenders,
+        public_lender_detail,
     )
     consultation = capture_lender_consultation(window)
-    options = displayed_lenders(rows, consultation)
-    if not options or not lender_consultation_current(window, consultation):
+    public = public_lender_detail(item, native_roster, canonical_binding, identity_id)
+    options = displayed_lenders(rows, consultation, public=public)
+    if not options or not lender_consultation_current(window, consultation, public=public):
         return False
     label = f"Emprunter avec {options[0].label}…" if len(options) == 1 else "Emprunter sur et avec…"
     button = action_button(label, "system-users-symbolic")

@@ -277,3 +277,91 @@ def test_c_first_confirmed_normal_lender_continues_to_exact_native_copy(
     assert work() == {"status": "blocked"}
     assert service.storage.entitlements() == []
     assert window._cross_profile_send_pending is None
+
+
+@pytest.mark.parametrize("stage", ["stable", "group-aba", "group-removed", "route-aba", "selection"])
+def test_public_c_lenders_keep_full_roster_and_revoke_old_dialog(
+        harness, monkeypatch, stage):
+    import sys
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from cifereca.core.consultation_scope import ConsultationGroup, ConsultationKind, ConsultationScope
+    from cifereca.gui.cross_profile_possible_lender_detail import append_c_possible_lender_summary
+    from tests.test_core_ui_p0_4988_normal_lender_dialog import Dialog
+
+    service, account, session, first, second, c, _ = setup(harness, monkeypatch)
+    groups = {"g": ConsultationGroup("G", frozenset())}
+    jobs, dialogs, buttons = [], [], []
+    def submit(_label, work, done, failed, **kwargs):
+        jobs.append((work, done))
+    def new(*args):
+        menu = Dialog(*args)
+        dialogs.append(menu)
+        return menu
+    def button(label, icon):
+        result = NS(label=label, connect=Mock())
+        buttons.append(result)
+        return result
+
+    window = NS(service=service, runner=NS(submit=submit),
+                _library_all_profiles=True, _library_scope_generation=1,
+                _identity_context_generation=2, _account_context_generation=3,
+                _route_display_token=object(), config=NS(consultation_groups=lambda: groups))
+    scope = (service, service._source_context_epoch, "default", 2, 1,
+             ConsultationScope(ConsultationKind.GROUP, "g"), frozenset())
+    def current_scope(_window):
+        return (*scope[:4], window._library_scope_generation, *scope[5:])
+    monkeypatch.setattr("cifereca.gui.consultation_lenders._library_scope", current_scope)
+    monkeypatch.setitem(sys.modules, "gi", NS())
+    monkeypatch.setitem(sys.modules, "gi.repository", NS(Adw=NS(MessageDialog=NS(new=new))))
+    monkeypatch.setitem(sys.modules, "cifereca.gui.action_widgets", NS(action_button=button))
+    monkeypatch.setitem(sys.modules, "cifereca.gui.task_runner", NS(TaskPriority=NS(USER_ACTION="user")))
+    panel = NS(window=window, _action_buttons=[], _group=Mock(),
+               _actions=Mock(), get_mapped=lambda: True)
+    visible = panel._action_buttons
+    current = lambda: panel._action_buttons is visible
+    assert append_c_possible_lender_summary(
+        panel, c.document, expected_epoch=c.epoch, current=current)
+    work, done = jobs.pop(0)
+    roster = work()
+    assert len(roster.rows) == 2
+    done(roster)
+    assert len(panel._group.call_args.args[1]) == 2
+    assert len(buttons) == 1
+    assert buttons[0].label == "Emprunter sur et avec…"
+    panel._actions.assert_called_once_with(buttons)
+    callback = buttons[0].connect.call_args.args[1]
+    assert callback(buttons[0])
+    work, done = jobs.pop(0)
+    assert work() is True
+    done(True)
+    assert len(dialogs) == 1
+    assert set(dialogs[0].responses) == {"cancel", "choice-0", "choice-1"}
+    assert dialogs[0].responses["choice-0"] != dialogs[0].responses["choice-1"]
+    if stage == "group-aba":
+        window._library_scope_generation += 2
+    elif stage == "group-removed":
+        groups.clear()
+    elif stage == "route-aba":
+        window._route_display_token = object()
+        window._route_display_token = object()
+    elif stage == "selection":
+        panel._action_buttons = []
+    dialogs[0].respond("choice-1")
+    if stage == "stable":
+        assert len(dialogs) == 2
+        dialogs[1].respond("cancel")
+    else:
+        assert len(dialogs) == 1
+    assert window._cross_profile_borrow_pending is None
+    assert jobs == [] and session.actions == 0
+
+
+def test_private_or_unattested_result_does_not_gain_public_visibility(harness, monkeypatch):
+    from cifereca.gui.consultation_lenders import public_lender_detail
+    service, account, session, first, second, c, roster = setup(harness, monkeypatch)
+    assert public_lender_detail(None, roster, (c.document, c.epoch), "default")
+    assert not public_lender_detail(None, roster, (c.document, c.epoch + 1), "default")
+    assert not public_lender_detail(first, roster, None, "default")
+    assert not public_lender_detail(first, roster, (c.document, c.epoch), "default")
+    assert not public_lender_detail(None, None, (c.document, c.epoch), "default")
