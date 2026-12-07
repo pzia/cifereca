@@ -36,6 +36,7 @@ _README = (
     "L'archive HTTP manuelle choisie est globale et ne couvre que les échanges instrumentés.\n"
     "La configuration couvre les réglages Diagnostics sélectionnés. Les notes de reproduction sont déclaratives.\n"
     "PERF, si sélectionné, est un rapport borné du processus courant, pas un historique exhaustif ni une mesure de RSS pic.\n"
+    "Les statistiques passives sont distinctes : compteurs de couvertures et timings UI existants, sans nouvelle collecte.\n"
     "Source couvre seulement des fichiers locaux installés du Core observabilité ; les octets sur disque ne prouvent pas le code chargé.\n"
     "Les données peuvent contenir des credentials : vérifier avant tout partage.\n"
     "Aucun téléchargement, rejeu ou transfert n'est effectué par la composition.\n"
@@ -457,6 +458,19 @@ def _performance_section(read_performance):
     return "partial", {"performance.json": data}
 
 
+def _passive_statistics_section(read_passive_statistics):
+    """Freeze a separate, bounded passive snapshot without changing PERF v1."""
+    if not callable(read_passive_statistics):
+        return {}
+    from .passive_diagnostic_statistics import passive_statistics_bytes
+
+    try:
+        data = passive_statistics_bytes(read_passive_statistics())
+    except Exception:
+        return {}
+    return {"passive-statistics.json": data} if data is not None else {}
+
+
 def _manual_http_capture_section(vault, capture_id, *, include_binary):
     from ..http_trace import project_archived_http_zip
     from ..plugin_api.capture_vault import CaptureScope, CaptureSummary, CapturedSession
@@ -520,7 +534,7 @@ def prepare_runtime_agent_dossier(
     global_journal_authorized=False, status=None, diagnostics=None, read_global_journal=None,
     manual_http_capture_id=None, capture_vault=None,
     configuration=None, reproduction_notes=None,
-    performance_authorized=False, read_performance=None,
+    performance_authorized=False, read_performance=None, read_passive_statistics=None,
     source_authorized=False, commit_guard=None,
 ) -> _AgentDossierPlan:
     """Compose through existing passive Core ports, not a new collector.
@@ -613,8 +627,11 @@ def prepare_runtime_agent_dossier(
         sections["journal"] = _journal_section(read_global_journal)
     if "data" in chosen:
         _require_current(current)
-        sections["data"] = _performance_section(read_performance)
+        _, members = _performance_section(read_performance)
         _require_current(current)
+        members.update(_passive_statistics_section(read_passive_statistics))
+        _require_current(current)
+        sections["data"] = ("partial", members) if members else ("unavailable", {})
     if "captures" in chosen:
         _require_current(current)
         sections["captures"] = _manual_http_capture_section(

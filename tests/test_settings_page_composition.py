@@ -166,43 +166,52 @@ def test_editor_loading_keeps_bound_ids_and_choosers_read_current_directory(monk
 
 
 def test_diagnostic_factory_binds_controls_and_keeps_late_refresh_inert(monkeypatch):
-    ui = NS(**{name: Widget() for name in ('summary', 'filter', 'issues_box', 'details_toggle', 'text', 'scroll', 'refresh', 'copy', 'export', 'clear', 'performance_capture', 'performance_export', 'performance_status', 'open_page')})
+    ui = NS(**{name: Widget() for name in ('entry', 'copy', 'export', 'performance_capture', 'performance_export', 'performance_status', 'open_page')})
+    group = Widget()
+    ui.fallback_widgets = (group,)
     app = NS(level_dropdown=Widget(), diagnostics_switch=Widget(), levels=['normal'])
     host, lifetime = NS(_closed=False, _pages={}, navigate=Mock()), SettingsPageLifetime()
-    callbacks = tuple(Mock() for _ in range(4))
-    monkeypatch.setattr(settings_diagnostics_actions, 'build_settings_diagnostic_callbacks', lambda *args, **kwargs: callbacks)
-    refresh = Mock()
-    monkeypatch.setattr(settings_diagnostics_actions.settings_diagnostics_refresh_controller, 'refresh_settings_diagnostics', refresh)
-    refresh_text = settings_diagnostics_actions.bind_settings_diagnostics(host, page_lifetime=lifetime, diagnostic_ui=ui, application_ui=app, Gtk=NS(), Adw=NS(), Gdk=NS(), clear_box=Mock())
-    assert refresh.call_count == 1
-    assert ui.open_page.sensitive is False  # Optional page is absent in this fixture.
+    reads = Mock(return_value='TXT')
+    callbacks = []
+    def factory(*args, **kwargs):
+        callbacks.extend((Mock(side_effect=lambda *_: kwargs['read_report']()),
+                          Mock(side_effect=lambda *_: kwargs['read_report']()),
+                          Mock(side_effect=lambda *_: kwargs['refresh_controls']())))
+        return tuple(callbacks)
+    monkeypatch.setattr(settings_diagnostics_actions, 'build_settings_diagnostic_callbacks', factory)
+    monkeypatch.setattr(settings_diagnostics_actions.settings_diagnostics_refresh_controller, 'read_settings_support_report', reads)
+    refresh = settings_diagnostics_actions.bind_settings_diagnostics(host, page_lifetime=lifetime, diagnostic_ui=ui, application_ui=app, Gtk=NS(), Adw=NS(), Gdk=NS(), clear_box=Mock())
+    reads.assert_not_called()
+    assert ui.open_page.sensitive is False and group.visible
     assert 'indisponible' in ui.open_page.tooltip
     ui.open_page.emit('clicked')
     host.navigate.assert_not_called()
+    ui.copy.emit('clicked')
+    ui.export.emit('clicked')
+    assert reads.call_count == 2
     host._pages['diagnostics'] = object()
-    ui.refresh.emit('clicked'); ui.filter.emit('notify::selected')
-    assert ui.open_page.sensitive is True
+    ui.entry.emit('map')
+    assert ui.open_page.sensitive and not group.visible
     ui.open_page.emit('clicked')
     host.navigate.assert_called_once_with('diagnostics')
-    # Diagnostics owns the tools now: hidden fallback data is not recollected.
-    assert refresh.call_count == 1
+    ui.copy.emit('clicked')
+    ui.export.emit('clicked')
+    assert reads.call_count == 2
     host._pages.clear()
-    ui.refresh.emit('clicked')
-    assert refresh.call_count == 2
-    assert ui.open_page.sensitive is False
-    host._pages['diagnostics'] = object()
-    ui.refresh.emit('clicked')
-    assert refresh.call_count == 2
-    ui.copy.emit('clicked'); ui.export.emit('clicked'); ui.clear.emit('clicked')
-    app.level_dropdown.emit('notify::selected'); app.diagnostics_switch.emit('notify::active')
-    assert [fn.call_count for fn in callbacks] == [1, 1, 1, 1]
-    ui.details_toggle.active = True; ui.details_toggle.emit('toggled')
-    assert ui.scroll.visible and ui.details_toggle.label == 'Masquer les détails techniques'
-    lifetime.dispose(); refresh_text(); ui.refresh.emit('clicked')
+    refresh()
+    assert not ui.open_page.sensitive and group.visible
+    app.level_dropdown.emit('notify::selected')
+    app.diagnostics_switch.emit('notify::active')
+    assert callbacks[2].call_count == 1
+    assert reads.call_count == 2
+    ui.copy.emit('clicked')
+    assert reads.call_count == 3
+    lifetime.dispose()
+    refresh()
+    ui.copy.emit('clicked')
     ui.open_page.emit('clicked')
-    assert refresh.call_count == 2
+    assert reads.call_count == 3
     host.navigate.assert_called_once_with('diagnostics')
-
 
 def test_sync_factory_routes_to_scoped_page_without_global_acquisition():
     ui = NS(**{name: Widget() for name in ('backup_switch', 'backup_dir_row', 'backup_interval_row', 'vault_profile_drop', 'open_sync_button', 'sync_navigation_status')})

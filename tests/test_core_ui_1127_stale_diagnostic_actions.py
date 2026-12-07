@@ -1,95 +1,48 @@
-"""P0 #1127: detached Settings widgets cannot mutate Diagnostics or navigate."""
-from __future__ import annotations
-
-import ast
+"""Detached Settings must not read reports, navigate or mutate the journal."""
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
+import pytest
+
+from cifereca.gui import settings_diagnostics_actions as actions
 from cifereca.gui.settings_lifetime import SettingsPageLifetime
+from tests.test_settings_page_composition import Widget
 
 
-MAIN = Path(__file__).resolve().parents[1] / "src/cifereca/gui/settings_diagnostics_actions.py"
+def test_retired_clear_and_plugin_projection_callbacks_are_physically_absent():
+    root = Path(__file__).resolve().parents[1] / "src/cifereca/gui"
+    source = (root / "settings_diagnostic_actions.py").read_text("utf-8")
+    binder = (root / "settings_diagnostics_actions.py").read_text("utf-8")
+    assert "clear_diagnostics" not in source
+    assert "get_buffer(" not in source
+    assert "open_diagnostic_plugin" not in binder
 
 
-def _source_and_callback(name, namespace):
-    tree = ast.parse(MAIN.read_text(encoding="utf-8"))
-    build = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "bind_settings_diagnostics")
-    owner = build
-    if name == "clear_diagnostics":
-        owner = ast.parse(MAIN.with_name("settings_diagnostic_actions.py").read_text(encoding="utf-8"))
-    func = next(node for node in ast.walk(owner)
-                if isinstance(node, ast.FunctionDef) and node.name == name)
-    scope = dict(namespace)
-    exec(compile(ast.fix_missing_locations(
-        ast.Module(body=[func], type_ignores=[]),
-    ), str(MAIN), "exec"), scope)
-    return ast.unparse(build), scope[name]
-
-
-def _context(*, closed=False):
-    events = []
+@pytest.mark.parametrize("closed,disposed", [(False, True), (True, False)])
+def test_retired_or_closed_settings_cannot_read_or_navigate(monkeypatch, closed, disposed):
     lifetime = SettingsPageLifetime()
-    host = NS(
-        _closed=closed,
-        diagnostics=NS(clear=lambda: events.append(("legacy_clear",))),
-        toast=lambda message: events.append(("toast", message)),
-        navigate=lambda route: events.append(("navigate", route)),
-        plugins_page=NS(
-            focus_plugin=lambda source: events.append(("focus", source)),
-        ),
+    host = NS(_closed=False, _pages={"diagnostics": object()}, navigate=Mock(),
+              diagnostics=NS(clear=Mock()), service=NS(save_diagnostic_preferences=Mock()))
+    ui = NS(**{key: Widget() for key in ("entry", "open_page", "copy", "export",
+                "performance_capture", "performance_export", "performance_status")})
+    ui.fallback_widgets = (Widget(),)
+    app = NS(level_dropdown=Widget(), levels=["trace"])
+    read = Mock(return_value="TXT")
+    monkeypatch.setattr(actions.settings_diagnostics_refresh_controller,
+                        "read_settings_support_report", read)
+    refresh = actions.bind_settings_diagnostics(
+        host, page_lifetime=lifetime, diagnostic_ui=ui, application_ui=app,
+        Gtk=NS(), Adw=NS(), Gdk=NS(), clear_box=Mock(),
     )
-    return {
-        "self": host,
-        "page_lifetime": lifetime,
-        "refresh_text": lambda: events.append(("refresh",)),
-        "diag_text": NS(get_buffer=lambda: NS(
-            set_text=lambda value: events.append(("display", value))
-        )),
-    }, lifetime, host, events
-
-
-def test_diagnostics_clear_button_clears_only_display_when_live():
-    ctx, lifetime, host, events = _context()
-    source, clear = _source_and_callback("clear_diagnostics", ctx)
-    assert 'clear.connect(\'clicked\', clear_diagnostics)' in source
-    clear()
-    assert events == [
-        ("display", ""),
-        ("toast", "Affichage effacé ; journal local conservé"),
-    ]
-    assert lifetime.alive
-
-
-def test_diagnostics_clear_button_cannot_modify_core_after_rebuild():
-    ctx, lifetime, host, events = _context()
-    _, clear = _source_and_callback("clear_diagnostics", ctx)
-    lifetime.dispose()
-    clear()
-    assert events == []
-
-
-def test_diagnostics_clear_button_cannot_modify_core_after_window_close():
-    ctx, lifetime, host, events = _context(closed=True)
-    _, clear = _source_and_callback("clear_diagnostics", ctx)
-    clear()
-    assert events == []
-
-
-def test_live_plugin_link_still_navigates_and_focuses():
-    ctx, lifetime, host, events = _context()
-    _, open_plugin = _source_and_callback("open_diagnostic_plugin", ctx)
-    open_plugin(None, "provider-kobo")
-    assert events == [
-        ("navigate", "plugins"),
-        ("focus", "provider-kobo"),
-    ]
-
-
-def test_old_plugin_link_neither_navigates_nor_focuses_after_rebuild_or_close():
-    for closed, dispose in [(False, True), (True, False)]:
-        ctx, lifetime, host, events = _context(closed=closed)
-        _, open_plugin = _source_and_callback("open_diagnostic_plugin", ctx)
-        if dispose:
-            lifetime.dispose()
-        open_plugin(None, "provider-kobo")
-        assert events == []
+    host._closed = closed
+    if disposed:
+        lifetime.dispose()
+    host._pages.clear()
+    refresh()
+    ui.copy.emit("clicked")
+    ui.export.emit("clicked")
+    ui.open_page.emit("clicked")
+    host.navigate.assert_not_called()
+    host.diagnostics.clear.assert_not_called()
+    read.assert_not_called()

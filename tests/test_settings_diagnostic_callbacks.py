@@ -16,8 +16,6 @@ from cifereca.gui.settings_lifetime import SettingsPageLifetime
 
 def _harness():
     text = ["rapport affiché"]
-    buffer = NS(get_bounds=lambda: (0, len(text[0])), get_text=lambda *args: text[0],
-                set_text=lambda value: text.__setitem__(0, value))
     clipboard = NS(set_content=Mock(return_value=True), read_text_async=Mock())
     display = NS(get_clipboard=lambda: clipboard)
     gdk = NS(
@@ -39,25 +37,26 @@ def _harness():
     )
     lifetime = SettingsPageLifetime()
     refresh = Mock()
+    read_report = Mock(side_effect=lambda: text[0])
     level = NS(get_selected=Mock(return_value=1))
     enabled = NS(get_active=Mock(return_value=True))
     actions = build_settings_diagnostic_callbacks(
-        host, page_lifetime=lifetime, refresh_text=refresh,
-        diag_text=NS(get_buffer=lambda: buffer), level_drop=level,
-        diag_switch=enabled, levels=["errors", "normal"], Gtk=gtk, Gdk=gdk,
+        host, page_lifetime=lifetime, read_report=read_report,
+        refresh_controls=refresh, level_drop=level,
+        levels=["errors", "normal"], Gtk=gtk, Gdk=gdk,
     )
     return NS(
         host=host, lifetime=lifetime, refresh=refresh, text=text,
         clipboard=clipboard, gdk=gdk, gtk=gtk, chooser=chooser,
-        level=level, enabled=enabled,
-        copy=actions[0], export=actions[1], persist=actions[2], clear=actions[3],
+        level=level, enabled=enabled, read_report=read_report,
+        copy=actions[0], export=actions[1], persist=actions[2],
     )
 
 
 def test_copy_uses_current_report_and_verifies_original_snapshot_asynchronously():
     h = _harness()
     h.gdk.Display.get_default.assert_not_called()
-    h.refresh.side_effect = lambda: h.text.__setitem__(0, "rapport actualisé")
+    h.text[0] = "rapport actualisé"
     h.copy()
     h.gdk.ContentProvider.new_for_value.assert_called_once_with("rapport actualisé")
     h.clipboard.set_content.assert_called_once_with(h.host._clipboard_provider)
@@ -123,7 +122,7 @@ def test_diagnostic_preferences_ignore_out_of_range_selection(selection):
 def test_disposed_factory_callbacks_do_not_read_widgets_or_mutate_services():
     h = _harness()
     h.lifetime.dispose()
-    for callback in (h.copy, h.export, h.persist, h.clear):
+    for callback in (h.copy, h.export, h.persist):
         callback()
     h.gdk.Display.get_default.assert_not_called()
     h.gtk.FileChooserNative.new.assert_not_called()
@@ -131,6 +130,7 @@ def test_disposed_factory_callbacks_do_not_read_widgets_or_mutate_services():
     h.host.service.save_diagnostic_preferences.assert_not_called()
     h.host.diagnostics.clear.assert_not_called()
     h.refresh.assert_not_called()
+    h.read_report.assert_not_called()
 
 
 def test_callback_module_import_remains_headless():
@@ -240,15 +240,25 @@ def test_preferences_save_failure_never_exposes_private_service_exception():
     assert PRIVATE not in str(h.host.show_error.call_args)
 
 
-def test_clear_action_only_clears_presentation_not_persistent_events():
+def test_only_explicit_txt_actions_read_report_and_never_clear_journal():
     h = _harness()
-    h.clear()
-    assert h.text[0] == ""
+    h.read_report.assert_not_called()
+    h.persist()
+    h.read_report.assert_not_called()
+    h.copy()
+    h.export()
+    assert h.read_report.call_count == 2
     h.host.diagnostics.clear.assert_not_called()
-    h.refresh.assert_not_called()
-    h.host.toast.assert_called_once_with(
-        "Affichage effacé ; journal local conservé"
-    )
+
+
+def test_unavailable_report_does_not_open_clipboard_or_chooser():
+    h = _harness()
+    h.read_report.side_effect = None
+    h.read_report.return_value = None
+    h.copy()
+    h.export()
+    h.gdk.Display.get_default.assert_not_called()
+    h.gtk.FileChooserNative.new.assert_not_called()
 
 
 def test_raw_settings_export_renews_private_permissions_on_existing_file(tmp_path):
@@ -286,4 +296,4 @@ def test_raw_export_chooser_warns_before_explicit_user_save():
     h = _harness()
     h.export()
     args = h.gtk.FileChooserNative.new.call_args.args
-    assert "affichage" in args[0] and "sensibles" in args[0]
+    assert "TXT" in args[0] and "sensibles" in args[0]

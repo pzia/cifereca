@@ -3178,12 +3178,49 @@ def main() -> int:
                 row.get_title() == "Modèle installé sur le serveur"
                 for row in settings_rows(section, Adw.EntryRow)
             ),
-            "diagnostic": lambda: any(
-                row.get_title() == "Diagnostic système"
-                for row in settings_rows(section, Adw.PreferencesGroup)
+            "diagnostic": lambda: (
+                any(row.get_title() == "Journaux et captures"
+                    for row in settings_rows(section, Adw.PreferencesGroup))
+                and not any(row.get_title() == "Diagnostic système"
+                            for row in settings_rows(section, Adw.PreferencesGroup))
+                and not settings_rows(section, Gtk.TextView)
             ),
         }
         assert checks[key](), ("Widgets Paramètres absents", key)
+        if key == "diagnostic":
+            rescue, = [group for group in settings_rows(section, Adw.PreferencesGroup)
+                       if group.get_title() == "Secours local · Diagnostics spécialisé indisponible"]
+            assert not rescue.get_visible()
+            # This real shell runs Core with no_plugins=True and injected
+            # test contributions; remove only the route registration to exercise
+            # the absence transition, not a second plugin activation campaign.
+            page = w._pages.pop("diagnostics")
+            try:
+                w._diag_refresh()
+                assert rescue.get_visible()
+                def rescue_action_label(button):
+                    # GTK icon+text actions use Adw.ButtonContent; the
+                    # adaptive bar may compact them to an icon. Keep the
+                    # existing semantic action identity in that case.
+                    label = button.get_label()
+                    if label:
+                        return label
+                    child = button.get_child()
+                    if isinstance(child, Adw.ButtonContent) and child.get_label():
+                        return child.get_label()
+                    return getattr(button, "_cifereca_action_label", None)
+
+                labels = {rescue_action_label(button)
+                          for button in settings_rows(rescue, Gtk.Button)}
+                assert {"Copier le rapport TXT", "Exporter le rapport TXT",
+                        "Exporter les mesures JSON"} <= labels
+                assert any(label and "capture détaillée" in label for label in labels)
+                assert not settings_rows(rescue, Gtk.TextView)
+            finally:
+                w._pages["diagnostics"] = page
+                w._diag_refresh()
+            assert not rescue.get_visible()
+            report["checks"]["settings_minimal_rescue_route_absence"] = True
         report["checks"]["settings_" + key + "_rendered"] = True
         capture("08-settings-" + key)
         later(75, lambda: inspect_settings_section(index + 1))
