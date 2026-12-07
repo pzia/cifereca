@@ -68,45 +68,34 @@ def _render():
 
 def test_diagnostic_entry_and_core_fallback_preserve_controls():
     ui, section, calls = _render()
-    assert len(section.children) == 4
+    assert len(section.children) == 2
     assert section.children[0] is ui.entry
     assert ui.entry.children == [ui.open_page]
-    group = section.children[1]
-    assert group.title == "Diagnostic système"
-    assert len(group.children) == 5
-    assert group.children[0] is ui.summary
-    assert group.children[2] is ui.issues_box
-    assert group.children[3] is ui.details_toggle
-    assert group.children[4] is ui.scroll
-    assert ui.fallback_widgets == tuple(section.children[1:])
-    assert ui.filter.values == ["À examiner", "Tous"]
-    assert ui.filter.tooltip == "Afficher uniquement les anomalies ou l’inventaire complet"
-    assert ui.summary.wrap is True
-    perf = section.children[2]
-    assert perf.title == "Performances · capture volontaire"
-    assert "ne démarre qu’après votre action" in perf.children[0].label
-    assert perf.children[1] is ui.performance_status
-    assert perf.children[2].children == [ui.performance_capture, ui.performance_export]
+    rescue = section.children[1]
+    assert rescue.title == "Secours local · Diagnostics spécialisé indisponible"
+    assert ui.fallback_widgets == (rescue,)
+    assert rescue.children[0].wrap
+    assert "volontaire et locale" in rescue.children[0].label
+    assert rescue.children[1].children == [ui.copy, ui.export]
+    assert rescue.children[2] is ui.performance_status
+    assert rescue.children[3].children == [ui.performance_capture, ui.performance_export]
     assert [row[0] for row in calls] == [
-        "Ouvrir Diagnostics",
+        "Ouvrir Diagnostics", "Copier le rapport TXT", "Exporter le rapport TXT",
         "Démarrer la capture détaillée", "Exporter les mesures JSON",
-        "Actualiser", "Copier dans le presse-papiers", "Exporter l’affichage", "Effacer l’affichage",
     ]
-    assert calls[4][2] == {"suggested": True}
-    assert ui.export.tooltip.startswith("Sauvegarde locale de la vue")
+    assert "0600" in ui.export.tooltip
 
-
-def test_long_report_keeps_readonly_scroll_and_original_margins():
+def test_no_journal_buffer_filter_or_display_clear_is_constructed():
     ui, _, _ = _render()
-    assert ui.scroll.visible is False
-    assert ui.scroll.props["min_height"] == 330
-    assert ui.scroll.children == [ui.text]
-    assert ui.text.props["editable"] is False
-    assert ui.text.props["monospace"] is True
-    assert ui.text.props["wrap"] == "word_char"
-    for edge in ("top", "bottom", "left", "right"):
-        assert ui.text.props[edge] == 10
-
+    for retired in ("summary", "filter", "issues_box", "details_toggle", "text",
+                    "scroll", "refresh", "clear"):
+        assert not hasattr(ui, retired)
+    # A toolkit exposing only the remaining constructor must suffice.
+    build_settings_diagnostics_section(
+        section=Widget(), Gtk=SimpleNamespace(Label=Widget),
+        Adw=SimpleNamespace(PreferencesGroup=Widget),
+        adaptive_action_bar=Widget, action_button=lambda label, icon: Widget(label),
+    )
 
 def test_builder_never_attaches_signals_or_accesses_diagnostic_backend():
     ui, section, _ = _render()
@@ -115,23 +104,24 @@ def test_builder_never_attaches_signals_or_accesses_diagnostic_backend():
         for child in w.children:
             yield from walk(child)
     assert all(not row.signals for row in walk(section))
-    assert ui.details_toggle.label == "Afficher les détails techniques"
+    assert ui.open_page.label == "Ouvrir Diagnostics"
 
 
 def test_host_and_action_adapter_keep_canonical_copy_export_navigation_and_refresh():
     source = (Path(__file__).resolve().parents[1] / "src/cifereca/gui/main_window.py").read_text("utf-8")
     rendered = ast.unparse(ast.parse(settings_source_text()))
     assert "build_settings_diagnostics_section(" in rendered
-    assert "settings_diagnostics_refresh_controller.refresh_settings_diagnostics(" in rendered
+    assert "settings_diagnostics_refresh_controller.read_settings_support_report(" in rendered
     owner = Path(__file__).resolve().parents[1] / "src/cifereca/gui/settings_diagnostics_refresh_controller.py"
     owner_source = ast.unparse(ast.parse(owner.read_text("utf-8")))
-    assert "diagnostic_plugin_rows(data, attention_only=attention_only)" in owner_source
+    assert "diagnostic_plugin_rows(data)" in owner_source
     assert "_canonical_settings_report(window.service, version" in owner_source
-    assert "self.navigate('plugins')" in rendered
-    assert "diag_scroll.set_visible(visible)" in rendered
+    assert "window.navigate('diagnostics')" in rendered
+    assert "diag_scroll" not in rendered
+    assert "open_diagnostic_plugin" not in rendered
     assert "build_settings_diagnostic_callbacks(" in rendered
-    assert "copy.connect('clicked', copy_text)" in rendered
-    assert "export.connect('clicked', export_text)" in rendered
+    assert "diagnostic_ui.copy.connect('clicked', copy_text)" in rendered
+    assert "diagnostic_ui.export.connect('clicked', export_text)" in rendered
     actions = (Path(__file__).resolve().parents[1] / "src/cifereca/gui/settings_diagnostic_actions.py").read_text("utf-8")
     action_source = ast.unparse(ast.parse(actions))
     assert "Gtk.FileChooserAction.SAVE" in action_source

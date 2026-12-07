@@ -47,21 +47,21 @@ def test_attention_rows_have_user_summary_and_bounded_technical_details():
     assert "missing_dependency" in row["technical"]
 
 
-def test_settings_diagnostic_is_actionable_and_raw_details_are_collapsed():
+def test_settings_diagnostic_retains_only_explicit_local_rescue_and_route():
     source = settings_source_text()
     section = gui_source_text(ROOT / "src/cifereca/gui/settings_diagnostics_section.py")
-    assert 'Gtk.DropDown.new_from_strings(["À examiner", "Tous"])' in section
-    assert 'diag_scroll.set_visible(False)' in section
+    assert 'Gtk.DropDown' not in section
+    assert 'Gtk.TextView' not in section
+    assert 'Copier le rapport TXT' in section
+    assert 'Exporter le rapport TXT' in section
+    assert 'Effacer l’affichage' not in section
     refresh = gui_source_text(ROOT / "src/cifereca/gui/settings_diagnostics_refresh_controller.py")
-    assert 'label="Ouvrir Plugins"' in refresh
-    assert 'open_diagnostic_plugin(button, pid)' in refresh
-    assert 'focus(plugin_id)' in source
-    assert 'Copier dans le presse-papiers' in section
-    assert 'Exporter l’affichage' in section
+    assert 'diagnostic_plugin_rows(data)' in refresh
+    assert 'open_diagnostic_plugin' not in refresh
+    assert 'window.navigate("diagnostics")' in source
     actions = gui_source_text(ROOT / "src/cifereca/gui/settings_diagnostic_actions.py")
     assert 'build_settings_diagnostic_callbacks(' in source
     assert 'Gtk.FileChooserAction.SAVE' in actions
-
 
 def test_fallback_system_page_uses_same_attention_projection_and_copy_action():
     source = gui_source_text(ROOT / "src/cifereca/builtin_ui/system_page.py")

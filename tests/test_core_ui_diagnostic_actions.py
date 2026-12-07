@@ -29,8 +29,9 @@ def test_settings_diagnostic_actions_use_adaptive_bar_and_action_buttons():
         and node.name == "build_settings_diagnostics_section"
     )
     source = ast.unparse(builder)
-    assert "buttons = adaptive_action_bar(source=section)" in source
-    assert "section.append(buttons)" in source
+    assert "actions = adaptive_action_bar(source=section)" in source
+    assert "perf_actions = adaptive_action_bar(source=section)" in source
+    assert "rescue.add(actions)" in source and "rescue.add(perf_actions)" in source
 
     calls = []
     for node in ast.walk(builder):
@@ -45,8 +46,9 @@ def test_settings_diagnostic_actions_use_adaptive_bar_and_action_buttons():
         }
         calls.append((args, keywords))
 
-    assert (["Actualiser", "view-refresh-symbolic"], {}) in calls
-    assert any(args[1:] == ["edit-copy-symbolic"] and keywords.get("suggested") is True for args, keywords in calls)
-    assert (["Exporter l’affichage", "document-save-symbolic"], {}) in calls
-    assert any(args[1:] == ["edit-clear-symbolic"] for args, _keywords in calls)
+    assert (["Copier le rapport TXT", "edit-copy-symbolic"], {}) in calls
+    assert (["Exporter le rapport TXT", "document-save-symbolic"], {}) in calls
+    assert (["Démarrer la capture détaillée", "media-record-symbolic"], {}) in calls
+    assert (["Exporter les mesures JSON", "document-save-symbolic"], {}) in calls
+    assert not any(args[1:] in (["edit-clear-symbolic"], ["view-refresh-symbolic"]) for args, _ in calls)
     assert all("connect(" not in ast.unparse(node) for node in builder.body)
