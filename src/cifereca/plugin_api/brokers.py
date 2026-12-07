@@ -276,6 +276,15 @@ class DiagnosticsBroker(Protocol):
     def export_support_text(self, *, verbose: bool = False) -> str: ...
 
 @runtime_checkable
+class DiagnosticsRawJournalFileBroker(Protocol):
+    """Optional exclusive local JSON publication; older brokers may omit it."""
+
+    def export_raw_journal_file(
+        self, destination: str, *, cancelled: Callable[[], bool] | None = None,
+    ) -> str: ...
+
+
+@runtime_checkable
 class DiagnosticsHttpPolicyBroker(Protocol):
     """Optional preference extension supplied only to the Diagnostics page.
 

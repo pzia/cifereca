@@ -1803,6 +1803,11 @@ class DiagnosticsBrokerImpl:
         from .paths import log_file
         return export_raw_journal(log_file())
 
+    def export_raw_journal_file(self, destination: str, *, cancelled=None) -> str:
+        """Explicit exclusive local JSON publication using the canonical reader."""
+        from .core.diagnostic_journal import write_raw_journal_file
+        return str(write_raw_journal_file(self.export_raw_journal, destination, cancelled=cancelled))
+
     def export_today_journal_zip(self, destination: str, *, cancelled=None) -> str:
         """#3649: create an exclusive private ZIP of today's local journal."""
         from .core.diagnostic_journal_zip import export_daily_journal_zip

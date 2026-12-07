@@ -164,8 +164,16 @@ def _failed_diagnostic(source: Path, scenario: str) -> dict:
                     "other_toplevels", "window_present", "x11_activation",
                     "grab_focus", "focus_verification", "focus_timeout",
                     "activation_guard", "xtest_space",
+                    "focus_wait_scheduled", "xtest_dispatched",
                 }):
             result["bulk_focus_checkpoint"] = focus_checkpoint
+        exception_kind = data.get("bulk_focus_exception_kind")
+        if (scenario in {"diagnostics-1366", "diagnostics-large-1600"}
+                and stage == "P0_2140_bulk_fixture"
+                and type(exception_kind) is str
+                and exception_kind in {"assertion", "native_glib", "runtime",
+                                       "type", "value", "os", "other"}):
+            result["bulk_focus_exception_kind"] = exception_kind
         chooser = data.get("capture_file_selection_timeout")
         if (scenario == "diagnostics-1366"
                 and type(chooser) is dict

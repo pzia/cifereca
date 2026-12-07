@@ -162,7 +162,7 @@ Leur suppression physique (et celle des alias) est le prochain lot de #3133.
 
 ## #3649 — export brut du jour en ZIP (P0)
 
-Dans **Diagnostics → Journaux**, utiliser **« Exporter le journal brut du jour
+Dans **Diagnostics → Exports** (Journaux sur un ancien hôte), utiliser **« Exporter le journal brut du jour
 (ZIP)… »** : premier clic = avertissement sur les credentials et données
 personnelles, deuxième clic = sélecteur GTK4 SAVE avec une fenêtre parente
 réelle, puis écriture en tâche de fond. Aucune requête fournisseur ni envoi
@@ -201,9 +201,15 @@ Le ZIP contient des faits bruts, potentiellement passwords, cookies, tokens,
 URL signées, identités et chemins. Vérifier avant tout partage ; une éventuelle
 archive **expurgée** serait une action distincte, non implémentée ici.
 
-L'ancien bouton **« Exporter tout l’historique (JSON)… »** est conservé dans
-**Filtres avancés** pour les usages existants. Il exporte explicitement les
-rotations entières, sans les confondre avec le ZIP du seul jour courant.
+Le bouton **« Exporter tout l’historique (JSON)… »** reste disponible dans
+**Exports** (Filtres avancés sur un ancien hôte) pour les consommateurs existants.
+Il exporte explicitement les rotations entières, sans les confondre avec le ZIP
+du seul jour courant ou la sélection expurgée. Si le broker facultatif
+`export_raw_journal_file` est présent, la publication locale réutilise la
+primitive exclusive privée du Core, en 0600, sans écrasement ; un échec ne
+déclenche pas de repli vers l'ancien writer. Le JSON brut est inchangé.
+Le dossier agents utilise le même producteur de journal global, mais son
+manifeste et son enveloppe ZIP ne sont pas ceux du ZIP quotidien.
 
 Tests : `tests/test_core_p0_3649_diagnostic_daily_zip.py` couvre DST
 (23/25h), zéro événement hors jour, ZIP/manifeste/SHA, secrets inchangés,

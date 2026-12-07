@@ -35,6 +35,7 @@ _README = (
     "Le journal brut, si sélectionné, est global (toutes les identités), pas filtré par compte.\n"
     "L'archive HTTP manuelle choisie est globale et ne couvre que les échanges instrumentés.\n"
     "La configuration couvre les réglages Diagnostics sélectionnés. Les notes de reproduction sont déclaratives.\n"
+    "PERF, si sélectionné, est un rapport borné du processus courant, pas un historique exhaustif ni une mesure de RSS pic.\n"
     "Les données peuvent contenir des credentials : vérifier avant tout partage.\n"
     "Aucun téléchargement, rejeu ou transfert n'est effectué par la composition.\n"
 ).encode("utf-8")
@@ -339,7 +340,7 @@ def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: P
             plan.revoke()
 
 
-_RUNTIME_SECTIONS = _INSTALLED_SECTIONS | {"context", "journal", "captures", "configuration", "reproduction"}
+_RUNTIME_SECTIONS = _INSTALLED_SECTIONS | {"context", "journal", "captures", "configuration", "reproduction", "data"}
 _RUNTIME_MAX_BYTES = 16 * 1024 * 1024
 _MAX_REPRODUCTION_BYTES = 16 * 1024
 _CAPTURE_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -429,6 +430,26 @@ def _journal_section(read_global_journal):
     return coverage, {"global-retained-journal.json": raw}
 
 
+def _performance_section(read_performance):
+    """Freeze one bounded, process-local report, not a complete history."""
+    if not callable(read_performance):
+        return "unavailable", {}
+    try:
+        report = read_performance()
+        if (type(report) is not dict
+                or report.get("schema") != "cifereca.performance.phases/1"
+                or type(report.get("detailed_capture_enabled")) is not bool
+                or report.get("remote_upload") is not False):
+            return "unavailable", {}
+        data = json.dumps(report, ensure_ascii=False, allow_nan=False,
+                          indent=2).encode("utf-8")
+        if len(data) > 1_000_000:
+            return "unavailable", {}
+    except Exception:
+        return "unavailable", {}
+    return "partial", {"performance.json": data}
+
+
 def _manual_http_capture_section(vault, capture_id, *, include_binary):
     from ..http_trace import project_archived_http_zip
     from ..plugin_api.capture_vault import CaptureScope, CaptureSummary, CapturedSession
@@ -492,6 +513,7 @@ def prepare_runtime_agent_dossier(
     global_journal_authorized=False, status=None, diagnostics=None, read_global_journal=None,
     manual_http_capture_id=None, capture_vault=None,
     configuration=None, reproduction_notes=None,
+    performance_authorized=False, read_performance=None,
     commit_guard=None,
 ) -> _AgentDossierPlan:
     """Compose through existing passive Core ports, not a new collector.
@@ -516,6 +538,8 @@ def prepare_runtime_agent_dossier(
             read_global_journal = getattr(diagnostics, "export_raw_journal", None)
         if not callable(read_global_journal):
             raise VaultError("agent_dossier_invalid_scope")
+    if "data" in chosen and performance_authorized is not True:
+        raise VaultError("agent_dossier_invalid_scope")
     if "captures" in chosen and (type(manual_http_capture_id) is not str
             or _CAPTURE_ID.fullmatch(manual_http_capture_id) is None or capture_vault is None):
         raise VaultError("agent_dossier_invalid_scope")
@@ -578,6 +602,10 @@ def prepare_runtime_agent_dossier(
     _require_current(current)
     if "journal" in chosen:
         sections["journal"] = _journal_section(read_global_journal)
+    if "data" in chosen:
+        _require_current(current)
+        sections["data"] = _performance_section(read_performance)
+        _require_current(current)
     if "captures" in chosen:
         _require_current(current)
         sections["captures"] = _manual_http_capture_section(

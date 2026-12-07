@@ -1804,7 +1804,7 @@ def test_bulk_focus_checkpoint_exports_only_closed_failure_codes():
         codes = ("focus_snapshot", "button_precondition", "window_active",
                  "other_toplevels", "window_present", "x11_activation",
                  "grab_focus", "focus_verification", "focus_timeout",
-                 "activation_guard", "xtest_space")
+                 "activation_guard", "xtest_space", "focus_wait_scheduled", "xtest_dispatched")
         for code in codes + (True, 1, None, [], {}, "PRIVATE_TOKEN"):
             report.write_text(json.dumps({
                 "stage": "P0_2140_bulk_fixture", "bulk_focus_checkpoint": code,
@@ -1878,3 +1878,83 @@ def test_bulk_focus_helper_preserves_guards_and_native_exception_checkpoint():
             assert marks == ["button_precondition", "window_active", "grab_focus",
                              "focus_verification"]
             assert calls == ["grab"]
+
+
+def test_bulk_focus_dispatch_receipt_survives_until_receiver():
+    import ast
+    from types import SimpleNamespace as NS
+
+    path = ROOT / "e2e/diagnostics_page_probe.py"
+    tree = ast.parse(path.read_text())
+    keyboard = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                    and n.name == "keyboard_action")
+    activate = next(n for n in keyboard.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "activate")
+    receiver = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                    and n.name == "wait_bulk_errors")
+    for failure in ("none", "dispatch", "schedule"):
+        report = {"stage": "P0_2140_bulk_fixture", "bulk_focus_observation": {}}
+        calls, pending = [], []
+        window = NS(is_active=lambda: True)
+        button = NS(get_root=lambda: window, get_mapped=lambda: True,
+                    get_sensitive=lambda: True, has_focus=lambda: True)
+        def mark(code):
+            report["bulk_focus_checkpoint"] = code
+        def press(key):
+            calls.append(key)
+            if failure == "dispatch":
+                raise RuntimeError("synthetic dispatch failure")
+        def later(callback, ms):
+            if failure == "schedule":
+                raise RuntimeError("synthetic scheduling failure")
+            pending.append(callback)
+        ns = dict(window=[window], button=button, report=report, mark_focus=mark,
+                  press=press, later=later, until=lambda *args: calls.append("wait57"),
+                  selection_count=lambda n: False, verify_bulk_errors=lambda: None)
+        exec(compile(ast.Module(body=[activate, receiver], type_ignores=[]),
+                     str(path), "exec"), ns)
+        ns["done"] = ns["wait_bulk_errors"]
+        try:
+            ns["activate"]()
+        except RuntimeError:
+            assert failure != "none"
+            assert report["bulk_focus_checkpoint"] == (
+                "xtest_space" if failure == "dispatch" else "xtest_dispatched")
+            assert not pending
+        else:
+            assert failure == "none"
+            assert report["bulk_focus_checkpoint"] == "xtest_dispatched"
+            assert report["stage"] == "P0_2140_bulk_fixture"
+            assert len(pending) == 1
+            pending[0]()
+            assert report["stage"] == "P0_2140_wait_57_errors"
+            assert "bulk_focus_checkpoint" not in report
+            assert "bulk_focus_observation" not in report
+        assert calls.count("space") == 1
+
+
+def test_bulk_focus_exception_categories_are_closed():
+    module = _module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        scenario = "diagnostics-1366"
+        report = root / scenario / scenario / "screen.json"
+        report.parent.mkdir(parents=True)
+        source = root / "summary.json"
+        source.write_text(json.dumps([{"scenario": scenario, "returncode": 1}]))
+        allowed = ("assertion", "native_glib", "runtime", "type", "value", "os", "other")
+        for value in allowed + (None, True, 1, [], {}, "PRIVATE_EXCEPTION"):
+            report.write_text(json.dumps({"stage": "P0_2140_bulk_fixture",
+                                          "bulk_focus_exception_kind": value}))
+            result = module.safe_summary(source)["results"][0]
+            if type(value) is str and value in allowed:
+                assert result["bulk_focus_exception_kind"] == value
+            else:
+                assert "bulk_focus_exception_kind" not in result
+        report.write_text(json.dumps({"stage": "P0_2140_wait_57_errors",
+                                      "bulk_focus_exception_kind": "runtime"}))
+        assert "bulk_focus_exception_kind" not in module.safe_summary(source)["results"][0]
+        source.write_text(json.dumps([{"scenario": scenario, "returncode": 0}]))
+        report.write_text(json.dumps({"stage": "P0_2140_bulk_fixture",
+                                      "bulk_focus_exception_kind": "runtime"}))
+        assert "bulk_focus_exception_kind" not in module.safe_summary(source)["results"][0]

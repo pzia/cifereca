@@ -602,6 +602,7 @@ def test_diagnostics_dialog_loads_metadata_then_requires_exact_archive_choice(ho
         session.widget.response("continue")
         assert admissions[0][1] == {
             "manual_http_capture_id": second.capture_id, "configuration_confirmed": False,
+            "performance_confirmed": False,
             "reproduction_notes": "Étape 1\nÉtape 2",
         }
         assert {"captures", "reproduction"} <= set(admissions[0][0][0]) and calls == ["listed"]
@@ -979,3 +980,25 @@ def test_dialog_reports_cancellation_after_commit_as_engaged(host, tmp_path, mon
         assert dest.exists()
         assert len(messages) == 1
     assert not list(tmp_path.glob(".cifereca-export-*"))
+
+
+def test_assistant_performance_requires_opt_in_and_same_monitor(host, tmp_path):
+    window, _, reads = host
+    calls = []
+    def report():
+        calls.append(1)
+        return {"schema": "cifereca.performance.phases/1", "detailed_capture_enabled": False,
+                "remote_upload": False, "no_samples": True}
+    window.ui_perf = SimpleNamespace(performance_report=report)
+    controller = AgentDossierController(window, "status")
+    dest = tmp_path / "agents.zip"
+    with pytest.raises(VaultError):
+        controller.prepare(selected=("data",), destination=dest)
+    controller.prepare(preset="all", destination=dest)
+    assert not calls and not reads
+    review = controller.prepare(selected=("data",), destination=dest, performance_confirmed=True)
+    assert calls == [1] and not reads
+    window.ui_perf = SimpleNamespace(performance_report=report)
+    with pytest.raises(VaultError):
+        publish(controller, review)
+    assert not dest.exists()
