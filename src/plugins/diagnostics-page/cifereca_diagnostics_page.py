@@ -1117,7 +1117,7 @@ class DiagnosticsPagePlugin:
                 render_capture(report)
 
         capture_export = SupportReportExport(
-            Gtk, Gio, capture_save, scroll.get_root, capture.read, host.toast,
+            Gtk, Gio, capture_save, scroll.get_root, capture.read, host.toast, GLib=GLib,
             filename="cifereca-performance.json", title="Enregistrer les mesures locales",
             success_message="Mesures JSON enregistrées", prepare_bytes=performance_bytes,
         )
@@ -1163,7 +1163,7 @@ class DiagnosticsPagePlugin:
             return buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
 
         report_export = SupportReportExport(
-            Gtk, Gio, save_report, scroll.get_root, report_text, host.toast,
+            Gtk, Gio, save_report, scroll.get_root, report_text, host.toast, GLib=GLib,
         )
         if not hasattr(self, "_support_exports"):
             self._support_exports = []
@@ -1231,7 +1231,7 @@ class DiagnosticsPagePlugin:
             # snapshot as the three detail views, even when the selector
             # currently shows Lisible or Brut. No new Core broker call.
             json_export = SupportReportExport(
-                Gtk, Gio, save_json, scroll.get_root, lambda: safe, host.toast,
+                Gtk, Gio, save_json, scroll.get_root, lambda: safe, host.toast, GLib=GLib,
                 filename="cifereca-diagnostic.json",
                 title="Enregistrer le détail JSON expurgé",
                 success_message="Détail JSON expurgé enregistré",

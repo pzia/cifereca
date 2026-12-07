@@ -1958,3 +1958,63 @@ def test_bulk_focus_exception_categories_are_closed():
         report.write_text(json.dumps({"stage": "P0_2140_bulk_fixture",
                                       "bulk_focus_exception_kind": "runtime"}))
         assert "bulk_focus_exception_kind" not in module.safe_summary(source)["results"][0]
+
+
+
+def test_perf_export_failure_evidence_is_closed_and_scoped():
+    module = _module()
+    state = {
+        "chooser_open": False, "write_pending": True, "success_toast": False,
+        "admission_error_toast": False, "write_error_toast": False,
+    }
+    codes = (
+        "before_accept", "after_accept", "completion_timeout",
+        "completion_observed", "file_unreadable", "fixture_unchanged",
+        "bytes_mismatch", "bytes_exact", "verified",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "summary.json"
+        for scenario in ("diagnostics-1366", "diagnostics-large-1600", "diagnostics-structured-1366"):
+            report = root / scenario / scenario / "screen.json"
+            report.parent.mkdir(parents=True)
+            source.write_text(json.dumps([{"scenario": scenario, "returncode": 1}]))
+            for code in codes:
+                report.write_text(json.dumps({
+                    "stage": "P0_2139_perf_export", "perf_export_checkpoint": code,
+                    "perf_export_observation": state, "error": "PRIVATE /home/private",
+                }))
+                result = module.safe_summary(source)["results"][0]
+                if scenario == "diagnostics-structured-1366":
+                    assert "perf_export_checkpoint" not in result
+                    assert "perf_export_observation" not in result
+                else:
+                    assert result["perf_export_checkpoint"] == code
+                    assert result["perf_export_observation"] == state
+                assert "PRIVATE" not in repr(result)
+            for invalid in (
+                {**state, "write_pending": 1}, {**state, "secret": False},
+                {**state, "success_toast": "PRIVATE"}, [state],
+            ):
+                report.write_text(json.dumps({
+                    "stage": "P0_2139_perf_export", "perf_export_checkpoint": "PRIVATE",
+                    "perf_export_observation": invalid,
+                }))
+                result = module.safe_summary(source)["results"][0]
+                assert "perf_export_checkpoint" not in result
+                assert "perf_export_observation" not in result
+            report.write_text(json.dumps({
+                "stage": "P0_2140_bulk_fixture", "perf_export_checkpoint": "verified",
+                "perf_export_observation": state,
+            }))
+            result = module.safe_summary(source)["results"][0]
+            assert "perf_export_checkpoint" not in result
+            assert "perf_export_observation" not in result
+            report.write_text(json.dumps({
+                "stage": "P0_2139_perf_export", "perf_export_checkpoint": "verified",
+                "perf_export_observation": state,
+            }))
+            source.write_text(json.dumps([{"scenario": scenario, "returncode": 0}]))
+            result = module.safe_summary(source)["results"][0]
+            assert "perf_export_checkpoint" not in result
+            assert "perf_export_observation" not in result
