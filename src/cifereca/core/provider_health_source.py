@@ -6,7 +6,7 @@ manifest are eligible; no configuration, credentials, caches or log files.
 import os
 import stat
 from pathlib import Path
-from hashlib import sha256
+from .installed_source_files import open_source_directory, read_source_file
 
 _MAX_BYTES = 2_000_000
 _MAX_FILES = 128
@@ -52,31 +52,13 @@ def snapshot_provider_source(manager, provider_id):
                         finally:
                             os.close(sub)
                     elif name.endswith(".py") or (not prefix and name == "cifereca-plugin.json"):
-                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        if len(files) >= _MAX_FILES:
                             raise ValueError
-                        if info.st_size > _MAX_BYTES - total or len(files) >= _MAX_FILES:
-                            raise ValueError
-                        handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-                        with os.fdopen(handle, "rb") as stream:
-                            before = os.fstat(stream.fileno())
-                            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
-                                    or (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino)):
-                                raise ValueError
-                            data = stream.read(_MAX_BYTES - total + 1)
-                            after = os.fstat(stream.fileno())
-                            if (before.st_size != len(data) or before.st_mtime_ns != after.st_mtime_ns
-                                    or before.st_size != after.st_size):
-                                raise ValueError
-                        if len(data) > _MAX_BYTES - total or b"\x00" in data:
-                            raise ValueError
+                        data = read_source_file(fd, name, info, _MAX_BYTES - total)
                         total += len(data)
                         files[rel] = data
-            fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = open_source_directory(root)
             try:
-                for part in root.parts[1:]:
-                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                    os.close(fd)
-                    fd = nxt
                 walk(fd, "", 0)
             finally:
                 os.close(fd)

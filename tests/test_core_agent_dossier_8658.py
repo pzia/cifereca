@@ -543,8 +543,9 @@ def test_runtime_presets_only_select_authorized_sections():
                    {"preset": "invalid"}, {"preset": "all", "selected": ("versions",)}, {}):
         with pytest.raises(VaultError, match="agent_dossier_invalid"):
             select_agent_dossier_sections(("versions",), **kwargs)
+    assert select_agent_dossier_sections(("source",), preset="all") == ("source",)
     with pytest.raises(VaultError, match="agent_dossier_invalid"):
-        select_agent_dossier_sections(("source",), preset="all")
+        select_agent_dossier_sections(("versions",), selected=("source",))
 
 
 def test_runtime_dossier_frozen_status_and_global_journal(tmp_path):
@@ -997,3 +998,98 @@ def test_performance_scope_and_revocation(tmp_path):
         prepare_runtime_agent_dossier(authorized=("data",), preset="all", destination=dest,
             is_current=lambda: active, performance_authorized=True, read_performance=revoked)
     assert not dest.exists()
+
+
+def test_source_kit_exact_bounded_no_links(tmp_path, monkeypatch):
+    from cifereca.core import capture_devkit
+
+    monkeypatch.setattr(capture_devkit, "__file__", str(tmp_path / "capture_devkit.py"))
+    names = capture_devkit._DIAGNOSTIC_SOURCE_NAMES
+    raw = b"# exact local bytes\r\n"
+    (tmp_path / names[0]).write_bytes(raw)
+    (tmp_path / "private.txt").write_bytes(b"SECRET")
+    (tmp_path / names[1]).symlink_to(tmp_path / "private.txt")
+    (tmp_path / names[2]).write_bytes(b"x" * (capture_devkit._MAX_SOURCE_BYTES + 1))
+    (tmp_path / names[3]).mkdir()
+    import os
+    os.mkfifo(tmp_path / names[4])
+    (tmp_path / names[5]).write_bytes(b"\x00")
+    kit = capture_devkit.diagnostics_source_kit()
+    assert set(kit) == {"core/" + names[0], "source-coverage.json"}
+    assert kit["core/" + names[0]] == raw
+    coverage = json.loads(kit["source-coverage.json"])
+    assert coverage["missing"] == list(names[1:])
+    assert coverage["included"] == ["core/" + names[0]]
+    assert b"SECRET" not in b"".join(kit.values())
+    (tmp_path / names[0]).unlink()
+    assert capture_devkit.diagnostics_source_kit() == {}
+
+
+def test_source_dossier_explicit_admission_and_frozen_bytes(tmp_path, monkeypatch):
+    from cifereca.core import capture_devkit
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier, prepare_installed_agent_dossier
+
+    reads = []
+    original = {"core/status.py": b"original", "source-coverage.json": b"{}"}
+    def source():
+        reads.append(True)
+        return dict(original)
+    monkeypatch.setattr(capture_devkit, "diagnostics_source_kit", source)
+    dest = tmp_path / "source.zip"
+    args = dict(authorized=("source",), selected=("source",), destination=dest, is_current=lambda: True)
+    with pytest.raises(VaultError, match="agent_dossier_invalid_scope"):
+        prepare_runtime_agent_dossier(**args)
+    assert reads == []
+    plan = prepare_runtime_agent_dossier(**args, source_authorized=True)
+    review = plan.review()
+    assert review["manifest"]["sections"][0]["coverage"] == "partial"
+    original["core/status.py"] = b"changed"
+    _publish_plan(plan, review)
+    with ZipFile(dest) as archive:
+        assert archive.read("sections/source/core/status.py") == b"original"
+    assert reads == [True]
+    monkeypatch.setattr(capture_devkit, "diagnostics_source_kit", lambda: {})
+    plan = prepare_installed_agent_dossier(("source",), destination=tmp_path / "missing.zip",
+                                          is_current=lambda: True)
+    assert plan.review()["manifest"]["sections"][0]["coverage"] == "unavailable"
+
+
+def test_source_kit_refuses_hardlinks_and_ancestor_symlinks(tmp_path, monkeypatch):
+    from cifereca.core import capture_devkit
+
+    root = tmp_path / "installed"
+    root.mkdir()
+    secret = tmp_path / "private.txt"
+    secret.write_bytes(b"SECRET")
+    import os
+    os.link(secret, root / capture_devkit._DIAGNOSTIC_SOURCE_NAMES[0])
+    monkeypatch.setattr(capture_devkit, "__file__", str(root / "capture_devkit.py"))
+    assert capture_devkit.diagnostics_source_kit() == {}
+    (root / capture_devkit._DIAGNOSTIC_SOURCE_NAMES[1]).write_bytes(b"source")
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setattr(capture_devkit, "__file__", str(alias / "installed" / "capture_devkit.py"))
+    assert capture_devkit.diagnostics_source_kit() == {}
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_source_cli_headless_exact_review(tmp_path, monkeypatch, capsys, confirm):
+    from cifereca import cli
+    from cifereca.core import capture_devkit
+
+    monkeypatch.setattr(cli.CiferecaCore, "open", lambda *a, **k: pytest.fail("Core started"))
+    monkeypatch.setattr(capture_devkit, "diagnostics_source_kit",
+                        lambda: {"core/status.py": b"source", "source-coverage.json": b"{}"})
+    target = tmp_path / "source.zip"
+    def response(_):
+        assert not target.exists()
+        review = json.loads(capsys.readouterr().out)
+        assert review["manifest"]["sections"][0]["id"] == "source"
+        return review["review_id"] if confirm else ""
+    monkeypatch.setattr("builtins.input", response)
+    assert cli.main(["agent-dossier", "--section", "source", "--output", str(target)]) == (0 if confirm else 2)
+    assert target.exists() is confirm
+    if confirm:
+        with ZipFile(target) as archive:
+            assert archive.read("sections/source/core/status.py") == b"source"
+        assert target.stat().st_mode & 0o777 == 0o600

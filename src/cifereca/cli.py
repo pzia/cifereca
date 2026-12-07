@@ -47,8 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     doctor = sub.add_parser("doctor", help="Diagnostic technique consolidé, expurgé et copiable")
     doctor.add_argument("--verbose", action="store_true")
     doctor.add_argument("--json", action="store_true")
-    dossier = sub.add_parser("agent-dossier", help="Export privé des versions, contrats et journal canonique")
-    dossier.add_argument("--section", action="append", choices=("versions", "contracts", "journal"), required=True,
+    dossier = sub.add_parser("agent-dossier", help="Export privé des versions, contrats, sources et journal canonique")
+    dossier.add_argument("--section", action="append", choices=("versions", "contracts", "source", "journal"), required=True,
                          help="Section explicitement sélectionnée (option répétable)")
     dossier.add_argument("--output", type=Path, required=True, metavar="ZIP")
     sub.add_parser("loans")

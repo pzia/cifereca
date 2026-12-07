@@ -117,7 +117,8 @@ class AgentDossierController:
     def begin_prepare(self, *, destination: Path, selected=None, preset=None,
                       identity_wide_confirmed=False, global_journal_confirmed=False,
                       manual_http_capture_id=None, configuration_confirmed=False, reproduction_notes=None,
-                      performance_confirmed=False, owner_guard=lambda check: check()):
+                      performance_confirmed=False, source_confirmed=False,
+                      owner_guard=lambda check: check()):
         """Read only admitted producers after the shell obtains scope choices.
 
         Scope confirmation is distinct from the final ZIP confirmation. The
@@ -128,7 +129,8 @@ class AgentDossierController:
         if not self._current():
             raise VaultError("agent_dossier_stale")
         if any(type(confirmation) is not bool for confirmation in (
-                identity_wide_confirmed, global_journal_confirmed, configuration_confirmed, performance_confirmed)):
+                identity_wide_confirmed, global_journal_confirmed, configuration_confirmed,
+                performance_confirmed, source_confirmed)):
             raise VaultError("agent_dossier_invalid_scope")
         authorized = ["versions", "contracts"]
         if identity_wide_confirmed and self._view.identity_id:
@@ -143,6 +145,8 @@ class AgentDossierController:
             authorized.append("reproduction")
         if performance_confirmed:
             authorized.append("data")
+        if source_confirmed:
+            authorized.append("source")
         chosen = select_agent_dossier_sections(tuple(authorized), selected=selected, preset=preset)
         serial = self._serial
         monitor = getattr(self._window, "ui_perf", None) if "data" in chosen else None
@@ -178,6 +182,7 @@ class AgentDossierController:
                 manual_http_capture_id=manual_http_capture_id, capture_vault=capture_vault,
                 configuration=configuration, reproduction_notes=reproduction_notes,
                 performance_authorized=performance_confirmed, read_performance=read_performance,
+                source_authorized=source_confirmed,
             )
             try:
                 review = plan.review()

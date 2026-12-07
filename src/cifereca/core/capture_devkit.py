@@ -347,3 +347,59 @@ def core_contract_kit() -> dict[str, bytes]:
         raise VaultError("core_kit_limit")
     contents["plugin-dev-kit/manifest.json"] = manifest_bytes
     return contents
+
+
+# Q21 #8658: a separate, closed selection of installed implementation
+# sources for investigating the shared observability pipeline. Do not grow
+# the public provider kit or infer provider/plugin code from account data.
+_DIAGNOSTIC_SOURCE_NAMES = (
+    "agent_dossier.py", "capture_export.py", "diagnostic_journal.py",
+    "diagnostic_journal_zip.py", "runtime_status.py", "status.py",
+)
+
+
+def diagnostics_source_kit() -> dict[str, bytes]:
+    """Read bounded, exact installed Core files, never a checkout or user path.
+
+    No module discovery/import, Git, recursive traversal, profile or capture
+    access. Disk bytes are not proof of the code already loaded by Python.
+    Missing/changed/symlinked sources are reported as omissions.
+    """
+    import os
+    from .installed_source_files import open_source_directory, read_source_file
+
+    contents = {}
+    missing = []
+    total = 0
+    try:
+        # The installed directory is fixed by this module, not by a request.
+        directory = open_source_directory(Path(__file__).parent)
+    except (OSError, AttributeError):
+        return {}
+    try:
+        for name in _DIAGNOSTIC_SOURCE_NAMES:
+            try:
+                entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                data = read_source_file(directory, name, entry,
+                                        min(_MAX_SOURCE_BYTES, _MAX_KIT_BYTES - total))
+                if not data:
+                    raise ValueError("empty_source")
+            except (OSError, ValueError):
+                missing.append(name)
+                continue
+            total += len(data)
+            contents["core/" + name] = data
+    finally:
+        os.close(directory)
+    if not contents:
+        return {}
+    contents["source-coverage.json"] = json.dumps({
+        "schema": "cifereca.diagnostics-source/1",
+        "scope": "installed_core_observability",
+        "provenance": "local_installed_file_bytes_not_loaded_code_attestation",
+        "included": sorted(contents),
+        "missing": missing,
+        "excluded": ["provider_implementation", "plugin_implementation",
+                     "coreui_implementation", "user_data", "checkout", "history"],
+    }, sort_keys=True).encode("utf-8")
+    return contents

@@ -36,6 +36,7 @@ _README = (
     "L'archive HTTP manuelle choisie est globale et ne couvre que les échanges instrumentés.\n"
     "La configuration couvre les réglages Diagnostics sélectionnés. Les notes de reproduction sont déclaratives.\n"
     "PERF, si sélectionné, est un rapport borné du processus courant, pas un historique exhaustif ni une mesure de RSS pic.\n"
+    "Source couvre seulement des fichiers locaux installés du Core observabilité ; les octets sur disque ne prouvent pas le code chargé.\n"
     "Les données peuvent contenir des credentials : vérifier avant tout partage.\n"
     "Aucun téléchargement, rejeu ou transfert n'est effectué par la composition.\n"
 ).encode("utf-8")
@@ -238,7 +239,7 @@ def prepare_agent_dossier(
     return _AgentDossierPlan(payload, destination, max_bytes, is_current, commit_guard)
 
 
-_INSTALLED_SECTIONS = frozenset({"versions", "contracts"})
+_INSTALLED_SECTIONS = frozenset({"versions", "contracts", "source"})
 _INSTALLED_MAX_BYTES = 2 * 1024 * 1024
 
 
@@ -255,6 +256,11 @@ def _installed_sections(selected, is_current):
                 {"build-identity.json": json.dumps(identity, ensure_ascii=False,
                     sort_keys=True, allow_nan=False).encode("utf-8")},
             )
+        elif name == "source":
+            from .capture_devkit import diagnostics_source_kit
+
+            kit = diagnostics_source_kit()
+            sections[name] = ("partial", kit) if kit else ("unavailable", {})
         else:
             from .capture_devkit import core_contract_kit
 
@@ -270,7 +276,7 @@ def _installed_sections(selected, is_current):
 def prepare_installed_agent_dossier(
     selected: tuple[str, ...], *, destination: Path, is_current,
 ) -> _AgentDossierPlan:
-    """Use only explicitly selected, installed Core metadata and public kit.
+    """Use only explicitly selected, installed Core metadata, kit and local source.
 
     No runtime, profile, journal or capture access. Coverage refers to these
     producers only; unknown build provenance is partial, not a known SHA.
@@ -299,7 +305,7 @@ def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: P
             from .diagnostic_journal import export_raw_journal
 
             chosen = select_agent_dossier_sections(
-                ("versions", "contracts", "journal"), selected=selected,
+                ("versions", "contracts", "source", "journal"), selected=selected,
             )
             if input(
                 "Le journal brut est global (toutes les identités) et peut contenir des credentials. "
@@ -310,6 +316,7 @@ def export_installed_agent_dossier_cli(selected: tuple[str, ...], destination: P
             plan = prepare_runtime_agent_dossier(
                 authorized=chosen, selected=chosen, destination=destination,
                 is_current=lambda: active, global_journal_authorized=True,
+                source_authorized="source" in chosen,
                 read_global_journal=lambda: export_raw_journal(log_file(create=False)),
             )
         else:
@@ -345,7 +352,7 @@ _RUNTIME_MAX_BYTES = 16 * 1024 * 1024
 _MAX_REPRODUCTION_BYTES = 16 * 1024
 _CAPTURE_ID = re.compile(r"[0-9a-f]{32}\Z")
 _PRESETS = {
-    "technical": frozenset({"versions", "contracts", "context"}),
+    "technical": frozenset({"versions", "contracts", "context", "source"}),
     "investigation": frozenset({"context", "journal", "versions"}),
     "all": _RUNTIME_SECTIONS,
 }
@@ -514,7 +521,7 @@ def prepare_runtime_agent_dossier(
     manual_http_capture_id=None, capture_vault=None,
     configuration=None, reproduction_notes=None,
     performance_authorized=False, read_performance=None,
-    commit_guard=None,
+    source_authorized=False, commit_guard=None,
 ) -> _AgentDossierPlan:
     """Compose through existing passive Core ports, not a new collector.
 
@@ -538,6 +545,8 @@ def prepare_runtime_agent_dossier(
             read_global_journal = getattr(diagnostics, "export_raw_journal", None)
         if not callable(read_global_journal):
             raise VaultError("agent_dossier_invalid_scope")
+    if "source" in chosen and source_authorized is not True:
+        raise VaultError("agent_dossier_invalid_scope")
     if "data" in chosen and performance_authorized is not True:
         raise VaultError("agent_dossier_invalid_scope")
     if "captures" in chosen and (type(manual_http_capture_id) is not str
