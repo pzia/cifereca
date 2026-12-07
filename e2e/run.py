@@ -811,6 +811,20 @@ def main() -> int:
             )
             output = completed.stdout or ""
             errors = completed.stderr or ""
+            if name == "book-detail-1366" and not args.synthetic_matrix:
+                # #8668: publish only complete, bounded synthetic proof.
+                # A child failure before screen.json must remain observable.
+                from notice_c_lender_receipt import lender_matrix_receipt
+                sha = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+                ).strip()
+                receipt = lender_matrix_receipt(
+                    output, errors, sha, ROOT / "e2e/notice_c_lender_matrix.py",
+                )
+                print("CIFERECA_GTK_LENDER_RECEIPT:" + json.dumps(
+                    receipt, sort_keys=True, allow_nan=False), flush=True)
+                if receipt["status"] != "PASS" and completed.returncode == 0:
+                    completed.returncode = 1
             if name in {"modern-light-1366", "modern-light-1600"} and completed.returncode:
                 # Only an explicit fixed checkpoint emitted by the trusted
                 # probe may leave the private GTK sandbox. Never print stderr,
