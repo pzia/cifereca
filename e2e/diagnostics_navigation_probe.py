@@ -3198,7 +3198,20 @@ def main() -> int:
             try:
                 w._diag_refresh()
                 assert rescue.get_visible()
-                labels = {button.get_label() for button in settings_rows(rescue, Gtk.Button)}
+                def rescue_action_label(button):
+                    # GTK icon+text actions use Adw.ButtonContent; the
+                    # adaptive bar may compact them to an icon. Keep the
+                    # existing semantic action identity in that case.
+                    label = button.get_label()
+                    if label:
+                        return label
+                    child = button.get_child()
+                    if isinstance(child, Adw.ButtonContent) and child.get_label():
+                        return child.get_label()
+                    return getattr(button, "_cifereca_action_label", None)
+
+                labels = {rescue_action_label(button)
+                          for button in settings_rows(rescue, Gtk.Button)}
                 assert {"Copier le rapport TXT", "Exporter le rapport TXT",
                         "Exporter les mesures JSON"} <= labels
                 assert any(label and "capture détaillée" in label for label in labels)
