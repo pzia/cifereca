@@ -404,6 +404,11 @@ def family(app, root, same_profile):
             return page, index
 
         def choose(panel, count):
+            # A prior consent must have closed its native window. A matching
+            # heading alone is not proof that we found this invocation.
+            assert getattr(window, "_cross_profile_borrow_pending", None) is None
+            assert mapped_dialog(window, "Choisir le profil prêteur") is None
+            assert mapped_dialog(window, "Confirmer l'emprunt sur le profil prêteur ?") is None
             button = action(panel)
             assert button is not None
             await_state(button.get_mapped, "lender CTA not mapped")
@@ -423,8 +428,27 @@ def family(app, root, same_profile):
                     assert all("choix" in label.lower() for label in labels)
             return dialog
 
+        def respond_native(dialog, response):
+            # Adw.MessageDialog.response() emits only the signal; the actual
+            # response button closes the window before emitting it. Select
+            # the unique mapped native button, never a hidden narrow/wide
+            # duplicate or a stale dialog with an identical heading.
+            assert dialog.get_mapped() and dialog.has_response(response)
+            label = dialog.get_response_label(response)
+            def target():
+                buttons = [
+                    w for w in walk(dialog)
+                    if isinstance(w, Gtk.Button) and w.get_mapped()
+                    and w.is_sensitive() and w.get_label() == label
+                ]
+                assert len(buttons) <= 1
+                return buttons[0] if buttons else None
+            button = await_state(target, "native response button not mapped")
+            button.emit("clicked")
+            await_state(lambda: not dialog.get_mapped(), "native response did not close dialog")
+
         def cancel(dialog):
-            dialog.response("cancel")
+            respond_native(dialog, "cancel")
             await_state(lambda: getattr(window, "_cross_profile_borrow_pending", None) is None,
                         "dialog token not released")
 
@@ -488,7 +512,13 @@ def family(app, root, same_profile):
                     config.set_consultation_groups(groups)
                 elif stage == "disconnect":
                     sessions[1].connected = False
-                dialog.response("choice-1")
+                if stage == "stable":
+                    respond_native(dialog, "choice-1")
+                else:
+                    # Deliberately replay the exact old response even if the
+                    # route change has already unmapped the chooser. This is
+                    # the adversarial ABA probe, not an ordinary user click.
+                    dialog.response("choice-1")
                 heading = "Confirmer l'emprunt sur le profil prêteur ?"
                 if stage == "stable":
                     confirmation = await_state(lambda: mapped_dialog(window, heading),
@@ -498,6 +528,12 @@ def family(app, root, same_profile):
                     await_state(lambda: getattr(window, "_cross_profile_borrow_pending", None) is None,
                                 "obsolete token not released")
                     assert mapped_dialog(window, heading) is None
+                    # Direct signal replay does not close an Adw dialog.
+                    # Clean up only the tested old window AFTER the guards
+                    # have passed, without resetting any application token.
+                    if dialog.get_mapped():
+                        dialog.destroy()
+                    await_state(lambda: not dialog.get_mapped(), "obsolete chooser still mapped")
                 if stage == "removed":
                     groups["empty"] = empty
                     config.set_consultation_groups(groups)
