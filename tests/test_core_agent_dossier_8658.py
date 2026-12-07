@@ -1093,3 +1093,46 @@ def test_source_cli_headless_exact_review(tmp_path, monkeypatch, capsys, confirm
         with ZipFile(target) as archive:
             assert archive.read("sections/source/core/status.py") == b"source"
         assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_passive_statistics_dossier_independent_of_detailed_capture(tmp_path):
+    from cifereca.core.agent_dossier import prepare_runtime_agent_dossier
+    values = {"cover_pipeline": {"requested": 3, "cache_schema": "v2"},
+              "history_cover_search": {"matched": 2},
+              "ui_performance": {"render": {"count": 1, "p50_ms": 3.5,
+                                           "p95_ms": 3.5, "max_ms": 3.5}}}
+    reads = []
+    def passive():
+        reads.append(1)
+        return values
+    destination = tmp_path / "passive.zip"
+    args = dict(authorized=("data",), selected=("data",), destination=destination,
+                is_current=lambda: True, read_passive_statistics=passive)
+    with pytest.raises(VaultError, match="agent_dossier_invalid_scope"):
+        prepare_runtime_agent_dossier(**args)
+    assert not reads
+    plan = prepare_runtime_agent_dossier(**args, performance_authorized=True)
+    review = plan.review()
+    assert reads == [1]
+    values["cover_pipeline"]["requested"] = 99
+    _publish_plan(plan, review)
+    with ZipFile(destination) as bundle:
+        doc = json.loads(bundle.read("sections/data/passive-statistics.json"))
+        assert doc["groups"]["cover_pipeline"]["requested"] == 3
+        assert doc["groups"]["history_cover_search"] == {"matched": 2}
+        assert doc["groups"]["ui_performance"]["render"]["p95_ms"] == 3.5
+        assert doc["unavailable"] == []
+        assert "sections/data/performance.json" not in bundle.namelist()
+
+
+def test_passive_statistics_never_exports_unknown_fields_or_labels():
+    from cifereca.core.passive_diagnostic_statistics import passive_statistics_bytes
+    data = passive_statistics_bytes({
+        "cover_pipeline": {"requested": 3, "PRIVATE": 8},
+        "history_cover_search": {"matched": 2},
+        "ui_performance": {"PRIVATE": {"count": 1, "p50_ms": 2, "p95_ms": 2, "max_ms": 2}},
+    })
+    doc = json.loads(data)
+    assert doc["groups"] == {"history_cover_search": {"matched": 2}}
+    assert doc["unavailable"] == ["cover_pipeline", "ui_performance"]
+    assert b"PRIVATE" not in data

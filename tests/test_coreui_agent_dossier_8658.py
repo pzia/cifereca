@@ -1031,3 +1031,28 @@ def test_source_scope_is_explicit_and_does_not_read_on_selection(host, tmp_path,
     assert {row["id"]: row["coverage"] for row in document["manifest"]["sections"]}["source"] == "partial"
     session.close()
     assert not dest.exists()
+
+
+def test_passive_stats_share_existing_producers_and_invalidate_replaced_owner(host, tmp_path):
+    from cifereca.gui.passive_diagnostic_statistics import passive_statistics
+
+    window, _, reads = host
+    calls = []
+    cover, history, perf = {"requested": 3}, {"matched": 2}, {}
+    window.covers = SimpleNamespace(stats=lambda: (calls.append("covers"), dict(cover))[1])
+    window.history_cover_resolver = SimpleNamespace(stats=lambda: (calls.append("history"), dict(history))[1])
+    window.ui_perf = SimpleNamespace(snapshot=lambda: (calls.append("passive"), dict(perf))[1])
+    assert passive_statistics(window.covers, window.history_cover_resolver, window.ui_perf) == {
+        "cover_pipeline": cover, "history_cover_search": history, "ui_performance": perf}
+    calls.clear()
+    controller = AgentDossierController(window, "status")
+    dest = tmp_path / "agents.zip"
+    controller.prepare(preset="all", destination=dest)
+    assert calls == [] and reads == []
+    review = controller.prepare(selected=("data",), destination=dest, performance_confirmed=True)
+    assert calls == ["covers", "history", "passive"]
+    assert not reads and not dest.exists()
+    window.covers = SimpleNamespace(stats=lambda: {})
+    with pytest.raises(VaultError):
+        publish(controller, review)
+    assert not dest.exists()

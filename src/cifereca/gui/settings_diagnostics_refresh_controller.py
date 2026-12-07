@@ -12,6 +12,7 @@ from ..brokers import DiagnosticsBrokerImpl
 from ..core.diagnostic_journal import journal_payload
 from .connection_failure_summary import connection_failure_summary
 from .diagnostics_pseudonyms import DISPLAY_PSEUDONYMS
+from .passive_diagnostic_statistics import passive_statistics
 
 
 def _canonical_settings_report(service, version: str, extra: dict) -> str:
@@ -111,9 +112,7 @@ def refresh_settings_diagnostics(
         # Endpoints belong to provider descriptors/account options. A single
         # historical Paris base_url is not a meaningful global system status.
         "ui": "GTK4/libadwaita",
-        "cover_pipeline": window.covers.stats(),
-        "history_cover_search": window.history_cover_resolver.stats(),
-        "ui_performance": window.ui_perf.snapshot(),
+        **passive_statistics(window.covers, window.history_cover_resolver, window.ui_perf),
         "providers": provider_state,
     })
     diag_text.get_buffer().set_text(diagnostics_text)

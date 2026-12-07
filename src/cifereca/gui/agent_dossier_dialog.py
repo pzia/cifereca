@@ -86,12 +86,12 @@ class _DossierDialog:
                     ("context", "Status : profil entier, tous ses comptes"),
                     ("journal", "Journal brut global : toutes les identités"),
                     ("configuration", "Réglages techniques de Diagnostics"),
-                    ("data", "PERF : mesures bornées du processus courant"),
+                    ("data", "PERF et statistiques passives locales"),
                     ("source", "Source locale installée du Core observabilité")]
         scopes = [("context", "J’autorise la lecture du Status du profil entier"),
                   ("journal", "J’autorise la lecture du journal global non expurgé"),
                   ("configuration", "J’autorise la lecture des réglages Diagnostics"),
-                  ("data", "J’autorise la lecture des mesures PERF du processus courant"),
+                  ("data", "J’autorise les mesures PERF et compteurs passifs locaux (tous comptes)"),
                   ("source", "J’autorise la lecture du code Core observabilité installé")]
         picker = None
         if archives:

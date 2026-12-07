@@ -15,6 +15,7 @@ from ..core.capture_vault import VaultError
 from ..core.source_context import source_context_epoch
 from ..plugin_api.capture_vault import CaptureScope, CaptureSummary
 from .page_lifecycle_controller import _coordinates
+from .passive_diagnostic_statistics import passive_statistics
 
 
 class AgentDossierController:
@@ -151,10 +152,18 @@ class AgentDossierController:
         serial = self._serial
         monitor = getattr(self._window, "ui_perf", None) if "data" in chosen else None
         read_performance = getattr(monitor, "performance_report", None)
+        covers = getattr(self._window, "covers", None) if "data" in chosen else None
+        history = getattr(self._window, "history_cover_resolver", None) if "data" in chosen else None
+
+        def read_passive():
+            return passive_statistics(covers, history, monitor)
 
         def owner_current():
             return (self._serial == serial and self._current()
-                    and ("data" not in chosen or getattr(self._window, "ui_perf", None) is monitor))
+                    and ("data" not in chosen or (
+                        getattr(self._window, "ui_perf", None) is monitor
+                        and getattr(self._window, "covers", None) is covers
+                        and getattr(self._window, "history_cover_resolver", None) is history)))
 
         def current():
             return owner_guard(owner_current)
@@ -182,6 +191,7 @@ class AgentDossierController:
                 manual_http_capture_id=manual_http_capture_id, capture_vault=capture_vault,
                 configuration=configuration, reproduction_notes=reproduction_notes,
                 performance_authorized=performance_confirmed, read_performance=read_performance,
+                read_passive_statistics=read_passive,
                 source_authorized=source_confirmed,
             )
             try:
