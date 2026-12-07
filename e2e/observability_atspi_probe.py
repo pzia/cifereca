@@ -51,7 +51,17 @@ def client(mode):
     node_count = bus_errors = 0
     filter_focus_mask = 0
     focus_sources = deque(maxlen=16)
-    filter_names = {"Niveau de gravité", "Période de la consultation"}
+    filter_values = {
+        "Niveau de gravité": "Valeur sélectionnée : Tous niveaux",
+        "Période de la consultation": "Valeur sélectionnée : 24 heures",
+    }
+    filter_names = set(filter_values)
+    filter_value_mask = 0
+
+    def observe_filter(node, name):
+        nonlocal filter_value_mask
+        if name in filter_values and node.get_description() == filter_values[name]:
+            filter_value_mask |= 1 << keys.index(name)
     listener = None
 
     def on_focus(event, _data):
@@ -81,6 +91,7 @@ def client(mode):
                     name = node.get_name()
                     if name in filter_names and node.get_role() == Atspi.Role.COMBO_BOX:
                         candidates |= 1 << keys.index(name)
+                        observe_filter(node, name)
                     if name == TITLE:
                         # Accept only controls in the actual synthetic window.
                         name_mask |= candidates
@@ -163,6 +174,7 @@ def client(mode):
             "nodes": min(node_count, 8000),
             "bus_errors": min(bus_errors, 8000),
             "filter_focus": filter_focus_mask,
+            "filter_values": filter_value_mask,
         }, sort_keys=True), flush=True)
 
     while monotonic() < deadline:
@@ -194,12 +206,15 @@ def client(mode):
                         name_mask |= bit
                         if role == expected[name]:
                             role_mask |= bit
+                            if mode == DIAGNOSTICS:
+                                observe_filter(node, name)
                     if (mode == DIAGNOSTICS and name
                             and name.startswith("Sélectionner cet événement · ")
                             and "Événement fictif" in name
                             and role == Atspi.Role.CHECK_BOX):
                         event_names.add(name)
-                    if role_mask == target_mask and (mode == STATUS or len(event_names) >= 2):
+                    if role_mask == target_mask and (mode == STATUS or (
+                            len(event_names) >= 2 and filter_value_mask == 48)):
                         publish()
                         return 0
         except GLib.Error:
@@ -209,7 +224,7 @@ def client(mode):
             break
         if listener is not None:
             read_focus()
-            if role_mask == target_mask and len(event_names) >= 2:
+            if role_mask == target_mask and len(event_names) >= 2 and filter_value_mask == 48:
                 publish()
                 return 0
         sleep(.1)
@@ -321,7 +336,7 @@ def parent(scale, desktop):
             valid = (
                 type(receipt) is dict and set(receipt) == {
                     "root", "names", "roles", "events", "journal_tab",
-                    "journal_panel", "nodes", "bus_errors", "filter_focus",
+                    "journal_panel", "nodes", "bus_errors", "filter_focus", "filter_values",
                 }
                 and all(type(receipt[k]) is bool for k in ("root", "journal_tab", "journal_panel"))
                 and all(type(receipt[k]) is int and 0 <= receipt[k] <= max_mask
@@ -329,6 +344,8 @@ def parent(scale, desktop):
                 and type(receipt["events"]) is int and 0 <= receipt["events"] <= 2
                 and type(receipt["filter_focus"]) is int
                 and receipt["filter_focus"] in (0, 16, 32, 48)
+                and type(receipt["filter_values"]) is int
+                and receipt["filter_values"] in (0, 16, 32, 48)
                 and all(type(receipt[k]) is int and 0 <= receipt[k] <= 8000
                         for k in ("nodes", "bus_errors"))
             )
@@ -337,7 +354,8 @@ def parent(scale, desktop):
                       + json.dumps(receipt, sort_keys=True), flush=True)
             if (not valid or child.returncode != 0 or not receipt["root"]
                     or receipt["names"] != max_mask or receipt["roles"] != max_mask
-                    or (mode == DIAGNOSTICS and receipt["events"] != 2)):
+                    or (mode == DIAGNOSTICS and (
+                        receipt["events"] != 2 or receipt["filter_values"] != 48))):
                 print(f"OBSERVABILITY_ATSPI: FAIL mode={mode} scale={scale}", flush=True)
                 raise AssertionError("external_atspi_contract")
         finally:

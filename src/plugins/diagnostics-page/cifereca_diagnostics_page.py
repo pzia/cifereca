@@ -706,6 +706,25 @@ class DiagnosticsPagePlugin:
 
         advanced_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         filters_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        def name_dropdown(dropdown, label):
+            # GtkDropDown's GTK 4.14 template labels the control by its
+            # selected item. LABELLED_BY takes precedence over LABEL in
+            # the native name computation, so the filter purpose disappears.
+            # Keep its purpose stable and its current value available
+            # separately; leave the real combo and option model intact.
+            dropdown.reset_relation(Gtk.AccessibleRelation.LABELLED_BY)
+            dropdown.update_property([Gtk.AccessibleProperty.LABEL], [label])
+
+            def describe_selection(*_args):
+                item = dropdown.get_selected_item()
+                value = item.get_string() if item is not None else "Aucune sélection"
+                dropdown.update_property([Gtk.AccessibleProperty.DESCRIPTION], [
+                    "Valeur sélectionnée : " + value
+                ])
+
+            dropdown.connect("notify::selected-item", describe_selection)
+            describe_selection()
+
         source_labels = ["Toutes les sources (ancien)", "Événements Core", "Journal applicatif"]
         if journal_available:
             source_labels.append("Journal unifié")
@@ -719,14 +738,14 @@ class DiagnosticsPagePlugin:
             ["Tous niveaux", "Debug", "Info", "Avertissements", "Erreurs", "Critiques"]
         )
         severity_selector.set_tooltip_text("Niveau de gravité")
-        severity_selector.update_property([Gtk.AccessibleProperty.LABEL], ["Niveau de gravité"])
+        name_dropdown(severity_selector, "Niveau de gravité")
         period_selector = Gtk.DropDown.new_from_strings(
             ["Toutes périodes", "Dernière heure", "24 heures", "7 jours", "30 jours"]
         )
         period_selector.set_selected(0 if journal_available else 2)
         period_selector.set_tooltip_text("Période de la consultation")
-        period_selector.update_property([Gtk.AccessibleProperty.LABEL], ["Période de la consultation"])
-        source_selector.update_property([Gtk.AccessibleProperty.LABEL], ["Source des événements"])
+        name_dropdown(period_selector, "Période de la consultation")
+        name_dropdown(source_selector, "Source des événements")
         if not journal_available:
             advanced_box.append(source_selector)
         filters_top.append(severity_selector)
