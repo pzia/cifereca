@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 
 from cifereca.gui.connection_failure_summary import connection_failure_summary
 from cifereca.gui.startup_coordinator import connect_configured_sources
-from cifereca.gui.settings_diagnostics_refresh_controller import refresh_settings_diagnostics
+from cifereca.gui.settings_diagnostics_refresh_controller import read_settings_support_report
 from cifereca.gui import settings_diagnostics_refresh_controller as refresh_controller
 from tests.test_core_ui_1127_settings_diagnostics_refresh_controller import make_context
 
@@ -104,7 +104,7 @@ def test_connection_banner_retains_generic_message_without_safe_projection():
 def test_diagnostics_summary_includes_live_connection_failures_without_network(monkeypatch):
     monkeypatch.setattr(refresh_controller, "DiagnosticsBrokerImpl",
                         lambda service: NS(snapshot=service._journal_snapshot))
-    host, args, calls, report = make_context(ready=5, attention=0)
+    host, args, calls = make_context(ready=5, attention=0)
     snapshot = {
         "errors": {"connect_failed": 1},
         "connection_failures": {"items": (
@@ -116,10 +116,9 @@ def test_diagnostics_summary_includes_live_connection_failures_without_network(m
         counter.append(True)
         return snapshot
     host.service.provider_diagnostic_state = read
-    refresh_settings_diagnostics(host, **args)
-    label = args["diag_summary"].label
-    assert "provider.kobo [provider_connect_failed]" in label
-    assert "Aucune anomalie bloquante" not in label
+    report = read_settings_support_report(host, **args)
+    assert "provider.kobo [provider_connect_failed]" in report
+    assert "Aucune anomalie bloquante" not in report
     assert len(counter) == 1
-    assert '"provider_id": "provider.kobo"' in report.text
-    assert "Source: journal canonique local" in report.text
+    assert '"provider_id": "provider.kobo"' in report
+    assert "Source: journal canonique local" in report
