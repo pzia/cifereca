@@ -190,7 +190,7 @@ def _failed_diagnostic(source: Path, scenario: str) -> dict:
                 } and all(type(value) is bool for value in observation.values())):
                 result["perf_export_observation"] = observation
         chooser = data.get("capture_file_selection_timeout")
-        if (scenario == "diagnostics-1366"
+        if (scenario in {"diagnostics-1366", "diagnostics-large-1600"}
                 and type(chooser) is dict
                 and set(chooser) == {
                     "dialog_visible", "selected_file_present",

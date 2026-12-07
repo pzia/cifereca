@@ -634,20 +634,44 @@ def main():
         assert find_label("Capture arrêtée")
         button = find_button("Enregistrer les mesures JSON…")
         assert button.get_sensitive() and button.grab_focus() is not False
+        # Native SAVE choices must be prepared before show(), not mutated
+        # while visible. Use the actual Core XDG downloads resolver in a
+        # disposable configuration; preserve the real XTEST activation.
+        target = out / "cifereca-performance.json"
+        target.write_bytes(b"CAPTURE-EXPORT-FIXTURE")
+        import shlex
+        config = out / "perf-chooser-xdg"
+        config.mkdir(exist_ok=True)
+        (config / "user-dirs.dirs").write_text(
+            "XDG_DOWNLOAD_DIR=" + shlex.quote(str(out)) + "\n",
+            encoding="utf-8",
+        )
+        previous_config = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = str(config)
+
+        def restore_config():
+            if previous_config is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = previous_config
+
+        def chooser_ready():
+            restore_config()
+            capture_file_choice()
+
         press("space")
         until(lambda: any(e.filename == "cifereca-performance.json" and e.dialog is not None
-                          for e in plugin._support_exports), capture_file_choice)
+                          for e in plugin._support_exports), chooser_ready,
+              on_timeout=restore_config)
 
     def capture_file_choice():
         exporter = next(e for e in plugin._support_exports
                         if e.filename == "cifereca-performance.json")
         assert exporter.dialog.get_visible()
         target = out / "cifereca-performance.json"
-        target.write_bytes(b"CAPTURE-EXPORT-FIXTURE")
-        # Set the SAVE name before the exact GFile selection: GTK may clear
-        # an already selected GFile when changing the current name.
-        exporter.dialog.set_current_name(target.name)
-        assert exporter.dialog.set_file(Gio.File.new_for_path(str(target)))
+        assert target.read_bytes() == b"CAPTURE-EXPORT-FIXTURE"
+        assert isinstance(exporter.dialog, Gtk.FileChooserNative)
+        assert exporter.dialog.get_action() == Gtk.FileChooserAction.SAVE
 
         def file_selection_timeout():
             selected = exporter.dialog.get_file()
@@ -665,7 +689,10 @@ def main():
             }
             save()
 
-        until(lambda: exporter.dialog.get_file() is not None
+        until(lambda: exporter.dialog.get_current_folder() is not None
+              and exporter.dialog.get_current_folder().get_path() == str(out)
+              and exporter.dialog.get_current_name() == target.name
+              and exporter.dialog.get_file() is not None
               and exporter.dialog.get_file().get_path() == str(target),
               lambda: capture_accept(exporter, target), seconds=5,
               on_timeout=file_selection_timeout)
