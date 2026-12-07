@@ -24,7 +24,7 @@ DIAGNOSTICS = "diagnostics"
 def client(mode):
     import gi
     gi.require_version("Atspi", "2.0")
-    from gi.repository import Atspi
+    from gi.repository import Atspi, GLib
     Atspi.init()
     # Bound individual synchronous D-Bus calls as well as the entire client.
     Atspi.set_timeout(1000, 1000)
@@ -47,26 +47,58 @@ def client(mode):
     root_seen = False
     name_mask = role_mask = 0
     event_names = set()
+    journal_tab_seen = journal_panel_seen = False
+    node_count = bus_errors = 0
 
     def walk(root):
-        # Breadth-first: navigation and filter controls precede the long
-        # report/event descendants. Stop as soon as the full contract holds.
+        # GTK 4.14 exposes a GtkStackSwitcher tab's CONTROLS relation
+        # as AT-SPI CONTROLLER_FOR, targeting its native TAB_PANEL.
+        # Follow the selected Journaux tab as well as ordinary children.
+        # Do not let an unavailable sibling restart the entire tree.
+        nonlocal journal_tab_seen, journal_panel_seen, node_count, bus_errors
         todo = deque([root])
-        count = 0
+        seen = set()
         while todo and monotonic() < deadline:
             node = todo.popleft()
-            if node is None:
+            if node is None or node in seen:
                 continue
-            count += 1
-            if count > 8000:
+            seen.add(node)
+            node_count += 1
+            if node_count > 8000:
                 raise RuntimeError("tree_bound")
-            yield node
+            try:
+                name, role = node.get_name(), node.get_role()
+            except GLib.Error:
+                bus_errors += 1
+                continue
+            yield node, name, role
             if monotonic() >= deadline:
                 return
-            for i in range(node.get_child_count()):
+            if mode == DIAGNOSTICS and name == "Journaux" and role == Atspi.Role.PAGE_TAB:
+                journal_tab_seen = True
+                try:
+                    if node.get_state_set().contains(Atspi.StateType.SELECTED):
+                        for relation in node.get_relation_set() or ():
+                            if relation.get_relation_type() == Atspi.RelationType.CONTROLLER_FOR:
+                                for i in range(relation.get_n_targets()):
+                                    target = relation.get_target(i)
+                                    if target is not None and target.get_role() == Atspi.Role.PAGE_TAB_PANEL:
+                                        journal_panel_seen = True
+                                        todo.appendleft(target)
+                except GLib.Error:
+                    bus_errors += 1
+            try:
+                count = node.get_child_count()
+            except GLib.Error:
+                bus_errors += 1
+                continue
+            for i in range(count):
                 if monotonic() >= deadline:
                     return
-                todo.append(node.get_child_at_index(i))
+                try:
+                    todo.append(node.get_child_at_index(i))
+                except GLib.Error:
+                    bus_errors += 1
 
     def publish():
         print(json.dumps({
@@ -74,6 +106,10 @@ def client(mode):
             "names": name_mask,
             "roles": role_mask,
             "events": min(len(event_names), 2),
+            "journal_tab": journal_tab_seen,
+            "journal_panel": journal_panel_seen,
+            "nodes": min(node_count, 8000),
+            "bus_errors": min(bus_errors, 8000),
         }, sort_keys=True), flush=True)
 
     while monotonic() < deadline:
@@ -97,27 +133,27 @@ def client(mode):
                     break
             if root is not None:
                 root_seen = True
-                name_mask = role_mask = 0
-                event_names.clear()
-                for node in walk(root):
-                    name = node.get_name()
+                # Keep positive observations within this stable synthetic
+                # window across registration retries; no tab changes here.
+                for node, name, role in walk(root):
                     if name in expected:
                         bit = 1 << keys.index(name)
                         name_mask |= bit
-                        if node.get_role() == expected[name]:
+                        if role == expected[name]:
                             role_mask |= bit
                     if (mode == DIAGNOSTICS and name
                             and name.startswith("Sélectionner cet événement · ")
                             and "Événement fictif" in name
-                            and node.get_role() == Atspi.Role.CHECK_BOX):
+                            and role == Atspi.Role.CHECK_BOX):
                         event_names.add(name)
                     if role_mask == target_mask and (mode == STATUS or len(event_names) >= 2):
                         publish()
                         return 0
-        except Exception:
-            # Registration and tree updates are asynchronous. Never publish
-            # arbitrary labels, bus errors or fixture data.
-            pass
+        except GLib.Error:
+            # Registration is asynchronous. Keep only closed counters.
+            bus_errors += 1
+        except RuntimeError:
+            break
         sleep(.1)
     publish()
     return 1
@@ -208,11 +244,16 @@ def parent(scale, desktop):
                 receipt = None
             max_mask = 3 if mode == STATUS else 127
             valid = (
-                type(receipt) is dict and set(receipt) == {"root", "names", "roles", "events"}
-                and type(receipt["root"]) is bool
+                type(receipt) is dict and set(receipt) == {
+                    "root", "names", "roles", "events", "journal_tab",
+                    "journal_panel", "nodes", "bus_errors",
+                }
+                and all(type(receipt[k]) is bool for k in ("root", "journal_tab", "journal_panel"))
                 and all(type(receipt[k]) is int and 0 <= receipt[k] <= max_mask
                         for k in ("names", "roles"))
                 and type(receipt["events"]) is int and 0 <= receipt["events"] <= 2
+                and all(type(receipt[k]) is int and 0 <= receipt[k] <= 8000
+                        for k in ("nodes", "bus_errors"))
             )
             if valid:
                 print(f"OBSERVABILITY_ATSPI: mode={mode} scale={scale} "
@@ -236,11 +277,22 @@ def parent(scale, desktop):
             verify(STATUS)
         switch.set_visible_child_name(DIAGNOSTICS)
         spin_until(diag.get_mapped)
+        sections = next(w for w in walk(diag) if isinstance(w, Gtk.Stack)
+                        and w.get_name() == "diagnostics-sections")
+        # Make the actual tab transition after mapping, and wait for the
+        # real journals panel; no duplicate proxy widgets or synthetic labels.
+        sections.set_visible_child_name("system")
+        spin_until(lambda: sections.get_visible_child().get_mapped())
+        sections.set_visible_child_name("journals")
+        spin_until(lambda: sections.get_visible_child_name() == "journals"
+                   and sections.get_visible_child().get_mapped()
+                   and not sections.get_transition_running())
         refresh = next(w for w in walk(diag) if isinstance(w, Gtk.Button)
                        and w.get_tooltip_text() == "Actualiser les journaux sans synchronisation")
         spin_until(refresh.get_mapped)
         refresh.emit("clicked")
         spin_until(lambda: len([w for w in walk(diag) if isinstance(w, Gtk.CheckButton)
+                                and w.get_mapped()
                                 and w.get_tooltip_text() == "Sélectionner cet événement pour copie expurgée"]) >= 2)
         assert broker.checks == 0
         if not desktop:
