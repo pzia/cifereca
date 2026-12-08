@@ -22,6 +22,18 @@ class GuidedMaintenanceHost(Protocol):
         ...
 
 
+@runtime_checkable
+class GuidedMaintenanceNavigationHost(GuidedMaintenanceHost, Protocol):
+    """Optional UI-thread-only navigation, not a maintenance action.
+
+    A capability is usable only when its unique read-only preview is mounted
+    and current. Hosts may omit this extension. Both methods fail closed;
+    navigation never invokes preview, run, a broker, or a worker.
+    """
+    def navigation_available(self, capability: str) -> bool: ...
+    def navigate_to(self, capability: str) -> bool: ...
+
+
 @dataclass(frozen=True, slots=True)
 class GuidedMaintenanceView:
     widget: object

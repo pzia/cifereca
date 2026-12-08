@@ -1,4 +1,5 @@
 """#7407: declarative presentation only, no registry or execution authority."""
+from threading import get_ident
 GROUPS = (
     ("organization", "Organiser la bibliothèque"),
     ("integrity", "Vérifier l’intégrité"),
@@ -109,3 +110,58 @@ def finish_sections(sections, *, Gtk):
                 label = Gtk.Label(label="Aucune contribution disponible.", xalign=0, wrap=True)
                 label.add_css_class("dim-label")
                 container.append(label)
+
+
+
+class MountedMaintenanceNavigation:
+    """UI-thread-only navigation to a unique, actually mounted read-only row.
+
+    The registry of declarations is not evidence that a row was mounted.
+    Only the renderer registers completed preview controls. Focusing one
+    never activates its action, starts work, or confers business authority.
+    """
+    def __init__(self, content):
+        self._content = content
+        self._thread = get_ident()
+        self._targets = []
+
+    def register(self, resolved, info, button, current):
+        caps = getattr(resolved, "capabilities", ())
+        if (get_ident() == self._thread and callable(current)
+                and getattr(info, "danger_level", None) == "read-only"
+                and getattr(info, "supports_dry_run", None) is True
+                and type(caps) in (tuple, list)):
+            self._targets.append((tuple(caps), button, current))
+
+    def _target(self, capability):
+        if get_ident() != self._thread or type(capability) is not str:
+            return None
+        try:
+            root = self._content.get_root()
+            if root is None:
+                return None
+            matches = []
+            for caps, button, current in self._targets:
+                if capability not in caps or current() is not True:
+                    continue
+                if (button.get_root() is not root or not button.get_mapped()
+                        or not button.is_sensitive() or not button.get_focusable()):
+                    continue
+                ancestor = button
+                while ancestor is not None and ancestor is not self._content:
+                    ancestor = ancestor.get_parent()
+                if ancestor is self._content:
+                    matches.append(button)
+            return matches[0] if len(matches) == 1 else None
+        except Exception:
+            return None
+
+    def available(self, capability):
+        return self._target(capability) is not None
+
+    def focus(self, capability):
+        target = self._target(capability)
+        try:
+            return target is not None and target.grab_focus() is True
+        except Exception:
+            return False

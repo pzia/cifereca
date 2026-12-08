@@ -730,11 +730,14 @@ class MainWindow(Adw.ApplicationWindow):
         clear_box(box)
         from cifereca.gui.adept_historical_maintenance_line import add_adept_historical_maintenance_line
         services = self.plugin_manager.services("maintenance.tool") if self.plugin_manager else ()
-        from cifereca.gui.maintenance_sections import build_sections, presentation_group
+        from cifereca.gui.maintenance_sections import (
+            build_sections, presentation_group, MountedMaintenanceNavigation,
+        )
         manager = self.plugin_manager
         # The legacy callback harness retains a flat container; the opted-in
         # page owns the grouped presentation. No service is activated here.
         sections = build_sections(box, Gtk=Gtk) if _page_context is not None else None
+        navigation = MountedMaintenanceNavigation(box) if sections is not None else None
         for resolved in services:
             tool = resolved.service
             target = sections[presentation_group(getattr(resolved, "capabilities", ()))] if sections else box
@@ -754,7 +757,8 @@ class MainWindow(Adw.ApplicationWindow):
                 continue
             if _page_context is not None:
                 from .maintenance_page_mount import mount_guided_tool
-                if mount_guided_tool(self, target, resolved, Gtk=Gtk, view_current=tool_current):
+                if mount_guided_tool(self, target, resolved, Gtk=Gtk, view_current=tool_current,
+                                     navigation=navigation):
                     continue
             try: info = tool.describe()
             except Exception:
@@ -1166,6 +1170,8 @@ class MainWindow(Adw.ApplicationWindow):
                     kind="maintenance-plan",
                 )
             run.connect("clicked", prepare)
+            if navigation is not None and tool_current():
+                navigation.register(resolved, info, run, tool_current)
         if _page_context is not None and (not _page_context.is_current() or self._tools_box is not box):
             return
         # Native adapters must have the same mount/registry lease as plugin

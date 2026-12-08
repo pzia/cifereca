@@ -540,6 +540,8 @@ def main():
         "derived": ("maintenance-derived-variants", "maintenance.library.derived-variants"),
     }
     selection = (guided_packages[args.guided_only],) if args.guided_only else tuple(guided_packages.values())
+    if args.guided_only == "organizer":
+        selection += (("maintenance-library-audit", "maintenance.audit.integrity"),)
     if any(folder == "maintenance-derived-variants" for folder, _key in selection):
         selection += (("maintenance-derived-variants", "maintenance.library.derived-capacity"),)
     for folder in dict.fromkeys(("maintenance-page", *(folder for folder, _key in selection))):
@@ -549,6 +551,11 @@ def main():
                 if source.is_file() and source.suffix in (".py", ".json", ".md"):
                     archive.write(source, source.name)
         manager.install(package)
+    if args.guided_only == "organizer":
+        selected_ids = {key for _folder, key in selection}
+        for resolved in tuple(manager.services("maintenance.tool")):
+            if resolved.plugin_id not in selected_ids:
+                manager.set_enabled(resolved.plugin_id, False)
     assert manager.service("ui.page.maintenance") is not None
     for _folder, key in selection:
         assert manager.service(key) is not None
@@ -859,7 +866,7 @@ def main():
         links = [node for node in walk(w._tools_box)
                  if isinstance(node, Gtk.Button)
                  and node.get_label() == "Voir : Reprise des opérations"]
-        assert len(links) == 1 and section_contains(links[0], group_names[0])
+        assert not links, "Organizer must not promise a generic recovery route"
         retry_rows = [node for node in walk(w._tools_box)
                       if isinstance(node, Adw.ActionRow)
                       and node.get_title() == "Téléchargements à reprendre"]
@@ -1147,6 +1154,24 @@ def main():
                 **({"item_id": scope["source_item_id"]} if scope else {})})
             witnesses.append((book, content, pid, artifact))
 
+        if args.guided_only == "organizer":
+            # SQL declares a missing placement although the synthetic bytes
+            # exist. This blocked sixth group must not displace candidates.
+            book = corpus / "sql-missing-observed.pdf"
+            content = b"%PDF-1.7\nSynthetic SQL missing, physical bytes present\n"
+            book.write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            artifact = "sha256:" + digest
+            storage.artifact_put({"artifact_id": artifact, "sha256": digest,
+                                  "size": len(content), "media_format": "pdf"})
+            pid = storage.placement_put({"artifact_id": artifact,
+                "identity_id": owner.identity_id, "path": str(book), "state": "missing"})
+            storage.catalog_entry_put({"catalog_entry_id": "maintenance-sql-missing-" + pid,
+                "identity_id": owner.identity_id, "provider_id": "local",
+                "artifact_id": artifact, "placement_id": pid, "title": "Témoin SQL manquant",
+                "author": "Auteur témoin", "media_format": "pdf", "local_state": "local"})
+            witnesses.append((book, content, pid, artifact))
+
         # Only the isolated derived package gets genuine interrupted
         # receipts. Seventeen rows exceed its public 16-entry page limit.
         # The fixture writes before the review baseline, never via a tool.
@@ -1213,8 +1238,41 @@ def main():
                 report["checks"]["P0_7100_guided_actions_no_inventory_mutation"] = True
                 capture("00-guided-actions")
                 if args.guided_only:
-                    # No other packages, no dummy legacy workflow and no
-                    # destructive cleanup opt-in for isolated tool scenarios.
+                    # For Organizer, revoke the real audit peer and re-open
+                    # the same read-only review on the replacement mount.
+                    if (args.guided_only == "organizer"
+                            and not report["checks"].get("P1_8665_contextual_integrity_unavailable")):
+                        old_link, = (node for node in walk(window[0]._tools_box)
+                                     if isinstance(node, Gtk.Button)
+                                     and node.get_name() == "organizer-integrity-navigation")
+                        manager.set_enabled("maintenance.audit.integrity", False)
+                        refresh_tools()
+                        assert manager.service("maintenance.audit.integrity") is None
+                        focus_before = window[0].get_focus()
+                        old_link.emit("clicked")
+                        assert window[0].get_focus() is focus_before and modal() is None
+                        row, = (node for node in walk(window[0]._tools_box)
+                                if isinstance(node, Adw.ActionRow)
+                                and node.get_title() == "Organiser la bibliothèque")
+                        preview, = (node for node in walk(row) if isinstance(node, Gtk.Button)
+                                    and node.get_label() == "Prévisualiser…")
+                        new_link, = (node for node in walk(window[0]._tools_box)
+                                     if isinstance(node, Gtk.Button)
+                                     and node.get_name() == "organizer-integrity-navigation")
+                        preview.emit("clicked")
+
+                        def unavailable():
+                            assert not new_link.get_visible() and not new_link.get_sensitive()
+                            assert durable_counts() == before and fixture_evidence() == evidence
+                            report["checks"]["P1_8665_contextual_integrity_unavailable"] = True
+                            step(index)
+
+                        until(lambda: preview.get_sensitive() and any(
+                            "Audit d’intégrité indisponible dans cette vue" in node.get_text()
+                            for node in walk(window[0]._tools_box)
+                            if isinstance(node, Gtk.Label) and node.get_visible()), unavailable)
+                        return
+                    # No dummy legacy workflow or destructive cleanup opt-in.
                     report["status"] = "PASS"
                     result[0] = 0
                     gtk_phase_2027("maint_done")
@@ -1355,6 +1413,34 @@ def main():
                     step(index + 1)
                     return
 
+                if (args.guided_only == "organizer" and key == "organizer_preview"
+                        and not report["checks"].get("P1_8665_contextual_integrity_focus")):
+                    assert labels_contain("L’état SQL ne prouve pas l’absence physique.")
+                    link, = (node for node in walk(outer)
+                             if isinstance(node, Gtk.Button)
+                             and node.get_name() == "organizer-integrity-navigation")
+                    audit_row, = (node for node in walk(window[0]._tools_box)
+                                   if isinstance(node, Adw.ActionRow)
+                                   and node.get_title() == "Vérifier l’intégrité des fichiers")
+                    audit, = (node for node in walk(audit_row)
+                              if isinstance(node, Gtk.Button)
+                              and getattr(node, "_cifereca_action_label", "") == "Prévisualiser…")
+                    assert link.get_visible() and link.get_sensitive()
+                    activated = []
+                    audit.connect("clicked", lambda *_: activated.append(True))
+                    assert link.grab_focus()
+                    device[0].key("space", True)
+                    device[0].key("space", False)
+
+                    def focused():
+                        assert audit.get_sensitive() and modal() is None and not activated
+                        assert durable_counts() == before and fixture_evidence() == evidence
+                        report["checks"]["P1_8665_contextual_integrity_focus"] = True
+                        received()
+
+                    until(lambda: audit.has_focus(), focused)
+                    return
+
                 def page_visible(number):
                     return any(f"Page {number} ·" in node.get_text()
                                for node in walk(outer) if isinstance(node, Gtk.Label)
@@ -1382,6 +1468,9 @@ def main():
                         assert cancel.get_sensitive()
                         cancel.emit("clicked")
                         assert not following.get_sensitive() and not cancel.get_sensitive()
+                        link, = (node for node in walk(outer) if isinstance(node, Gtk.Button)
+                                 and node.get_name() == "organizer-integrity-navigation")
+                        assert not link.get_visible() and not link.get_sensitive()
                         assert any("Revue annulée. Relancer explicitement." in node.get_text()
                                    for node in walk(outer)
                                    if isinstance(node, Gtk.Label) and node.get_visible())

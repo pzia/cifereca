@@ -45,12 +45,13 @@ def mount_page_content(window, context, *, Gtk):
         return None
 
 
-def mount_guided_tool(window, box, resolved, *, Gtk, view_current=None):
+def mount_guided_tool(window, box, resolved, *, Gtk, view_current=None, navigation=None):
     """Return True for guided tools, even on failure: never fallback to run()."""
     tool = resolved.service
     if not isinstance(tool, GuidedMaintenanceTool):
         return False
-    lease = admit_guided_maintenance_host(window, resolved, view_current=view_current)
+    lease = admit_guided_maintenance_host(window, resolved, view_current=view_current,
+                                         navigation=navigation)
     view = None
     native = None
     mounting = False
