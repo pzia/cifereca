@@ -10,6 +10,17 @@ ORGANIZER_VIEWS = (
 )
 
 
+def organizer_integrity_relevant(summary):
+    """An audit can inform local integrity, not attest placement recovery."""
+    if (type(summary) is not OrganizerInventorySummary
+            or summary.placement_count is None or summary.group_count is None):
+        return False
+    return (any(name in ("missing", "unavailable") and count > 0
+                for name, count in summary.states)
+            or any(reason in ("catalogue_scope_mismatch", "placement_or_artifact_unverified")
+                   and groups > 0 for reason, groups, _ in summary.reasons))
+
+
 def organizer_summary_lines(summary, reasons):
     if type(summary) is not OrganizerInventorySummary:
         return []
@@ -35,17 +46,21 @@ def organizer_summary_lines(summary, reasons):
                      f"{states.get('unavailable', 0)} indisponibles · "
                      f"{states.get('dedup_cleanup_pending', 0)} retraits en attente. "
                      "L’état SQL ne prouve pas l’absence physique.")
-        lines.append("Diagnostic de placements manquants / audit local si disponible. "
-                     "Reprise de retrait uniquement pour un retrait enregistré et vérifié.")
+        if states.get("missing", 0) or states.get("unavailable", 0):
+            lines.append("Un diagnostic ciblé des placements reste nécessaire ; "
+                         "l’audit local ne prouve pas une récupération possible.")
+        if states.get("dedup_cleanup_pending", 0):
+            lines.append("Reprise bloquée depuis cette revue : un retrait en attente "
+                         "ne prouve pas un tombstone canonique enregistré et vérifié.")
     if any(reason == "legacy_source_scope_unbound" for reason, _, _ in summary.reasons):
         lines.append("Provenance historique : diagnostic de portée exact requis ; "
-                     "consulter les outils de Provenance disponibles dans Maintenance. "
+                     "aucun parcours de résolution établi depuis cet inventaire. "
                      "L’adoption exige une paire historique/canonique vérifiée ; "
-                     "si cette preuve ou la capacité manque, le placement reste bloqué.")
+                     "le placement reste bloqué sans cette preuve et la capacité adaptée.")
     if any(reason in ("catalogue_scope_mismatch", "placement_or_artifact_unverified")
            for reason, _, _ in summary.reasons):
-        lines.append("Incohérence ou preuve insuffisante : diagnostic local d’intégrité, "
-                     "si disponible ; aucune réparation implicite.")
+        lines.append("Incohérence ou preuve insuffisante : preuve locale d’intégrité "
+                     "requise ; aucune réparation implicite.")
     lines.append(f"Filtre : {dict(ORGANIZER_VIEWS).get(summary.view, 'inconnu')} · {summary.view_count} groupe(s)")
     lines.append(f"Sur cette page : {summary.page_examined_groups} groupe(s) examinés, "
                  f"{summary.page_verified_groups} vérifiés physiquement · "

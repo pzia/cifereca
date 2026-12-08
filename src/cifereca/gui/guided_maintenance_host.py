@@ -12,9 +12,9 @@ from ..task_queue import TaskPriority
 
 
 class GuidedMaintenanceHostLease:
-    __slots__ = ("_identity_id", "_valid", "_enqueue", "_lock", "_disposed", "_ticket", "_observer")
+    __slots__ = ("_identity_id", "_valid", "_enqueue", "_lock", "_disposed", "_ticket", "_observer", "_navigation")
 
-    def __init__(self, identity_id, valid, enqueue):
+    def __init__(self, identity_id, valid, enqueue, *, navigation=None):
         self._identity_id = identity_id
         self._valid = valid
         self._enqueue = enqueue
@@ -22,6 +22,7 @@ class GuidedMaintenanceHostLease:
         self._disposed = False
         self._ticket = None
         self._observer = None  # private native mount observer, not a plugin port
+        self._navigation = navigation
 
     @property
     def identity_id(self):
@@ -33,6 +34,22 @@ class GuidedMaintenanceHostLease:
                 return False
         try:
             return self._valid() is True
+        except Exception:
+            return False
+
+    def navigation_available(self, destination):
+        """Optional UI-thread-only observation; no worker admission."""
+        try:
+            return (self.is_current() and self._navigation is not None
+                    and self._navigation.available(destination) is True)
+        except Exception:
+            return False
+
+    def navigate_to(self, destination):
+        """Focus only, with both leases rechecked at the time of navigation."""
+        try:
+            return (self.is_current() and self._navigation is not None
+                    and self._navigation.focus(destination) is True)
         except Exception:
             return False
 
@@ -90,7 +107,7 @@ class GuidedMaintenanceHostLease:
             self._ticket = None
 
 
-def admit_guided_maintenance_host(window, resolved, *, view_current=None):
+def admit_guided_maintenance_host(window, resolved, *, view_current=None, navigation=None):
     """Capture one mounted view; construction performs no work.
 
     Only inert scope/registry coordinates are checked on workers. GTK
@@ -132,7 +149,7 @@ def admit_guided_maintenance_host(window, resolved, *, view_current=None):
                 priority=TaskPriority.MAINTENANCE, kind="maintenance-plan", origin="user",
             )
 
-        lease = GuidedMaintenanceHostLease(identity, valid, enqueue)
+        lease = GuidedMaintenanceHostLease(identity, valid, enqueue, navigation=navigation)
         return lease if lease.is_current() else None
     except Exception:
         return None

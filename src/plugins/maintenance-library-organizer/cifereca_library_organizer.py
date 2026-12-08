@@ -2,7 +2,11 @@
 from cifereca.plugin_api import MaintenanceToolInfo, MaintenancePlan, MaintenanceResult
 from cifereca.plugin_api.guided_maintenance import GuidedMaintenanceView
 from cifereca.plugin_api.library_organizer import OrganizerPageAdvice
-from cifereca.plugin_api.organizer_presentation import ORGANIZER_VIEWS, organizer_summary_lines
+from cifereca.plugin_api.organizer_presentation import (
+    ORGANIZER_VIEWS, organizer_summary_lines, organizer_integrity_relevant,
+)
+
+from cifereca.plugin_api.guided_maintenance import LOCAL_FILE_INTEGRITY_REVIEW
 
 _REASONS = {
     "single_registered_placement": "Un seul placement enregistré",
@@ -332,8 +336,18 @@ class OrganizerPlugin:
         detail.set_selectable(True)
         detail.set_visible(False)
         outer.append(detail)
+        integrity = Gtk.Button(label="Voir l’audit d’intégrité")
+        integrity.set_name("organizer-integrity-navigation")
+        integrity.set_tooltip_text("Déplacer le focus vers la prévisualisation, sans lancer d’audit.")
+        integrity.set_visible(False)
+        integrity.set_sensitive(False)
+        outer.append(integrity)
 
-        def render(page, busy):
+        def relevant(page):
+            return (type(page) is OrganizerPageAdvice and page.mutation_authorized is False
+                    and organizer_integrity_relevant(page.summary))
+
+        def render(page, busy, *, navigation_failed=False):
             start.set_sensitive(not busy)
             review_view.set_sensitive(not busy and not (
                 page is not None and (page.selected or page.dry_run_state)))
@@ -365,14 +379,47 @@ class OrganizerPlugin:
                 and callable(getattr(controller.broker, "revise_dry_run", None)))
             cancel.set_sensitive(not controller._cancelled and (busy or page is not None))
             detail.set_visible(True)
-            detail.set_text(
+            message = (
                 "Arrêt demandé…" if busy and controller._cancelled
                 else "Revue locale en cours…" if busy
                 else "Revue annulée. Relancer explicitement." if controller._cancelled
                 else display(page)
             )
+            show = False
+            if not busy and not controller._cancelled and relevant(page):
+                try:
+                    show = (not navigation_failed and controller.current()
+                            and host.navigation_available(LOCAL_FILE_INTEGRITY_REVIEW) is True)
+                except Exception:
+                    show = False  # older host or unavailable target
+                message += (
+                    "\nAudit d’intégrité disponible : fichiers exposés par le catalogue "
+                    "uniquement ; ni diagnostic exhaustif des placements ni réparation."
+                    if show else
+                    "\nAudit d’intégrité indisponible dans cette vue. "
+                    "Diagnostic ciblé encore requis ; aucun parcours de résolution établi."
+                )
+            integrity.set_visible(show)
+            integrity.set_sensitive(show)
+            detail.set_text(message)
 
         controller = self.controller(host, render)
+
+        def navigate_integrity(_button):
+            page = controller.page
+            if (not controller.current() or controller.busy or controller._cancelled
+                    or not relevant(page)):
+                integrity.set_visible(False)
+                integrity.set_sensitive(False)
+                return
+            try:
+                if host.navigate_to(LOCAL_FILE_INTEGRITY_REVIEW) is True:
+                    return
+            except Exception:
+                pass
+            render(page, False, navigation_failed=True)
+
+        integrity.connect("clicked", navigate_integrity)
 
         def filter_changed(_widget):
             # A different filter is a different review, not a way to reuse
