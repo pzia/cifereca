@@ -6,7 +6,7 @@ from cifereca.plugin_api.organizer_presentation import (
     ORGANIZER_VIEWS, organizer_summary_lines, organizer_integrity_relevant,
 )
 
-_INTEGRITY_CAPABILITY = "maintenance.audit.integrity"
+from cifereca.plugin_api.guided_maintenance import LOCAL_FILE_INTEGRITY_REVIEW
 
 _REASONS = {
     "single_registered_placement": "Un seul placement enregistré",
@@ -389,7 +389,7 @@ class OrganizerPlugin:
             if not busy and not controller._cancelled and relevant(page):
                 try:
                     show = (not navigation_failed and controller.current()
-                            and host.navigation_available(_INTEGRITY_CAPABILITY) is True)
+                            and host.navigation_available(LOCAL_FILE_INTEGRITY_REVIEW) is True)
                 except Exception:
                     show = False  # older host or unavailable target
                 message += (
@@ -413,7 +413,7 @@ class OrganizerPlugin:
                 integrity.set_sensitive(False)
                 return
             try:
-                if host.navigate_to(_INTEGRITY_CAPABILITY) is True:
+                if host.navigate_to(LOCAL_FILE_INTEGRITY_REVIEW) is True:
                     return
             except Exception:
                 pass

@@ -9,6 +9,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol, runtime_checkable
 
 
+# Semantic UI destination; no dependency on a maintenance implementation.
+LOCAL_FILE_INTEGRITY_REVIEW = "local-file-integrity-review"
+
+
 @runtime_checkable
 class GuidedMaintenanceHost(Protocol):
     @property
@@ -26,12 +30,13 @@ class GuidedMaintenanceHost(Protocol):
 class GuidedMaintenanceNavigationHost(GuidedMaintenanceHost, Protocol):
     """Optional UI-thread-only navigation, not a maintenance action.
 
-    A capability is usable only when its unique read-only preview is mounted
-    and current. Hosts may omit this extension. Both methods fail closed;
-    navigation never invokes preview, run, a broker, or a worker.
+    The host resolves a semantic destination to a unique, mounted, current
+    read-only preview. Unknown destinations and missing/held tools fail closed.
+    Hosts may omit this extension. No plugin identity, package dependency,
+    preview, run, broker, or worker is exposed by this navigation contract.
     """
-    def navigation_available(self, capability: str) -> bool: ...
-    def navigate_to(self, capability: str) -> bool: ...
+    def navigation_available(self, destination: str) -> bool: ...
+    def navigate_to(self, destination: str) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)

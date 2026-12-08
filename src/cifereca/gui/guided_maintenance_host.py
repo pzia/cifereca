@@ -37,19 +37,19 @@ class GuidedMaintenanceHostLease:
         except Exception:
             return False
 
-    def navigation_available(self, capability):
+    def navigation_available(self, destination):
         """Optional UI-thread-only observation; no worker admission."""
         try:
             return (self.is_current() and self._navigation is not None
-                    and self._navigation.available(capability) is True)
+                    and self._navigation.available(destination) is True)
         except Exception:
             return False
 
-    def navigate_to(self, capability):
+    def navigate_to(self, destination):
         """Focus only, with both leases rechecked at the time of navigation."""
         try:
             return (self.is_current() and self._navigation is not None
-                    and self._navigation.focus(capability) is True)
+                    and self._navigation.focus(destination) is True)
         except Exception:
             return False
 

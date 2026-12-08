@@ -540,11 +540,13 @@ def main():
         "derived": ("maintenance-derived-variants", "maintenance.library.derived-variants"),
     }
     selection = (guided_packages[args.guided_only],) if args.guided_only else tuple(guided_packages.values())
-    if args.guided_only == "organizer":
-        selection += (("maintenance-library-audit", "maintenance.audit.integrity"),)
     if any(folder == "maintenance-derived-variants" for folder, _key in selection):
         selection += (("maintenance-derived-variants", "maintenance.library.derived-capacity"),)
-    for folder in dict.fromkeys(("maintenance-page", *(folder for folder, _key in selection))):
+    packages = ("maintenance-page", *(folder for folder, _key in selection))
+    if args.guided_only == "organizer":
+        # Install the actual package, but never override the Core #3185 hold.
+        packages += ("maintenance-library-audit",)
+    for folder in dict.fromkeys(packages):
         package = fixture_root / (folder + ".zip")
         with ZipFile(package, "w") as archive:
             for source in sorted((ROOT / "src/plugins" / folder).iterdir()):
@@ -556,6 +558,10 @@ def main():
         for resolved in tuple(manager.services("maintenance.tool")):
             if resolved.plugin_id not in selected_ids:
                 manager.set_enabled(resolved.plugin_id, False)
+        held = manager.status("maintenance.audit.integrity")
+        assert held is not None and not held.enabled
+        assert held.reason_code == "maintenance_safety_hold"
+        assert manager.service("maintenance.audit.integrity") is None
     assert manager.service("ui.page.maintenance") is not None
     for _folder, key in selection:
         assert manager.service(key) is not None
@@ -790,6 +796,13 @@ def main():
 
             host = w._plugin_page_widgets["tools"]
             assert titles().count(title) == 1
+            if args.guided_only == "organizer":
+                assert "Vérifier l’intégrité des fichiers" not in titles()
+                assert manager.status("maintenance.audit.integrity").reason_code == "maintenance_safety_hold"
+                assert not any(isinstance(node, Gtk.Button)
+                    and node.get_label() == "Voir : Reprise des opérations"
+                    for node in walk(w._tools_box))
+                report["checks"]["P1_8665_integrity_hold_preserved"] = True
             assert not any(other in titles() for kind, other in expected.items()
                            if kind != args.guided_only)
             manager.set_enabled(key, False)
@@ -1238,15 +1251,15 @@ def main():
                 report["checks"]["P0_7100_guided_actions_no_inventory_mutation"] = True
                 capture("00-guided-actions")
                 if args.guided_only:
-                    # For Organizer, revoke the real audit peer and re-open
-                    # the same read-only review on the replacement mount.
+                    # For Organizer, refresh the mount with the real audit
+                    # still held. The old hidden link must remain inert.
                     if (args.guided_only == "organizer"
                             and not report["checks"].get("P1_8665_contextual_integrity_unavailable")):
                         old_link, = (node for node in walk(window[0]._tools_box)
                                      if isinstance(node, Gtk.Button)
                                      and node.get_name() == "organizer-integrity-navigation")
-                        manager.set_enabled("maintenance.audit.integrity", False)
                         refresh_tools()
+                        assert manager.status("maintenance.audit.integrity").reason_code == "maintenance_safety_hold"
                         assert manager.service("maintenance.audit.integrity") is None
                         focus_before = window[0].get_focus()
                         old_link.emit("clicked")
@@ -1413,33 +1426,26 @@ def main():
                     step(index + 1)
                     return
 
-                if (args.guided_only == "organizer" and key == "organizer_preview"
-                        and not report["checks"].get("P1_8665_contextual_integrity_focus")):
+                if args.guided_only == "organizer" and key == "organizer_preview":
+                    # The actual shipped audit is held. Do not fake a positive
+                    # mount or make enabling the held tool a test prerequisite.
                     assert labels_contain("L’état SQL ne prouve pas l’absence physique.")
+                    assert labels_contain("Audit d’intégrité indisponible dans cette vue")
                     link, = (node for node in walk(outer)
                              if isinstance(node, Gtk.Button)
                              and node.get_name() == "organizer-integrity-navigation")
-                    audit_row, = (node for node in walk(window[0]._tools_box)
-                                   if isinstance(node, Adw.ActionRow)
-                                   and node.get_title() == "Vérifier l’intégrité des fichiers")
-                    audit, = (node for node in walk(audit_row)
-                              if isinstance(node, Gtk.Button)
-                              and getattr(node, "_cifereca_action_label", "") == "Prévisualiser…")
-                    assert link.get_visible() and link.get_sensitive()
-                    activated = []
-                    audit.connect("clicked", lambda *_: activated.append(True))
-                    assert link.grab_focus()
-                    device[0].key("space", True)
-                    device[0].key("space", False)
-
-                    def focused():
-                        assert audit.get_sensitive() and modal() is None and not activated
-                        assert durable_counts() == before and fixture_evidence() == evidence
-                        report["checks"]["P1_8665_contextual_integrity_focus"] = True
-                        received()
-
-                    until(lambda: audit.has_focus(), focused)
-                    return
+                    assert not link.get_visible() and not link.get_sensitive()
+                    assert not any(isinstance(node, Adw.ActionRow)
+                        and node.get_title() == "Vérifier l’intégrité des fichiers"
+                        for node in walk(window[0]._tools_box))
+                    focus_before = window[0].get_focus()
+                    # Even a late/programmatic signal cannot navigate or start
+                    # a worker when the contextual destination is unavailable.
+                    link.emit("clicked")
+                    assert window[0].get_focus() is focus_before and modal() is None
+                    assert not link.get_visible() and not link.get_sensitive()
+                    assert durable_counts() == before and fixture_evidence() == evidence
+                    report["checks"]["P1_8665_contextual_integrity_held"] = True
 
                 def page_visible(number):
                     return any(f"Page {number} ·" in node.get_text()

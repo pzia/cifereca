@@ -11,7 +11,10 @@ from cifereca.plugin_api.organizer_presentation import (
     organizer_integrity_relevant, organizer_summary_lines,
 )
 
+from cifereca.plugin_api.guided_maintenance import LOCAL_FILE_INTEGRITY_REVIEW
+
 CAP = "maintenance.audit.integrity"
+DEST = LOCAL_FILE_INTEGRITY_REVIEW
 
 
 class Widget:
@@ -47,18 +50,20 @@ def rig():
 
 def test_only_completed_unique_read_only_mount_can_receive_focus():
     page, button, nav, live, resolved, info = rig()
-    assert not nav.available(CAP) and not nav.focus(CAP)  # absent/failed mount
+    assert not nav.available(DEST) and not nav.focus(DEST)  # absent/failed mount
     nav.register(resolved, NS(danger_level="destructive", supports_dry_run=True),
                  button, lambda: True)
     nav.register(resolved, NS(danger_level="read-only", supports_dry_run=False),
                  button, lambda: True)
-    assert not nav.available(CAP) and not nav.focus(CAP)
+    assert not nav.available(DEST) and not nav.focus(DEST)
     nav.register(resolved, info, button, lambda: live[0])
-    assert nav.available(CAP) and nav.focus(CAP) and button.focuses == 1
+    assert nav.available(DEST) and nav.focus(DEST) and button.focuses == 1
+    # Only public semantic destinations, never raw capability/tool IDs.
+    assert not nav.available(CAP) and not nav.focus(CAP)
     assert not nav.focus("maintenance.cleanup.duplicates.recover")
     duplicate = Widget(parent=page, root=page.root)
     nav.register(resolved, info, duplicate, lambda: True)
-    assert not nav.available(CAP) and not nav.focus(CAP)
+    assert not nav.available(DEST) and not nav.focus(DEST)
     assert button.focuses == 1 and duplicate.focuses == 0
 
 
@@ -67,7 +72,7 @@ def test_only_completed_unique_read_only_mount_can_receive_focus():
 def test_navigation_rechecks_actual_target_on_every_click(change):
     page, button, nav, live, resolved, info = rig()
     nav.register(resolved, info, button, lambda: live[0])
-    assert nav.available(CAP)
+    assert nav.available(DEST)
     if change == "registry":
         live[0] = False
     elif change == "detached":
@@ -82,7 +87,7 @@ def test_navigation_rechecks_actual_target_on_every_click(change):
         button.focusable = False
     else:
         page.root = None
-    assert not nav.available(CAP) and not nav.focus(CAP)
+    assert not nav.available(DEST) and not nav.focus(DEST)
     assert button.focuses == 0
 
 
@@ -90,7 +95,7 @@ def test_navigation_cannot_call_gtk_from_worker():
     _, button, nav, live, resolved, info = rig()
     nav.register(resolved, info, button, lambda: live[0])
     result = []
-    worker = Thread(target=lambda: result.append((nav.available(CAP), nav.focus(CAP))))
+    worker = Thread(target=lambda: result.append((nav.available(DEST), nav.focus(DEST))))
     worker.start()
     worker.join(timeout=3)
     assert not worker.is_alive() and result == [(False, False)] and button.focuses == 0
@@ -102,12 +107,12 @@ def test_guided_source_lease_revokes_navigation_even_if_target_still_mounted():
     source_live = [True]
     lease = GuidedMaintenanceHostLease("A", lambda: source_live[0],
         lambda *_: pytest.fail("No work from navigation"), navigation=nav)
-    assert lease.navigation_available(CAP) and lease.navigate_to(CAP)
+    assert lease.navigation_available(DEST) and lease.navigate_to(DEST)
     source_live[0] = False
-    assert not lease.navigation_available(CAP) and not lease.navigate_to(CAP)
+    assert not lease.navigation_available(DEST) and not lease.navigate_to(DEST)
     source_live[0] = True
     lease.dispose()
-    assert not lease.navigation_available(CAP) and not lease.navigate_to(CAP)
+    assert not lease.navigation_available(DEST) and not lease.navigate_to(DEST)
     assert button.focuses == 1
 
 
