@@ -166,6 +166,31 @@ un job déjà admis n'est pas révoqué rétroactivement. Ne restaurer aucun
 switch de purge/STOCK automatiquement. Aucun switch n'est configuré par
 le présent correctif.
 
+### Reprise FLUX seul après réception du pilote
+
+En mode `queue`, le propriétaire peut confirmer une fois la réconciliation
+du pilote dans `BACKLOG_NIGHTLY_RECONCILED_PILOT_SHA`. La valeur est le SHA
+Git exact du `nightly-cursor-v1` terminal, relevé dans `NIGHTLY_PILOT_DONE`
+après rapprochement du run, de l'autorisation et des reçus FLUX natifs.
+Le bail reste en place, avec `reason=pilot-flux-one-shot`. Un état `running`,
+un reçu incertain ou un bail divergent reste bloquant.
+
+Chaque tick vérifie avant le writer le bail `done` exact, le commentaire
+pilote OWNER immuable, l'absence de tout plan nocturne propriétaire et les
+trois switches purge/STOCK à `false` explicite. Le commentaire historique
+reste lié au SHA du pilote. Le checkout du tick reste contrôlé contre le
+main courant. Le tick appelle FLUX V2 une fois, dans la fenêtre Paris,
+puis s'arrête après les reçus `NIGHTLY_RECONCILED_PILOT_VERIFIED` et
+`NIGHTLY_FLOW`. Le mode ainsi autorisé ne traite aucun lot délégué et
+ne modifie pas le bail du pilote. Les curseurs et gardes natifs de FLUX
+restent applicables. Un SHA de réconciliation absent ou vide laisse le
+pilote bloquer la file. Un SHA renseigné mais invalide est refusé.
+
+Pour une mise en service distinctement autorisée, repartir de la sonde V2,
+renseigner le SHA de réconciliation et `BACKLOG_NIGHTLY_MODE=queue`, puis
+suivre l'ordre des deux switches nocturnes décrit ci-dessus. Les ticks
+suivants réutilisent cette décision sans commentaire ni dispatch par nuit.
+
 ### Sonde réelle non mutatrice avant activation
 
 Après fusion et réception main, publier sur #8564 un commentaire OWNER immuable

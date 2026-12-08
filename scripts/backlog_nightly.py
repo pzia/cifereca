@@ -23,6 +23,7 @@ CURSOR = "nightly-cursor-v1"
 SWITCH = "BACKLOG_NIGHTLY_ENABLED"
 PROBE_SWITCH = "BACKLOG_NIGHTLY_PROBE_ENABLED"
 MODE = "BACKLOG_NIGHTLY_MODE"
+RECONCILED_PILOT_SHA = "BACKLOG_NIGHTLY_RECONCILED_PILOT_SHA"
 PILOT_PREFIX = "BACKLOG-NIGHTLY-PILOT v1\n"
 PILOT_REASON = "pilot-flux-one-shot"
 PILOT_FORBIDDEN = ("BACKLOG_FLOW_PURGE_ENABLED", "BACKLOG_STOCK_ENABLED",
@@ -351,6 +352,27 @@ def run_pilot(env, current, *, token, stage, clock, now):
          **cost(read, core.MAX_API_REQUESTS))
 
 
+def queue_pilot_receipt(env, stage):
+    """Bind the owner's FLUX-only reconciliation to the unchanged pilot cursor."""
+    revision = stage.remote_head(CURSOR)
+    expected = env.get(RECONCILED_PILOT_SHA)
+    if expected:
+        core.require(revision == core.checked_sha(expected), "reconciled nightly pilot cursor drift")
+    if revision is None:
+        return None
+    state = decode_state(stage.read_remote(CURSOR, revision))
+    if not expected:
+        core.require(state["reason"] != PILOT_REASON,
+                     "nightly pilot cursor requires explicit reconciliation")
+        return None
+    core.require(state["reason"] == PILOT_REASON and state["phase"] == "done"
+                 and state["index"] == 1 and state["attempts"] == 0 and state["last"] is None,
+                 "reconciliation requires a completed nightly pilot")
+    core.require(all(env.get(k) == "false" for k in PILOT_FORBIDDEN),
+                 "reconciled nightly FLUX requires purge and stock switches false")
+    return revision, state
+
+
 def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone.utc)):
     context(env, current)
     now = clock()
@@ -360,18 +382,22 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
     core.require(env.get(MODE) in ("pilot", "queue"), "explicit nightly mode required")
     if env[MODE] == "pilot":
         return run_pilot(env, current, token=token, stage=stage, clock=clock, now=now)
-    # Queue mode is a separate explicit owner choice, never a pilot fallback.
-    # An existing pilot cursor requires reconciliation before queue admission.
-    revision = stage.remote_head(CURSOR)
-    if revision is not None:
-        core.require(decode_state(stage.read_remote(CURSOR, revision))["reason"] != PILOT_REASON,
-                     "nightly pilot cursor requires explicit reconciliation")
+    pilot_receipt = queue_pilot_receipt(env, stage)
     deadline = time.monotonic() + DEADLINE_SECONDS
     # This API only observes the plan; all native writers get a fresh bounded
     # port, whose own guards and actual quota remain authoritative.
     read = core.ReadOnlyAPI(token)
     core.main_guard(read, current)
     delegation.public_repository(read)
+    if pilot_receipt is not None:
+        pilot_revision, pilot_state = pilot_receipt
+        comment, request, digest = latest_pilot(read)
+        core.require(comment["id"] == pilot_state["plan_id"] and digest == pilot_state["plan_sha256"]
+                     and request["main_sha"] == pilot_state["main_sha"], "reconciled nightly pilot receipt drift")
+        delegation.verify_comment(read, comment)
+        core.main_guard(read, current)
+        core.require(stage.remote_head(CURSOR) == pilot_revision, "reconciled nightly pilot cursor drift")
+        core.require(in_window(clock()), "reconciled nightly FLUX window elapsed")
     if not enough(read, flow.FLOW_STANDING_MAX_API_REQUESTS):
         emit("NIGHTLY_RATE_DEFERRED", **cost(read, core.MAX_API_REQUESTS))
         return
@@ -379,11 +405,19 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
     def accept(rows):
         emit("NIGHTLY_FLOW_OBSERVATIONS", results=rows)
         return True
+
+    if pilot_receipt is not None:
+        core.require(in_window(clock()), "reconciled nightly FLUX window elapsed")
     result = flow.run_flow(env, current, now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                            engine=core, api=fapi, stage=stage, accept=accept)
+    if pilot_receipt is not None:
+        core.require(result["status"] in ("FLOW_CURSOR_PROPOSAL", "FLOW_BUDGET_DEFERRED")
+                     and result["destruction_enabled"] is False, "unexpected reconciled nightly FLUX receipt")
+        emit("NIGHTLY_RECONCILED_PILOT_VERIFIED", pilot_cursor_sha=pilot_revision, pilot_comment_id=comment["id"],
+             main_sha=current, **cost(read, core.MAX_API_REQUESTS))
     emit("NIGHTLY_FLOW", receipt={k: v for k, v in result.items() if k != "results"},
          **cost(fapi, flow.FLOW_STANDING_MAX_API_REQUESTS))
-    if result["status"] != "FLOW_CURSOR_PROPOSAL":
+    if pilot_receipt is not None or result["status"] != "FLOW_CURSOR_PROPOSAL":
         return
     selection = latest_plan(read)
     emit("NIGHTLY_PLAN_OBSERVATION", **cost(read, core.MAX_API_REQUESTS))
