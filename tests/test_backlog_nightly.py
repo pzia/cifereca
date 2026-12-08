@@ -464,6 +464,100 @@ def test_pilot_claim_precedes_writer_and_never_replays(monkeypatch):
     assert native.call_count == 1
 
 
+def reconciled_queue(stage, **changes):
+    comment = pilot_comment()
+    state = {"version": 1, "repository": core.REPO, "plan_id": comment["id"],
+             "plan_sha256": core.sha256(comment["body"].encode()), "main_sha": SHA,
+             "index": 1, "attempts": 0, "phase": "done", "last": None,
+             "reason": nightly.PILOT_REASON}
+    revision = nightly.save(stage, None, dict(state, **changes))
+    return dict(pilot_env(), **{nightly.MODE: "queue", nightly.RECONCILED_PILOT_SHA: revision})
+
+
+@pytest.mark.parametrize("flow_status", ["FLOW_CURSOR_PROPOSAL", "FLOW_BUDGET_DEFERRED"])
+def test_reconciled_pilot_runs_only_flux_across_ticks_and_main_changes(monkeypatch, capsys, flow_status):
+    native = pilot_ports(monkeypatch)
+    native.return_value["status"] = flow_status
+    latest_plan = Mock(side_effect=AssertionError("unexpected delegated plan lookup"))
+    monkeypatch.setattr(nightly, "latest_plan", latest_plan)
+    stage = Stage()
+    config = reconciled_queue(stage)
+    receipt = stage.revision, stage.raw
+    for current, now in [(SHA, WINTER), ("b" * 40, WINTER + dt.timedelta(days=1))]:
+        nightly.run(dict(config, GITHUB_SHA=current), current, token="fake", stage=stage, clock=lambda: now)
+        assert native.call_args.args[1] == current
+        assert (stage.revision, stage.raw) == receipt
+    assert native.call_count == 2 and len(stage.writes) == 1
+    latest_plan.assert_not_called()
+    delegation.run_stock.assert_not_called()
+    delegation.run_flow_purge.assert_not_called()
+    assert capsys.readouterr().out.count("NIGHTLY_RECONCILED_PILOT_VERIFIED") == 2
+
+
+@pytest.mark.parametrize("changes", [{"phase": "running", "index": 0, "attempts": 1},
+    {"reason": None}, {"index": 0}, {"attempts": 1}])
+def test_reconciliation_accepts_only_the_terminal_pilot_shape(monkeypatch, changes):
+    native = pilot_ports(monkeypatch)
+    stage = Stage()
+    config = reconciled_queue(stage, **changes)
+    with pytest.raises(core.Refusal, match="requires a completed nightly pilot"):
+        nightly.run(config, SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    core.WriteAPI.assert_not_called()
+    native.assert_not_called()
+    assert len(stage.writes) == 1
+
+
+@pytest.mark.parametrize("expected", ["invalid", "b" * 40, ""])
+def test_reconciliation_refuses_invalid_or_unbound_sha(monkeypatch, expected):
+    pilot_ports(monkeypatch)
+    stage = Stage()
+    config = reconciled_queue(stage)
+    config[nightly.RECONCILED_PILOT_SHA] = expected
+    with pytest.raises(core.Refusal, match="invalid Git SHA|cursor drift|explicit reconciliation"):
+        nightly.run(config, SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    core.WriteAPI.assert_not_called()
+
+
+@pytest.mark.parametrize("key", nightly.PILOT_FORBIDDEN)
+def test_reconciled_pilot_requires_explicitly_closed_destructive_switches(monkeypatch, key):
+    pilot_ports(monkeypatch)
+    stage = Stage()
+    config = reconciled_queue(stage)
+    del config[key]
+    with pytest.raises(core.Refusal, match="requires purge and stock switches false"):
+        nightly.run(config, SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    core.WriteAPI.assert_not_called()
+
+
+@pytest.mark.parametrize("comments,reason", [
+    ([pilot_comment(), dict(plan(id=9877), body=nightly.PREFIX + "{")], "conflicts with plan"),
+    ([pilot_comment(day="2026-12-05")], "receipt drift"),
+])
+def test_reconciled_pilot_refuses_changed_owner_authority(monkeypatch, comments, reason):
+    pilot_ports(monkeypatch)
+    core.snapshot.return_value = {"comments": comments}
+    stage = Stage()
+    config = reconciled_queue(stage)
+    with pytest.raises(core.Refusal, match=reason):
+        nightly.run(config, SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    core.WriteAPI.assert_not_called()
+
+
+@pytest.mark.parametrize("drift", ["missing", "ref", "window"])
+def test_reconciled_pilot_checks_exact_ref_and_window_before_writer(monkeypatch, drift):
+    pilot_ports(monkeypatch)
+    stage = Stage()
+    config = reconciled_queue(stage)
+    refs = {"missing": [None], "ref": [stage.revision, "b" * 40],
+            "window": [stage.revision, stage.revision]}
+    stage.remote_head = Mock(side_effect=refs[drift])
+    monkeypatch.setattr(nightly, "in_window", lambda moment: moment == WINTER)
+    moments = iter([WINTER, WINTER + dt.timedelta(hours=3)])
+    with pytest.raises(core.Refusal, match="cursor drift|window elapsed"):
+        nightly.run(config, SHA, token="fake", stage=stage, clock=lambda: next(moments))
+    core.WriteAPI.assert_not_called()
+
+
 def test_pilot_uncertain_native_result_is_consumed(monkeypatch):
     native = pilot_ports(monkeypatch)
     native.side_effect = core.Refusal("uncertain native mutation")
