@@ -17,7 +17,8 @@ jobs:
   ci:
     name: PR CI
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Preserve the full PR gate plus B4/T3 and three installed interpreters.
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v5
@@ -155,7 +156,7 @@ jobs:
             fi
           fi
 
-          if matches '^(README\.md$|pyproject\.toml$|VERSION$|scripts/(ci-smoke-installed-wheel\.sh|ci_core_wheel_inventory\.py|test_ci_core_wheel_inventory\.py|ci-headless-core-witness\.py)$|src/cifereca/(__init__\.py|__main__\.py|cli\.py|updater\.py|dev_updater\.py|plugin_test_runner\.py)$|src/cifereca/builtin_ui/)'; then
+          if matches '^(README\.md$|pyproject\.toml$|VERSION$|scripts/(ci-smoke-installed-wheel\.sh|ci_core_wheel_inventory\.py|test_ci_core_wheel_inventory\.py|ci-headless-core-witness\.py)$|tests/headless_t3_(witness|packages)\.py$|src/cifereca/(__init__\.py|__main__\.py|cli\.py|updater\.py|dev_updater\.py|plugin_test_runner\.py)$|src/cifereca/builtin_ui/)'; then
             install=true
           fi
 
@@ -300,7 +301,7 @@ jobs:
           # #6777: for wheel-boundary changes, qualify the same pure-Python
           # wheel on the other supported interpreters inside the existing PR gate.
           wheel_matrix=false
-          if matches '^(pyproject\.toml$|scripts/(ci-smoke-installed-wheel\.sh|ci_core_wheel_inventory\.py|test_ci_core_wheel_inventory\.py|ci-headless-core-witness\.py)$|\.github/workflows/(core-install|pr-ci)\.yml$)'; then
+          if matches '^(pyproject\.toml$|scripts/(ci-smoke-installed-wheel\.sh|ci_core_wheel_inventory\.py|test_ci_core_wheel_inventory\.py|ci-headless-core-witness\.py)$|tests/headless_t3_(witness|packages)\.py$|\.github/workflows/(core-install|pr-ci)\.yml$)'; then
             wheel_matrix=true
           fi
 

@@ -106,6 +106,115 @@ if [ -n "${CIFERECA_EXPECTED_BUILD_SHA:-}" ] && \
         fail=1
       fi
     done
+
+    # #6777 T3: the source producer is separate from the installed runtime.
+    # Preserve B4 outcomes and run the independent branches even if one fails.
+    prepare_t3() {
+      local repo_dir
+      repo_dir="$(cd "$script_dir/.." && pwd)" || return 1
+      [[ "$(git -C "$repo_dir" rev-parse HEAD)" == "$CIFERECA_EXPECTED_BUILD_SHA" ]] || return 1
+      [[ -z "$(git -C "$repo_dir" status --porcelain --untracked-files=no)" ]] || return 1
+      cp "$repo_dir/tests/headless_t3_witness.py" "$scratch/t3-witness.py" || return 1
+      cp "$repo_dir/tests/headless_t3_packages.py" "$scratch/t3-packages.py" || return 1
+      sha256sum "$scratch/t3-witness.py" "$scratch/t3-packages.py" || return 1
+      "$venv_dir/bin/python" -m py_compile "$scratch/t3-witness.py" "$scratch/t3-packages.py" || return 1
+      "$venv_dir/bin/python" "$script_dir/package-all-in-one.py" --out "$scratch" --name t3-plugins.zip || return 1
+      "$venv_dir/bin/python" -I - "$repo_dir" "$scratch/t3-plugins.zip" "$CIFERECA_EXPECTED_BUILD_SHA" <<'PY_INDEX'
+import hashlib, json, sys
+from pathlib import Path
+repo, bundle, sha = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+packages = {}
+plugin_ids = set()
+for path in sorted((repo / 'src/plugins').glob('*/cifereca-plugin.json')):
+    m = json.loads(path.read_text(encoding='utf-8'))
+    p = m['package']
+    assert p['id'] not in packages
+    contributions = {d['id']: {'version': d.get('version', p['version']), 'type': d['type']} for d in m['plugins']}
+    assert len(contributions) == len(m['plugins'])
+    assert not plugin_ids.intersection(contributions)
+    plugin_ids.update(contributions)
+    packages[p['id']] = {'version': p['version'], 'contributions': contributions}
+assert packages
+index = {'source_sha': sha, 'bundle_sha256': hashlib.sha256(bundle.read_bytes()).hexdigest(), 'packages': packages}
+sidecar = bundle.with_suffix('.source.json')
+sidecar.write_text(json.dumps(index, sort_keys=True), encoding='utf-8')
+print('T3 source package count', len(packages), 'contributions', len(plugin_ids),
+      'bundle SHA256', index['bundle_sha256'], 'source index SHA256', hashlib.sha256(sidecar.read_bytes()).hexdigest())
+PY_INDEX
+    }
+    run_t3() {
+      local script="$1" phase="$2" target="$3" rc=0
+      shift 3
+      "${prefix[@]}" env -i PATH="$venv_dir/bin:/usr/bin:/bin" HOME="$scratch" LANG=C.UTF-8 TZ=UTC \
+        CIFERECA_EXPECTED_BUILD_SHA="$CIFERECA_EXPECTED_BUILD_SHA" \
+        timeout --kill-after=5s 180s "$venv_dir/bin/python" -I "$scratch/$script" "$phase" "$target" "$@" \
+        > "$scratch/t3-$phase.log" 2>&1 || rc=$?
+      cat "$scratch/t3-$phase.log"
+      if [ "$rc" -eq 0 ] && "$venv_dir/bin/python" -I - "$scratch/t3-$phase.log" "$phase" "$CIFERECA_EXPECTED_BUILD_SHA" <<'PY_VERDICT'
+import json, sys
+from pathlib import Path
+log, phase, sha = sys.argv[1:]
+receipts = []
+for line in Path(log).read_text(encoding='utf-8', errors='replace').splitlines():
+    try:
+        row = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(row, dict) and 'phase' in row and 'sha' in row and 'status' in row:
+        receipts.append(row)
+assert len(receipts) == 1, receipts
+r = receipts[0]
+assert r['phase'] == phase and r['sha'] == sha and r['status'] == 'PASS', r
+assert type(r.get('pid')) is int and r['pid'] > 0, r
+PY_VERDICT
+      then
+        printf 'T3 %s exit=%s PASS\n' "$phase" "$rc"
+        return 0
+      fi
+      printf 'T3 %s exit=%s FAIL\n' "$phase" "$rc"
+      return 1
+    }
+    not_run_t3() {
+      local phase
+      for phase in "$@"; do
+        printf 'T3 %s NOT RUN\n' "$phase"
+      done
+    }
+    # The nominal graph can launch subprocesses: Python-only isolation is
+    # insufficient. Never run T3 outside the OS namespace.
+    if [ "${#prefix[@]}" -eq 0 ]; then
+      echo 'T3 BLOCKED: OS network namespace unavailable' >&2
+      not_run_t3 seed reopen nominal nominal-reopen quarantine consent consent-reopen
+      fail=1
+    elif ! prepare_t3; then
+      echo 'T3 BLOCKED: exact-source bundle preparation failed' >&2
+      not_run_t3 seed reopen nominal nominal-reopen quarantine consent consent-reopen
+      fail=1
+    else
+      if run_t3 t3-witness.py seed "$scratch/t3"; then
+        if run_t3 t3-witness.py reopen "$scratch/t3"; then
+          if run_t3 t3-packages.py nominal "$scratch/t3" "$scratch/t3-plugins.zip"; then
+            run_t3 t3-packages.py nominal-reopen "$scratch/t3" "$scratch/t3-plugins.zip" || fail=1
+          else
+            fail=1
+            not_run_t3 nominal-reopen
+          fi
+        else
+          fail=1
+          not_run_t3 nominal nominal-reopen
+        fi
+      else
+        fail=1
+        not_run_t3 reopen nominal nominal-reopen
+      fi
+      run_t3 t3-packages.py quarantine "$scratch/t3-quarantine" "$scratch/t3-plugins.zip" || fail=1
+      if run_t3 t3-packages.py consent "$scratch/t3-consent" "$scratch/t3-plugins.zip"; then
+        run_t3 t3-packages.py consent-reopen "$scratch/t3-consent" "$scratch/t3-plugins.zip" || fail=1
+      else
+        fail=1
+        not_run_t3 consent-reopen
+      fi
+    fi
     exit "$fail"
   )
 fi
