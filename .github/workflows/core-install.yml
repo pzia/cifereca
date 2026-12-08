@@ -10,6 +10,9 @@ on:
       - 'VERSION'
       - 'README.md'
       - 'scripts/ci-smoke-installed-wheel.sh'
+      - 'scripts/ci_core_wheel_inventory.py'
+      - 'scripts/test_ci_core_wheel_inventory.py'
+      - 'scripts/ci-headless-core-witness.py'
       - '.github/workflows/core-install.yml'
 
 permissions:

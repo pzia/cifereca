@@ -65,6 +65,7 @@ jobs:
               echo "plugin_targets="
               echo "packaging=true"
               echo "install=true"
+              echo "wheel_matrix=true"
               echo "dataset=true"
               echo "python=true"
               echo "httpx_boundary=true"
@@ -154,7 +155,7 @@ jobs:
             fi
           fi
 
-          if matches '^(README\.md$|pyproject\.toml$|VERSION$|scripts/ci-smoke-installed-wheel\.sh$|src/cifereca/(__init__\.py|__main__\.py|cli\.py|updater\.py|dev_updater\.py|plugin_test_runner\.py)$|src/cifereca/builtin_ui/)'; then
+          if matches '^(README\.md$|pyproject\.toml$|VERSION$|scripts/(ci-smoke-installed-wheel\.sh|ci_core_wheel_inventory\.py|test_ci_core_wheel_inventory\.py|ci-headless-core-witness\.py)$|src/cifereca/(__init__\.py|__main__\.py|cli\.py|updater\.py|dev_updater\.py|plugin_test_runner\.py)$|src/cifereca/builtin_ui/)'; then
             install=true
           fi
 
@@ -296,6 +297,13 @@ jobs:
             httpx_boundary=true
           fi
 
+          # #6777: for wheel-boundary changes, qualify the same pure-Python
+          # wheel on the other supported interpreters inside the existing PR gate.
+          wheel_matrix=false
+          if matches '^(pyproject\.toml$|scripts/(ci-smoke-installed-wheel\.sh|ci_core_wheel_inventory\.py|test_ci_core_wheel_inventory\.py|ci-headless-core-witness\.py)$|\.github/workflows/(core-install|pr-ci)\.yml$)'; then
+            wheel_matrix=true
+          fi
+
           {
             echo "core=$core"
             echo "core_mode=$core_mode"
@@ -304,6 +312,7 @@ jobs:
             echo "plugin_targets=$plugin_targets"
             echo "packaging=$packaging"
             echo "install=$install"
+            echo "wheel_matrix=$wheel_matrix"
             echo "dataset=$dataset"
             echo "python=$python"
             echo "httpx_boundary=$httpx_boundary"
@@ -565,3 +574,20 @@ jobs:
           trap 'python simulation/datasetctl.py down ux-small' EXIT
           python simulation/datasetctl.py status ux-small
           python simulation/datasetctl.py config ux-small
+
+      # The 3.11 wheel above is py3-none-any; install the SAME artifact on
+      # the two other supported versions, without rebuilding or rerunning B4.
+      - uses: actions/setup-python@v6
+        if: steps.scope.outputs.wheel_matrix == 'true'
+        with:
+          python-version: "3.12"
+      - name: Smoke same Core wheel on Python 3.12
+        if: steps.scope.outputs.wheel_matrix == 'true'
+        run: CIFERECA_EXPECTED_BUILD_SHA="$GITHUB_SHA" bash scripts/ci-smoke-installed-wheel.sh dist/cifereca-*.whl
+      - uses: actions/setup-python@v6
+        if: steps.scope.outputs.wheel_matrix == 'true'
+        with:
+          python-version: "3.13"
+      - name: Smoke same Core wheel on Python 3.13
+        if: steps.scope.outputs.wheel_matrix == 'true'
+        run: CIFERECA_EXPECTED_BUILD_SHA="$GITHUB_SHA" bash scripts/ci-smoke-installed-wheel.sh dist/cifereca-*.whl

@@ -129,6 +129,9 @@ def test_test_script_and_workflow_consumers_are_explicit():
         "scripts/test_partial_plugin_release.py": {"core"},
         "scripts/ci-run-plugin-tests.sh": {"plugins"},
         "scripts/ci-smoke-installed-wheel.sh": {"install"},
+        "scripts/ci_core_wheel_inventory.py": {"install"},
+        "scripts/test_ci_core_wheel_inventory.py": {"install"},
+        "scripts/ci-headless-core-witness.py": {"install"},
         "README.md": {"install"},  # wheel description metadata
     }
     for path, suites in expected.items():
