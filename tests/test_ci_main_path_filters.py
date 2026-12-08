@@ -132,6 +132,8 @@ def test_test_script_and_workflow_consumers_are_explicit():
         "scripts/ci_core_wheel_inventory.py": {"install"},
         "scripts/test_ci_core_wheel_inventory.py": {"install"},
         "scripts/ci-headless-core-witness.py": {"install"},
+        "tests/headless_t3_witness.py": {"core", "install"},
+        "tests/headless_t3_packages.py": {"core", "install"},
         "README.md": {"install"},  # wheel description metadata
     }
     for path, suites in expected.items():

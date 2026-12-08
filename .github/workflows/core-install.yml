@@ -13,6 +13,8 @@ on:
       - 'scripts/ci_core_wheel_inventory.py'
       - 'scripts/test_ci_core_wheel_inventory.py'
       - 'scripts/ci-headless-core-witness.py'
+      - 'tests/headless_t3_witness.py'
+      - 'tests/headless_t3_packages.py'
       - '.github/workflows/core-install.yml'
 
 permissions:
@@ -25,7 +27,8 @@ concurrency:
 jobs:
   installed-core:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # B4 plus seven bounded T3 phases on 3.11; other versions retain smoke.
+    timeout-minutes: ${{ matrix.python-version == '3.11' && 35 || 15 }}
     strategy:
       fail-fast: false
       matrix:
