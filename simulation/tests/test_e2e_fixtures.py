@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import unittest
@@ -64,6 +65,32 @@ class E2EFixtureTests(unittest.TestCase):
             self.assertFalse((runtime / e2e_fixtures.MANIFEST_NAME).exists())
             self.assertFalse((runtime / "library").exists())
             self.assertFalse((runtime / "xdg").exists())
+
+    def test_prepare_stops_started_services_when_later_port_is_busy(self):
+        profile = e2e_fixtures.fixture_profile(e2e_fixtures.load_fixture("smoke"))
+        with tempfile.TemporaryDirectory() as runtime, socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            occupied_port = occupied.getsockname()[1]
+            with socket.socket() as available:
+                available.bind(("127.0.0.1", 0))
+                opds_port = available.getsockname()[1]
+            profile["services"]["opds"].update(port=opds_port, books_per_source=3)
+            profile["services"]["paris"]["port"] = occupied_port
+
+            with (
+                patch.dict(os.environ, {datasetctl.RUNTIME_ENV: runtime}),
+                patch.object(e2e_fixtures, "fixture_profile", return_value=profile),
+            ):
+                try:
+                    with self.assertRaisesRegex(datasetctl.DatasetError, "paris: port .* déjà utilisé"):
+                        e2e_fixtures.prepare_fixture("smoke")
+                    self.assertTrue((datasetctl.profile_runtime(profile) / "logs/opds.log").is_file())
+                    self.assertEqual(datasetctl.load_state(profile)["services"], {})
+                    self.assertFalse(datasetctl.port_in_use(opds_port))
+                    self.assertTrue(datasetctl.port_in_use(occupied_port))
+                finally:
+                    datasetctl.down(profile)
 
 
 if __name__ == "__main__":
