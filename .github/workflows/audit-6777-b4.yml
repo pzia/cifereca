@@ -1,0 +1,159 @@
+name: Audit 6777 B4 - installed headless Core (do not merge)
+on:
+  push:
+    branches: ['audit/6777-b4-20261208']
+    paths:
+      - '.github/workflows/audit-6777-b4.yml'
+      - '.github/audit/6777-headless-b4.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-6777-b4-exclusive
+  cancel-in-progress: false
+
+jobs:
+  qualification:
+    if: github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/audit/6777-b4-20261208' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      SOURCE_SHA: dcd05e7be76ece2da57190a99f75ac8e1ecb56c6
+      WITNESS_SHA256: 329e009c003ea42762c3dd07364a63c10f927c17a92ca9fbbc71edde80f9fe5c
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: audit
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/checkout@v5
+        with:
+          ref: dcd05e7be76ece2da57190a99f75ac8e1ecb56c6
+          path: source
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Verify source and B4 witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/6777-receipt"
+          mkdir -p "$receipt"
+          printf 'source_sha=%s\naudit_sha=%s\nrun_id=%s\n' "$SOURCE_SHA" "$GITHUB_SHA" "$GITHUB_RUN_ID" | tee "$receipt/provenance.txt"
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C audit rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C source status --porcelain --untracked-files=no)"
+          git -C source rev-parse 'HEAD^{tree}' | tee -a "$receipt/provenance.txt"
+          cp audit/.github/audit/6777-headless-b4.py "$receipt/6777-headless-b4.py"
+          test "$(wc -c < "$receipt/6777-headless-b4.py")" -eq 9161
+          printf '%s  %s\n' "$WITNESS_SHA256" "$receipt/6777-headless-b4.py" | sha256sum -c
+          python -m py_compile "$receipt/6777-headless-b4.py"
+          printf 'witness_sha256=%s\n' "$WITNESS_SHA256" >> "$receipt/provenance.txt"
+          printf 'Exact source and witness verified.\n' >> "$GITHUB_STEP_SUMMARY"
+      - name: Build and install exact wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/6777-receipt"
+          build="$RUNNER_TEMP/6777-build"
+          venv="$RUNNER_TEMP/6777-venv"
+          mkdir -p "$build"
+          python -m pip install 'setuptools>=69' wheel
+          (cd source && python -m pip wheel --no-deps --no-build-isolation . -w "$build")
+          shopt -s nullglob
+          wheels=("$build"/cifereca-*.whl)
+          test "${#wheels[@]}" -eq 1
+          sha256sum "${wheels[0]}" | tee "$receipt/wheel-sha256.txt"
+          python - "${wheels[0]}" <<'PY' | tee "$receipt/wheel-inventory.txt"
+          import sys
+          from zipfile import ZipFile
+          with ZipFile(sys.argv[1]) as wheel:
+              names = sorted(wheel.namelist())
+              print("\n".join(names))
+              functional = [n for n in names if n.startswith(("plugins/", "src/plugins/")) or
+                            (n.endswith("cifereca-plugin.json") and not n.startswith("cifereca/builtin_ui/"))]
+              print("functional package entries:", functional)
+              print("physical_absence=" + ("FAIL" if functional else "PASS"))
+          PY
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install "${wheels[0]}"
+          "$venv/bin/python" -m pip check | tee "$receipt/pip-check.txt"
+          cd "$RUNNER_TEMP"
+          env -i PATH="$venv/bin:/usr/bin:/bin" HOME="$RUNNER_TEMP" LANG=C.UTF-8 SOURCE_SHA="$SOURCE_SHA" "$venv/bin/python" -I - <<'PY' | tee "$receipt/runtime.txt"
+          import importlib.util
+          import os
+          import sys
+          import sqlite3
+          import apsw
+          import cifereca
+          from packaging.version import Version
+          from cifereca.startup_revision import build_identity
+          from pathlib import Path
+          ident = build_identity()
+          print("Python", sys.version)
+          print("APSW", apsw.apswversion(), "SQLite", apsw.sqlitelibversion(), sqlite3.sqlite_version)
+          print("Core", cifereca.__file__, ident)
+          assert Path(cifereca.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          assert ident["status"] == "known" and ident["commit_sha"] == os.environ["SOURCE_SHA"]
+          assert Version("3.54.0") <= Version(apsw.apswversion()) < Version("3.55")
+          assert importlib.util.find_spec("gi") is None
+          PY
+      - name: Run four isolated headless modes
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/6777-receipt"
+          venv="$RUNNER_TEMP/6777-venv"
+          scratch="$(mktemp -d "$RUNNER_TEMP/6777-modes.XXXXXX")"
+          cd "$scratch"
+          prefix=()
+          if sudo -n unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups --no-new-privs -- true; then
+            prefix=(sudo -n unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups --no-new-privs --)
+            printf 'network=OS network namespace + B4 Python audit hook\n' | tee "$receipt/network.txt"
+          else
+            printf 'network=Python audit hook only; OS network isolation unavailable\n' | tee "$receipt/network.txt"
+          fi
+          printf 'mode\texit\tstatus\n' > "$receipt/verdicts.tsv"
+          fail=0
+          if ! grep -Fx "physical_absence=PASS" "$receipt/wheel-inventory.txt" >/dev/null; then
+            printf 'Wheel physical absence not established: mode runs diagnostic only.\n' | tee "$receipt/packaging-status.txt"
+            fail=1
+          else
+            printf 'Wheel physical absence inventory PASS.\n' | tee "$receipt/packaging-status.txt"
+          fi
+          for mode in empty disabled inhibited nominal; do
+            printf '=== %s ===\n' "$mode"
+            set +e
+            "${prefix[@]}" env -i PATH="$venv/bin:/usr/bin:/bin" HOME="$scratch" LANG=C.UTF-8 TZ=UTC timeout 90s "$venv/bin/python" -I "$receipt/6777-headless-b4.py" "$mode" "$scratch/$mode" > "$receipt/$mode.log" 2>&1
+            rc=$?
+            set -e
+            cat "$receipt/$mode.log"
+            status=FAIL
+            if [ "$rc" -eq 0 ] && grep -F '"status": "PASS"' "$receipt/$mode.log" >/dev/null; then
+              status=PASS
+            else
+              fail=1
+            fi
+            printf '%s\t%s\t%s\n' "$mode" "$rc" "$status" | tee -a "$receipt/verdicts.tsv"
+          done
+          printf '\n### B4 verdicts (exact witness)\n\n' >> "$GITHUB_STEP_SUMMARY"
+          cat "$receipt/network.txt" "$receipt/packaging-status.txt" >> "$GITHUB_STEP_SUMMARY"
+          printf '\n```text\n' >> "$GITHUB_STEP_SUMMARY"
+          cat "$receipt/verdicts.tsv" >> "$GITHUB_STEP_SUMMARY"
+          printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+          exit "$fail"
+      - name: Upload bounded synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-6777-b4-receipt
+          path: |
+            ${{ runner.temp }}/6777-receipt/*.txt
+            ${{ runner.temp }}/6777-receipt/*.tsv
+            ${{ runner.temp }}/6777-receipt/*.log
+          if-no-files-found: warn
+          retention-days: 7
