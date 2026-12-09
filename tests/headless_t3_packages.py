@@ -160,6 +160,17 @@ def quarantine():
         assert core.library.attach_plugin_manager(original) == [AMB]
         assert sorted((r['identity_id'], r['credential_id']) for r in db.provider_connections()) == coords
         before = db.provider_connections()
+
+        def epochs():
+            return [
+                db.provider_connection_epoch(
+                    row['provider_id'], row['credential_id'], row['identity_id']
+                )
+                for row in before
+            ]
+
+        before_epochs = epochs()
+        assert all(type(epoch) is int and epoch > 0 for epoch in before_epochs)
         # Real loader, distinct store: validate the new manager before replacing
         # the working publication. This does not claim atomic manager.install rollback.
         alternative = PluginManager(headless=True, builtin_ui=False,
@@ -177,6 +188,7 @@ def quarantine():
             assert core.library._plugin_manager is original
             assert core.library.registry.get(AMB) is old
             assert db.provider_connections() == before
+            assert epochs() == before_epochs
             assert core.config.provider_accounts() == config_before
             assert original.packages.active_version(good.manifest.package.id) == '1.0.0'
             assert old.open_attempts == new.open_attempts == 0
@@ -190,6 +202,7 @@ def quarantine():
         assert core.library.registry.descriptors() == []
         assert original.packages.active_version(good.manifest.package.id) == '1.0.0'
         assert core.config.provider_accounts() == config_before
+        assert epochs() == before_epochs, 'quarantine rewrote connection epochs'
         assert db.provider_connections() == before  # quarantine does not erase historical bindings
         assert ledger(db) == [[], [], [], []]
         assert db.entitlements() == [] and db.acquisitions() == []

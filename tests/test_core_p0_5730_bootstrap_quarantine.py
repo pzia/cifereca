@@ -102,3 +102,28 @@ def test_descriptor_validation_rejects_second_credential_after_reconfiguration(t
     assert service.registry.get("synthetic").descriptor.max_accounts_per_identity == 2
     assert service._plugin_manager is original_manager
     assert len(storage.provider_connections()) == 2
+
+def test_last_provider_detach_preserves_quarantined_connection_epochs(tmp_path):
+    service, storage = host(tmp_path)
+    manager = SyntheticManager(SyntheticProvider("synthetic", 2))
+    assert service.attach_plugin_manager(manager) == ["synthetic"]
+    before = storage.provider_connections()
+    config_before = service.config.provider_accounts()
+    assert len(before) == 2
+
+    def epochs():
+        return [
+            storage.provider_connection_epoch(
+                row["provider_id"], row["credential_id"], row["identity_id"]
+            )
+            for row in before
+        ]
+
+    before_epochs = epochs()
+    assert all(type(epoch) is int and epoch > 0 for epoch in before_epochs)
+    manager.providers.clear()
+    assert service.attach_plugin_manager(manager) == []
+    assert service.registry.descriptors() == []
+    assert service.config.provider_accounts() == config_before
+    assert epochs() == before_epochs
+    assert storage.provider_connections() == before
