@@ -1029,7 +1029,7 @@ class LibraryService:
         # Reusable for legacy tests and migration hosts without service methods.
         LibraryService._project_configured_provider_connections(self)
 
-    def _project_configured_provider_connections(self, *, descriptors=()) -> None:
+    def _project_configured_provider_connections(self, *, descriptors=None) -> None:
         """Publish only account bindings admitted at the present plugin stage.
 
         Bootstrap has no descriptors. Ambiguous scopes stay in Config but
@@ -1049,9 +1049,11 @@ class LibraryService:
         )
         try:
             registry = getattr(self, "registry", None)
-            descriptors = tuple(descriptors) or (
+            # None means no future inventory supplied; an explicit empty
+            # inventory must never fall back to the retiring registry.
+            descriptors = (
                 tuple(registry.descriptors()) if registry is not None else ()
-            )
+            ) if descriptors is None else tuple(descriptors)
             if descriptors:
                 validate_provider_account_limits(
                     configured, descriptors,
