@@ -29,6 +29,49 @@ _FLAGS = (
 )
 
 
+def _pre_port(row) -> bool:
+    # #8185 shipped the native port in 1.2.38. Only older packages from
+    # that line have a supported wire projection without a declared port.
+    from packaging.version import Version
+    from .diagnostic_adept import PACKAGE_ID, PLUGIN_ID
+
+    return (row.package_id == PACKAGE_ID and row.plugin_id == PLUGIN_ID
+            and Version(row.package_version) < Version("1.2.38")
+            and Version(row.plugin_version) < Version("1.2.38"))
+
+
+def select_reader(library):
+    manager = library._plugin_manager
+    if manager is None:
+        # Legacy detached LibraryService hosts have only the old resolver.
+        # A stock unattached service refuses here. Never retry a managed read.
+        from .diagnostic_adept import PLUGIN_ID
+        return library._required_plugin_service(PLUGIN_ID), None, False
+    with manager._hold_transport("runtime.adapter") as revision:
+        rows = [row for row in manager.services("runtime.adapter")
+                if row.contract_id == "cifereca.runtime" and row.contract_version == "1"
+                and manager.status(row.plugin_id).state == "ready"
+                and ("runtime.status.read" in row.capabilities or _pre_port(row))]
+        if not rows or (len(rows) > 1 and rows[0].effective_priority == rows[1].effective_priority):
+            raise ValueError("runtime_status_unavailable")
+        row = rows[0]
+        receipt = (manager, library._http_attachment_epoch, revision)
+        return row.service, receipt, "runtime.status.read" in row.capabilities
+
+
+def current(library, receipt) -> bool:
+    """Check only the category epoch and attachment, without discovery or probes."""
+    if receipt is None:
+        return True
+    manager, attachment, revision = receipt
+    try:
+        with manager._hold_transport("runtime.adapter") as active:
+            return (library._plugin_manager is manager
+                    and library._http_attachment_epoch == attachment and active == revision)
+    except RuntimeError:
+        return False
+
+
 def unavailable_state() -> dict[str, object]:
     state = {
         "available": False,
@@ -141,12 +184,14 @@ def _project(snapshot: RuntimeStatusSnapshot) -> dict[str, object]:
     }
 
 
-def read(adapter: object, *, full: bool = False) -> dict[str, object]:
+def read(adapter: object, *, full: bool = False, native_required: bool = False) -> dict[str, object]:
     if adapter is None:
         return unavailable_state()
     # Do not downgrade an implemented but invalid native port to legacy.
     native = getattr_static(adapter, "runtime_status", _MISSING)
     if native is _MISSING:
+        if native_required:
+            return _invalid_state()
         return _read_legacy(adapter, full=full)
     try:
         reader = cast(RuntimeStatusReader, adapter)
