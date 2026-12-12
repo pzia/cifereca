@@ -1,6 +1,7 @@
 """Real Linux directory identity and transactional pseudo-reader binding."""
 from pathlib import Path
 import pytest
+from tests.test_http_plain_delivery import core
 from cifereca.identities import Identity
 from cifereca.storage import Storage
 from cifereca.core.device_usb_mount import observe_linux_usb_mount
@@ -38,17 +39,16 @@ def test_local_directory_binding_is_exclusive_and_replacement_refused(tmp_path):
 
 
 @pytest.mark.parametrize("target_naming", ["sha256", "source"])
-def test_pseudo_reader_real_copy_observe_remove_without_provider(tmp_path, monkeypatch, target_naming):
+def test_pseudo_reader_real_copy_observe_remove_without_provider(tmp_path, monkeypatch, target_naming, core):
     from hashlib import sha256
     from time import time
     from types import SimpleNamespace as NS
-    import runpy
+    from scripts.plugin_packaging import build_plugin_zip
     from cifereca.core import device_usb_execution_broker as broker
     from cifereca.core.device_usb_copy_admission import UsbCopyConsent
     from cifereca.core.device_usb_removal_review import UsbRemovalConsent
     from cifereca.core.device_usb_sync_engine import UsbSyncResult
     from cifereca.core.device_usb_operation_journal import SqliteUsbOperationJournal
-    from cifereca.plugin_api import USB_STAGE_CAPABILITY
     from tests.test_p1_2854_usb_dry_run_coordinator import epub_bytes
     import cifereca.paths as paths
 
@@ -96,11 +96,10 @@ def test_pseudo_reader_real_copy_observe_remove_without_provider(tmp_path, monke
         db.device_usb_directory_set(identity_id="alice", device_id="local-a",
                                     fingerprint=fingerprint, target_directory="Other")
     # Actual production storage.target service; no fake USB/mount or policy.
-    plugin_file = Path(__file__).resolve().parents[1] / "src/plugins/storage-usb/cifereca_storage_usb.py"
-    transport = runpy.run_path(str(plugin_file))["UsbMassStorageTarget"]()
-    entry = NS(plugin_id="storage.usb", registry_generation=5,
-               capabilities=(USB_STAGE_CAPABILITY,), service=transport)
-    manager = NS(registry_generation=5, services=lambda _: (entry,))
+    manager = core.plugins
+    manager.install(build_plugin_zip(Path(__file__).resolve().parents[1] / "src/plugins/storage-usb", tmp_path))
+    manager.activate()
+    assert manager.status("storage.usb").state == "ready"
     service = NS(current_identity=NS(identity_id="alice"), _account_context_epoch=3,
                  storage=db, config=NS(identities=lambda: [{"id": "alice"}, {"id": "bob"}]),
                  _plugin_manager=manager)

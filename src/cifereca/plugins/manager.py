@@ -145,8 +145,8 @@ class PluginManager:
     ) -> None:
         self._lifecycle_lock = RLock()
         self._transport_guarded = False
-        self._transport_epoch = 0
-        self._transport_signature = ()
+        self._transport_epochs = {"transport": 0, "storage.target": 0}
+        self._transport_signatures = dict.fromkeys(self._transport_epochs, ())
         self._before_plugin_retire = before_plugin_retire
         self._headless = bool(headless)
         self._builtin_ui = bool(builtin_ui) and not self._headless
@@ -171,19 +171,20 @@ class PluginManager:
 
     def _update_transport_epoch(self):
         # refresh/priority changes need not publish a registry generation.
-        signature = tuple(sorted(
-            (pid, r.descriptor.version, r.descriptor.package_id, r.descriptor.package_version,
-             tuple(r.descriptor.capabilities), r.effective_priority, id(r.service), id(r.instance))
-            for pid, r in self._records.items()
-            if r.descriptor.type == "transport" and r.enabled and r.state == "ready"
-            and r.service is not None
-        ))
-        if signature != self._transport_signature:
-            self._transport_epoch += 1
-            self._transport_signature = signature
+        for category in self._transport_epochs:
+            signature = tuple(sorted(
+                (pid, r.descriptor.version, r.descriptor.package_id, r.descriptor.package_version,
+                 tuple(r.descriptor.capabilities), r.effective_priority, id(r.service), id(r.instance))
+                for pid, r in self._records.items()
+                if r.descriptor.type == category and r.enabled and r.state == "ready"
+                and r.service is not None
+            ))
+            if signature != self._transport_signatures[category]:
+                self._transport_epochs[category] += 1
+                self._transport_signatures[category] = signature
 
     @contextmanager
-    def _hold_transport(self):
+    def _hold_transport(self, category="transport"):
         # Refuse reentry from a lifecycle callback, including on this RLock's owner.
         # CPython 3.11–3.13 RLock protocol used by threading.Condition.
         owned = getattr(self._lifecycle_lock, "_is_owned", None)
@@ -192,7 +193,7 @@ class PluginManager:
         try:
             self._transport_guarded = True
             try:
-                yield self._transport_epoch
+                yield self._transport_epochs[category]
             finally:
                 self._transport_guarded = False
         finally:
@@ -749,9 +750,9 @@ class PluginManager:
         self._diag("plugin activated", "ok", {"plugin": descriptor.id, "type": descriptor.type})
 
     def _deactivate_record(self, record: _RuntimeRecord) -> None:
-        if record.descriptor.type == "transport" and record.instance is not None:
+        if record.descriptor.type in self._transport_epochs and record.instance is not None:
             # Even an immediately republished singleton invalidates a receipt.
-            self._transport_epoch += 1
+            self._transport_epochs[record.descriptor.type] += 1
         if record.activation_brokers is not None:
             record.activation_brokers.close()
             record.activation_brokers = None
