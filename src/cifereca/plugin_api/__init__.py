@@ -12,6 +12,7 @@ from .catalogue_json import (
 from .digital_loan_availability import DigitalLoanAvailability, digital_loan_availability_lines
 from .consultation_capacity import (ConsultationCapacityView, DigitalCapacityAccountView, ConsultationCapacityReadBroker, UiConsultationCapacityHost, consultation_capacity_lines)
 from .usb_storage import USB_STAGE_CAPABILITY, UsbStorageStageWriter
+from .transfer_preparation import TRANSFER_PREPARATION, TransferFacts, TransferPreparer, TransferProposal
 from cifereca.document_classification import (
     DOCUMENT_CLASSIFICATION_CONTRACT, ClassificationEvidence,
     DocumentClassification, classification_for_search_result,
@@ -129,6 +130,7 @@ from .catalogue_xml import (
 )
 
 __all__ = [
+    "TRANSFER_PREPARATION", "TransferFacts", "TransferPreparer", "TransferProposal",
     "loan_inventory_trace_scope",
     "optional_admission_current",
     "HTTPX_TRANSPORT", "TraceHTTPTransport", "TraceAsyncHTTPTransport", "TraceHTTPClient", "TraceAsyncHTTPClient",
