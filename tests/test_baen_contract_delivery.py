@@ -300,3 +300,15 @@ def test_busy_source_does_not_wait(core, origin, tmp_path):
         with pytest.raises(ProviderConfigurationError, match="http_source_busy"):
             future.result(timeout=3)
     assert not origin[1] and not transport.seen
+
+
+@pytest.mark.parametrize("original", [False, True])
+def test_conflict_classification(core, origin, original):
+    configured(core, origin, original)
+    result = core.library.obtain_search_item(item("legacy"))
+    previous = result.path.read_bytes()
+    origin[2][DOWNLOAD] += b"revised"
+    with pytest.raises(ProviderError, match="^Baen : download_destination_conflict$"):
+        core.library.obtain_search_item(item("legacy"))
+    assert result.path.read_bytes() == previous
+    assert len(core.storage.placements()) == 1

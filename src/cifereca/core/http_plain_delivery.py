@@ -16,7 +16,7 @@ from typing import Callable, NamedTuple
 
 from ..artifact_publication import publish_artifact_file
 from ..artifact_inspection import inspect_artifact
-from ..plugin_api import AttentionRequired
+from ..plugin_api import AttentionRequired, Conflict
 from ..providers import ProviderConfigurationError
 from .source_context import source_context_epoch
 
@@ -225,8 +225,14 @@ class PublicDownloadBroker:
                          and source.get("expected_format") == "epub"
                          and source.get("redirect_policy") == "same_origin"
                          and source.get("overwrite") is False, "http_invalid_source")
-                result = _deliver(library, {"destination": path}, source, manager,
-                                  admission)
+                try:
+                    result = _deliver(library, {"destination": path}, source, manager, admission)
+                except ProviderConfigurationError as exc:
+                    # Preserve the public transport error even when Core
+                    # detects the conflict after inspecting staged bytes.
+                    if exc.args == ("http_destination_occupied",):
+                        raise Conflict("http_destination_occupied") from None
+                    raise
                 return Path(result["artifact"]["path"])
 
             return fetch
