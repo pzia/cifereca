@@ -369,9 +369,10 @@ class EbooksSession(ProviderSession):
     # without invoking any provider getter or network side effect.
     exact_catalogue_download_offer_required = True
 
-    def __init__(self,*,config,diagnostics,transport=None,**kw):
+    def __init__(self,*,config,diagnostics,transport=None,prepare_download=None,**kw):
         super().__init__(descriptor=DESCRIPTOR,**kw)
         self.transport=transport
+        self.prepare_download=prepare_download
         self.base_url=str(self.options.get('base_url') or BASE).rstrip('/')+'/'
         self.maximum=int(self.options.get('max_download_bytes',100*1024*1024))
         self.diagnostics=diagnostics
@@ -626,7 +627,10 @@ class EbooksSession(ProviderSession):
                 or (not opds_item and item.friendly_url
                     and detail != item.friendly_url)):
             raise ProviderCapabilityError('Ebooks libres et gratuits : invalid_catalog_link')
-        if self.transport is None: raise ProviderError('Ebooks libres et gratuits : transport.http indisponible')
+        fetch = (self.prepare_download(target_dir) if self.prepare_download is not None
+                 else getattr(self.transport, 'fetch', None))
+        if not callable(fetch):
+            raise ProviderError('Ebooks libres et gratuits : transport HTTP indisponible')
         d=Path(target_dir); d.mkdir(parents=True,exist_ok=True)
         dest=d/_public_epub_filename(item.title,item.download_url)
         headers={
@@ -644,14 +648,14 @@ class EbooksSession(ProviderSession):
             'max_redirects':2 if opds_item else None,
             'allowed_content_types':('application/epub+zip','application/zip','application/octet-stream'),
             'expected_format':'epub',
-            'overwrite':True,
+            'overwrite':self.prepare_download is None,
+            'redirect_policy':'same_origin',
         }
         if opds_item:
-            source['redirect_policy']='same_origin'
             source['classify_http_status']=True
         failure = None
         try:
-            dest = Path(self.transport.fetch(source, dest))
+            dest = Path(fetch(source, dest))
         except Cancelled:
             raise  # Cancellation is cooperative control flow, never a failed EPUB.
         except (TemporaryUnavailable, UnsupportedOperation, Conflict) as exc:
@@ -680,18 +684,18 @@ class EbooksSession(ProviderSession):
         return dest,(detail or item.download_url) if opds_item else (item.friendly_url or self.base_url)
 class Plugin(ProviderPlugin):
     descriptor=DESCRIPTOR
-    def __init__(self): self._sessions=[]; self.context=None; self.transport=None
+    def __init__(self): self._sessions=[]; self.context=None; self.prepare_download=None
     def activate(self,context):
-        self.context=context; self.transport=context.service('transport.http')
-        if self.transport is None: raise ProviderError('Ebooks libres et gratuits : transport.http requis')
+        self.context=context; self.prepare_download=context.broker('http.public_download')
+        if not callable(self.prepare_download): raise ProviderError('Ebooks libres et gratuits : transport HTTP requis')
         return self
     def deactivate(self):
         for session in self._sessions:
             try: session.close()
             except Exception: pass
-        self._sessions.clear(); self.transport=None; self.context=None
+        self._sessions.clear(); self.prepare_download=None; self.context=None
     def create_session(self,*,credential_id,label,credentials,options,config,storage,diagnostics):
-        session=EbooksSession(credential_id=credential_id,label=label,credentials=credentials,options=options,config=config,diagnostics=diagnostics,transport=self.transport); self._sessions.append(session); return session
+        session=EbooksSession(credential_id=credential_id,label=label,credentials=credentials,options=options,config=config,diagnostics=diagnostics,prepare_download=self.prepare_download); self._sessions.append(session); return session
 PLUGIN=Plugin()
 
 

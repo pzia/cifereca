@@ -1,0 +1,276 @@
+"""Public ebook consumers with installed ZIPs and HTTPX over loopback."""
+from contextlib import closing, contextmanager
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+from zipfile import ZipFile
+
+import httpx
+import pytest
+
+from cifereca.plugin_api import ProviderError
+from scripts.plugin_packaging import build_plugin_zip
+from tests.test_baen_contract_delivery import STREAM, epub, item
+from tests.test_http_plain_delivery import ALT, ORIGINAL, core, install
+
+ROOT = Path(__file__).resolve().parents[1] / "src/plugins"
+URLS = {
+    "gutenberg": "https://www.gutenberg.org/ebooks/1.epub",
+    "gallica": "https://gallica.bnf.fr/ark:/12148/synthetic",
+    "ebooksgratuits": "https://www.ebooksgratuits.com/downloads/book.epub",
+}
+ORIGIN = "transport.http.same_origin"
+
+
+def alternative(core, *, restricted=True, name=ALT):
+    doc = json.loads((ROOT / "transport-http/cifereca-plugin.json").read_text())
+    doc["package"].update(id="org.test." + name)
+    descriptor = doc["plugins"][0]
+    module = name.replace(".", "_")
+    descriptor.update(id=name, entrypoint=module + ":PLUGIN")
+    caps = descriptor["capabilities"]
+    if ORIGIN in caps:
+        caps.remove(ORIGIN)
+    if restricted:
+        caps.append(ORIGIN)
+    extra = f"""
+class PublicStream(Streaming):
+    def matches(self, source):
+        return source["url"] in {tuple(URLS.values())!r}
+
+PLUGIN = PublicStream()
+"""
+    path = core.config.path.parent / f"{module}.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("cifereca-plugin.json", json.dumps(doc))
+        archive.writestr(module + ".py", STREAM + extra)
+    core.plugins.install(path)
+    return core.plugins.service(name)
+
+
+def enable(core, provider):
+    pid = "provider." + provider
+    folder = ROOT / (provider if provider == "ebooksgratuits" else "provider-" + provider)
+    core.plugins.install(build_plugin_zip(folder, core.config.path.parent))
+    if provider == "gutenberg":
+        core.plugins.set_plugin_config(pid, {"contact": "test@example.invalid"})
+    core.plugins.set_enabled(pid, True)
+    core.plugins.activate()
+    core.library.attach_plugin_manager(core.plugins)
+    return core.plugins.status(pid)
+
+
+@pytest.mark.parametrize("provider", URLS)
+def test_alternate_package(core, provider):
+    alternative(core)
+    status = enable(core, provider)
+    assert status.state == "ready", status.reason
+    assert core.plugins.service(ORIGINAL) is None
+
+
+def test_redirect_policy_required(core):
+    alternative(core, restricted=False)
+    assert enable(core, "ebooksgratuits").state == "blocked"
+
+
+def session_for(core, provider):
+    status = enable(core, provider)
+    assert status.state == "ready", status.reason
+    return core.plugins.service(status.descriptor.id).create_session(
+        credential_id="__public__", label="", credentials={}, options={},
+        config=core.config, storage=core.storage, diagnostics=core.diagnostics,
+    )
+
+
+@contextmanager
+def local_origin(transport, row, content, *, outcome=None, mime="application/epub+zip"):
+    """Keep the request's original URL check and use a real loopback socket."""
+    calls = []
+
+    class Server(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls.append((self.path, self.headers))
+            self.send_response(500 if len(calls) == 2 and outcome == "error" else 200)
+            self.send_header("Content-Type", mime)
+            self.end_headers()
+            self.wfile.write(content if len(calls) == 1 else content + b"revised")
+
+    with HTTPServer(("127.0.0.1", 0), Server) as server:
+        def route(request):
+            assert request.method == "GET" and str(request.url) == row.download_url
+            request.url = httpx.URL(f"http://127.0.0.1:{server.server_port}/book")
+
+        transport.client.event_hooks["request"].append(route)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": .03})
+        worker.start()
+        try:
+            yield calls
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+@pytest.mark.parametrize("provider", URLS)
+@pytest.mark.parametrize("original", [True, False])
+@pytest.mark.parametrize("outcome", ["error", "different"])
+def test_preserve_file(core, tmp_path, provider, original, outcome):
+    transport = install(core, ORIGINAL, original=True) if original else alternative(core)
+    session = session_for(core, provider)
+    row = item()
+    row.source_provider = provider
+    row.download_url = URLS[provider]
+    row.friendly_url = None
+    dest = tmp_path / "target"
+    dest.mkdir()
+    content = epub()
+    with closing(session), local_origin(transport, row, content, outcome=outcome) as calls:
+        path, _ = session.download_direct(row, dest)
+        assert path.read_bytes() == content
+        witness = path.with_name(path.stem + "_1" + path.suffix) if provider == "gallica" else path
+        if provider == "gallica":
+            # Claim the serial selected by Gallica after its existence check.
+            transport.client.event_hooks["request"].append(lambda request: witness.write_bytes(content))
+        with pytest.raises(ProviderError):
+            session.download_direct(row, dest)
+        assert [path for path, _ in calls] == ["/book", "/book"]
+        assert witness.read_bytes() == content
+        assert path.read_bytes() == content
+        assert set(dest.iterdir()) == {path, witness}
+        assert not core.storage.entitlements() and not core.storage.artifacts()
+
+
+def test_selection_filters_policy_even_with_higher_priority(core, tmp_path):
+    weaker = alternative(core, restricted=False, name="transport.weaker")
+    delivery = alternative(core)
+    core.plugins.set_priority("transport.weaker", 500)
+    session = session_for(core, "ebooksgratuits")
+    row = item()
+    row.source_provider = "ebooksgratuits"
+    row.download_url = URLS[row.source_provider]
+    row.friendly_url = None
+
+    def stop(request):
+        raise httpx.ReadTimeout("stop before external HTTP")
+
+    for service in (weaker, delivery):
+        service.client.event_hooks["request"].append(stop)
+    try:
+        with pytest.raises(ProviderError):
+            session.download_direct(row, tmp_path)
+        assert not weaker.seen
+        assert len(delivery.seen) == 1
+        assert delivery.seen[0]["redirect_policy"] == "same_origin"
+    finally:
+        session.close()
+
+
+def test_gallica_pdf(core, tmp_path):
+    transport = alternative(core)
+    session = session_for(core, "gallica")
+    row = item()
+    row.source_provider = "gallica"
+    row.download_url = URLS["gallica"]
+    row.format = "PDF"
+    row.friendly_url = None
+    content = b"%PDF-1.4\n%%EOF"
+
+    with closing(session), local_origin(transport, row, content, mime="application/pdf"):
+        path, _ = session.download_direct(row, tmp_path)
+        assert path.suffix == ".pdf" and path.read_bytes() == content
+        assert transport.seen[0]["expected_format"] == "pdf"
+
+
+def test_contact_remains_mandatory(core):
+    alternative(core)
+    core.plugins.install(build_plugin_zip(ROOT / "provider-gutenberg", core.config.path.parent))
+    core.plugins.set_enabled("provider.gutenberg", True)
+    core.plugins.activate()
+    assert core.plugins.status("provider.gutenberg").state == "blocked"
+    assert core.plugins.service("provider.gutenberg") is None
+
+
+@pytest.mark.parametrize("provider", URLS)
+def test_cancel_before_stream(core, tmp_path, provider):
+    from cifereca.plugin_api import Cancelled
+
+    transport = alternative(core)
+    session = session_for(core, provider)
+    row = item()
+    row.source_provider = provider
+    row.download_url = URLS[provider]
+    row.friendly_url = None
+    marker = Cancelled("cancel")
+
+    def cancel(request):
+        raise marker
+
+    transport.client.event_hooks["request"].append(cancel)
+    dest = tmp_path / "out"
+    try:
+        with pytest.raises(Cancelled) as caught:
+            session.download_direct(row, dest)
+        assert caught.value is marker
+        assert len(transport.seen) == 1
+        assert not list(dest.iterdir())
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("provider", URLS)
+@pytest.mark.parametrize("original", [False, True])
+def test_configured_acquisition(core, provider, original):
+    core.config.set("providers.accounts", [dict(provider=provider, id="legacy", identity_id="test",
+                                               anonymous=True, enabled=True, credentials={}, options={})])
+    core.config.save()
+    transport = install(core, ORIGINAL, original=True) if original else alternative(core)
+    assert enable(core, provider).state == "ready"
+    core.library.connect_configured()
+    session = core.library._session_for_source(provider, "legacy")
+    assert session.connected and not session.accounts
+    row = item("legacy")
+    row.source_provider = provider
+    row.download_url = URLS[provider]
+    row.friendly_url = None
+    content = epub()
+    with local_origin(transport, row, content) as calls:
+        result = core.library.obtain_search_item(row)
+        assert result.path.read_bytes() == content
+        assert result.identity_id == "test" and result.artifact_id
+        placement = core.storage.placement_for_path(result.path)
+        assert placement["artifact_id"] == result.artifact_id
+        assert placement["provider_id"] == provider
+        assert len(calls) == 1
+        if provider == "gutenberg":
+            assert "test@example.invalid" in calls[0][1]["User-Agent"]
+        assert not core.storage.entitlements()
+        assert not core.storage.acquisitions(provider_id=provider)
+        with core.storage._connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM origin_links").fetchone()[0] == 0
+        assert dict(action_type="acquisition", outcome="success", count=1) in (
+            core.storage.action_event_counts(identity_id="test", since=0))
+
+
+@pytest.mark.parametrize("provider", URLS)
+def test_retired_transport_during_request(core, tmp_path, provider):
+    transport = alternative(core)
+    session = session_for(core, provider)
+    row = item()
+    row.source_provider = provider
+    row.download_url = URLS[provider]
+    row.friendly_url = None
+    content = epub()
+
+    def revoke(response):
+        # Leave the same effective priority at the end of the callback.
+        core.plugins.set_priority(ALT, 234)
+        core.plugins.set_priority(ALT, None)
+
+    transport.client.event_hooks["response"].append(revoke)
+    dest = tmp_path / "out"
+    with closing(session), local_origin(transport, row, content) as calls:
+        with pytest.raises(ProviderError):
+            session.download_direct(row, dest)
+        assert [path for path, _ in calls] == ["/book"] and len(transport.seen) == 1
+        assert not list(dest.iterdir())
+        assert not core.storage.placements() and not core.storage.artifacts()
