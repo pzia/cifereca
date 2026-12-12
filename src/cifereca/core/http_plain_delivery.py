@@ -1,0 +1,201 @@
+"""One physical HTTP plain delivery. No entitlement, ledger or runtime dispatch.
+
+Trusted, cooperating plugins. The caller supplies an existing parent. Even
+overwrite=True never replaces a file. Return an absolute path on success.
+"""
+from contextlib import contextmanager, ExitStack
+from hashlib import file_digest
+import logging
+import os
+from pathlib import Path
+import secrets
+import stat
+from types import MappingProxyType
+
+from ..artifact_publication import publish_artifact_file
+from ..artifact_inspection import inspect_artifact
+from ..plugin_api import AttentionRequired
+from ..providers import ProviderConfigurationError
+
+_LIMIT = 256 * 1024 * 1024
+_CAPS = {"transport.http", "transport.streaming", "transport.atomic"}
+_DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+
+
+def _require(condition, code):
+    if not condition:
+        raise ProviderConfigurationError(code)
+
+
+def _freeze(value):
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(map(_freeze, value))
+    _require(type(value) in (str, bool, int, float, type(None)), "http_invalid_source")
+    return value
+
+
+@contextmanager
+def _guard(library, manager, receipt=None):
+    # Lifecycle (nonblocking) -> attachment (leaf). Never acquire the
+    # virtual reconciliation lock, consult Storage or invoke a plugin here.
+    hold = getattr(manager, "_hold_transport", None)
+    _require(callable(hold), "http_manager_unavailable")
+    try:
+        with hold() as revision, library._http_attachment_lock:
+            _require(library._plugin_manager is manager and not library._http_delivering,
+                     "http_manager_changed")
+            current = (revision, library._http_attachment_epoch)
+            _require(receipt is None or current == receipt, "http_transport_revoked")
+            library._http_delivering = True
+            try:
+                yield current
+            finally:
+                library._http_delivering = False
+    except ProviderConfigurationError:
+        raise
+    except RuntimeError as exc:
+        raise ProviderConfigurationError("http_lifecycle_busy") from exc
+
+
+def _select(library, manager, source):
+    with _guard(library, manager) as receipt:
+        candidates = [
+            row for row in manager.services("transport")
+            if row.contract_id == "cifereca.transport" and row.contract_version == "1"
+            and _CAPS.issubset(row.capabilities)
+            and manager.status(row.plugin_id).state == "ready"
+        ]
+    accepted = []
+    for row in candidates:
+        matches = getattr(row.service, "matches", None)
+        fetch = getattr(row.service, "fetch", None)
+        _require(callable(matches) and callable(fetch), "http_transport_invalid")
+        with _guard(library, manager, receipt):
+            _require(manager.service(row.plugin_id) is row.service, "http_transport_revoked")
+        match = matches(source)
+        _require(type(match) is bool, "http_match_invalid")
+        if match:
+            accepted.append((row, fetch))
+    if not accepted:
+        raise AttentionRequired("Le transport HTTP refuse cette source.", code="http_source_not_supported")
+    priority = max(row.effective_priority for row, _ in accepted)
+    winners = [fetch for row, fetch in accepted if row.effective_priority == priority]
+    _require(len(winners) == 1, "http_transport_ambiguous")
+    return receipt, winners[0]
+
+
+def _stamp(directory, name, limit):
+    try:
+        s = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    _require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1, "http_file_alias")
+    _require(0 < s.st_size <= limit, "http_size_invalid")
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+def _digest(stack, directory, name, stamp):
+    # Pin the inode until after the final namespace check and handoff.
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    stream = stack.enter_context(os.fdopen(fd, "rb"))
+    info = os.fstat(fd)
+    _require((info.st_dev, info.st_ino) == stamp[:2], "http_file_changed")
+    return file_digest(stream, "sha256").hexdigest()
+
+
+def _same_dir(path, fd):
+    try:
+        return path.resolve(strict=True) == path and os.path.samestat(path.lstat(), os.fstat(fd))
+    except (OSError, RuntimeError):
+        # A missing parent or a symlink loop also invalidates cleanup authority.
+        return False
+
+
+@contextmanager
+def _staging(parent, directory):
+    name = ".http-" + secrets.token_hex(16)
+    stage = parent / name
+    os.mkdir(name, 0o700, dir_fd=directory)
+    fd = None
+
+    def witnessed():
+        return fd is not None and _same_dir(parent, directory) and _same_dir(stage, fd)
+
+    def cleanup():
+        if not witnessed():
+            return False
+        entries = os.listdir(fd)
+        if entries == ["payload"]:
+            os.unlink("payload", dir_fd=fd)
+        if os.listdir(fd) or not witnessed():
+            return False
+        os.rmdir(name, dir_fd=directory)
+        return True
+
+    try:
+        fd = os.open(name, _DIR, dir_fd=directory)
+        _require(witnessed(), "http_stage_changed")
+        yield stage / "payload", fd, witnessed
+    finally:
+        try:
+            removed = cleanup()
+        except OSError:
+            removed = False
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if not removed:
+            logging.getLogger(__name__).warning("http_staging_residue_retained")
+
+
+def deliver(library, request, source, proof):
+    limit = source.get("max_bytes", _LIMIT)
+    _require(type(limit) is int and 0 < limit <= _LIMIT, "http_limit_invalid")
+    expected = str(request.get("format") or source.get("expected_format") or "").casefold()
+    _require(not source.get("expected_format") or str(source["expected_format"]).casefold() == expected,
+             "http_format_conflict")
+    frozen = _freeze(dict(source, headers=dict(source.get("headers") or {}), protection=proof,
+                          expected_format=expected, max_bytes=limit))
+    path = Path(request.get("destination") or "")
+    _require(path.name and ".." not in path.parts and "\x00" not in str(path), "http_destination_invalid")
+    path = path.absolute()
+    parent = path.parent
+    manager = library._plugin_manager
+    with ExitStack() as stack:
+        try:
+            directory = os.open(parent, _DIR)
+            stack.callback(os.close, directory)
+            _require(_same_dir(parent, directory), "http_parent_changed")
+            before = _stamp(directory, path.name, limit)
+        except OSError as exc:
+            raise ProviderConfigurationError("http_destination_invalid") from exc
+        receipt, fetch = _select(library, manager, frozen)
+        staged, fd, witnessed = stack.enter_context(_staging(parent, directory))
+        with _guard(library, manager, receipt):
+            _require(witnessed(), "http_stage_changed")
+        result = fetch(frozen, staged)
+        _require(isinstance(result, Path) and result == staged, "http_result_invalid")
+        with _guard(library, manager, receipt):
+            _require(witnessed(), "http_stage_changed")
+        stamp = _stamp(fd, staged.name, limit)
+        _require(stamp is not None, "http_result_missing")
+        inspected = inspect_artifact(staged, expected)
+        _require(inspected.valid and inspected.media_format in {"pdf", "epub"}, "http_artifact_invalid")
+        if inspected.protected is True:
+            raise AttentionRequired("Artefact HTTP protégé.", code="http_artifact_protected")
+        digest = _digest(stack, fd, staged.name, stamp)
+        if before:
+            _require(_digest(stack, directory, path.name, before) == digest, "http_destination_occupied")
+        with _guard(library, manager, receipt):
+            _require(witnessed() and _stamp(fd, staged.name, limit) == stamp
+                     and _stamp(directory, path.name, limit) == before, "http_delivery_changed")
+            if before is None:
+                try:
+                    publish_artifact_file(staged, path, overwrite=False, accept_identical=False)
+                except FileExistsError as exc:
+                    raise ProviderConfigurationError("http_destination_occupied") from exc
+        return {"ok": True, "operation": "download", "source": {"type": "http"},
+                "artifact": {"path": str(path), "format": inspected.media_format,
+                             "drm": "none", "size": stamp[2], "sha256": digest}}

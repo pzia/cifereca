@@ -109,7 +109,12 @@ def _serialize_lifecycle(method):
     @wraps(method)
     def call(self, *args, **kwargs):
         with self._lifecycle_lock:
-            return method(self, *args, **kwargs)
+            if self._transport_guarded:
+                raise RuntimeError("http_delivery_in_progress")
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._update_transport_epoch()
     return call
 
 
@@ -139,6 +144,9 @@ class PluginManager:
         before_plugin_retire: Callable[[frozenset[str]], None] | None = None,
     ) -> None:
         self._lifecycle_lock = RLock()
+        self._transport_guarded = False
+        self._transport_epoch = 0
+        self._transport_signature = ()
         self._before_plugin_retire = before_plugin_retire
         self._headless = bool(headless)
         self._builtin_ui = bool(builtin_ui) and not self._headless
@@ -160,6 +168,35 @@ class PluginManager:
         self._records: dict[str, _RuntimeRecord] = {}
         self._load_errors: list[str] = []
         self._import_roots: set[str] = set()
+
+    def _update_transport_epoch(self):
+        # refresh/priority changes need not publish a registry generation.
+        signature = tuple(sorted(
+            (pid, r.descriptor.version, r.descriptor.package_id, r.descriptor.package_version,
+             tuple(r.descriptor.capabilities), r.effective_priority, id(r.service), id(r.instance))
+            for pid, r in self._records.items()
+            if r.descriptor.type == "transport" and r.enabled and r.state == "ready"
+            and r.service is not None
+        ))
+        if signature != self._transport_signature:
+            self._transport_epoch += 1
+            self._transport_signature = signature
+
+    @contextmanager
+    def _hold_transport(self):
+        # Refuse reentry from a lifecycle callback, including on this RLock's owner.
+        # CPython 3.11–3.13 RLock protocol used by threading.Condition.
+        owned = getattr(self._lifecycle_lock, "_is_owned", None)
+        if not callable(owned) or owned() or not self._lifecycle_lock.acquire(blocking=False):
+            raise RuntimeError("http_lifecycle_busy")
+        try:
+            self._transport_guarded = True
+            try:
+                yield self._transport_epoch
+            finally:
+                self._transport_guarded = False
+        finally:
+            self._lifecycle_lock.release()
 
     @contextmanager
     def hold_descriptive_lifecycle(self):
@@ -712,6 +749,9 @@ class PluginManager:
         self._diag("plugin activated", "ok", {"plugin": descriptor.id, "type": descriptor.type})
 
     def _deactivate_record(self, record: _RuntimeRecord) -> None:
+        if record.descriptor.type == "transport" and record.instance is not None:
+            # Even an immediately republished singleton invalidates a receipt.
+            self._transport_epoch += 1
         if record.activation_brokers is not None:
             record.activation_brokers.close()
             record.activation_brokers = None

@@ -182,6 +182,9 @@ class LibraryService:
         self.last_bookings: list[Booking] = []
         self.last_search: list[SearchResult] = []
         self.last_search_warnings: list[str] = []
+        self._http_attachment_lock = RLock()
+        self._http_attachment_epoch = 0
+        self._http_delivering = False
         self._plugin_manager: Any | None = None
         self._provider_plugin_ids: dict[str, str] = {}
         self._virtual_parent_by_provider: dict[str, str] = {}
@@ -2937,39 +2940,9 @@ class LibraryService:
             raise ProviderConfigurationError("Recette d'acquisition sans source")
         source_type = str(source.get("type") or "").lower()
         if source_type == "http":
-            transport = self._required_plugin_service("transport.http")
-            destination = Path(str(request.get("destination") or ""))
-            if not destination.name:
-                raise ProviderConfigurationError("Recette HTTP sans destination")
-            # Core owns the DRM/handling boundary. The transport receives the
-            # original source plus a normalized proof of the policy decision.
+            from .core.http_plain_delivery import deliver
             proof = self._http_plain_transport_proof(request, source)
-            fetch_source = dict(source)
-            fetch_source["protection"] = proof
-            fetch_source["headers"] = dict(source.get("headers") or {})
-            if request.get("format") and not fetch_source.get("expected_format"):
-                fetch_source["expected_format"] = str(request.get("format") or "").casefold()
-            matches = getattr(transport, "matches", None)
-            if callable(matches) and not matches(fetch_source):
-                raise AttentionRequired("Le transport HTTP refuse cette source.", code="http_source_not_supported")
-            path = Path(transport.fetch(fetch_source, destination))
-            inspected = inspect_artifact(path)
-            if not inspected.valid:
-                raise ProviderConfigurationError(f"Artefact HTTP invalide: {inspected.reason or 'format inconnu'}")
-            if inspected.protected is True:
-                path.unlink(missing_ok=True)
-                raise AttentionRequired(
-                    "Le téléchargement HTTP contient encore une protection DRM.",
-                    code="http_artifact_protected",
-                )
-            return {
-                "ok": True, "operation": "download",
-                "artifact": {
-                    "path": str(path), "format": inspected.media_format or str(request.get("format") or ""),
-                    "drm": "none", "size": path.stat().st_size, "sha256": sha256_file(path),
-                },
-                "source": {"type": "http"},
-            }
+            return deliver(self, request, source, proof)
         if source_type == "acsm":
             return dict(self._required_plugin_service("drm.ade").execute(request))
         # Provider runtime recipes are not Core-owned named dispatches.

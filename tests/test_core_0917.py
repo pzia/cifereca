@@ -81,8 +81,18 @@ class Core0917(unittest.TestCase):
         observed=inspect_artifact(path)
         self.assertTrue(observed.protected or not observed.valid)
     def http(self,source,extra=None):
-        self.service._plugin_manager=object();transport=NS(fetch=Mock(),matches=Mock(return_value=True))
-        self.service._required_plugin_service=Mock(return_value=transport)
+        from cifereca.core import CiferecaCore
+        from .test_http_plain_delivery import install
+        if not hasattr(self, "transport"):
+            self.config.save()
+            core = CiferecaCore.open(config_path=self.config.path,
+                                     database_path=self.base / "transport.db", builtin_ui=False)
+            self.addCleanup(core.close)
+            self.transport = install(core)
+            self.service.attach_plugin_manager(core.plugins)
+        transport = self.transport
+        transport.matches = Mock(return_value=True)
+        transport.fetch = Mock()
         request={'source':{'type':'http','url':'https://example.org/book',**source},'destination':str(self.base/'book.epub'),**(extra or {})}
         return request,transport
     def test_http_rejects_explicit_unknown_and_protected_drm_before_fetch(self):
@@ -100,7 +110,10 @@ class Core0917(unittest.TestCase):
         transport.fetch.assert_not_called()
     def test_http_preserves_declared_policy_and_signed_source(self):
         path=self.book('old');request,transport=self.http({'drm':'SignedNoDrm','handling':'http_plain','headers':{'x-header':'v'}})
-        transport.fetch.return_value=path
+        def deliver(source, destination):
+            destination.write_bytes(path.read_bytes())
+            return destination
+        transport.fetch.side_effect = deliver
         result=self.service.execute_acquisition_request(request)
         self.assertTrue(result['ok']);source=transport.fetch.call_args.args[0]
         self.assertEqual(source['drm'],'SignedNoDrm');self.assertEqual(source['handling'],'http_plain');self.assertEqual(source['headers'],{'x-header':'v'})
@@ -112,7 +125,10 @@ class Core0917(unittest.TestCase):
         transport.fetch.assert_not_called()
     def test_http_accepts_structured_unprotected_attestation(self):
         path=self.book('old');request,transport=self.http({'handling':'http_plain','drm':{'protected':False,'family':'none'}})
-        transport.fetch.return_value=path
+        def deliver(source, destination):
+            destination.write_bytes(path.read_bytes())
+            return destination
+        transport.fetch.side_effect = deliver
         self.assertTrue(self.service.execute_acquisition_request(request)['ok'])
         self.assertFalse(transport.fetch.call_args.args[0]['protection']['protected'])
     def test_http_respects_transport_refusal(self):
