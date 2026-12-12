@@ -371,6 +371,14 @@ def check_nominal_local(core, receipt):
     assert not violations, violations
 
 
+def requires_http(descriptor):
+    return any(dep.plugin == 'transport.http' for dep in descriptor.requires) or any(
+        req.mode == 'required' and req.category == 'transport'
+        and req.contract == 'cifereca.transport' and 'transport.http' in req.capabilities
+        for req in descriptor.requires_contracts
+    )
+
+
 def nominal():
     receipt = json.loads((root / 't3-synthetic-receipt.json').read_text())
     store = PackageStore(root / 'plugins' / 'packages')
@@ -430,7 +438,7 @@ def nominal():
         else:
             raise AssertionError('disabled transport admitted')
         for s in core.plugins.statuses():
-            if any(dep.plugin == 'transport.http' for dep in s.descriptor.requires):
+            if requires_http(s.descriptor):
                 assert s.state not in ('ready', 'degraded'), s.descriptor.id
         check_nominal_local(core, receipt)
         inventory = {p: v for p, (v, _) in expected.items()}
@@ -454,7 +462,7 @@ def nominal_reopen():
             if s.descriptor.type.startswith('ui.'):
                 assert s.reason == 'headless_ui_excluded' and not s.enabled
                 assert core.plugins.service(s.descriptor.id) is None
-            if any(dep.plugin == 'transport.http' for dep in s.descriptor.requires):
+            if requires_http(s.descriptor):
                 assert s.state not in ('ready', 'degraded')
         check_nominal_local(core, receipt)
 
