@@ -559,3 +559,93 @@ def test_protected_epub_rejected_even_when_transport_accepts(core, recipe):
         execute(core, recipe)
     assert exc.value.code == "http_artifact_protected"
     assert not Path(recipe["destination"]).exists()
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+def test_destination_changed_during_match_prevents_fetch(core, recipe, occupied):
+    service = install(core)
+    path = Path(recipe["destination"])
+    if occupied:
+        path.write_bytes(PDF)
+
+    def collision(source):
+        if occupied:
+            path.unlink()
+        else:
+            path.write_bytes(PDF)
+        return True
+
+    service.matches = collision
+    with pytest.raises(ProviderConfigurationError, match="http_delivery_changed"):
+        execute(core, recipe)
+    assert service.calls == 0
+    assert path.exists() is not occupied
+    if not occupied:
+        assert path.read_bytes() == PDF
+
+
+@pytest.mark.parametrize("phase", ["inspection", "hash", "published"])
+def test_cleanup_preserves_replaced_payload(core, recipe, tmp_path, monkeypatch, caplog, phase):
+    from cifereca.core import http_plain_delivery as delivery
+
+    install(core)
+    path = Path(recipe["destination"])
+    foreign = tmp_path / "foreign"
+    foreign.write_bytes(b"belongs to another operation")
+    inode = foreign.stat().st_ino
+    function = {"inspection": "inspect_artifact", "hash": "_digest",
+                "published": "publish_artifact_file"}[phase]
+    original = getattr(delivery, function)
+
+    def replace_payload(*args, **kwargs):
+        result = original(*args, **kwargs)
+        foreign.replace(next(tmp_path.glob(".http-*/payload")))
+        return result
+
+    monkeypatch.setattr(delivery, function, replace_payload)
+    if phase == "published":
+        assert execute(core, recipe)["ok"]
+        assert path.read_bytes() == PDF
+    else:
+        refused(core, recipe)
+    retained = list(tmp_path.glob(".http-*/payload"))
+    assert len(retained) == 1
+    assert retained[0].stat().st_ino == inode
+    assert retained[0].read_bytes() == b"belongs to another operation"
+    assert "http_staging_residue_retained" in caplog.text
+
+
+def test_destination_removed_during_fetch_is_localized(core, recipe):
+    service = install(core)
+    path = Path(recipe["destination"])
+    path.write_bytes(PDF)
+    fetch = service.fetch
+
+    def remove(source, destination):
+        path.unlink()
+        return fetch(source, destination)
+
+    service.fetch = remove
+    with pytest.raises(ProviderConfigurationError, match="http_delivery_changed"):
+        execute(core, recipe)
+    assert service.calls == 1
+    assert not path.exists()
+
+
+def test_cleanup_after_failed_pin_retains_foreign_inode(core, recipe, tmp_path, monkeypatch):
+    from cifereca.core import http_plain_delivery as delivery
+
+    install(core)
+    other = tmp_path / "replacement"
+    other.write_bytes(b"foreign")
+    pin = delivery._pin
+
+    def replace_before_open(*args):
+        other.replace(next(tmp_path.glob(".http-*/payload")))
+        return pin(*args)
+
+    monkeypatch.setattr(delivery, "_pin", replace_before_open)
+    with pytest.raises(ProviderConfigurationError, match="http_file_changed"):
+        execute(core, recipe)
+    assert not Path(recipe["destination"]).exists()
+    assert [p.read_bytes() for p in tmp_path.glob(".http-*/payload")] == [b"foreign"]

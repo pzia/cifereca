@@ -96,12 +96,19 @@ def _stamp(directory, name, limit):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
-def _digest(stack, directory, name, stamp):
+def _pin(stack, directory, name, stamp):
     # Pin the inode until after the final namespace check and handoff.
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as exc:
+        raise ProviderConfigurationError("http_file_unavailable") from exc
     stream = stack.enter_context(os.fdopen(fd, "rb"))
     info = os.fstat(fd)
     _require((info.st_dev, info.st_ino) == stamp[:2], "http_file_changed")
+    return stream
+
+
+def _digest(stream):
     return file_digest(stream, "sha256").hexdigest()
 
 
@@ -114,11 +121,18 @@ def _same_dir(path, fd):
 
 
 @contextmanager
-def _staging(parent, directory):
+def _staging(parent, directory, files):
     name = ".http-" + secrets.token_hex(16)
     stage = parent / name
     os.mkdir(name, 0o700, dir_fd=directory)
     fd = None
+    payload_identity = None
+
+    def pin_payload(stamp):
+        nonlocal payload_identity
+        # A failed open must not restore permission to unlink by name.
+        payload_identity = stamp[:2]
+        return _pin(files, fd, "payload", stamp)
 
     def witnessed():
         return fd is not None and _same_dir(parent, directory) and _same_dir(stage, fd)
@@ -128,6 +142,12 @@ def _staging(parent, directory):
             return False
         entries = os.listdir(fd)
         if entries == ["payload"]:
+            # Publication may have added a hard link. Compare inode identity,
+            # not link count or ctime. Keep a replacement even on success.
+            if payload_identity is not None:
+                current = os.stat("payload", dir_fd=fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != payload_identity:
+                    return False
             os.unlink("payload", dir_fd=fd)
         if os.listdir(fd) or not witnessed():
             return False
@@ -137,7 +157,7 @@ def _staging(parent, directory):
     try:
         fd = os.open(name, _DIR, dir_fd=directory)
         _require(witnessed(), "http_stage_changed")
-        yield stage / "payload", fd, witnessed
+        yield stage / "payload", fd, witnessed, pin_payload
     finally:
         try:
             removed = cleanup()
@@ -171,23 +191,29 @@ def deliver(library, request, source, proof):
             before = _stamp(directory, path.name, limit)
         except OSError as exc:
             raise ProviderConfigurationError("http_destination_invalid") from exc
+        # Staging cleanup runs before closing either file descriptor.
+        files = stack.enter_context(ExitStack())
+        existing = _pin(files, directory, path.name, before) if before else None
         receipt, fetch = _select(library, manager, frozen)
-        staged, fd, witnessed = stack.enter_context(_staging(parent, directory))
+        staged, fd, witnessed, pin_payload = stack.enter_context(_staging(parent, directory, files))
         with _guard(library, manager, receipt):
             _require(witnessed(), "http_stage_changed")
+            _require(_stamp(directory, path.name, limit) == before, "http_delivery_changed")
         result = fetch(frozen, staged)
         _require(isinstance(result, Path) and result == staged, "http_result_invalid")
         with _guard(library, manager, receipt):
             _require(witnessed(), "http_stage_changed")
+            _require(_stamp(directory, path.name, limit) == before, "http_delivery_changed")
         stamp = _stamp(fd, staged.name, limit)
         _require(stamp is not None, "http_result_missing")
+        payload = pin_payload(stamp)
         inspected = inspect_artifact(staged, expected)
         _require(inspected.valid and inspected.media_format in {"pdf", "epub"}, "http_artifact_invalid")
         if inspected.protected is True:
             raise AttentionRequired("Artefact HTTP protégé.", code="http_artifact_protected")
-        digest = _digest(stack, fd, staged.name, stamp)
-        if before:
-            _require(_digest(stack, directory, path.name, before) == digest, "http_destination_occupied")
+        digest = _digest(payload)
+        if existing is not None:
+            _require(_digest(existing) == digest, "http_destination_occupied")
         with _guard(library, manager, receipt):
             _require(witnessed() and _stamp(fd, staged.name, limit) == stamp
                      and _stamp(directory, path.name, limit) == before, "http_delivery_changed")
