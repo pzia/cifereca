@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..locking import InterProcessLock
+from ..plugin_api.usb_storage import USB_STAGE_CAPABILITY
 from .device_usb_copy_admission import UsbCopyConsent
 from .device_usb_dry_run import UsbDryRun, inspect_usb_dry_run
 from .device_usb_mount import LinuxUsbMount, observe_linux_usb_mount
@@ -22,6 +23,43 @@ from .device_usb_preview import UsbPreviewRow
 from .device_usb_removal_review import UsbRemovalConsent
 from .device_usb_sync_engine import UsbSyncResult, synchronize_usb_reader
 from .library_audit_roots import configured_identity_roots
+
+
+def _pin_writer(service, manager, generation, confirmations):
+    # Removals have no staging step. Preserve the historical argument for
+    # that route only, without requiring or looking up any installed service.
+    if not any(type(c) is UsbCopyConsent for c in confirmations):
+        return "storage.usb", lambda: None
+
+    try:
+        with manager._hold_transport("storage.target") as revision:
+            attachment = getattr(service, "_http_attachment_epoch", 0)
+            rows = [
+                row for row in manager.services("storage.target")
+                if row.registry_generation == generation
+                and row.contract_id == "cifereca.storage" and row.contract_version == "1"
+                and USB_STAGE_CAPABILITY in row.capabilities
+                and manager.status(row.plugin_id).state == "ready"
+            ]
+            if not rows or (len(rows) > 1 and rows[0].effective_priority == rows[1].effective_priority):
+                raise ValueError("reader_delta_storage_unavailable")
+            # Manager.services is sorted by decreasing effective priority.
+            selected = rows[0]
+        if not callable(getattr(selected.service, "write_usb_stage", None)):
+            raise ValueError("reader_delta_storage_unavailable")
+    except Exception as exc:
+        raise ValueError("reader_delta_storage_unavailable") from exc
+
+    def check_writer():
+        with manager._hold_transport("storage.target") as current:
+            if (current != revision or manager.registry_generation != generation
+                    or getattr(service, "_plugin_manager", None) is not manager
+                    or getattr(service, "_http_attachment_epoch", 0) != attachment
+                    or manager.service(selected.plugin_id) is not selected.service):
+                raise ValueError("reader_delta_storage_revoked")
+
+    check_writer()
+    return selected.plugin_id, check_writer
 
 
 @dataclass(frozen=True, slots=True)
@@ -604,11 +642,13 @@ class ReaderUsbExecutionBrokerImpl:
 
         if not current() or not self._current(scope):
             raise ValueError("reader_delta_scope_revoked")
+        plugin_id, check_writer = _pin_writer(service, manager, generation, confirmed.values())
         lock, used = Lock(), [False]
 
         def check():
             if cancelled is not None and cancelled():
                 raise RuntimeError("reader_delta_cancelled")
+            check_writer()
             if (not all(c.confirmed_at <= int(time.time()) < c.expires_at
                         for c in confirmed.values())
                     or not self._mount_attested(scope, mountpoint,
@@ -633,7 +673,7 @@ class ReaderUsbExecutionBrokerImpl:
                         storage=storage, identity_id=identity_id, device_id=device_id,
                         identity_root=scope.identity_root, mountpoint=mountpoint,
                         lock_root=lock_root, current_profile=profile,
-                        plugin_manager=manager, plugin_id="storage.usb",
+                        plugin_manager=manager, plugin_id=plugin_id,
                         registry_generation=generation, confirmations=confirmed,
                         rights={}, policy_verifier=None, check_cancelled=check,
                         exact_delta=True, cancelled=cancelled, progress=progress,
@@ -680,6 +720,14 @@ class ReaderUsbExecutionBrokerImpl:
                                    mount_key=mount_key):
             return blocked
         try:
+            manager = getattr(self.service, "_plugin_manager", None)
+            generation = getattr(manager, "registry_generation", -1)
+            plugin_id, check_writer = _pin_writer(self.service, manager, generation, (confirmation,))
+            def check_scope():
+                if check_cancelled is not None:
+                    check_cancelled()
+                check_writer()
+
             storage = self.service.storage
             placed = storage.device_placement_get(scope.device_id, confirmation.artifact_id)
             if (type(placed) is not dict
@@ -721,30 +769,26 @@ class ReaderUsbExecutionBrokerImpl:
                 # after physical inode verification. The admitted route
                 # checks durable scope/mount; the historical direct API
                 # retains its original active-profile/cancellation fence.
-                if check_cancelled is not None:
-                    check_cancelled()
+                check_scope()
                 if not scope_current():
                     raise ValueError("usb_reader_scope_revoked")
-                if check_cancelled is not None:
-                    check_cancelled()
+                check_scope()
                 return scope.identity_id, scope.identity_root, scope.epoch
 
-            if check_cancelled is not None:
-                check_cancelled()
+            check_scope()
             from ..paths import state_dir
-            manager = getattr(self.service, "_plugin_manager", None)
             with InterProcessLock(state_dir(create=False) / "usb" / "sync.lock"):
                 result = synchronize_usb_reader(
                     storage=storage, identity_id=scope.identity_id,
                     device_id=scope.device_id, identity_root=scope.identity_root,
                     mountpoint=mountpoint, lock_root=state_dir(create=False) / "usb",
                     current_profile=current_profile,
-                    plugin_manager=manager, plugin_id="storage.usb",
-                    registry_generation=getattr(manager, "registry_generation", -1),
+                    plugin_manager=manager, plugin_id=plugin_id,
+                    registry_generation=generation,
                     confirmations={confirmation.artifact_id: confirmation},
                     rights={}, policy_verifier=None,
                     artifact_id=confirmation.artifact_id,
-                    check_cancelled=check_cancelled,
+                    check_cancelled=check_scope,
                 )
             return result if type(result) is UsbSyncResult else blocked
         except Exception:
