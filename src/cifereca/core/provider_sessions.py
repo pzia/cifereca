@@ -21,6 +21,9 @@ from .public_provider_diagnostics import (
 
 def attach_plugin_manager(self, manager: Any) -> list[str]:
     """Attach Plugin API services, preferring external providers/runtimes when ready."""
+    with self._http_attachment_lock:
+        if self._http_delivering:
+            raise ProviderConfigurationError("http_delivery_in_progress")
     # Candidate discovery and cardinality preflight are read-only. Do not
     # replace a working manager or cancel its subscriptions on a rejection.
     attached: list[str] = []
@@ -79,7 +82,13 @@ def attach_plugin_manager(self, manager: Any) -> list[str]:
             self._unbind_virtual_subscriptions()
         self._virtual_collection_closed = False
         provider_activation.direct_publication(self, manager, candidates)
-        self._plugin_manager = manager
+        # Leaf lock: no Storage, lifecycle calls or callbacks while held.
+        with self._http_attachment_lock:
+            if self._http_delivering:
+                raise ProviderConfigurationError("http_delivery_in_progress")
+            if self._plugin_manager is not manager:
+                self._http_attachment_epoch += 1
+                self._plugin_manager = manager
     attached.extend(service.descriptor.id for _, service, _ in candidates)
     attached.extend(self.refresh_virtual_collections())
     binder = getattr(manager, "subscribe_services", None)
