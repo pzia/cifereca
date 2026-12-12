@@ -154,7 +154,7 @@ séparé sous `download_url` et n'est jamais construit depuis le titre
 ou l'ID de l'entrée.
 
 Pour l'acquisition **explicitement déclenchée**, la notice publique
-est envoyée au **même broker `transport.http`** que la recherche : le
+est remise au transport HTTP sélectionné par le Core. Le
 plugin autorise au maximum **deux redirections** sous une nouvelle
 politique `redirect_policy=same_origin` imposée à chaque saut par
 Transport HTTP **1.0.5**. Une cible d'une autre origine, un downgrade
@@ -165,9 +165,15 @@ donne des codes stables et expurgés `auth_required`, `access_denied`,
 Les fournisseurs qui ne demandent pas cette politique conservent
 leur comportement historique.
 
-La version **0.1.21 dépend de Transport HTTP >=1.0.5** pour éviter
-qu'un ancien broker suive des redirections sans appliquer la
-restriction d'origine. Depuis une notice OPDS sans fiche HTML,
+Depuis la version 0.1.33, la dépendance nominative introduite en 0.1.21
+est remplacée par le contrat `cifereca.transport` de version 1 avec les
+capacités `transport.http`, `transport.streaming`, `transport.atomic` et
+`transport.http.same_origin`. Cette dernière impose au transport de
+contrôler chaque redirection et de refuser un changement d’origine avant
+la requête suivante. Transport HTTP la déclare à partir de 1.0.7.
+Une implémentation qui ne la déclare pas reste exclue même si elle est
+prioritaire. Le broker `http.public_download` refuse de remplacer un
+fichier différent. Depuis une notice OPDS sans fiche HTML,
 l'origine de fichier retournée après téléchargement est la **vraie URL
 EPUB qualifiée**, jamais le flux XML ni une page générique inventée.
 Les limites globales d'acquisitions **5/min et 50/jour/personne**

@@ -21,6 +21,7 @@ from cifereca.plugin_api import (
 
 from cifereca.plugin_api import (
     Account,
+    Cancelled,
     AcquisitionOffer,
     ItemDetail,
     ProviderCapabilities,
@@ -318,10 +319,11 @@ class GutenbergSession(ProviderSession):
     beyond the requested page or crawls the catalog.
     """
 
-    def __init__(self, *, config: Any, diagnostics: Any, transport: Any = None, **kwargs: Any) -> None:
+    def __init__(self, *, config: Any, diagnostics: Any, transport: Any = None, prepare_download=None, **kwargs: Any) -> None:
         super().__init__(descriptor=DESCRIPTOR, **kwargs)
         self.diagnostics = diagnostics
         self.transport = transport
+        self.prepare_download = prepare_download
         timeout = float(
             self.options.get("timeout_seconds")
             or (
@@ -1187,8 +1189,10 @@ class GutenbergSession(ProviderSession):
 
     def download_direct(self, item: SearchResult, target_dir: Path) -> tuple[Path, str]:
         self._require_contact()
-        if self.transport is None:
-            raise ProviderConfigurationError("Project Gutenberg : transport.http indisponible")
+        fetch = (self.prepare_download(target_dir) if self.prepare_download is not None
+                 else getattr(self.transport, "fetch", None))
+        if not callable(fetch):
+            raise ProviderConfigurationError("Project Gutenberg : transport HTTP indisponible")
         offer = self.acquisition_offers(item)[0]
         url = str(offer.source.get("url") or "")
         started = time.perf_counter()
@@ -1200,9 +1204,11 @@ class GutenbergSession(ProviderSession):
         filename = f"{self._safe_name(item.title)[:145]}_{self._safe_name(item.record_id)[:20]}.epub"
         path = target_dir / filename
         try:
-            path = Path(self.transport.fetch(dict(offer.source), path))
+            source = dict(offer.source, overwrite=False, redirect_policy="same_origin")
+            path = Path(fetch(source, path))
+        except Cancelled:
+            raise
         except Exception as exc:
-            path.unlink(missing_ok=True)
             _LOG.warning(
                 "TRACE gutenberg download failed record_id=%s exception=%s dt_ms=%s error=%s",
                 item.record_id, type(exc).__name__, int((time.perf_counter() - started) * 1000), exc,
@@ -1229,13 +1235,13 @@ class GutenbergPlugin(ProviderPlugin):
 
     def __init__(self) -> None:
         self._plugin_config: dict[str, Any] = {}
-        self._transport = None
+        self._prepare_download = None
 
     def activate(self, context: Any) -> "GutenbergPlugin":
         self._plugin_config = dict(getattr(context, "config", {}) or {})
-        self._transport = context.service("transport.http")
-        if self._transport is None:
-            raise ProviderConfigurationError("Project Gutenberg : transport.http requis")
+        self._prepare_download = context.broker("http.public_download")
+        if not callable(self._prepare_download):
+            raise ProviderConfigurationError("Project Gutenberg : transport HTTP requis")
         return self
 
     def create_session(
@@ -1258,7 +1264,7 @@ class GutenbergPlugin(ProviderPlugin):
             options=merged_options,
             config=config,
             diagnostics=diagnostics,
-            transport=self._transport,
+            prepare_download=self._prepare_download,
         )
 
 

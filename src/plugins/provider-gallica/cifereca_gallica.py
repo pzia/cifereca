@@ -209,10 +209,11 @@ class _RecoveredAudioRows(list):
 class GallicaSession(ProviderSession):
     """Session anonyme Gallica, EPUB + documents sonores du domaine public."""
 
-    def __init__(self, *, config: Any, diagnostics: Any, transport: Any = None, **kwargs: Any) -> None:
+    def __init__(self, *, config: Any, diagnostics: Any, transport: Any = None, prepare_download=None, **kwargs: Any) -> None:
         super().__init__(descriptor=DESCRIPTOR, **kwargs)
         self.diagnostics = diagnostics
         self.transport = transport
+        self.prepare_download = prepare_download
         timeout = float(self.options.get("timeout_seconds") or self.options.get("request_timeout_seconds") or (config.request_timeout_seconds("gallica", self.credential_id) if hasattr(config, "request_timeout_seconds") else config.get("request_timeout_seconds", 25)))
         self.epub_search_url = str(self.options.get("epub_search_url") or EPUB_SEARCH)
         self.max_download_bytes = int(self.options.get("max_download_bytes") or 100 * 1024 * 1024)
@@ -1072,12 +1073,36 @@ class GallicaSession(ProviderSession):
     def _safe_name(value: str, fallback: str = "gallica") -> str:
         return sanitize_filename_component(value, fallback)
 
+    @staticmethod
+    def _standalone_ebook(fetch, source, path):
+        from tempfile import mkdtemp
+        from os.path import samestat
+        from cifereca.plugin_api import publish_artifact_file
+
+        stage = Path(mkdtemp(dir=path.parent, prefix=".gallica-"))
+        identity = stage.stat()
+        candidate = stage / path.name
+        try:
+            if Path(fetch(source, candidate)) != candidate or not samestat(stage.lstat(), identity):
+                raise ProviderError("Gallica : destination inattendue")
+            publish_artifact_file(candidate, path, overwrite=False)
+        finally:
+            try:
+                if samestat(stage.lstat(), identity):
+                    candidate.unlink(missing_ok=True)
+                    stage.rmdir()
+            except OSError:
+                # Leave any unknown entries untouched.
+                pass
+
     def _download_ebook(self, item: SearchResult, target_dir: Path) -> tuple[Path, str]:
         url = _public_url(str(item.download_url or "").strip())
         if not url:
             raise ProviderError("Gallica : aucun lien de téléchargement attesté")
-        if self.transport is None:
-            raise ProviderError("Gallica : transport.http indisponible")
+        fetch = (self.prepare_download(target_dir) if self.prepare_download is not None
+                 else getattr(self.transport, "fetch", None))
+        if not callable(fetch):
+            raise ProviderError("Gallica : transport HTTP indisponible")
         fmt = str(item.format or "").upper()
         if fmt not in {"EPUB", "PDF"}:
             raise ProviderError("Gallica : format numérique non pris en charge")
@@ -1106,14 +1131,18 @@ class GallicaSession(ProviderSession):
             "expected_format": fmt.casefold(),
         }
         try:
-            path = Path(self.transport.fetch(source, path))
+            source.update(overwrite=False, redirect_policy="same_origin")
+            if self.prepare_download is None:
+                # A standalone 1.x transport can leave a partial on failure.
+                # Give it only a private candidate, never the final filename.
+                self._standalone_ebook(fetch, source, path)
+            else:
+                path = Path(fetch(source, path))
         except Cancelled:
             # The caller explicitly aborted the transfer: preserve the
             # control-flow signal instead of reporting a failed provider.
-            path.unlink(missing_ok=True)
             raise
         except Exception as exc:
-            path.unlink(missing_ok=True)
             if isinstance(exc, ProviderError):
                 raise
             raise ProviderError(f"Gallica : téléchargement numérique indisponible ({exc})") from exc
@@ -1197,9 +1226,9 @@ class GallicaPlugin(ProviderPlugin):
 
     def activate(self, context):
         self._configuration = dict(context.config)
-        self._transport = context.service("transport.http")
-        if self._transport is None:
-            raise ProviderError("Gallica : transport.http requis")
+        self._prepare_download = context.broker("http.public_download")
+        if not callable(self._prepare_download):
+            raise ProviderError("Gallica : transport HTTP requis")
         return self
     @staticmethod
     def parse_feed(content: bytes, base_url: str) -> list[dict[str, object]]:
@@ -1233,7 +1262,7 @@ class GallicaPlugin(ProviderPlugin):
         return GallicaSession(
             credential_id=credential_id, label=label, credentials=credentials,
             options={**getattr(self, "_configuration", {}), **options}, config=config, diagnostics=diagnostics,
-            transport=self._transport,
+            prepare_download=self._prepare_download,
         )
 
 

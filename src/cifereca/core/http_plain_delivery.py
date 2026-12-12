@@ -21,7 +21,7 @@ from ..providers import ProviderConfigurationError
 from .source_context import source_context_epoch
 
 _LIMIT = 256 * 1024 * 1024
-_CAPS = {"transport.http", "transport.streaming", "transport.atomic"}
+_CAPS = frozenset({"transport.http", "transport.streaming", "transport.atomic"})
 _DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 
 
@@ -81,12 +81,12 @@ def _guard(library, manager, receipt=None, *, activation=None):
         raise ProviderConfigurationError("http_lifecycle_busy") from exc
 
 
-def _select(library, manager, source, admission):
+def _select(library, manager, source, admission, capabilities):
     with _guard(library, manager, admission) as receipt:
         candidates = [
             row for row in manager.services("transport")
             if row.contract_id == "cifereca.transport" and row.contract_version == "1"
-            and _CAPS.issubset(row.capabilities)
+            and capabilities.issubset(row.capabilities)
             and manager.status(row.plugin_id).state == "ready"
         ]
     accepted = []
@@ -215,6 +215,13 @@ class PublicDownloadBroker:
                          and any(pid == plugin_id and service is provider
                                  for pid, service, _ in library._attached_direct_providers.values()),
                          "http_provider_revoked")
+                # The ready provider may require a stricter transport than
+                # another installed consumer. Enforce it at selection too.
+                capabilities = set(_CAPS)
+                for req in manager.status(plugin_id).descriptor.requires_contracts:
+                    if (req.category == "transport" and req.contract == "cifereca.transport"
+                            and req.mode == "required"):
+                        capabilities.update(req.capabilities)
             used = Lock()
 
             def fetch(source, destination):
@@ -222,11 +229,12 @@ class PublicDownloadBroker:
                 path = Path(destination).absolute()
                 _require(path.parent == parent, "http_destination_invalid")
                 _require(not {"handling", "drm", "protection"} & source.keys()
-                         and source.get("expected_format") == "epub"
+                         and source.get("expected_format") in ("epub", "pdf")
                          and source.get("redirect_policy") == "same_origin"
                          and source.get("overwrite") is False, "http_invalid_source")
                 try:
-                    result = _deliver(library, {"destination": path}, source, manager, admission)
+                    result = _deliver(library, {"destination": path}, source, manager,
+                                      admission, capabilities)
                 except ProviderConfigurationError as exc:
                     # Preserve the public transport error even when Core
                     # detects the conflict after inspecting staged bytes.
@@ -244,7 +252,7 @@ def deliver(library, request, source, proof):
     return _deliver(library, request, dict(source, protection=proof), library._plugin_manager)
 
 
-def _deliver(library, request, source, manager, admission=None):
+def _deliver(library, request, source, manager, admission=None, capabilities=_CAPS):
     limit = source.get("max_bytes", _LIMIT)
     _require(type(limit) is int and 0 < limit <= _LIMIT, "http_limit_invalid")
     expected = str(request.get("format") or source.get("expected_format") or "").casefold()
@@ -267,7 +275,7 @@ def _deliver(library, request, source, manager, admission=None):
         # Staging cleanup runs before closing either file descriptor.
         files = stack.enter_context(ExitStack())
         existing = _pin(files, directory, path.name, before) if before else None
-        receipt, fetch = _select(library, manager, frozen, admission)
+        receipt, fetch = _select(library, manager, frozen, admission, capabilities)
         staged, fd, witnessed, pin_payload = stack.enter_context(_staging(parent, directory, files))
         with _guard(library, manager, receipt):
             _require(witnessed(), "http_stage_changed")
