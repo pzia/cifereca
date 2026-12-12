@@ -402,8 +402,8 @@ def _baen_download_failure(error):
 
 DESCRIPTOR=ProviderDescriptor(id='baen',display_name='Baen',description='Baen Free Library et catalogue de livres électroniques.',state='ready',capabilities=ProviderCapabilities(search=True,holdings=True,direct_download=True),search_capabilities=ProviderSearchCapabilities(fields=('all',),scopes=('all','digital'),pagination='page',page_size=None,max_pages=MAX_REQUESTED_PAGES,notes=('Seul le champ général est exposé ; le filtrage serveur de la requête reste non qualifié. Aucun champ spécialisé attesté.','Taille non uniforme : 20 produits par page JSON de catégorie observée, 50 demandé par la recherche texte historique non qualifiée. Pagination serveur non attestée ; résultats toujours partiels.',)),homepage=BASE,notes=('Couverture de recherche publique non qualifiée ; achats et bibliothèque privée hors périmètre.',))
 class BaenSession(ProviderSession):
-    def __init__(self,*,config,diagnostics,transport=None,**kw):
-        super().__init__(descriptor=DESCRIPTOR,**kw); self.transport=transport; self.client=HTTPX_TRANSPORT.client(producer="provider.baen",timeout=float(self.options.get('timeout_seconds',30)),follow_redirects=False,trust_env=False,headers={'Accept-Language':'en-US,en;q=0.8'}); self.maximum=int(self.options.get('max_download_bytes',100*1024*1024)); self.page_size=50
+    def __init__(self,*,config,diagnostics,transport=None,prepare_download=None,**kw):
+        super().__init__(descriptor=DESCRIPTOR,**kw); self.transport=transport; self.prepare_download=prepare_download; self.client=HTTPX_TRANSPORT.client(producer="provider.baen",timeout=float(self.options.get('timeout_seconds',30)),follow_redirects=False,trust_env=False,headers={'Accept-Language':'en-US,en;q=0.8'}); self.maximum=int(self.options.get('max_download_bytes',100*1024*1024)); self.page_size=50
     def connect(self):
         # Baen Free Library has no authenticated reader inventory. Retain
         # any installed explicit connection coordinates for configuration
@@ -631,6 +631,9 @@ class BaenSession(ProviderSession):
             raise ProviderCapabilityError('Baen : untrusted_item_scope')
         if not _public_baen_product_url(item.friendly_url):
             raise ProviderCapabilityError('Baen : untrusted_url')
+        # Pin the activation and transport generation before the product GET.
+        fetch = (self.prepare_download(target_dir) if self.prepare_download is not None
+                 else getattr(self.transport, 'fetch', None))
         try:
             r=self.client.get(item.friendly_url)
             _reject_redirect(r)
@@ -652,7 +655,7 @@ class BaenSession(ProviderSession):
             # by trying an arbitrary "Download" endpoint. A later user
             # action after an independently observed EPUB offer is required.
             raise ProviderError('Baen : aucun lien EPUB public explicite sur cette fiche')
-        if self.transport is None: raise ProviderError('Baen : transport.http indisponible')
+        if not callable(fetch): raise ProviderError('Baen : transport HTTP indisponible')
         d=Path(target_dir);d.mkdir(parents=True,exist_ok=True)
         dest=d/_public_epub_filename(item.title,item.friendly_url)
         source={
@@ -672,7 +675,7 @@ class BaenSession(ProviderSession):
         }
         failure = None
         try:
-            dest = Path(self.transport.fetch(source, dest))
+            dest = Path(fetch(source, dest))
         except Cancelled:
             # A user cancellation is not a failed download, and must retain
             # its cooperative control-flow semantics.
@@ -687,16 +690,16 @@ class BaenSession(ProviderSession):
         return dest,item.friendly_url
 class Plugin(ProviderPlugin):
     descriptor=DESCRIPTOR
-    def __init__(self): self._sessions=[]; self.context=None; self.transport=None
+    def __init__(self): self._sessions=[]; self.context=None; self.prepare_download=None
     def activate(self,context):
-        self.context=context; self.transport=context.service('transport.http')
-        if self.transport is None: raise ProviderError('Baen : transport.http requis')
+        self.context=context; self.prepare_download=context.broker('http.public_download')
+        if not callable(self.prepare_download): raise ProviderError('Baen : transport HTTP requis')
         return self
     def deactivate(self):
         for session in self._sessions:
             try: session.close()
             except Exception: pass
-        self._sessions.clear(); self.transport=None; self.context=None
+        self._sessions.clear(); self.prepare_download=None; self.context=None
     def create_session(self,*,credential_id,label,credentials,options,config,storage,diagnostics):
-        session=BaenSession(credential_id=credential_id,label=label,credentials=credentials,options=options,config=config,diagnostics=diagnostics,transport=self.transport); self._sessions.append(session); return session
+        session=BaenSession(credential_id=credential_id,label=label,credentials=credentials,options=options,config=config,diagnostics=diagnostics,prepare_download=self.prepare_download); self._sessions.append(session); return session
 PLUGIN=Plugin()

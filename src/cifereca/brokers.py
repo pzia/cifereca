@@ -2126,6 +2126,7 @@ class LibraryNamingBrokerImpl:
 
 def build_public_brokers(service: Any, *, task_admission=None) -> dict[str, object]:
     from .http_trace import HTTPX_TRANSPORT
+    from .core.http_plain_delivery import PublicDownloadBroker
     from .core.library_audit_broker import LibraryReconciliationReadBrokerImpl
     from .core.device_usb_execution_broker import ReaderUsbExecutionBrokerImpl
     artifact_execution = ArtifactExecutionBrokerImpl(service)
@@ -2141,6 +2142,7 @@ def build_public_brokers(service: Any, *, task_admission=None) -> dict[str, obje
         "adept.loans": AdeptLoanBrokerImpl(service),
         "diagnostics": DiagnosticsBrokerFactory(service),
         "httpx": HTTPX_TRANSPORT,
+        "http.public_download": PublicDownloadBroker(service),
         "library.naming": LibraryNamingBrokerImpl(service),
         "artifact.execution": artifact_execution,
         "library.read": LibraryReadBrokerImpl(service),

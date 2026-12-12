@@ -10,12 +10,15 @@ import os
 from pathlib import Path
 import secrets
 import stat
+from threading import Lock
 from types import MappingProxyType
+from typing import Callable, NamedTuple
 
 from ..artifact_publication import publish_artifact_file
 from ..artifact_inspection import inspect_artifact
-from ..plugin_api import AttentionRequired
+from ..plugin_api import AttentionRequired, Conflict
 from ..providers import ProviderConfigurationError
+from .source_context import source_context_epoch
 
 _LIMIT = 256 * 1024 * 1024
 _CAPS = {"transport.http", "transport.streaming", "transport.atomic"}
@@ -36,17 +39,36 @@ def _freeze(value):
     return value
 
 
+class _Receipt(NamedTuple):
+    revision: int
+    attachment: int
+    activation: Callable[[], bool] | None
+    source_epoch: int | None
+
+
 @contextmanager
-def _guard(library, manager, receipt=None):
-    # Lifecycle (nonblocking) -> attachment (leaf). Never acquire the
+def _guard(library, manager, receipt=None, *, activation=None):
+    # Nonblocking lifecycle -> optional nonblocking source -> attachment. Never acquire the
     # virtual reconciliation lock, consult Storage or invoke a plugin here.
     hold = getattr(manager, "_hold_transport", None)
     _require(callable(hold), "http_manager_unavailable")
     try:
-        with hold() as revision, library._http_attachment_lock:
+        with hold() as revision, ExitStack() as locks:
+            if receipt is not None:
+                activation = receipt.activation
+            if activation is not None:
+                lock = library._source_context_lock
+                _require(not lock._is_owned() and lock.acquire(blocking=False), "http_source_busy")
+                locks.callback(lock.release)
+                # The manager's activation token only reads a threading.Event.
+                _require(activation(), "http_provider_revoked")
+            locks.enter_context(library._http_attachment_lock)
             _require(library._plugin_manager is manager and not library._http_delivering,
                      "http_manager_changed")
-            current = (revision, library._http_attachment_epoch)
+            current = _Receipt(
+                revision, library._http_attachment_epoch, activation,
+                source_context_epoch(library) if activation is not None else None,
+            )
             _require(receipt is None or current == receipt, "http_transport_revoked")
             library._http_delivering = True
             try:
@@ -59,8 +81,8 @@ def _guard(library, manager, receipt=None):
         raise ProviderConfigurationError("http_lifecycle_busy") from exc
 
 
-def _select(library, manager, source):
-    with _guard(library, manager) as receipt:
+def _select(library, manager, source, admission):
+    with _guard(library, manager, admission) as receipt:
         candidates = [
             row for row in manager.services("transport")
             if row.contract_id == "cifereca.transport" and row.contract_version == "1"
@@ -170,19 +192,70 @@ def _staging(parent, directory, files):
             logging.getLogger(__name__).warning("http_staging_residue_retained")
 
 
+class PublicDownloadBroker:
+    """Bind the existing direct-provider transfer to one activation and offer.
+
+    No entitlement or inferred DRM attestation. The provider owns offer
+    provenance. Core inspects the actual bytes before any publication.
+    """
+
+    def __init__(self, library):
+        self._library = library
+
+    def for_activation(self, plugin_id, *, current):
+        library = self._library
+
+        def prepare(target_dir):
+            parent = Path(target_dir).absolute()
+            manager = library._plugin_manager
+            with _guard(library, manager, activation=current) as admission:
+                provider = manager.service(plugin_id)
+                _require(provider is not None and manager.status(plugin_id).state == "ready"
+                         and library._direct_provider_manager is manager
+                         and any(pid == plugin_id and service is provider
+                                 for pid, service, _ in library._attached_direct_providers.values()),
+                         "http_provider_revoked")
+            used = Lock()
+
+            def fetch(source, destination):
+                _require(used.acquire(blocking=False), "http_offer_consumed")
+                path = Path(destination).absolute()
+                _require(path.parent == parent, "http_destination_invalid")
+                _require(not {"handling", "drm", "protection"} & source.keys()
+                         and source.get("expected_format") == "epub"
+                         and source.get("redirect_policy") == "same_origin"
+                         and source.get("overwrite") is False, "http_invalid_source")
+                try:
+                    result = _deliver(library, {"destination": path}, source, manager, admission)
+                except ProviderConfigurationError as exc:
+                    # Preserve the public transport error even when Core
+                    # detects the conflict after inspecting staged bytes.
+                    if exc.args == ("http_destination_occupied",):
+                        raise Conflict("http_destination_occupied") from None
+                    raise
+                return Path(result["artifact"]["path"])
+
+            return fetch
+
+        return prepare
+
+
 def deliver(library, request, source, proof):
+    return _deliver(library, request, dict(source, protection=proof), library._plugin_manager)
+
+
+def _deliver(library, request, source, manager, admission=None):
     limit = source.get("max_bytes", _LIMIT)
     _require(type(limit) is int and 0 < limit <= _LIMIT, "http_limit_invalid")
     expected = str(request.get("format") or source.get("expected_format") or "").casefold()
     _require(not source.get("expected_format") or str(source["expected_format"]).casefold() == expected,
              "http_format_conflict")
-    frozen = _freeze(dict(source, headers=dict(source.get("headers") or {}), protection=proof,
+    frozen = _freeze(dict(source, headers=dict(source.get("headers") or {}),
                           expected_format=expected, max_bytes=limit))
     path = Path(request.get("destination") or "")
     _require(path.name and ".." not in path.parts and "\x00" not in str(path), "http_destination_invalid")
     path = path.absolute()
     parent = path.parent
-    manager = library._plugin_manager
     with ExitStack() as stack:
         try:
             directory = os.open(parent, _DIR)
@@ -194,7 +267,7 @@ def deliver(library, request, source, proof):
         # Staging cleanup runs before closing either file descriptor.
         files = stack.enter_context(ExitStack())
         existing = _pin(files, directory, path.name, before) if before else None
-        receipt, fetch = _select(library, manager, frozen)
+        receipt, fetch = _select(library, manager, frozen, admission)
         staged, fd, witnessed, pin_payload = stack.enter_context(_staging(parent, directory, files))
         with _guard(library, manager, receipt):
             _require(witnessed(), "http_stage_changed")
