@@ -12,6 +12,7 @@ from pathlib import Path
 from time import time
 from zipfile import ZipFile
 
+import pytest
 from PIL import Image
 
 from cifereca.core.device_usb_copy_admission import UsbCopyConsent
@@ -49,7 +50,10 @@ def epub(path):
         z.writestr("image.jpg", data.getvalue())
 
 
-def test_illustrated(core, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "case", ("copy", "revoked", "stale", "tampered", "other_profile", "cancel")
+)
+def test_illustrated(core, tmp_path, monkeypatch, case):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     service, db, plugins = core.library, core.storage, core.plugins
     for folder in ["epub_optimizer", "storage-usb"]:
@@ -109,7 +113,8 @@ def test_illustrated(core, tmp_path, monkeypatch):
         replace(facts, size_bytes=True),
     ]:
         assert reader.prepare_transfer(invalid) is None
-    review = prepare_transfer(service, **scope)
+    cancelled = []
+    review = prepare_transfer(service, **scope, cancelled=lambda: bool(cancelled))
     assert len(review.options) == 1, review
     choice = review.choose(review.options[0])
     assert choice.plugin_id == NAME
@@ -124,8 +129,24 @@ def test_illustrated(core, tmp_path, monkeypatch):
         ref, choice.capability_id, PROFILE, identity_id="test", placement_id=pid
     )
     execute = core.brokers["artifact.execution"]
-    op = execute.admit_transform(request, transformer_plugin_id=choice.plugin_id)
-    task = core.brokers["tasks"].submit(op, kind="library")
+    assert choice.reuse_artifact_id is None
+    if case in ("revoked", "stale", "cancel"):
+        if case == "revoked":
+            plugins.set_enabled(NAME, False)
+            plugins.set_enabled(NAME, True)
+        elif case == "cancel":
+            cancelled.append(True)
+        else:
+            source.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="stale"):
+            review.submit_variant(choice)
+        assert not db.artifact_variants(source_artifact_id=aid)
+        assert not list(target.iterdir())
+        assert db.device_placement_get("test-reader", aid) is None
+        return
+    task = review.submit_variant(choice)
+    with pytest.raises(ValueError, match="consumed"):
+        review.submit_variant(choice)
     variant = task.result(timeout=30)
     assert 0 < variant.size_bytes < len(raw)
     assert source.read_bytes() == raw
@@ -135,7 +156,34 @@ def test_illustrated(core, tmp_path, monkeypatch):
     assert sha256(content).hexdigest() == variant.sha256
     assert not list(target.iterdir())
     before = Path(vp["path"]).stat()
-    cached = execute.admit_transform(request, transformer_plugin_id=choice.plugin_id)()
+    reuse = prepare_transfer(service, **scope)
+    (reuse_choice,) = reuse.options
+    assert reuse_choice.reuse_artifact_id == variant.artifact_id
+    if case in ("tampered", "other_profile"):
+        if case == "tampered":
+            Path(vp["path"]).write_bytes(b"changed")
+            with pytest.raises(ValueError, match="variant_unverified"):
+                reuse.submit_variant(reuse_choice).result(timeout=30)
+            assert Path(vp["path"]).read_bytes() == b"changed"
+            invalid = prepare_transfer(service, **scope)
+            assert not invalid.options
+            assert invalid.failures == ((NAME, "variant_unverified"),)
+        else:
+            other = prepare_transfer(
+                service, **dict(scope, profile_plugin_id="device.profile.xteink-x3")
+            )
+            assert other.options[0].reuse_artifact_id is None
+            with pytest.raises(ValueError):
+                other.submit_variant(reuse_choice)
+        assert source.read_bytes() == raw
+        assert not list(target.iterdir())
+        assert db.device_placement_get("test-reader", variant.artifact_id) is None
+        return
+    cached = reuse.submit_variant(reuse_choice).result(timeout=30)
+    assert (
+        execute.admit_transform(request, transformer_plugin_id=choice.plugin_id)().sha256
+        == variant.sha256
+    )
     assert cached.sha256 == variant.sha256
     after = Path(vp["path"]).stat()
     assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)

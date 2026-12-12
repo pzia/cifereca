@@ -14,6 +14,7 @@ from .device_usb_local_source import attest_local_usb_source
 from .device_usb_reader_formats import declared_usb_reader_formats
 from .library_audit_roots import configured_identity_roots
 from .local_placement_open_guard import local_reader_lease
+from .reader_transfer_variant import variant_submission, verified_variant
 from .source_context import source_context_epoch
 
 _running = ContextVar("reader_preparation", default=False)
@@ -23,6 +24,7 @@ _running = ContextVar("reader_preparation", default=False)
 class Option:
     plugin_id: str
     capability_id: str
+    reuse_artifact_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +33,13 @@ class TransferReview:
     failures: tuple[tuple[str, str], ...] = ()
     executable: bool = field(default=False, init=False)
     _current: Callable[[], bool] = field(default=lambda: False, repr=False, compare=False)
+
+    _submit: Callable | None = field(default=None, repr=False, compare=False)
+
+    def submit_variant(self, option: Option):
+        if self._submit is None:
+            raise ValueError("reader_proposal_missing")
+        return self._submit(option)
 
     @property
     def conflict(self) -> bool:
@@ -165,13 +174,21 @@ def prepare_transfer(service, *, identity_id: str, device_id: str, placement_id:
                 if proposal is not None:
                     if (type(proposal) is TransferProposal and type(proposal.capability_id) is str
                             and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", proposal.capability_id)):
-                        options.append(Option(row.plugin_id, proposal.capability_id))
+                        try:
+                            cached = verified_variant(service, manager, source, profile_plugin_id,
+                                                      row.plugin_id, proposal.capability_id)
+                        except Exception:
+                            failures.append((row.plugin_id, "variant_unverified"))
+                        else:
+                            options.append(Option(row.plugin_id, proposal.capability_id,
+                                                  cached.artifact_id if cached else None))
                     else:
                         failures.append((row.plugin_id, "invalid_proposal"))
             guard()
         if not current():
             raise ValueError("reader_preparation_stale")
         guard()
-        return TransferReview(tuple(options), tuple(failures), _current=current)
+        submit = variant_submission(service, manager, source, profile_plugin_id, tuple(options), current)
+        return TransferReview(tuple(options), tuple(failures), _current=current, _submit=submit)
     finally:
         _running.reset(token)
