@@ -5,6 +5,8 @@ from typing import Any
 
 from cifereca.plugin_api import (
     ArtifactFormat,
+    TransferFacts,
+    TransferProposal,
     TransformCapability,
     TransformPlan,
     TransformResult,
@@ -64,6 +66,19 @@ class EpubOptimizerTransformer:
         if self.context is None:
             raise RuntimeError("EPUB Optimizer transformer is not activated")
         return self.context
+
+    def prepare_transfer(self, facts: TransferFacts) -> TransferProposal | None:
+        context = self._require_context()
+        if (context.config.get("offer_reader_optimization") is not True
+                or type(facts) is not TransferFacts or facts.media_format != "epub"
+                or type(facts.size_bytes) is not int):
+            return None
+        threshold = context.config.get("reader_threshold_mib", 8)
+        if (type(threshold) is not int or not 1 <= threshold <= 15
+                or facts.size_bytes <= threshold * 1024 * 1024
+                or facts.profile_plugin_id not in discover_profiles(context)):
+            return None
+        return TransferProposal(CAPABILITY_ID)
 
     def _profile(self, request) -> tuple[str, DeviceProfile]:
         context = self._require_context()

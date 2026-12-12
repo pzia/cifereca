@@ -45,8 +45,18 @@ def test_discovery_filters_by_core041_contract_and_capability():
 
 def test_manifest_requires_plugin_api_14_for_artifact_contracts():
     manifest = json.loads((Path(__file__).resolve().parents[1] / "cifereca-plugin.json").read_text(encoding="utf-8"))
-    assert manifest["package"]["plugin_api"] == ">=1.4,<2"
-    assert manifest["package"]["version"] == "0.3.7"
-    assert {row["version"] for row in manifest["plugins"]} == {"0.3.7"}
+    assert manifest["package"]["plugin_api"] == ">=1.4.10,<2"
+    assert manifest["package"]["version"] == "0.3.8"
+    assert {row["version"] for row in manifest["plugins"]} == {"0.3.8"}
     ui = next(row for row in manifest["plugins"] if row["id"] == "ui.page.epub-optimizer")
     assert {dep["version"] for dep in ui["requires"]} == {">=0.3.1,<1"}
+
+
+def test_reader_proposal_is_optional_and_threshold_is_bounded():
+    manifest = json.loads((Path(__file__).resolve().parents[1] / "cifereca-plugin.json").read_text())
+    participants = [row for row in manifest["plugins"] if "reader.transfer.prepare.v1" in row["capabilities"]]
+    assert [row["id"] for row in participants] == ["document.transformer.epub-optimizer"]
+    config = participants[0]["config_schema"]["properties"]
+    assert config["offer_reader_optimization"]["default"] is False
+    threshold = config["reader_threshold_mib"]
+    assert (threshold["minimum"], threshold["default"], threshold["maximum"]) == (1, 8, 15)

@@ -2,16 +2,16 @@
   "manifest": 1,
   "package": {
     "id": "org.cifereca.epub-optimizer",
-    "version": "0.3.7",
+    "version": "0.3.8",
     "name": "Cifereca EPUB/PDF Optimizer",
     "publisher": "Cifereca",
-    "plugin_api": ">=1.4,<2"
+    "plugin_api": ">=1.4.10,<2"
   },
   "plugins": [
     {
       "id": "document.transformer.epub-optimizer",
       "type": "document.transformer",
-      "version": "0.3.7",
+      "version": "0.3.8",
       "entrypoint": "cifereca_epub_optimizer_transformer:PLUGIN",
       "display_name": "Optimiseur EPUB e-ink",
       "description": "Transforme un EPUB sans DRM en variante e-ink en optimisant prudemment les images raster et en préservant les contenus à sémantique sensible.",
@@ -23,7 +23,8 @@
       "recommends": [],
       "capabilities": [
         "artifact.plan",
-        "artifact.transform"
+        "artifact.transform",
+        "reader.transfer.prepare.v1"
       ],
       "system_requires": [
         {
@@ -38,6 +39,19 @@
         "x-cifereca-scope": "plugin",
         "additionalProperties": false,
         "properties": {
+          "offer_reader_optimization": {
+            "type": "boolean",
+            "default": false,
+            "title": "Proposer une optimisation avant transfert liseuse"
+          },
+          "reader_threshold_mib": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 15,
+            "default": 8,
+            "title": "Seuil de proposition en Mio",
+            "description": "Proposer uniquement au-dessus de ce seuil pour le profil de destination explicite."
+          },
           "default_profile": {
             "type": "string",
             "default": "device.profile.xteink-x3"
@@ -85,7 +99,7 @@
     {
       "id": "document.transformer.pdf-eink-optimizer",
       "type": "document.transformer",
-      "version": "0.3.7",
+      "version": "0.3.8",
       "entrypoint": "cifereca_pdf_optimizer_transformer:PLUGIN",
       "display_name": "Optimiseur PDF e-ink",
       "description": "Crée une variante PDF e-ink en conservant texte/vectoriel et en optimisant seulement les images raster compatibles.",
@@ -165,7 +179,7 @@
     {
       "id": "device.profile.xteink-x3",
       "type": "device.profile",
-      "version": "0.3.7",
+      "version": "0.3.8",
       "entrypoint": "cifereca_epub_optimizer_profiles:XTEINK_X3_PLUGIN",
       "display_name": "Xteink X3 / CrossPoint",
       "description": "Profil 528×792, 4 niveaux de gris.",
@@ -184,7 +198,7 @@
     {
       "id": "device.profile.xteink-x4",
       "type": "device.profile",
-      "version": "0.3.7",
+      "version": "0.3.8",
       "entrypoint": "cifereca_epub_optimizer_profiles:XTEINK_X4_PLUGIN",
       "display_name": "Xteink X4 / CrossPoint",
       "description": "Profil 480×800, 4 niveaux de gris.",
@@ -203,7 +217,7 @@
     {
       "id": "device.profile.kobo-clara-bw",
       "type": "device.profile",
-      "version": "0.3.7",
+      "version": "0.3.8",
       "entrypoint": "cifereca_epub_optimizer_profiles:KOBO_CLARA_BW_PLUGIN",
       "display_name": "Kobo Clara BW",
       "description": "Profil 1072×1448, 300 ppp, niveaux de gris 8 bits.",
@@ -222,7 +236,7 @@
     {
       "id": "device.profile.generic-eink",
       "type": "device.profile",
-      "version": "0.3.7",
+      "version": "0.3.8",
       "entrypoint": "cifereca_epub_optimizer_profiles:GENERIC_EINK_PLUGIN",
       "display_name": "E-ink générique",
       "description": "Profil prudent 1200×1600 en niveaux de gris.",
@@ -241,7 +255,7 @@
     {
       "id": "ui.page.epub-optimizer",
       "type": "ui.page",
-      "version": "0.3.7",
+      "version": "0.3.8",
       "entrypoint": "cifereca_epub_optimizer_plugin:PLUGIN",
       "display_name": "Optimiseur EPUB / PDF e-ink",
       "description": "Page de recette et action book.detail pour créer une variante e-ink EPUB ou PDF.",
