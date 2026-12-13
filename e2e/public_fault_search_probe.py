@@ -78,6 +78,12 @@ def main() -> int:
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
+    paris_checks = {}
+    if args.provider == "ebooksgratuits":
+        # Additional, mandatory native receipt; existing Search checks stay intact.
+        from paris_loan_error_probe import qualify
+        paris_checks = qualify()
+
     is_kobo = args.provider == "kobo"
     is_baen = args.provider == "baen"
     work = TemporaryDirectory(prefix="ux2332-offline-" if is_baen else "ux771-offline-")
@@ -128,7 +134,7 @@ def main() -> int:
             if is_baen else
             "real GTK Search + real EbooksGratuits adapter + local synthetic HTTP and isolated Core batch bridge"
         ),
-        "checks": {},
+        "checks": dict(paris_checks),
         "snapshots": [],
     }
     rc = [1]

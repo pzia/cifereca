@@ -71,3 +71,22 @@ def test_missing_admitted_identity_does_not_fall_back_to_navigation():
         run(svc,None)
     assert calls == []
     assert svc.last_loans == ["old"]
+
+
+@pytest.mark.parametrize("epoch", [5, 6])
+def test_admitted_provider_failure_after_navigation_keeps_original_core_error(epoch):
+    """#8721: the UI fence must not become an implicit Core cancellation."""
+    svc, calls = host()
+    original_error = ProviderConfigurationError("synthetic_inventory_unavailable")
+    def failed(account, *, force, expected_source_epoch):
+        calls.append((account.unique_id, expected_source_epoch))
+        svc._account_context_epoch = epoch
+        if epoch == 5:
+            svc.current_identity = NS(identity_id="bob")
+        raise original_error
+    svc._loans_for_account = failed
+    with pytest.raises(ProviderConfigurationError) as caught:
+        run(svc)
+    assert caught.value is original_error
+    assert calls == [("a", 9)]
+    assert svc.last_loans == ["old"]

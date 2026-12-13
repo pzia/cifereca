@@ -474,24 +474,40 @@ def refresh_loans(self, force: bool = True, control: Gtk.Widget | None = None) -
                 cover_rows = ()
         return rows, cover_rows
 
-    def done(payload):
-        # Only display in the same Core/UI owner; the completed provider
-        # read is not cancelled merely because navigation changed.
+    def context_current():
+        # This is a GTK presentation guard, not a Core admission veto.
         if getattr(self, "_closed", False) or self.service is not service:
-            return
+            return False
         current = service.current_identity
         if (current.identity_id if current else None) == identity_id:
-            if (getattr(service, "_account_context_epoch", None) != account_epoch
-                    or getattr(service, "_source_context_epoch", None) != source_epoch):
-                return
-            rows, cover_rows = payload
-            if getattr(self, "_loan_cover_library_revision", 0) == library_revision:
-                self._loan_cover_projection = (account_epoch, identity_id, cover_rows)
-            self._loans_refreshed(rows)
-    self.runner.submit(
+            return (
+                getattr(service, "_account_context_epoch", None) == account_epoch
+                and getattr(service, "_source_context_epoch", None) == source_epoch
+            )
+        return False
+
+    def done(payload):
+        if not context_current():
+            return
+        rows, cover_rows = payload
+        if getattr(self, "_loan_cover_library_revision", 0) == library_revision:
+            self._loan_cover_projection = (account_epoch, identity_id, cover_rows)
+        self._loans_refreshed(rows)
+
+    runner = self.runner
+
+    def failed(payload):
+        # TaskRunner already recorded the failure and terminal task receipt.
+        # Only the obsolete modal is suppressed; current errors retain the
+        # canonical typed/redacted presentation under its task context.
+        if context_current():
+            runner.present_error(payload)
+
+    runner.submit(
         "Actualisation des emprunts…",
         work,
         done,
+        err=failed if control is not None else None,
         control=control,
         priority=TaskPriority.USER_ACTION if control is not None else TaskPriority.ACTIVE_LOAN,
         kind="loans",
