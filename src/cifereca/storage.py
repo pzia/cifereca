@@ -7,8 +7,12 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .core.device_usb_send_choice import PreparedVariant
 
 from .paths import database_file
 
@@ -4186,6 +4190,7 @@ class Storage:
         self, *, identity_id: str, device_id: str,
         usb_fingerprint: str, supported_formats: tuple[str, ...],
         preferred_format: str | None = None,
+        transfer_profile: str | None = None,
     ) -> str:
         """Persist a reader's *declared* formats for its exact bound volume.
 
@@ -4226,6 +4231,12 @@ class Storage:
             if (type(metadata) is not dict
                     or metadata.get("usb_fingerprint") != usb_fingerprint):
                 raise ValueError("USB reader format volume changed")
+            if transfer_profile is not None and (
+                    type(transfer_profile) is not str or len(transfer_profile) > 160
+                    or any(not c.isascii() or not (c.isalnum() or c in "._-")
+                           for c in transfer_profile)
+                    or (transfer_profile and "epub" not in supported_formats)):
+                raise ValueError("reader_transfer_profile_invalid")
             changed = dict(metadata)
             if supported_formats:
                 changed["reader_formats"] = list(supported_formats)
@@ -4235,6 +4246,16 @@ class Storage:
                 changed.pop("reader_preferred_format", None)
             else:
                 changed["reader_preferred_format"] = preferred_format
+            if transfer_profile is not None:
+                if transfer_profile:
+                    changed["reader_transfer_profile"] = transfer_profile
+                else:
+                    changed.pop("reader_transfer_profile", None)
+            if "epub" not in supported_formats:
+                changed.pop("reader_transfer_profile", None)
+            if changed != metadata and ("reader_transfer_profile" in metadata
+                                        or "reader_transfer_profile" in changed):
+                changed["reader_transfer_revision"] = metadata.get("reader_transfer_revision", 0) + 1
             if changed != metadata:
                 db.execute(
                     "UPDATE device_bindings SET metadata_json=?,updated_at=? "
@@ -4305,6 +4326,7 @@ class Storage:
         self, *, identity_id: str, device_id: str, artifact_id: str,
         desired_state: str, source_placement_id: str | None = None,
         expected_send_choice: tuple | None = None,
+        prepared_variant: PreparedVariant | None = None,
     ) -> str:
         """Store a user-declared USB intention; never touch device/files.
 
@@ -4322,7 +4344,7 @@ class Storage:
         if type(desired_state) is not str or desired_state not in ("keep", "remove"):
             raise ValueError("device intent must be keep or remove")
         now = int(time.time())
-        with self._lock, self._connect() as db:
+        with self._lock, ExitStack() as publication, self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             binding = db.execute(
                 "SELECT identity_id FROM device_bindings WHERE device_id=?",
@@ -4330,20 +4352,25 @@ class Storage:
             ).fetchone()
             if binding is None or binding[0] != identity_id:
                 raise ValueError("device intent requires exact bound identity")
-            if source_placement_id is not None or expected_send_choice is not None:
+            if (source_placement_id is not None or expected_send_choice is not None
+                    or prepared_variant is not None):
                 from .core.device_usb_send_choice import select_reader_send
                 if (desired_state != "keep" or type(source_placement_id) is not str
                         or type(expected_send_choice) is not tuple
                         or len(expected_send_choice) != 4
                         or expected_send_choice[0] != artifact_id
                         or select_reader_send(self, db, identity_id=identity_id, device_id=device_id,
-                            source_placement_id=source_placement_id) != expected_send_choice):
+                            source_placement_id=source_placement_id,
+                            prepared_variant=prepared_variant) != expected_send_choice):
                     raise ValueError("reader send choice changed")
             current = db.execute(
                 "SELECT device_placement_id,metadata_json FROM device_placements "
                 "WHERE device_id=? AND artifact_id=?",
                 (device_id, artifact_id),
             ).fetchone()
+            if prepared_variant is not None:
+                # The connection exits before publication, including rollback.
+                publication.enter_context(prepared_variant.guard)
             if current is not None:
                 # Older placements have no origin identity. A reassigned
                 # device must never silently make its old intentions belong

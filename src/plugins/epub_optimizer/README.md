@@ -1,3 +1,17 @@
+## Proposition avant transfert liseuse (#6777)
+
+Le port facultatif `reader.transfer.prepare.v1` est désactivé par défaut.
+Le réglage `offer_reader_optimization` permet au Core de demander une
+proposition sur un EPUB. La taille doit dépasser strictement
+`reader_threshold_mib` (8 Mio par défaut, de 1 à 15 Mio). Le Core conserve
+sa limite de lecture USB de 16 Mio et vérifie le placement local.
+La cible doit désigner son propre profil actif. Le profil de transformation
+par défaut ne remplace jamais celui d’une cible inconnue.
+
+La proposition ne lance aucun traitement et ne modifie aucune file.
+L’application doit encore obtenir le consentement, admettre la tâche, vérifier
+la variante et demander la confirmation du transfert physique.
+
 ## P1 #2432 — EPUB : travailleurs CPU bornés (pilote 0.3.5)
 
 Le transformer `document.transformer.epub-optimizer` accepte un
@@ -82,9 +96,9 @@ Les modes 2/4 restent opt-in ; les mesures et limites sont consignées dans
 
 ---
 
-# Cifereca EPUB/PDF Optimizer 0.3.7
+# Cifereca EPUB/PDF Optimizer 0.3.8
 
-Compatible avec **Plugin API >=1.4,<2** (source de vérité : `cifereca-plugin.json`). Le moteur est publié comme `document.transformer` et les profils comme services publics `device.profile`.
+Compatible avec **Plugin API >=1.4.10,<2** (source de vérité : `cifereca-plugin.json`). Le moteur est publié comme `document.transformer` et les profils comme services publics `device.profile`.
 
 ## But
 

@@ -156,7 +156,7 @@ def main() -> int:
     core = CiferecaCore.open(
         config_path=work / "config.json",
         database_path=work / "state.sqlite3",
-        no_plugins=True, activate_plugins=False,
+        no_plugins=True, activate_plugins=False, force_plugins=("storage.usb",),
     )
     assert core.library.current_identity is not None
     assert core.library.current_identity.identity_id == "alice"
@@ -620,14 +620,13 @@ def main() -> int:
         filesystem roots. Only USB discovery/attestation
         is simulated for those volumes. The pseudo-reader keeps native Linux
         attestation. Resolve the production storage.target in the isolated
-        no-plugin registry; broker, scanner, executor and queue stay real.
+        registry from its own ZIP. Broker, scanner, executor and queue stay real.
         """
         from contextlib import ExitStack
         from dataclasses import replace
         from importlib import import_module
         from threading import Event
         from time import sleep
-        from types import SimpleNamespace
         from unittest.mock import patch
         import runpy
         from cifereca.core.device_usb_execution_broker import ReaderUsbExecutionBrokerImpl
@@ -648,15 +647,17 @@ def main() -> int:
         from cifereca.gui import reader_local_actions, reader_sync_actions
         reader_local_actions._discover_mounted_binding = production["discover"]
         reader_sync_actions._discover_mounted_binding = production["discover"]
-        transport = runpy.run_path(str(ROOT / "src/plugins/storage-usb/cifereca_storage_usb.py"))[
-            "UsbMassStorageTarget"]()
-        original_services = manager.services
-        resolved = SimpleNamespace(
-            plugin_id="storage.usb", registry_generation=manager.registry_generation,
-            capabilities=(USB_STAGE_CAPABILITY,), service=transport,
-        )
-        manager.services = lambda category: (
-            (resolved,) if category == "storage.target" else original_services(category))
+        # No external package is present during the preceding GTK scenarios.
+        # Admit only the real USB package for the native grouped operation.
+        assert not manager.packages.all_packages()
+        build = runpy.run_path(str(ROOT / "scripts/plugin_packaging.py"))["build_plugin_zip"]
+        manager.install(build(ROOT / "src/plugins/storage-usb", work))
+        assert set(manager.packages.all_packages()) == {"org.cifereca.storage.usb"}
+        resolved, = manager.services("storage.target")
+        assert resolved.plugin_id == "storage.usb"
+        assert manager.status(resolved.plugin_id).state == "ready"
+        assert USB_STAGE_CAPABILITY in resolved.capabilities
+        assert type(resolved.service).__name__ == "UsbMassStorageTarget"
         target_root = work / "native-local-reader"
         target_root.mkdir()
         device = "reader-local-a"
@@ -1353,7 +1354,7 @@ def main() -> int:
                 assert third.read_bytes() == b"untouched"
                 report["checks"]["native_three_real_destinations_and_cross_profile_removal_isolation"] = True
         finally:
-            manager.services = original_services
+            assert manager.service(resolved.plugin_id) is resolved.service
 
     class Application(Adw.Application):
         def __init__(self):

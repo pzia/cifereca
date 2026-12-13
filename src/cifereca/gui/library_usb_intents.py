@@ -165,9 +165,19 @@ def build_library_usb_intents(
 
     def clicked(button, *, device_id: str, desired: str,
                 fingerprint: str, previous: str | None, choice: tuple,
-                expected_binding: dict) -> None:
+                expected_binding: dict, prepared=False) -> None:
         if not still_current(button):
             return
+        if not prepared and desired == "keep" and choice == (artifact_id, placement_id, "epub", None):
+            from .reader_transfer_actions import offer_transfer
+            if offer_transfer(
+                window, binding=expected_binding, placement_id=placement_id,
+                current=lambda: still_current(button),
+                original=lambda: clicked(button, device_id=device_id, desired=desired,
+                                         fingerprint=fingerprint, previous=previous, choice=choice,
+                                         expected_binding=expected_binding, prepared=True),
+            ):
+                return
         try:
             from ..core.local_placement_open_guard import local_reader_lease
             with local_reader_lease() as lease:

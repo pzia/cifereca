@@ -86,6 +86,22 @@ def request_reader_formats(window, *, Gtk, Adw=None) -> None:
         ["Fichier sélectionné (pas de préférence)"] + [title for _, title in _FORMATS])
     preference.set_selected(preference_values.index(preferred))
     fields.append(preference)
+    manager = getattr(window.service, "_plugin_manager", None)
+    profiles = [row.plugin_id for row in manager.services("device.profile")
+                if "device.profile.describe" in row.capabilities
+                and manager.status(row.plugin_id).state == "ready"] if manager else []
+    saved_profile = metadata.get("reader_transfer_profile", "")
+    picker = None
+    if profiles or saved_profile:
+        values = [""] + profiles
+        labels = ["Sans proposition"] + [manager.status(pid).descriptor.display_name for pid in profiles]
+        if saved_profile not in values:
+            values.append(saved_profile)
+            labels.append("Profil enregistré indisponible")
+        fields.append(Gtk.Label(label="Profil pour les propositions EPUB", xalign=0))
+        picker = Gtk.DropDown.new_from_strings(labels)
+        picker.set_selected(values.index(saved_profile))
+        fields.append(picker)
     dialog.set_extra_child(fields)
     dialog.add_response("cancel", "Annuler")
     dialog.add_response("confirm", "Enregistrer")
@@ -122,10 +138,16 @@ def request_reader_formats(window, *, Gtk, Adw=None) -> None:
                 raise ValueError("reader_preference_not_compatible")
             if not current():
                 return
+            options = {}
+            if picker is not None:
+                index = picker.get_selected()
+                if not 0 <= index < len(values):
+                    raise ValueError("reader_transfer_profile_invalid")
+                options["transfer_profile"] = values[index] if "epub" in formats else ""
             storage.device_usb_reader_formats_set(
                 identity_id=identity_id, device_id=device_id,
                 usb_fingerprint=fingerprint, supported_formats=formats,
-                preferred_format=preferred_format,
+                preferred_format=preferred_format, **options,
             )
             if current():
                 window._render_readers()

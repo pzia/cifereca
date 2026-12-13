@@ -8,11 +8,24 @@ committed after a binding, intent or variant change.
 """
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+
 from .device_usb_reader_formats import declared_usb_reader_formats
 from .device_usb_variant_review import _SUFFIX
 
 
-def select_reader_send(storage, db, *, identity_id, device_id, source_placement_id):
+@dataclass(frozen=True)
+class PreparedVariant:
+    metadata: dict
+    profile: str
+    transformer: str
+    artifact_id: str
+    guard: AbstractContextManager
+
+
+def select_reader_send(storage, db, *, identity_id, device_id, source_placement_id,
+                       prepared_variant=None):
     from ..artifact_runtime import _scoped_derived_preference_candidate
 
     source = db.execute(
@@ -29,6 +42,13 @@ def select_reader_send(storage, db, *, identity_id, device_id, source_placement_
     meta = storage._json_load(binding[1])
     if type(meta) is not dict:
         raise ValueError("reader_send_scope_changed")
+    if prepared_variant is not None:
+        expected_meta = prepared_variant.metadata
+        profile = prepared_variant.profile
+        if (meta != expected_meta or meta.get("reader_transfer_profile") != profile
+                or not db.execute("SELECT 1 FROM device_bindings WHERE device_id=? AND enabled=1",
+                                  (device_id,)).fetchone()):
+            raise ValueError("reader_preparation_changed")
     preferred = meta.get("reader_preferred_format")
     declaration = declared_usb_reader_formats(
         identity_id=identity_id, device_id=device_id,
@@ -57,6 +77,8 @@ def select_reader_send(storage, db, *, identity_id, device_id, source_placement_
     base = (source[0], source_placement_id, source[1], saved(source[0]))
     # Exact existing wish wins regardless of subsequent format changes.
     if base[3] is not None:
+        if prepared_variant is not None:
+            raise ValueError("reader_preparation_changed")
         return base
 
     columns = ("variant_id", "artifact_id", "source_artifact_id", "source_sha256",
@@ -69,6 +91,7 @@ def select_reader_send(storage, db, *, identity_id, device_id, source_placement_
     if len(rows) > 64:
         raise ValueError("reader_send_variants_unbounded")
     variants = {}
+    prepared = None
     for row in rows:
         recipe = dict(zip(columns, row))
         candidate = _scoped_derived_preference_candidate(
@@ -85,7 +108,15 @@ def select_reader_send(storage, db, *, identity_id, device_id, source_placement_
                 or artifact_metadata.get("artifact_kind") != "file" or media[0] not in _SUFFIX):
             continue
         variants[artifact] = (artifact, candidate[1], media[0], saved(artifact))
+        if (prepared_variant is not None and artifact == prepared_variant.artifact_id
+                and recipe["profile_plugin_id"] == profile
+                and recipe["transformer_plugin_id"] == prepared_variant.transformer):
+            prepared = variants[artifact]
     existing = [row for row in variants.values() if row[3] is not None]
+    if prepared_variant is not None:
+        if existing or prepared is None or prepared[2] != "epub":
+            raise ValueError("reader_prepared_variant_unavailable")
+        return prepared
     if len(existing) > 1:
         raise ValueError("reader_send_existing_variants_ambiguous")
     if existing:
