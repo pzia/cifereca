@@ -284,7 +284,15 @@ def _deliver(library, request, source, manager, admission=None, capabilities=_CA
         with _guard(library, manager, receipt):
             _require(witnessed(), "http_stage_changed")
             _require(_stamp(directory, path.name, limit) == before, "http_delivery_changed")
-        result = fetch(frozen, staged)
+        try:
+            result = fetch(frozen, staged)
+        except FileNotFoundError as exc:
+            # The transport may open its temporary file after network I/O.
+            # Preserve independent errors, even if the destination also moved.
+            if (type(exc.filename) is str and Path(exc.filename).parent == staged.parent
+                    and not witnessed()):
+                raise ProviderConfigurationError("http_stage_changed") from None
+            raise
         _require(isinstance(result, Path) and result == staged, "http_result_invalid")
         with _guard(library, manager, receipt):
             _require(witnessed(), "http_stage_changed")
