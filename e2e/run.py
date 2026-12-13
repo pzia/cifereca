@@ -845,6 +845,15 @@ def main() -> int:
             )
             output = completed.stdout or ""
             errors = completed.stderr or ""
+            if name == "public-fault-search-1366":
+                # Only closed synthetic Paris acceptance markers, never raw logs.
+                import re
+                for line in output.splitlines():
+                    if line == "P1_8721_NATIVE_PASS=base3_candidate8" or re.fullmatch(
+                        r"P1_8721_NATIVE_FAIL=(base|candidate):(current_error|ab_error|aba_error|automatic_error|current_success|ab_success|aba_success|source_error):(setup|action|transition|receipt|presentation|process)",
+                        line,
+                    ):
+                        print(line, flush=True)
             if lender_failed and completed.returncode == 0:
                 completed.returncode = 1
             if name in {"modern-light-1366", "modern-light-1600"} and completed.returncode:
