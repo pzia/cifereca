@@ -136,7 +136,11 @@ def _digest(stream):
 
 def _same_dir(path, fd):
     try:
-        return path.resolve(strict=True) == path and os.path.samestat(path.lstat(), os.fstat(fd))
+        # Resolve afresh at each boundary. Only the canonical spelling and
+        # directory identity are needed, not another Path object.
+        name = os.fspath(path)
+        return (os.path.realpath(name, strict=True) == name
+                and os.path.samestat(os.lstat(name), os.fstat(fd)))
     except (OSError, RuntimeError):
         # A missing parent or a symlink loop also invalidates cleanup authority.
         return False
