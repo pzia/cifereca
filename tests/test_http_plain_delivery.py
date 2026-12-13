@@ -668,3 +668,74 @@ def test_directory_rechecked_after_ancestor_becomes_alias_of_same_inode(tmp_path
         assert _same_dir(moved / "nested", fd)
     finally:
         os.close(fd)
+
+
+def test_installed_transport_loses_staging_ancestor(core, recipe, tmp_path, caplog):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    install(core, ORIGINAL, original=True)
+    ancestor = tmp_path / "input"
+    parent = ancestor / "books"
+    parent.mkdir(parents=True)
+    (parent / "keep").write_bytes(b"retained")
+    moved = tmp_path / "moved"
+    recipe["destination"] = str(parent / "book.pdf")
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            ancestor.rename(moved)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.end_headers()
+            self.wfile.write(PDF)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            recipe["source"]["url"] = f"http://127.0.0.1:{server.server_port}/book"
+            with pytest.raises(ProviderConfigurationError, match="^http_stage_changed$"):
+                execute(core, recipe)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert requests == ["/book"]
+    assert not ancestor.exists() and not (moved / "books/book.pdf").exists()
+    assert (moved / "books/keep").read_bytes() == b"retained"
+    assert "http_staging_residue_retained" in caplog.text
+    assert not core.storage.placements() and not core.storage.acquisitions()
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_unrelated_missing_file_preserves_transport_error(core, recipe, tmp_path, move):
+    service = install(core)
+    parent = tmp_path / "out"
+    parent.mkdir()
+    recipe["destination"] = str(parent / "book.pdf")
+    missing = tmp_path / "missing"
+
+    def fetch(source, path):
+        if move:
+            parent.rename(tmp_path / "moved")
+        return missing.read_bytes()
+
+    service.fetch = fetch
+    with pytest.raises(FileNotFoundError) as failure:
+        execute(core, recipe)
+    assert failure.value.filename == str(missing)
+
+
+def test_missing_transport_file_inside_current_stage(core, recipe):
+    service = install(core)
+
+    def fetch(source, path):
+        return path.read_bytes()
+
+    service.fetch = fetch
+    with pytest.raises(FileNotFoundError) as failure:
+        execute(core, recipe)
+    assert Path(failure.value.filename).name == "payload"
+    assert not Path(recipe["destination"]).exists()
