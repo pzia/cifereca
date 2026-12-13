@@ -145,7 +145,7 @@ class PluginManager:
     ) -> None:
         self._lifecycle_lock = RLock()
         self._transport_guarded = False
-        self._transport_epochs = {"transport": 0, "storage.target": 0}
+        self._transport_epochs = {"transport": 0, "storage.target": 0, "runtime.adapter": 0}
         self._transport_signatures = dict.fromkeys(self._transport_epochs, ())
         self._before_plugin_retire = before_plugin_retire
         self._headless = bool(headless)

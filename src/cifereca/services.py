@@ -199,6 +199,9 @@ class LibraryService:
         self._virtual_manager_unsubscribe: Callable[[], None] | None = None
         self._virtual_parent_subscriptions: dict[str, tuple[object, Callable[[], None]]] = {}
         self._virtual_change_callbacks: list[Callable[[], None]] = []
+        self._runtime_status_lock = Lock()
+        self._runtime_status_request = None
+        self._runtime_status_receipt = None
         self._kobo_adept_state_cache: dict[str, Any] | None = None
         self._kobo_adept_state_cache_at = 0.0
         # Search workers are shared across requests. Recreating an executor for
@@ -3439,10 +3442,11 @@ class LibraryService:
 
     def cached_runtime_status(self) -> tuple[dict[str, Any], float] | None:
         """Return the last typed runtime observation without discovery or a probe."""
-        stamp = self._kobo_adept_state_cache_at
-        state = self._kobo_adept_state_cache
-        if (state is None or not stamp or stamp != self._kobo_adept_state_cache_at
-                or state is not self._kobo_adept_state_cache):
+        with self._runtime_status_lock:
+            receipt = self._runtime_status_receipt
+            stamp = self._kobo_adept_state_cache_at
+            state = self._kobo_adept_state_cache
+        if state is None or not stamp or not runtime_status.current(self, receipt):
             return None
         return dict(state), stamp
 
@@ -3450,29 +3454,35 @@ class LibraryService:
         """Read descriptive status from the installed runtime, not its wire protocol."""
         cache_seconds = 60
         now = time.monotonic()
-        if (
-            not force
-            and not full
-            and cache_seconds > 0
-            and self._kobo_adept_state_cache is not None
-            and now - self._kobo_adept_state_cache_at < cache_seconds
-        ):
-            return dict(self._kobo_adept_state_cache)
+        if not force and not full:
+            cached = self.cached_runtime_status()
+            if cached is not None and 0 <= now - cached[1] < cache_seconds:
+                return cached[0]
 
         # An explicit fresh read revokes the preceding cached status even
         # when discovery or the native port now fails.
-        self._kobo_adept_state_cache = None
-        self._kobo_adept_state_cache_at = 0.0
+        request = object()
+        with self._runtime_status_lock:
+            self._runtime_status_request = request
+            self._kobo_adept_state_cache = None
+            self._kobo_adept_state_cache_at = 0.0
+            self._runtime_status_receipt = None
+        # Run discovery and plugin code outside the cache lock. A later
+        # explicit refresh supersedes a slower probe, even on failure.
         try:
-            adapter = self._required_plugin_service("runtime.kobo-adept")
-        except (ProviderConfigurationError, AttentionRequired):
+            adapter, receipt, native = runtime_status.select_reader(self)
+            state = runtime_status.read(adapter, full=full, native_required=native)
+        except Exception:
             return runtime_status.unavailable_state()
-        state = runtime_status.read(adapter, full=full)
-        # Missing or malformed snapshots must not poison the first valid read
-        # after activation, executable installation or contract recovery.
-        if state.get("available") is True:
-            self._kobo_adept_state_cache = dict(state)
-            self._kobo_adept_state_cache_at = now
+        if not runtime_status.current(self, receipt):
+            return runtime_status.unavailable_state()
+        with self._runtime_status_lock:
+            if self._runtime_status_request is not request:
+                return runtime_status.unavailable_state()
+            if state.get("available") is True:
+                self._runtime_status_receipt = receipt
+                self._kobo_adept_state_cache = dict(state)
+                self._kobo_adept_state_cache_at = now
         return state
 
     def kobo_profiles(self) -> list[dict[str, Any]]:

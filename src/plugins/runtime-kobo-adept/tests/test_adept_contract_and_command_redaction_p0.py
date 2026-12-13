@@ -109,17 +109,14 @@ def test_real_subprocess_dispatch_still_uses_actual_config(monkeypatch):
 
 
 @pytest.mark.parametrize("version", [8, "8", "009"])
-def test_legacy_contract_reaches_real_core_as_compatible_without_mutating_cli(version, monkeypatch):
-    from cifereca.services import LibraryService
+def test_legacy_contract_reaches_real_core_as_compatible_without_mutating_cli(version, monkeypatch, make_detached_library):
     adapter = runtime()
     payload = {"ok": True, "name": "kobo-adept", "contract_version": version,
                "capabilities": ["download_acsm_adept", "strict_json_stdout"]}
     adapter.run_json = lambda *_args, **_kwargs: payload
     adapter.capabilities = lambda: {"ok": True, "capabilities": {}}
     monkeypatch.setattr(module.shutil, "which", lambda *_args: "/synthetic/kobo-adept")
-    service = LibraryService.__new__(LibraryService)
-    service._kobo_adept_state_cache = None
-    service._kobo_adept_state_cache_at = 0
+    service = make_detached_library()
     service._required_plugin_service = lambda plugin_id: (
         adapter if plugin_id == "runtime.kobo-adept" else None
     )
