@@ -141,6 +141,9 @@ def test_success_uses_same_pinned_context(change):
     ("AB", False, False), ("ABA", False, False),
     ("account", False, True), ("source", False, True),
     ("service", False, False), (None, True, False),
+    ("closed", False, False), (None, False, "cancelled"),
+    ("AB", False, "cancelled"), ("source", False, "cancelled"),
+    (None, False, "attention"), ("ABA", False, "attention"),
 ])
 def test_real_taskrunner_delivery_preserves_terminal_receipt(
     change, automatic, typed, caplog,
@@ -152,7 +155,8 @@ def test_real_taskrunner_delivery_preserves_terminal_receipt(
     import threading
     import time
 
-    from cifereca.plugin_api import AttentionRequired, UserFacingError
+    from cifereca.plugin_api import AttentionRequired, Cancelled, UserFacingError
+    from cifereca.task_admission import SharedTaskAdmission
     from cifereca.task_queue import PriorityExecutor
 
     path = SOURCE.with_name("task_runner.py")
@@ -171,9 +175,16 @@ def test_real_taskrunner_delivery_preserves_terminal_receipt(
         "GLib": NS(idle_add=lambda fn, *a, **kw: idle.put((fn, a))),
     }
     exec(compile(module, str(path), "exec"), scope)
-    failure = (UserFacingError("Connexion à rétablir", code="auth_required",
-                               technical_detail="PRIVATE_SYNTHETIC_8721")
-               if typed else RuntimeError("PRIVATE_SYNTHETIC_8721"))
+    if typed == "cancelled":
+        failure = Cancelled("PRIVATE_SYNTHETIC_8721")
+    elif typed == "attention":
+        failure = AttentionRequired("Connexion à rétablir", code="auth_required",
+                                    technical_detail="PRIVATE_SYNTHETIC_8721")
+    elif typed is True:
+        failure = UserFacingError("Connexion à rétablir", code="auth_required",
+                                  technical_detail="PRIVATE_SYNTHETIC_8721")
+    else:
+        failure = RuntimeError("PRIVATE_SYNTHETIC_8721")
     service = NS(current_identity=NS(identity_id="alice"),
                  _account_context_epoch=5, _source_context_epoch=9,
                  refresh_identity_loans=Mock(side_effect=failure))
@@ -184,7 +195,12 @@ def test_real_taskrunner_delivery_preserves_terminal_receipt(
               _task_finished=lambda *a: finished.append(a))
     host.show_error = lambda message: modals.append(
         (message, dict(host._ui_dialog_observation_context)))
-    runner = scope["TaskRunner"](host, max_workers=1)
+    attentions = []
+    host.show_attention = lambda message, *, code: attentions.append(
+        (message, code, dict(host._ui_dialog_observation_context)))
+    shared = SharedTaskAdmission(max_inflight=2)
+    runner = scope["TaskRunner"](host, max_workers=1, shared_admission=shared,
+                                admission_scope="synthetic-loans")
     host.runner = runner
     control = None if automatic else NS(get_root=lambda: host, set_sensitive=Mock())
     original_projection = host._loan_cover_projection
@@ -197,14 +213,27 @@ def test_real_taskrunner_delivery_preserves_terminal_receipt(
             callback, args = idle.get(timeout=5)
             if change is not None:
                 _change(host, service, change)
+            if change == "closed":
+                runner.close()
             callback(*args)
-        assert len(started) == len(finished) == 1
-        assert started[0][0] == finished[0][0] == 1
-        assert finished[0][1] == 0
-        assert finished[0][3] is False
-        assert finished[0][4] == ("Connexion à rétablir" if typed else
-                                   "Traitement indisponible")
+        # Join the actual executor before asserting release of the worker lease.
+        runner.pool.shutdown(wait=True, cancel_futures=True)
+        assert len(started) == 1 and started[0][0] == 1
+        if change == "closed":
+            # Closing the owner intentionally discards late GTK delivery;
+            # the worker's canonical terminal TRACE must still survive.
+            assert finished == []
+        else:
+            assert len(finished) == 1 and finished[0][0] == 1
+            assert finished[0][1] == 0
+            assert finished[0][3] is False
+            assert finished[0][4] == ("Connexion à rétablir"
+                                      if typed is True or typed == "attention"
+                                      else "Traitement indisponible")
         assert runner._count == 0
+        assert shared.snapshot()["admitted"] == 1
+        assert shared.snapshot()["inflight"] == 0
+        assert shared.snapshot()["running"] == 0
         assert runner.pool.admission_snapshot()["admitted"] == 1
         assert "TRACE task outcome id=1 " in caplog.text
         assert "status=failed" in caplog.text
@@ -215,14 +244,23 @@ def test_real_taskrunner_delivery_preserves_terminal_receipt(
         )
         host._loans_refreshed.assert_not_called()
         assert host._loan_cover_projection is original_projection
-        if change is None and not automatic:
+        if change is None and not automatic and typed == "attention":
+            assert modals == []
+            assert len(attentions) == 1
+            assert attentions[0][:2] == ("Connexion à rétablir", "auth_required")
+            assert attentions[0][2]["task_ref"] == finished[0][0]
+        elif change is None and not automatic:
+            # A current Cancelled follows the existing generic loan-task
+            # error contract; this patch only filters obsolete presentation.
+            assert attentions == []
             assert len(modals) == 1
             assert modals[0][0] == finished[0][4]
             assert modals[0][1]["task_ref"] == finished[0][0]
         else:
-            assert modals == []
+            assert modals == attentions == []
         assert not hasattr(host, "_ui_dialog_observation_context")
         if control is not None:
-            assert [c.args for c in control.set_sensitive.call_args_list] == [(False,), (True,)]
+            expected = [(False,)] if change == "closed" else [(False,), (True,)]
+            assert [c.args for c in control.set_sensitive.call_args_list] == expected
     finally:
         runner.close()
