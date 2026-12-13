@@ -184,8 +184,7 @@ def test_adaptive_capabilities_can_still_prove_acsm_from_contract_only():
     ({"kdrm": {"available": True}}, True),
     ({"KDRM": {"available": True}}, True),
 ])
-def test_safe_probe_preserves_real_core_kdrm_fallback_and_explicit_denial(drm, expected):
-    from cifereca.services import LibraryService
+def test_safe_probe_preserves_real_core_kdrm_fallback_and_explicit_denial(drm, expected, make_detached_library):
     contract, payload = source()
     kobo = payload["capabilities"]["download"]["kobo"]
     if drm is None:
@@ -194,9 +193,7 @@ def test_safe_probe_preserves_real_core_kdrm_fallback_and_explicit_denial(drm, e
         kobo["drm"] = drm
 
     def consume(probe):
-        service = LibraryService.__new__(LibraryService)
-        service._kobo_adept_state_cache = None
-        service._kobo_adept_state_cache_at = 0
+        service = make_detached_library()
         service._required_plugin_service = lambda plugin_id: SimpleNamespace(
             required_contract=8, probe_core=lambda: probe,
         )
