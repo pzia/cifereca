@@ -1,0 +1,137 @@
+"""#8721: a delayed loan failure must not present in another UI context."""
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+
+from cifereca.models import Loan
+from cifereca.task_queue import TaskPriority
+
+SOURCE = Path(__file__).resolve().parents[1] / "src/cifereca/gui/loans_controller.py"
+
+
+def _refresh():
+    node = next(n for n in ast.parse(SOURCE.read_text(encoding="utf-8")).body
+                if isinstance(n, ast.FunctionDef) and n.name == "refresh_loans")
+    module = ast.fix_missing_locations(ast.Module(body=[ast.ImportFrom(
+        module="__future__", names=[ast.alias(name="annotations")], level=0,
+    ), node], type_ignores=[]))
+    scope = {"Loan": Loan, "TaskPriority": TaskPriority,
+             "materialized_loan_cover_rows": tuple}
+    exec(compile(module, str(SOURCE), "exec"), scope)
+    return scope["refresh_loans"]
+
+
+def _fixture(*, automatic=False):
+    failure = RuntimeError("synthetic 503")
+    service = NS(current_identity=NS(identity_id="alice"),
+                 _account_context_epoch=5, _source_context_epoch=9,
+                 refresh_identity_loans=Mock(side_effect=failure))
+    queued = []
+    runner = NS(submit=lambda *a, **kw: queued.append((a, kw)),
+                present_error=Mock())
+    host = NS(service=service, runner=runner, _closed=False,
+              _loans_refreshed=Mock(), _loan_cover_projection=object())
+    control = None if automatic else object()
+    _refresh()(host, force=False, control=control)
+    (label, work, done), options = queued.pop()
+    return host, service, runner, work, done, options, failure
+
+
+def _change(host, service, change):
+    if change == "AB":
+        service.current_identity = NS(identity_id="bob")
+        service._account_context_epoch += 1
+    elif change == "ABA":
+        service.current_identity = NS(identity_id="bob")
+        service._account_context_epoch += 1
+        service.current_identity = NS(identity_id="alice")
+        service._account_context_epoch += 1
+    elif change == "account":
+        service._account_context_epoch += 1
+    elif change == "source":
+        service._source_context_epoch += 1
+    elif change == "no_identity":
+        service.current_identity = None
+    elif change == "service":
+        host.service = NS(current_identity=NS(identity_id="alice"),
+                          _account_context_epoch=5, _source_context_epoch=9)
+    elif change == "closed":
+        host._closed = True
+
+
+def _deliver_error(host, runner, options, failure):
+    # Mirrors TaskRunner's existing explicit err/default presentation branch.
+    # This unit seam does NOT claim native GTK or TaskRunner integration.
+    if host._closed:
+        return
+    if options.get("err"):
+        options["err"](failure)
+    elif options["origin"] != "automatic":
+        runner.present_error(failure)
+
+
+@pytest.mark.parametrize("change", ["AB", "ABA", "account", "source",
+                                     "no_identity", "service", "closed"])
+@pytest.mark.parametrize("phase", ["before_worker", "before_delivery"])
+def test_stale_failure_does_not_present_or_retarget_admitted_read(change, phase):
+    host, service, runner, work, done, options, failure = _fixture()
+    projection = host._loan_cover_projection
+    if phase == "before_worker":
+        _change(host, service, change)
+    with pytest.raises(RuntimeError) as caught:
+        work()
+    assert caught.value is failure
+    service.refresh_identity_loans.assert_called_once_with(
+        force=False, identity_id="alice", expected_source_epoch=9,
+        publication_epoch=5,
+    )
+    if phase == "before_delivery":
+        _change(host, service, change)
+    _deliver_error(host, runner, options, failure)
+    runner.present_error.assert_not_called()
+    host._loans_refreshed.assert_not_called()
+    assert host._loan_cover_projection is projection
+
+
+def test_current_user_failure_remains_actionable():
+    host, service, runner, work, done, options, failure = _fixture()
+    with pytest.raises(RuntimeError) as caught:
+        work()
+    _deliver_error(host, runner, options, caught.value)
+    runner.present_error.assert_called_once_with(failure)
+    host._loans_refreshed.assert_not_called()
+    assert options["origin"] == "user"
+    assert options["priority"] == TaskPriority.USER_ACTION
+
+
+def test_automatic_current_failure_remains_nonmodal():
+    host, service, runner, work, done, options, failure = _fixture(automatic=True)
+    with pytest.raises(RuntimeError) as caught:
+        work()
+    _deliver_error(host, runner, options, caught.value)
+    runner.present_error.assert_not_called()
+    assert options["origin"] == "automatic"
+    assert options["priority"] == TaskPriority.ACTIVE_LOAN
+
+
+@pytest.mark.parametrize("change", [None, "AB", "ABA", "account", "source",
+                                     "no_identity", "service", "closed"])
+def test_success_uses_same_pinned_context(change):
+    host, service, runner, work, done, options, failure = _fixture()
+    old_projection = host._loan_cover_projection
+    if change is not None:
+        _change(host, service, change)
+    rows, covers = ["synthetic loan"], ("synthetic cover",)
+    done((rows, covers))
+    if change is None:
+        host._loans_refreshed.assert_called_once_with(rows)
+        assert host._loan_cover_projection == (5, "alice", covers)
+    else:
+        host._loans_refreshed.assert_not_called()
+        assert host._loan_cover_projection is old_projection
+    runner.present_error.assert_not_called()
