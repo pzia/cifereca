@@ -3223,24 +3223,30 @@ class LibraryService:
         if not row or row.get("status") != "complete":
             raise AttentionRequired("Acquisition locale inconnue.", code="adept_acquisition_unknown")
         from .core.diagnostic_adept import adept_read_caller
+        manager = getattr(self, "_plugin_manager", None)
         with adept_read_caller("loan_choices"):
-            profiles = self.kobo_profiles()
-        candidates = self._adept_inventory_candidates(row, profiles, profile_references)
-        if not candidates:
-            raise AttentionRequired("Associez un profil ADEPT à l’identité.", code="adept_profile_required")
-        runtime = self._required_plugin_service("runtime.kobo-adept")
-        if not callable(getattr(runtime, "loan_inventories", None)):
-            raise AttentionRequired("Runtime Kobo-Adept 1.2.2 requis.", code="adept_inventory_unavailable")
-        with adept_read_caller("loan_choices"):
-            inventory = runtime.loan_inventories([self._adept_profile_name(p) for p in candidates])
+            if manager is None:
+                # Pre-registry hosts have no capability inventory. Never retry
+                # this path on an unavailable or revoked managed reader.
+                candidates = self._adept_inventory_candidates(row, self.kobo_profiles(), profile_references)
+                if not candidates:
+                    raise AttentionRequired("Associez un profil ADEPT à l’identité.", code="adept_profile_required")
+                runtime = self._required_plugin_service("runtime.kobo-adept")
+                if not callable(getattr(runtime, "loan_inventories", None)):
+                    raise AttentionRequired("Runtime Kobo-Adept 1.2.2 requis.", code="adept_inventory_unavailable")
+                profiles = {self._adept_profile_name(p): self._adept_profile_ref(p) for p in candidates}
+                inventory = runtime.loan_inventories(list(profiles))
+            else:
+                from .core.adept_choice_inventory import read_choices
+                profiles, inventory = read_choices(self, row, acquisition_id, profile_references)
         provider_active = self._provider_loan_active_for_acquisition(row)
         options = []
         for group in inventory["profiles"]:
-            profile = next(p for p in candidates if self._adept_profile_name(p) == group["profile"])
+            name = group["profile"]
             for loan in group["loans"]:
                 conflict = bool(loan['returned'] and (loan['token_present'] or provider_active))
                 state = ("Retour à vérifier · jeton présent" if loan['token_present'] else "Restitué côté ADEPT · prêt fournisseur encore actif") if conflict else ("Restitué" if loan["returned"] else ("Expiré" if loan["expired"] else ("Actif" if loan["token_present"] else "Sans jeton")))
-                options.append({"profile_id": self._adept_profile_ref(profile), "profile_name": group["profile"],
+                options.append({"profile_id": profiles[name], "profile_name": name,
                     "loan_id": loan["id"], "title": loan.get("title") or "Titre non disponible",
                     "state": state, "conflict": conflict, "validity": loan.get("validity"), "local_book": loan.get("local_book")})
         return {"options": options, "complete": inventory["complete"]}
