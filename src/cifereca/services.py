@@ -3223,6 +3223,14 @@ class LibraryService:
         if not row or row.get("status") != "complete":
             raise AttentionRequired("Acquisition locale inconnue.", code="adept_acquisition_unknown")
         from .core.diagnostic_adept import adept_read_caller
+        from .core.adept_choice_inventory import format_choices, read_choices
+
+        if getattr(self, "_plugin_manager", None) is not None:
+            with adept_read_caller("loan_choices"):
+                profile_ids, inventory = read_choices(self, row, acquisition_id, profile_references)
+            return format_choices(profile_ids, inventory, self._provider_loan_active_for_acquisition(row))
+
+        # Pre-registry hosts only. Managed failures must never fall back here.
         with adept_read_caller("loan_choices"):
             profiles = self.kobo_profiles()
         candidates = self._adept_inventory_candidates(row, profiles, profile_references)
@@ -3231,19 +3239,10 @@ class LibraryService:
         runtime = self._required_plugin_service("runtime.kobo-adept")
         if not callable(getattr(runtime, "loan_inventories", None)):
             raise AttentionRequired("Runtime Kobo-Adept 1.2.2 requis.", code="adept_inventory_unavailable")
+        profile_ids = {self._adept_profile_name(p): self._adept_profile_ref(p) for p in candidates}
         with adept_read_caller("loan_choices"):
-            inventory = runtime.loan_inventories([self._adept_profile_name(p) for p in candidates])
-        provider_active = self._provider_loan_active_for_acquisition(row)
-        options = []
-        for group in inventory["profiles"]:
-            profile = next(p for p in candidates if self._adept_profile_name(p) == group["profile"])
-            for loan in group["loans"]:
-                conflict = bool(loan['returned'] and (loan['token_present'] or provider_active))
-                state = ("Retour à vérifier · jeton présent" if loan['token_present'] else "Restitué côté ADEPT · prêt fournisseur encore actif") if conflict else ("Restitué" if loan["returned"] else ("Expiré" if loan["expired"] else ("Actif" if loan["token_present"] else "Sans jeton")))
-                options.append({"profile_id": self._adept_profile_ref(profile), "profile_name": group["profile"],
-                    "loan_id": loan["id"], "title": loan.get("title") or "Titre non disponible",
-                    "state": state, "conflict": conflict, "validity": loan.get("validity"), "local_book": loan.get("local_book")})
-        return {"options": options, "complete": inventory["complete"]}
+            inventory = runtime.loan_inventories(list(profile_ids))
+        return format_choices(profile_ids, inventory, self._provider_loan_active_for_acquisition(row))
 
     def attach_adept_loan(self, acquisition_id, profile_id, loan_id):
         """Explicit user selection, revalidated from the selected public profile.
