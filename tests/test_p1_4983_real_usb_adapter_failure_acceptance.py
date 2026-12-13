@@ -8,6 +8,7 @@ from __future__ import annotations
 import errno
 import os
 from pathlib import Path
+from runpy import run_path
 
 import pytest
 
@@ -17,11 +18,11 @@ from tests.test_p1_2854_usb_copy_supervisor import copy
 
 
 @pytest.fixture
-def real_usb_service(copy, monkeypatch):
+def real_usb_service(copy):
     args, managed, observations, resolution = copy
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src/plugins/storage-usb"))
-    from cifereca_storage_usb import PLUGIN
-    resolution.service = PLUGIN.activate(None)
+    # Load the real module without retaining a foreign namespace for later ZIPs.
+    plugin = run_path(str(Path(__file__).resolve().parents[1] / "src/plugins/storage-usb" / "cifereca_storage_usb.py"))["PLUGIN"]
+    resolution.service = plugin.activate(None)
     return args, managed, observations, resolution
 
 
