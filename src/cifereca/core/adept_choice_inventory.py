@@ -47,3 +47,16 @@ def read_choices(service, row, acquisition_id, references):
             or manager.registry_generation != generation):
         raise _unavailable()
     return profiles, payload
+
+
+def format_choices(profile_ids, inventory, provider_active):
+    options = []
+    for group in inventory["profiles"]:
+        name = group["profile"]
+        for loan in group["loans"]:
+            conflict = bool(loan['returned'] and (loan['token_present'] or provider_active))
+            state = ("Retour à vérifier · jeton présent" if loan['token_present'] else "Restitué côté ADEPT · prêt fournisseur encore actif") if conflict else ("Restitué" if loan["returned"] else ("Expiré" if loan["expired"] else ("Actif" if loan["token_present"] else "Sans jeton")))
+            options.append({"profile_id": profile_ids[name], "profile_name": name,
+                "loan_id": loan["id"], "title": loan.get("title") or "Titre non disponible",
+                "state": state, "conflict": conflict, "validity": loan.get("validity"), "local_book": loan.get("local_book")})
+    return {"options": options, "complete": inventory["complete"]}
