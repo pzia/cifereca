@@ -190,6 +190,11 @@ def append_reader_intent_action(window, detail, book: ReaderLibraryBook, *,
         if not current():
             return
         if wished != "remove":
+            if choice == (book.artifact_id, book.placement_id, "epub", None):
+                from .reader_transfer_actions import offer_transfer
+                if offer_transfer(window, binding=binding, placement_id=book.placement_id,
+                                  current=current, original=commit):
+                    return
             commit()
             return
         # A removal wish never unlinks anything. Still require a separate,

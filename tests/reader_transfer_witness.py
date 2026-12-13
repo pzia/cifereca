@@ -15,6 +15,7 @@ from zipfile import ZipFile
 import pytest
 from PIL import Image
 
+from cifereca.core import CiferecaCore
 from cifereca.core.device_usb_copy_admission import UsbCopyConsent
 from cifereca.core.device_usb_execution_broker import ReaderUsbExecutionBrokerImpl
 from cifereca.core.device_usb_mount import observe_linux_usb_mount
@@ -22,7 +23,7 @@ from cifereca.core.library_audit_roots import configured_identity_roots
 from cifereca.core.reader_transfer_preparation import prepare_transfer
 from cifereca.plugin_api import TransformRequest
 from scripts.plugin_packaging import build_plugin_zip
-from tests.test_reader_transfer_preparation import core as core
+from cifereca.config import Config
 
 NAME = "document.transformer.epub-optimizer"
 PROFILE = "device.profile.kobo-clara-bw"
@@ -51,9 +52,38 @@ def epub(path):
 
 
 @pytest.mark.parametrize(
-    "case", ("copy", "revoked", "stale", "tampered", "other_profile", "cancel")
+    "case", ("queue", "queue_aba", "queue_gtk", "queue_restart", "copy", "revoked", "stale", "tampered", "other_profile", "cancel")
 )
-def test_illustrated(core, tmp_path, monkeypatch, case):
+def test_illustrated(tmp_path, monkeypatch, case):
+    config = Config(tmp_path / "config.json")
+    config.set("library.directory", str(tmp_path / "books"))
+    config.set("identities", [{"id": name, "label": name} for name in ("test", "other")])
+    config.set("providers.accounts", [])
+    config.save()
+    settings = dict(config_path=config.path, database_path=tmp_path / "db", builtin_ui=False)
+    with CiferecaCore.open(**settings) as core:
+        receipt = illustrated(core, tmp_path, monkeypatch, case)
+    if case == "queue_restart":
+        scope, source, raw, path, variant, before = receipt
+        with CiferecaCore.open(**settings) as reopened:
+            reopened.library.select_identity("test")
+            assert not reopened.storage.device_placements()
+            assert reopened.storage.device_binding_get("test-reader")["metadata"]["reader_transfer_profile"] == PROFILE
+            review = prepare_transfer(reopened.library, **scope)
+            (option,) = review.options
+            assert option.reuse_artifact_id == variant.artifact_id
+            assert not reopened.storage.device_placements()
+            result = review.submit_variant(option, queue=True).result(timeout=30)
+            assert result.sha256 == variant.sha256
+            (wish,) = reopened.storage.device_placements()
+            assert wish["artifact_id"] == variant.artifact_id
+            assert wish["observed_state"] == "unknown"
+            assert source.read_bytes() == raw and not list((tmp_path / "device").iterdir())
+            assert (path.stat().st_ino, path.stat().st_mtime_ns) == before
+            assert sha256(path.read_bytes()).hexdigest() == variant.sha256
+
+
+def illustrated(core, tmp_path, monkeypatch, case):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     service, db, plugins = core.library, core.storage, core.plugins
     for folder in ["epub_optimizer", "storage-usb"]:
@@ -95,6 +125,11 @@ def test_illustrated(core, tmp_path, monkeypatch, case):
     binding = db.device_binding_get("test-reader")
     fp = binding["metadata"]["usb_fingerprint"]
     db.device_usb_reader_formats_set(**ids, usb_fingerprint=fp, supported_formats=("epub",))
+    if case.startswith("queue"):
+        def choose_profile(value):
+            db.device_usb_reader_formats_set(**ids, usb_fingerprint=fp, supported_formats=("epub",),
+                                             transfer_profile=value)
+        choose_profile(PROFILE)
     scope = dict(**ids, placement_id=pid, profile_plugin_id=PROFILE, enabled=True)
     assert not prepare_transfer(service, **scope).options
     plugins.set_plugin_config(NAME, {"offer_reader_optimization": True, "reader_threshold_mib": 1})
@@ -114,6 +149,15 @@ def test_illustrated(core, tmp_path, monkeypatch, case):
     ]:
         assert reader.prepare_transfer(invalid) is None
     cancelled = []
+    if case == "queue_gtk":
+        mounted_library_action(core, pid)
+        rows = db.device_placements()
+        assert len(rows) == 1
+        assert rows[0]["artifact_id"] != aid
+        assert rows[0]["desired_state"] == "keep"
+        assert rows[0]["observed_state"] == "unknown"
+        assert source.read_bytes() == raw and not list(target.iterdir())
+        return
     review = prepare_transfer(service, **scope, cancelled=lambda: bool(cancelled))
     assert len(review.options) == 1, review
     choice = review.choose(review.options[0])
@@ -144,7 +188,14 @@ def test_illustrated(core, tmp_path, monkeypatch, case):
         assert not list(target.iterdir())
         assert db.device_placement_get("test-reader", aid) is None
         return
-    task = review.submit_variant(choice)
+    if case == "queue_aba":
+        choose_profile("device.profile.xteink-x3")
+        choose_profile(PROFILE)
+        with pytest.raises(ValueError, match="stale"):
+            review.submit_variant(choice, queue=True)
+        assert not db.device_placements()
+        return
+    task = review.submit_variant(choice, queue=case == "queue")
     with pytest.raises(ValueError, match="consumed"):
         review.submit_variant(choice)
     variant = task.result(timeout=30)
@@ -155,7 +206,16 @@ def test_illustrated(core, tmp_path, monkeypatch, case):
     content = Path(vp["path"]).read_bytes()
     assert sha256(content).hexdigest() == variant.sha256
     assert not list(target.iterdir())
+    if case == "queue":
+        row = db.device_placement_get("test-reader", variant.artifact_id)
+        assert row["desired_state"] == "keep"
+        assert row["observed_state"] == "unknown"
+        assert row["target_relative_path"]
+        assert db.device_placement_get("test-reader", aid) is None
+        return
     before = Path(vp["path"]).stat()
+    if case == "queue_restart":
+        return scope, source, raw, Path(vp["path"]), variant, (before.st_ino, before.st_mtime_ns)
     reuse = prepare_transfer(service, **scope)
     (reuse_choice,) = reuse.options
     assert reuse_choice.reuse_artifact_id == variant.artifact_id
@@ -236,3 +296,45 @@ def test_illustrated(core, tmp_path, monkeypatch, case):
     )
     assert source.read_bytes() == raw
     assert worker().status == "blocked"
+
+
+def mounted_library_action(core, pid):
+    from time import monotonic, sleep
+    gi = pytest.importorskip("gi")
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, GLib, Gtk
+    from cifereca.gui.library_usb_intents import build_library_usb_intents
+
+    Adw.init()
+    window = Adw.Window()
+    window.service = core.library
+    errors, messages = [], []
+    window._activity_result = messages.append
+    window.show_error = lambda *args: errors.append(args)
+    window._render_readers = lambda: None
+
+    def until(check):
+        end = monotonic() + 15
+        while not check() and not errors and monotonic() < end:
+            GLib.MainContext.default().iteration(False)
+            sleep(0.002)
+        assert not errors
+        assert check()
+
+    try:
+        menu = build_library_usb_intents(window, None, Gtk=Gtk, placement_id=pid, identity_id="test")
+        window.set_content(menu)
+        window.present()
+        until(menu.get_mapped)
+        menu.popup()
+        button = menu._cifereca_send_choices.get_first_child()
+        until(button.get_mapped)
+        button.emit("clicked")
+        until(lambda: getattr(window, "_transfer_dialog", None))
+        assert not core.storage.device_placements()
+        window._transfer_dialog.response("variant-0")
+        until(lambda: getattr(window, "_transfer_active", None) is None)
+        assert len(messages) == 1
+    finally:
+        window.destroy()

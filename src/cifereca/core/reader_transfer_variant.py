@@ -66,7 +66,7 @@ def variant_submission(service, manager, source, profile, options, current):
     lock = Lock()
     used = False
 
-    def submit(option):
+    def submit(option, *, queue):
         nonlocal used
         with lock:
             if used or not any(option is item for item in options):
@@ -78,6 +78,9 @@ def variant_submission(service, manager, source, profile, options, current):
                 raise ValueError("reader_preparation_stale")
 
         check()
+        binding = source[0]
+        if type(queue) is not bool or (queue and binding["metadata"].get("reader_transfer_profile") != profile):
+            raise ValueError("reader_target_profile_changed")
         pid = option.plugin_id
         request = _request(manager, source, profile, option.capability_id)
         transformer = manager.service(pid)
@@ -128,6 +131,27 @@ def variant_submission(service, manager, source, profile, options, current):
                     raise ValueError("reader_variant_unverified")
             control.check_cancelled()
             check()
+            if queue:
+                # The intent is still only a wish. The physical worker needs
+                # its own separate, fresh confirmation and rights evidence.
+                ids = dict(identity_id=request.identity_id, device_id=binding["device_id"])
+                with local_reader_lease() as lease:
+                    if lookup() != result:
+                        raise ValueError("reader_variant_changed")
+                    rows = [row for row in service.storage.placements(state="present")
+                            if row["identity_id"] == request.identity_id
+                            and row["artifact_id"] == result.artifact_id]
+                    if len(rows) != 1 or not lease.consumer_current():
+                        raise ValueError("reader_variant_changed")
+                    control.check_cancelled()
+                    check()
+                    service.storage.device_usb_intent_set(
+                        **ids, artifact_id=result.artifact_id, desired_state="keep",
+                        source_placement_id=request.placement_id,
+                        expected_send_choice=(result.artifact_id, rows[0]["placement_id"], "epub", None),
+                        prepared_variant=(binding["metadata"], profile, pid, result.artifact_id),
+                    )
+                    service.storage.device_usb_reserve_pending_target(**ids, artifact_id=result.artifact_id)
             return result
 
         return manager.broker("tasks").submit(run, kind="library")

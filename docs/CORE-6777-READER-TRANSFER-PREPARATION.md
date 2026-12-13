@@ -63,6 +63,16 @@ def prepare_transfer(self, facts: TransferFacts) -> TransferProposal | None:
 | Annulation, délai, récursion | Abandon ou refus local. Échéance coopérative vérifiée avant et après chaque appel, sans interruption forcée du code tiers. |
 | Changement d’identité, service, priorité, configuration, cible ou source | Refus de la revue périmée. Réexaminer avant tout consentement. |
 
-## Limites de cette tranche
+## Du choix à la mise en file
 
-Ce port ne publie aucune tâche. La réutilisation d’une variante compatible, la vérification de la capacité déclarée lors de l’admission, l’opt-in par cible, le dialogue groupé, le traitement des reprises et l’exécution réelle relèvent de l’intégration. Ni la découverte, ni un verdict structurel ne prouvent un droit de copie. Aucun retour silencieux à l’original après l’admission d’une variante. Les notifications post-commit, les étapes mutantes génériques et les points d’extension de tiers restent hors de cette tranche.
+Dans la Bibliothèque ou les Liseuses, le parcours unitaire concerne un nouveau souhait EPUB. Le réglage de la liseuse vaut « Sans proposition » par défaut. Un profil désactivé reste mémorisé. Le transformer EPUB demande aussi une activation explicite de `offer_reader_optimization`. Son seuil strict `reader_threshold_mib` vaut 8 Mio par défaut, réglable de 1 à 15. Il ne modifie pas le plafond du lecteur. Sans contribution applicable, le parcours ordinaire reste disponible.
+
+La boîte de dialogue propose l’annulation par défaut, le fichier original et les options vérifiées. `submit_variant` consomme la revue une seule fois. La tâche de transformation ou de réutilisation passe par les brokers existants. Le Core contrôle l’origine, le placement, le profil, le transformer, sa version, la recette sans options, les octets et le gain de taille. Le cache reste distinct du souhait. Une transformation réussie peut donc laisser une variante sans souhait si la cible change.
+
+Avec `queue=True`, la transaction du souhait revalide les métadonnées et la révision du profil, la liaison active, l’absence de choix concurrent et la variante exacte. Le souhait est alors « keep » et son état observé reste inconnu. La copie physique nécessite toujours sa propre confirmation et ses contrôles USB. Aucun retour silencieux à l’original après admission. Une revue ne survit pas à la fermeture. Une nouvelle revue peut proposer la variante vérifiée sans réécrire ses octets.
+
+## Vérification et limites
+
+- `tests/test_reader_transfer_preparation.py` exerce le registre et les ZIP. `tests/test_usb_contract_delivery.py` couvre aussi la copie sans Optimizer.
+- Avec les dépendances du transformer et GTK sous Xvfb, exécuter `python -m pytest tests/reader_transfer_witness.py tests/test_reader_preparation_gtk.py`. Le témoin utilise une liseuse locale de test, vérifie la reprise après réouverture et distingue confirmation graphique et copie physique.
+- Pas de dialogue groupé, de reprise automatique, de notification post-commit ni de point d’extension tiers dans ce parcours.

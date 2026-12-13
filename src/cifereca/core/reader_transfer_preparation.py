@@ -36,10 +36,10 @@ class TransferReview:
 
     _submit: Callable | None = field(default=None, repr=False, compare=False)
 
-    def submit_variant(self, option: Option):
+    def submit_variant(self, option: Option, *, queue: bool = False):
         if self._submit is None:
             raise ValueError("reader_proposal_missing")
-        return self._submit(option)
+        return self._submit(option, queue=queue)
 
     @property
     def conflict(self) -> bool:
