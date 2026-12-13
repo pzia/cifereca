@@ -69,7 +69,9 @@ Dans la Bibliothèque ou les Liseuses, le parcours unitaire concerne un nouveau 
 
 La boîte de dialogue propose l’annulation par défaut, le fichier original et les options vérifiées. `submit_variant` consomme la revue une seule fois. La tâche de transformation ou de réutilisation passe par les brokers existants. Le Core contrôle l’origine, le placement, le profil, le transformer, sa version, la recette sans options, les octets et le gain de taille. Le cache reste distinct du souhait. Une transformation réussie peut donc laisser une variante sans souhait si la cible change.
 
-Avec `queue=True`, la transaction du souhait revalide les métadonnées et la révision du profil, la liaison active, l’absence de choix concurrent et la variante exacte. Le souhait est alors « keep » et son état observé reste inconnu. La copie physique nécessite toujours sa propre confirmation et ses contrôles USB. Aucun retour silencieux à l’original après admission. Une revue ne survit pas à la fermeture. Une nouvelle revue peut proposer la variante vérifiée sans réécrire ses octets.
+Avec `queue=True`, la transaction du souhait revalide les métadonnées et la révision du profil, la liaison active, l’absence de choix concurrent et la variante exacte. Après les lectures SQL, le Core reprend sans attente les verrous du cycle de vie, de la source, du rattachement et de l’identité. Il compare les révisions à celles de la revue et les garde jusqu’à la fin de la transaction. Un verrou occupé ou une révocation entraîne un refus, y compris si l’identité ou le service a retrouvé sa valeur initiale. Aucun appel de plugin sous ces verrous.
+
+Le souhait est alors « keep » et son état observé reste inconnu. La copie physique nécessite toujours sa propre confirmation et ses contrôles USB. Aucun retour silencieux à l’original après admission. Une revue ne survit pas à la fermeture. Une nouvelle revue peut proposer la variante vérifiée sans réécrire ses octets.
 
 ## Vérification et limites
 

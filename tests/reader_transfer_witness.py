@@ -51,8 +51,13 @@ def epub(path):
         z.writestr("image.jpg", data.getvalue())
 
 
+AT_WRITER = ("queue_disconnect", "queue_identity_aba", "queue_service_aba")
+
+
 @pytest.mark.parametrize(
-    "case", ("queue", "queue_aba", "queue_gtk", "queue_restart", "copy", "revoked", "stale", "tampered", "other_profile", "cancel")
+    "case", ("queue", "queue_aba", "queue_gtk", "queue_restart", "queue_disconnect",
+             "queue_identity_aba", "queue_service_aba", "copy", "revoked", "stale", "tampered",
+             "other_profile", "cancel")
 )
 def test_illustrated(tmp_path, monkeypatch, case):
     config = Config(tmp_path / "config.json")
@@ -61,6 +66,34 @@ def test_illustrated(tmp_path, monkeypatch, case):
     config.set("providers.accounts", [])
     config.save()
     settings = dict(config_path=config.path, database_path=tmp_path / "db", builtin_ui=False)
+    if case in AT_WRITER:
+        import threading
+        from cifereca.storage import Storage
+
+        # A trace point, not a substitute for the real writer or its transaction.
+        fired = []
+        previous = threading.getprofile()
+
+        def revoke(frame, event, arg):
+            if event == "call" and frame.f_code is Storage.device_usb_intent_set.__code__ and not fired:
+                if case == "queue_disconnect":
+                    core.library.disconnect_configured()
+                elif case == "queue_identity_aba":
+                    core.library.select_identity("other")
+                    core.library.select_identity("test")
+                else:
+                    core.plugins.set_enabled(NAME, False)
+                    core.plugins.set_enabled(NAME, True)
+                fired.append(True)
+
+        threading.setprofile(revoke)
+        try:
+            with CiferecaCore.open(**settings) as core:
+                illustrated(core, tmp_path, monkeypatch, case)
+        finally:
+            threading.setprofile(previous)
+            assert fired == [True]
+        return
     with CiferecaCore.open(**settings) as core:
         receipt = illustrated(core, tmp_path, monkeypatch, case)
     if case == "queue_restart":
@@ -195,9 +228,15 @@ def illustrated(core, tmp_path, monkeypatch, case):
             review.submit_variant(choice, queue=True)
         assert not db.device_placements()
         return
-    task = review.submit_variant(choice, queue=case == "queue")
+    task = review.submit_variant(choice, queue=case == "queue" or case in AT_WRITER)
     with pytest.raises(ValueError, match="consumed"):
         review.submit_variant(choice)
+    if case in AT_WRITER:
+        with pytest.raises(ValueError, match="stale"):
+            task.result(timeout=30)
+        assert not db.device_placements()
+        assert source.read_bytes() == raw and not list(target.iterdir())
+        return
     variant = task.result(timeout=30)
     assert 0 < variant.size_bytes < len(raw)
     assert source.read_bytes() == raw

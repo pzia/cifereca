@@ -5,6 +5,7 @@ from hashlib import sha256
 from threading import Lock
 
 from ..plugin_api import TransformCapability, TransformRequest
+from .device_usb_send_choice import PreparedVariant
 from .local_placement_open_guard import local_reader_lease
 
 
@@ -62,7 +63,7 @@ def verified_variant(service, manager, source, profile, plugin_id, capability):
         return variant
 
 
-def variant_submission(service, manager, source, profile, options, current):
+def variant_submission(service, manager, source, profile, options, current, hold_intent):
     lock = Lock()
     used = False
 
@@ -149,7 +150,9 @@ def variant_submission(service, manager, source, profile, options, current):
                         **ids, artifact_id=result.artifact_id, desired_state="keep",
                         source_placement_id=request.placement_id,
                         expected_send_choice=(result.artifact_id, rows[0]["placement_id"], "epub", None),
-                        prepared_variant=(binding["metadata"], profile, pid, result.artifact_id),
+                        prepared_variant=PreparedVariant(
+                            binding["metadata"], profile, pid, result.artifact_id, hold_intent(control)
+                        ),
                     )
                     service.storage.device_usb_reserve_pending_target(**ids, artifact_id=result.artifact_id)
             return result

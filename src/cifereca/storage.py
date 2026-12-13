@@ -7,8 +7,12 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .core.device_usb_send_choice import PreparedVariant
 
 from .paths import database_file
 
@@ -4322,7 +4326,7 @@ class Storage:
         self, *, identity_id: str, device_id: str, artifact_id: str,
         desired_state: str, source_placement_id: str | None = None,
         expected_send_choice: tuple | None = None,
-        prepared_variant: tuple | None = None,
+        prepared_variant: PreparedVariant | None = None,
     ) -> str:
         """Store a user-declared USB intention; never touch device/files.
 
@@ -4340,7 +4344,7 @@ class Storage:
         if type(desired_state) is not str or desired_state not in ("keep", "remove"):
             raise ValueError("device intent must be keep or remove")
         now = int(time.time())
-        with self._lock, self._connect() as db:
+        with self._lock, ExitStack() as publication, self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             binding = db.execute(
                 "SELECT identity_id FROM device_bindings WHERE device_id=?",
@@ -4364,6 +4368,9 @@ class Storage:
                 "WHERE device_id=? AND artifact_id=?",
                 (device_id, artifact_id),
             ).fetchone()
+            if prepared_variant is not None:
+                # The connection exits before publication, including rollback.
+                publication.enter_context(prepared_variant.guard)
             if current is not None:
                 # Older placements have no origin identity. A reassigned
                 # device must never silently make its old intentions belong

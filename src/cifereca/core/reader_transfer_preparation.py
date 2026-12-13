@@ -1,6 +1,7 @@
 """Advisory EPUB transfer options. Run off GTK, before intent and consent."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import re
@@ -125,11 +126,33 @@ def prepare_transfer(service, *, identity_id: str, device_id: str, placement_id:
             if monotonic() >= deadline:
                 raise TimeoutError("reader_preparation_timeout")
 
+        def snapshot(epoch):
+            return (service._http_attachment_epoch, service._account_context_epoch,
+                    source_context_epoch(service), manager.registry_generation, epoch,
+                    manager._transport_epochs["device.profile"])
+
         def stamp():
             with manager._hold_transport("document.transformer") as epoch:
-                return (service._http_attachment_epoch, service._account_context_epoch,
-                        source_context_epoch(service), manager.registry_generation, epoch,
-                        manager._transport_epochs["device.profile"])
+                return snapshot(epoch)
+
+        @contextmanager
+        def hold_intent(control):
+            # SQLite already owns the writer. Never wait here for a lifecycle
+            # callback, source switch, reattachment or identity change.
+            with ExitStack() as locks:
+                try:
+                    epoch = locks.enter_context(manager._hold_transport("document.transformer"))
+                except RuntimeError as exc:
+                    raise ValueError("reader_preparation_stale") from exc
+                for lock in (service._source_context_lock, service._http_attachment_lock,
+                             service._search_generation_lock):
+                    if not lock.acquire(blocking=False):
+                        raise ValueError("reader_preparation_stale")
+                    locks.callback(lock.release)
+                control.check_cancelled()
+                if service._plugin_manager is not manager or snapshot(epoch) != before:
+                    raise ValueError("reader_preparation_stale")
+                yield
 
         guard()
         before = stamp()
@@ -188,7 +211,7 @@ def prepare_transfer(service, *, identity_id: str, device_id: str, placement_id:
         if not current():
             raise ValueError("reader_preparation_stale")
         guard()
-        submit = variant_submission(service, manager, source, profile_plugin_id, tuple(options), current)
+        submit = variant_submission(service, manager, source, profile_plugin_id, tuple(options), current, hold_intent)
         return TransferReview(tuple(options), tuple(failures), _current=current, _submit=submit)
     finally:
         _running.reset(token)

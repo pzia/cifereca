@@ -8,8 +8,20 @@ committed after a binding, intent or variant change.
 """
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+
 from .device_usb_reader_formats import declared_usb_reader_formats
 from .device_usb_variant_review import _SUFFIX
+
+
+@dataclass(frozen=True)
+class PreparedVariant:
+    metadata: dict
+    profile: str
+    transformer: str
+    artifact_id: str
+    guard: AbstractContextManager
 
 
 def select_reader_send(storage, db, *, identity_id, device_id, source_placement_id,
@@ -31,7 +43,8 @@ def select_reader_send(storage, db, *, identity_id, device_id, source_placement_
     if type(meta) is not dict:
         raise ValueError("reader_send_scope_changed")
     if prepared_variant is not None:
-        expected_meta, profile, transformer, result_id = prepared_variant
+        expected_meta = prepared_variant.metadata
+        profile = prepared_variant.profile
         if (meta != expected_meta or meta.get("reader_transfer_profile") != profile
                 or not db.execute("SELECT 1 FROM device_bindings WHERE device_id=? AND enabled=1",
                                   (device_id,)).fetchone()):
@@ -95,9 +108,9 @@ def select_reader_send(storage, db, *, identity_id, device_id, source_placement_
                 or artifact_metadata.get("artifact_kind") != "file" or media[0] not in _SUFFIX):
             continue
         variants[artifact] = (artifact, candidate[1], media[0], saved(artifact))
-        if (prepared_variant is not None and artifact == result_id
+        if (prepared_variant is not None and artifact == prepared_variant.artifact_id
                 and recipe["profile_plugin_id"] == profile
-                and recipe["transformer_plugin_id"] == transformer):
+                and recipe["transformer_plugin_id"] == prepared_variant.transformer):
             prepared = variants[artifact]
     existing = [row for row in variants.values() if row[3] is not None]
     if prepared_variant is not None:
