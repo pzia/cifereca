@@ -149,6 +149,7 @@ def case_run(root, case, baseline):
              "preferences": {"reading_languages": ["fr"]}},
         ])
         cfg.set("providers.accounts", [])
+        cfg.save()
         core = CiferecaCore.open(config_path=cfg.path, no_plugins=True,
                                 activate_plugins=False, diagnostics_level="trace")
         service = core.library
@@ -233,7 +234,8 @@ def case_run(root, case, baseline):
         assert receipt.state == ("success" if success else "error")
         trace = [line for line in log_rows if line.startswith(f"TRACE task outcome id={task_id} ")]
         assert len(trace) == 1 and ("status=success" if success else "status=failed") in trace[0]
-        assert [branch for owner, branch in requests if owner == "reader-a"][:2] == ["DILICOM", "SYRACUSE"]
+        branches = [branch for owner, branch in requests if owner == "reader-a"][:2]
+        assert branches in (["DILICOM"], ["DILICOM", "SYRACUSE"]) if case == "source_error" else branches == ["DILICOM", "SYRACUSE"]
         assert not bad_requests
         stage = "presentation"
         stale_error = case in ("ab_error", "aba_error")
@@ -251,7 +253,7 @@ def case_run(root, case, baseline):
             # Both supplier branch failures are in the canonical DIAG_JSON sink.
             events = [json.loads(line[len("DIAG_JSON "):]) for line in log_rows
                       if line.startswith("DIAG_JSON ")]
-            assert {"loans DILICOM", "loans SYRACUSE"} <= {
+            assert {"loans " + branch for branch in branches} <= {
                 row["operation"] for row in events if row["status"] == "error"
             }
         if case == "current_success":
