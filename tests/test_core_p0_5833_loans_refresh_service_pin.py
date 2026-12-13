@@ -116,3 +116,30 @@ def test_shutdown_filters_gtk_delivery_without_restarting_owner_service():
     inventory.assert_called_once_with(force=True, identity_id="alice", expected_source_epoch=0, publication_epoch=5)
     done(payload)
     assert shown == []
+
+
+def test_late_loan_failure_does_not_transfer_presentation_to_replacement_core():
+    """#8721: the #5833 admission pin also owns the error presentation."""
+    host, original, _loan, inventory, local, queued, shown = _setup()
+    failure = RuntimeError("synthetic 503")
+    inventory.side_effect = failure
+    host.runner.present_error = Mock()
+    _function()(host, force=False, control=object())
+    (_, work, _done), options = queued[0]
+    replacement = NS(
+        current_identity=NS(identity_id="alice"), _account_context_epoch=5,
+        refresh_identity_loans=Mock(side_effect=AssertionError("wrong service")),
+    )
+    host.service = replacement
+    import pytest
+    with pytest.raises(RuntimeError) as caught:
+        work()
+    assert caught.value is failure
+    options["err"](caught.value)
+    inventory.assert_called_once_with(force=False, identity_id="alice",
+                                      expected_source_epoch=0, publication_epoch=5)
+    replacement.refresh_identity_loans.assert_not_called()
+    local.assert_not_called()
+    host.runner.present_error.assert_not_called()
+    assert shown == []
+    assert not hasattr(host, "_loan_cover_projection")

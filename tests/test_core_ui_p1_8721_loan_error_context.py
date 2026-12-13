@@ -227,9 +227,11 @@ def test_real_taskrunner_delivery_preserves_terminal_receipt(
             assert len(finished) == 1 and finished[0][0] == 1
             assert finished[0][1] == 0
             assert finished[0][3] is False
-            assert finished[0][4] == ("Connexion à rétablir"
-                                      if typed is True or typed == "attention"
-                                      else "Traitement indisponible")
+            assert finished[0][4] == (
+                "Synchronisation annulée" if typed == "cancelled" else
+                "Connexion à rétablir" if typed is True or typed == "attention" else
+                "Traitement indisponible"
+            )
         assert runner._count == 0
         assert shared.snapshot()["admitted"] == 1
         assert shared.snapshot()["inflight"] == 0
@@ -254,7 +256,9 @@ def test_real_taskrunner_delivery_preserves_terminal_receipt(
             # error contract; this patch only filters obsolete presentation.
             assert attentions == []
             assert len(modals) == 1
-            assert modals[0][0] == finished[0][4]
+            assert modals[0][0] == (
+                "Traitement indisponible" if typed == "cancelled" else finished[0][4]
+            )
             assert modals[0][1]["task_ref"] == finished[0][0]
         else:
             assert modals == attentions == []
