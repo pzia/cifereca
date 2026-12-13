@@ -135,3 +135,94 @@ def test_success_uses_same_pinned_context(change):
         host._loans_refreshed.assert_not_called()
         assert host._loan_cover_projection is old_projection
     runner.present_error.assert_not_called()
+
+@pytest.mark.parametrize("change,automatic,typed", [
+    (None, False, False), (None, False, True),
+    ("AB", False, False), ("ABA", False, False),
+    ("account", False, True), ("source", False, True),
+    ("service", False, False), (None, True, False),
+])
+def test_real_taskrunner_delivery_preserves_terminal_receipt(
+    change, automatic, typed, caplog,
+):
+    """Real TaskRunner class, PriorityExecutor and Future; only GLib/UI doubled."""
+    import itertools
+    import logging
+    import queue
+    import threading
+    import time
+
+    from cifereca.plugin_api import AttentionRequired, UserFacingError
+    from cifereca.task_queue import PriorityExecutor
+
+    path = SOURCE.with_name("task_runner.py")
+    node = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body
+                if isinstance(n, ast.ClassDef) and n.name == "TaskRunner")
+    module = ast.fix_missing_locations(ast.Module(body=[ast.ImportFrom(
+        module="__future__", names=[ast.alias(name="annotations")], level=0,
+    ), node], type_ignores=[]))
+    idle = queue.Queue()
+    trace = logging.getLogger("cifereca")
+    scope = {
+        "itertools": itertools, "logging": logging, "threading": threading,
+        "time": time, "_TRACE_LOG": trace, "TaskPriority": TaskPriority,
+        "PriorityExecutor": PriorityExecutor, "UserFacingError": UserFacingError,
+        "AttentionRequired": AttentionRequired,
+        "GLib": NS(idle_add=lambda fn, *a, **kw: idle.put((fn, a))),
+    }
+    exec(compile(module, str(path), "exec"), scope)
+    failure = (UserFacingError("Connexion à rétablir", code="auth_required",
+                               technical_detail="PRIVATE_SYNTHETIC_8721")
+               if typed else RuntimeError("PRIVATE_SYNTHETIC_8721"))
+    service = NS(current_identity=NS(identity_id="alice"),
+                 _account_context_epoch=5, _source_context_epoch=9,
+                 refresh_identity_loans=Mock(side_effect=failure))
+    started, finished, modals = [], [], []
+    host = NS(service=service, _closed=False, _loans_refreshed=Mock(),
+              _loan_cover_projection=object(),
+              _task_started=lambda *a: started.append(a),
+              _task_finished=lambda *a: finished.append(a))
+    host.show_error = lambda message: modals.append(
+        (message, dict(host._ui_dialog_observation_context)))
+    runner = scope["TaskRunner"](host, max_workers=1)
+    host.runner = runner
+    control = None if automatic else NS(get_root=lambda: host, set_sensitive=Mock())
+    original_projection = host._loan_cover_projection
+    try:
+        with caplog.at_level(logging.INFO, logger="cifereca"):
+            _refresh()(host, force=False, control=control)
+            callback, args = idle.get(timeout=5)
+            callback(*args)
+            # The worker has completed; deliberately hold its real GTK delivery.
+            callback, args = idle.get(timeout=5)
+            if change is not None:
+                _change(host, service, change)
+            callback(*args)
+        assert len(started) == len(finished) == 1
+        assert started[0][0] == finished[0][0] == 1
+        assert finished[0][1] == 0
+        assert finished[0][3] is False
+        assert finished[0][4] == ("Connexion à rétablir" if typed else
+                                   "Traitement indisponible")
+        assert runner._count == 0
+        assert runner.pool.admission_snapshot()["admitted"] == 1
+        assert "TRACE task outcome id=1 " in caplog.text
+        assert "status=failed" in caplog.text
+        assert "PRIVATE_SYNTHETIC_8721" not in caplog.text
+        service.refresh_identity_loans.assert_called_once_with(
+            force=False, identity_id="alice", expected_source_epoch=9,
+            publication_epoch=5,
+        )
+        host._loans_refreshed.assert_not_called()
+        assert host._loan_cover_projection is original_projection
+        if change is None and not automatic:
+            assert len(modals) == 1
+            assert modals[0][0] == finished[0][4]
+            assert modals[0][1]["task_ref"] == finished[0][0]
+        else:
+            assert modals == []
+        assert not hasattr(host, "_ui_dialog_observation_context")
+        if control is not None:
+            assert [c.args for c in control.set_sensitive.call_args_list] == [(False,), (True,)]
+    finally:
+        runner.close()

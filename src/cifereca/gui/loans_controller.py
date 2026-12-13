@@ -479,11 +479,12 @@ def refresh_loans(self, force: bool = True, control: Gtk.Widget | None = None) -
         if getattr(self, "_closed", False) or self.service is not service:
             return False
         current = service.current_identity
-        return (
-            (current.identity_id if current else None) == identity_id
-            and getattr(service, "_account_context_epoch", None) == account_epoch
-            and getattr(service, "_source_context_epoch", None) == source_epoch
-        )
+        if (current.identity_id if current else None) == identity_id:
+            return (
+                getattr(service, "_account_context_epoch", None) == account_epoch
+                and getattr(service, "_source_context_epoch", None) == source_epoch
+            )
+        return False
 
     def done(payload):
         if not context_current():
