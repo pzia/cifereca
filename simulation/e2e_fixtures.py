@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -132,36 +132,41 @@ def prepare_fixture(value: str, *, start_services: bool = True) -> dict:
     runtime = datasetctl.profile_runtime(profile)
 
     datasetctl.reset_runtime(profile)
-    if start_services:
-        prepared = datasetctl.start_services(profile, catalog, rebuild=True)
-    else:
-        prepared = datasetctl.prepare(profile, catalog, rebuild_library=True)
+    with ExitStack() as abort:
+        if start_services:
+            # A later service can fail after earlier services have started.
+            # Stop those services on abort and leave their logs available.
+            abort.callback(datasetctl.down, profile)
+            prepared = datasetctl.start_services(profile, catalog, rebuild=True)
+        else:
+            prepared = datasetctl.prepare(profile, catalog, rebuild_library=True)
 
-    env = dict(prepared["env"])
-    env["CIFERECA_E2E_FIXTURE"] = spec.name
-    prepared["env"] = env
-    manifest = {
-        "version": 1,
-        "fixture": spec.name,
-        "description": spec.description,
-        "profile": spec.profile,
-        "runtime_profile": profile["name"],
-        "initial": {
-            "local_epubs": spec.local_epubs,
-            "services": list(spec.services),
-        },
-        "library_digest": tree_digest(Path(prepared["library"])),
-        "config": str(prepared["config"]),
-        "plugins_config": str(prepared["plugins_config"]),
-        "runtime": str(runtime),
-    }
-    runtime.mkdir(parents=True, exist_ok=True)
-    target = runtime / MANIFEST_NAME
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(target)
-    prepared["manifest"] = manifest
-    prepared["profile"] = profile
+        env = dict(prepared["env"])
+        env["CIFERECA_E2E_FIXTURE"] = spec.name
+        prepared["env"] = env
+        manifest = {
+            "version": 1,
+            "fixture": spec.name,
+            "description": spec.description,
+            "profile": spec.profile,
+            "runtime_profile": profile["name"],
+            "initial": {
+                "local_epubs": spec.local_epubs,
+                "services": list(spec.services),
+            },
+            "library_digest": tree_digest(Path(prepared["library"])),
+            "config": str(prepared["config"]),
+            "plugins_config": str(prepared["plugins_config"]),
+            "runtime": str(runtime),
+        }
+        runtime.mkdir(parents=True, exist_ok=True)
+        target = runtime / MANIFEST_NAME
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(target)
+        prepared["manifest"] = manifest
+        prepared["profile"] = profile
+        abort.pop_all()
     return prepared
 
 
