@@ -649,3 +649,22 @@ def test_cleanup_after_failed_pin_retains_foreign_inode(core, recipe, tmp_path, 
         execute(core, recipe)
     assert not Path(recipe["destination"]).exists()
     assert [p.read_bytes() for p in tmp_path.glob(".http-*/payload")] == [b"foreign"]
+
+
+def test_directory_rechecked_after_ancestor_becomes_alias_of_same_inode(tmp_path):
+    import os
+    from cifereca.core.http_plain_delivery import _same_dir
+
+    ancestor = tmp_path / "out"
+    parent = ancestor / "nested"
+    parent.mkdir(parents=True)
+    fd = os.open(parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        assert _same_dir(parent, fd)
+        moved = ancestor.rename(tmp_path / "moved")
+        ancestor.symlink_to(moved, target_is_directory=True)
+        assert os.path.samestat(parent.lstat(), os.fstat(fd))
+        assert not _same_dir(parent, fd)
+        assert _same_dir(moved / "nested", fd)
+    finally:
+        os.close(fd)
