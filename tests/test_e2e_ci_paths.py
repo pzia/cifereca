@@ -104,3 +104,25 @@ def test_main_replays_every_pr_e2e_path_and_no_extra_paths():
     # Push must select the full suite, not a PR diff or manual scenario.
     assert 'if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then' in content
     assert 'scripts/ci-select-e2e.py --full --github-output' in content
+
+
+def test_reader_staging_contract_triggers_native_gtk_on_pr_and_main():
+    """#6777: a change to the installed writer alone can break native cancellation."""
+    patterns = e2e_pull_request_patterns()
+    # The parity test above independently checks the exact main path list.
+    consumed = (
+        "src/cifereca/core/device_usb_execution_broker.py",
+        "src/cifereca/core/device_usb_sync_engine.py",
+        "src/cifereca/core/device_usb_copy_supervisor.py",
+        "src/plugins/storage-usb/cifereca-plugin.json",
+        "src/plugins/storage-usb/cifereca_storage_usb.py",
+    )
+    assert all((ROOT / path).is_file() for path in consumed)
+    missing = [path for path in consumed if not any(fnmatchcase(path, p) for p in patterns)]
+    assert not missing, f"Native GTK staging dependencies outside E2E Smoke: {missing}"
+    from runpy import run_path
+    select = run_path(str(ROOT / "scripts/ci-select-e2e.py"))["select"]
+    for path in consumed:
+        scenarios = select([path])
+        assert "reader-target-refresh-1366" in scenarios, path
+        assert "reader-target-refresh-1600" in scenarios, path
