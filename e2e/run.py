@@ -845,6 +845,10 @@ def main() -> int:
             )
             output = completed.stdout or ""
             errors = completed.stderr or ""
+            if name.startswith("book-detail-"):
+                from notice_c_n3_replay_diagnostic import closed_replay_receipts
+                for line in closed_replay_receipts(output):
+                    print(line, flush=True)
             if name == "public-fault-search-1366":
                 # Only closed synthetic Paris acceptance markers, never raw logs.
                 import re

@@ -332,6 +332,9 @@ def verify_local_notice_c_views(window, later, capture, report, complete, *, lat
             db.close()
 
     def cleanup_stage():
+        n3_replay_trace = state.pop("n3_replay_trace", None)
+        if n3_replay_trace is not None:
+            n3_replay_trace.stop()
         matrix = state.pop("matrix_widget", None)
         if matrix is not None:
             for child in walk(matrix):
@@ -1688,6 +1691,13 @@ epub_metadata._publish_cover(data, "png")
                                     warm_stats = None
                                     steps = [(phase, route) for phase in ("cold", "warm")
                                              for route in ("library", "recent", "search", "loans")]
+                                    from gi import version_info
+                                    from notice_c_n3_replay_diagnostic import NativeReplayTrace
+                                    trace = NativeReplayTrace(loader, facts.embedded.resource, epub, gtk_thread)
+                                    state["n3_replay_trace"] = trace
+                                    trace.environment(sys.version_info[:3], (
+                                        Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version(),
+                                    ), version_info)
 
                                     def advance(index):
                                         nonlocal warm_stats
@@ -1695,9 +1705,12 @@ epub_metadata._publish_cover(data, "png")
                                             warm_stats = loader.stats()
                                             assert warm_stats["n3_epub_miss"] == cold_stats["n3_epub_miss"] + 1
                                             assert warm_stats["n3_epub_ok_recent_count"] == cold_stats["n3_epub_ok_recent_count"] + 1
+                                            trace.begin_warm()
                                         if index == len(steps):
                                             final_stats = loader.stats()
                                             assert warm_stats is not None
+                                            trace.finish()
+                                            state.pop("n3_replay_trace", None)
                                             assert final_stats["n3_epub_miss"] == warm_stats["n3_epub_miss"]
                                             assert final_stats["n3_epub_hit"] >= warm_stats["n3_epub_hit"] + 8
                                             assert final_stats["n3_epub_failed"] == cold_stats["n3_epub_failed"]
@@ -2218,6 +2231,7 @@ epub_metadata._publish_cover(data, "png")
                                             if route == "loans":
                                                 assert native_loan.thumbnail_url is None
                                                 assert window.loan_objects[loan_source_key(native_loan)] is native_loan
+                                            trace.surface(phase, route, variant, widgets[0], texture)
                                             if variant == "list":
                                                 if route == "loans":
                                                     report["local_c_stage"] = (
