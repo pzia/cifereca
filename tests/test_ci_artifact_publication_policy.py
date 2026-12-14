@@ -18,6 +18,23 @@ NODE24_ARTIFACT_WORKFLOWS = frozenset({
 EXACT_ARTIFACT_ACTIONS = {"e2e-smoke.yml": "v7.0.2"}
 
 EXPECTED = {
+    "release.yml": (
+        (
+            "${{ runner.temp }}/8724-unsigned/qualification.json",
+            "${{ runner.temp }}/8724-unsigned/${{ steps.qualification_files.outputs.old_archive }}",
+            "${{ runner.temp }}/8724-unsigned/${{ steps.qualification_files.outputs.archive }}",
+            "${{ runner.temp }}/8724-unsigned/${{ steps.qualification_files.outputs.wheel }}",
+        ),
+        (
+            "${{ runner.temp }}/8724-signed/qualification.json",
+            "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.old_archive }}",
+            "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.old_archive }}.sigstore.json",
+            "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.archive }}",
+            "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.archive }}.sigstore.json",
+            "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.wheel }}",
+            "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.wheel }}.sigstore.json",
+        ),
+    ),
     "provider-ast-inventory.yml": (
         ("provider-ast-responsibilities.json", "provider-core-loc.json",
          "provider-business-coupling.json"),
@@ -154,3 +171,30 @@ def test_official_core_release_rejects_unreviewed_assets_before_upload():
     assert "RELEASE_BUNDLE" not in workflow
     assert 'gh release upload "$RELEASE_TAG" dist/*' not in workflow
     assert "Verify downloaded Core release draft assets" in workflow
+
+
+def test_8724_qualification_has_disjoint_publication_and_signing_permissions():
+    workflow = (ROOT / "release.yml").read_text(encoding="utf-8")
+    header, jobs = workflow.split("\njobs:\n", 1)
+    release, remainder = jobs.split("\n  qualification-build:\n", 1)
+    build, sign = remainder.split("\n  qualification-sign:\n", 1)
+    assert "contents: write" not in header and "id-token: write" not in header
+    assert "inputs.qualification_only != true" in release
+    assert "inputs.release_tag != '__8724_qualification_only__'" in release
+    for part in (build, sign):
+        assert "github.event_name == 'workflow_dispatch' && inputs.qualification_only == true" in part
+        assert "contents: write" not in part
+        assert "gh release " not in part
+        assert "refs/heads/main" in part
+        assert "protected" in part
+    assert "id-token: write" not in build
+    assert "id-token: write" in sign
+    assert "environment: 8724-qualification-signing" in sign
+    assert "CIFERECA_8724_SIGNING_ADMISSION" in sign
+    assert "actions/checkout@" not in sign
+    assert "--certificate-github-workflow-sha" in sign
+    assert "cosign sign-blob" not in build
+    assert "cosign sign-blob" in sign
+    assert sign.index("SIGNING_ADMISSION") < sign.index("cosign sign-blob")
+    assert sign.index("Validate artifact boundary") < sign.index("cosign sign-blob")
+    assert "retention-days: 2" in build and "retention-days: 2" in sign

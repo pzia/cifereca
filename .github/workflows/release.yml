@@ -11,13 +11,25 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag à publier (doit être v<VERSION>)"
+        description: "Tag v<VERSION>, ou __8724_qualification_only__ pour la qualification sans publication"
         required: true
+        type: string
+      qualification_only:
+        description: "Qualification signée #8724 uniquement, sans publication"
+        required: false
+        type: boolean
+        default: false
+      qualification_expected_sha:
+        description: "SHA du main explicitement admis pour qualification"
+        required: false
+        type: string
+      qualification_expected_tree:
+        description: "Arbre du main explicitement admis pour qualification"
+        required: false
         type: string
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release-${{ inputs.release_tag || github.ref }}
@@ -25,6 +37,10 @@ concurrency:
 
 jobs:
   release:
+    if: github.event_name != 'workflow_dispatch' || (inputs.qualification_only != true && inputs.release_tag != '__8724_qualification_only__')
+    permissions:
+      contents: write
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
@@ -294,3 +310,237 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  qualification-build:
+    # Separate manual route. Never grant the build job an OIDC token.
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_only == true
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Require explicit non-publication sentinel and trusted main
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA: ${{ inputs.qualification_expected_sha }}
+          EXPECTED_TREE: ${{ inputs.qualification_expected_tree }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == pzia/cifereca && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$RELEASE_TAG" == __8724_qualification_only__ ]]
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$EXPECTED_SHA" == "$GITHUB_SHA" ]]
+          [[ "$(gh api repos/pzia/cifereca/branches/main --jq '[.commit.sha,.protected]|join(":")')" == "$GITHUB_SHA:true" ]]
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind exact trees and historical baseline
+        env:
+          EXPECTED_TREE: ${{ inputs.qualification_expected_tree }}
+        run: |
+          set -euo pipefail
+          old=6e471a399ad3a794950d8351e288652364023390
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD^{tree})" == "$EXPECTED_TREE" ]]
+          [[ "$(git rev-parse "$old^{tree}")" == b8201abbc50576a8b71e6515d8a5559f478d7e27 ]]
+          [[ "$old" != "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor "$old" "$GITHUB_SHA"
+          git merge-base --is-ancestor e9f15cb147362c4cd9b3067a5bf08b0503c3140a "$GITHUB_SHA"
+          git cat-file -e "$GITHUB_SHA:src/cifereca/updater_direct_recovery.py"
+          git worktree add --detach "$RUNNER_TEMP/8724-historical" "$old"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build canonical admitted wheelhouses and full archives
+        id: qualification_files
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o APT::Update::Error-Mode=any
+          sudo apt-get install -y --no-install-recommends python3-venv
+          old_python="$(command -v python)"
+          "$old_python" -c 'import sys; assert sys.version_info[:2] == (3,12)'
+          /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3,14)'
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/8724-build314"
+          new_python="$RUNNER_TEMP/8724-build314/bin/python"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/8724-producer-config"
+          mkdir -m 700 "$XDG_CONFIG_HOME"
+          out="$RUNNER_TEMP/8724-unsigned"
+          mkdir -m 700 "$out"
+          old_commit=6e471a399ad3a794950d8351e288652364023390
+          old_source="$RUNNER_TEMP/8724-historical"
+          for py in "$old_python" "$new_python"; do
+            "$py" -m pip install --disable-pip-version-check 'setuptools>=69' wheel 'packaging>=24,<26' 'httpx>=0.28.1,<0.29'
+          done
+          old_version="$(cat "$old_source/VERSION")"
+          new_version="$(cat VERSION)"
+          [[ "$old_version" =~ ^[A-Za-z0-9][A-Za-z0-9.+-]{0,80}$ && "$new_version" =~ ^[A-Za-z0-9][A-Za-z0-9.+-]{0,80}$ ]]
+          old_archive="cifereca-full-$old_version-linux-x86_64-py312-${old_commit:0:12}.zip"
+          archive="cifereca-full-$new_version-linux-x86_64-py314-${GITHUB_SHA:0:12}.zip"
+          wheel="cifereca-$new_version-py3-none-any.whl"
+          (cd "$old_source"; "$old_python" scripts/prepare-admitted-wheelhouse.py; PYTHONPATH=src "$old_python" scripts/package_full_release.py --output "$out/$old_archive")
+          "$new_python" scripts/prepare-admitted-wheelhouse.py
+          PYTHONPATH=src "$new_python" scripts/package_full_release.py --output "$out/$archive"
+          cp -- "offline-wheels/$wheel" "$out/$wheel"
+          python -I - "$out" "$old_commit" "$old_archive" "$archive" "$wheel" <<'PY'
+          import json, pathlib, sys
+          out, old_commit, old_archive, archive, wheel = sys.argv[1:]
+          p = pathlib.Path(out)
+          manifest = {'schema': 1, 'old_commit': old_commit,
+                      'old_archive': old_archive, 'old_bundle': old_archive + '.sigstore.json',
+                      'archive': archive, 'archive_bundle': archive + '.sigstore.json',
+                      'wheel': wheel, 'wheel_bundle': wheel + '.sigstore.json'}
+          (p / 'qualification.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
+          PY
+          [[ $(find "$out" -mindepth 1 -maxdepth 1 | wc -l) == 4 ]]
+          for file in "$old_archive" "$archive" "$wheel" qualification.json; do
+            test -f "$out/$file" && test ! -L "$out/$file" && test -s "$out/$file"
+          done
+          printf 'old_archive=%s\narchive=%s\nwheel=%s\n' "$old_archive" "$archive" "$wheel" >> "$GITHUB_OUTPUT"
+      - name: Upload unsigned fixture inputs for isolated signer
+        uses: actions/upload-artifact@v4
+        with:
+          name: 8724-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/8724-unsigned/qualification.json
+            ${{ runner.temp }}/8724-unsigned/${{ steps.qualification_files.outputs.old_archive }}
+            ${{ runner.temp }}/8724-unsigned/${{ steps.qualification_files.outputs.archive }}
+            ${{ runner.temp }}/8724-unsigned/${{ steps.qualification_files.outputs.wheel }}
+          retention-days: 2
+          if-no-files-found: error
+
+  qualification-sign:
+    if: github.event_name == 'workflow_dispatch' && inputs.qualification_only == true
+    needs: qualification-build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    # PRECONDITION: configure this environment with required reviewers,
+    # no self-approval and deployment restricted to protected main BEFORE admission.
+    environment: 8724-qualification-signing
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Recheck qualification mode (no checkout or candidate code execution)
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA: ${{ inputs.qualification_expected_sha }}
+          EXPECTED_TREE: ${{ inputs.qualification_expected_tree }}
+          SIGNING_ADMISSION: ${{ vars.CIFERECA_8724_SIGNING_ADMISSION }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == pzia/cifereca && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$RELEASE_TAG" == __8724_qualification_only__ && "$EXPECTED_SHA" == "$GITHUB_SHA" ]]
+          [[ "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SIGNING_ADMISSION" == "$EXPECTED_SHA:$EXPECTED_TREE" ]]
+          [[ "$(gh api repos/pzia/cifereca/branches/main --jq '[.commit.sha,.protected]|join(":")')" == "$GITHUB_SHA:true" ]]
+          [[ "$(gh api "repos/pzia/cifereca/git/commits/$EXPECTED_SHA" --jq .tree.sha)" == "$EXPECTED_TREE" ]]
+      - uses: actions/download-artifact@v6
+        with:
+          name: 8724-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/8724-signed
+      - name: Validate artifact boundary and exact embedded identities
+        id: boundary
+        run: |
+          set -euo pipefail
+          python3 -I - "$RUNNER_TEMP/8724-signed" "$GITHUB_SHA" <<'PY'
+          import hashlib, io, json, os, pathlib, re, stat, sys, zipfile
+          root = pathlib.Path(sys.argv[1]); target = sys.argv[2]
+          old = '6e471a399ad3a794950d8351e288652364023390'
+          def need(ok, reason):
+              if not ok: raise SystemExit(reason)
+          def bounded(p, limit):
+              need(p.is_file() and not p.is_symlink() and 0 < p.stat().st_size <= limit, 'invalid_file')
+              return p
+          manifest = json.loads(bounded(root/'qualification.json', 16384).read_bytes())
+          fields = {'schema','old_commit','old_archive','old_bundle','archive','archive_bundle','wheel','wheel_bundle'}
+          need(type(manifest) is dict and set(manifest) == fields and manifest['schema']==1 and manifest['old_commit']==old, 'invalid_manifest')
+          for key in fields - {'schema','old_commit'}:
+              name = manifest[key]
+              need(type(name) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+\-]{0,255}', name) is not None, 'invalid_name')
+          for key, bundle in [('old_archive','old_bundle'),('archive','archive_bundle'),('wheel','wheel_bundle')]:
+              need(manifest[bundle] == manifest[key] + '.sigstore.json', 'invalid_bundle_name')
+          names = {'qualification.json',manifest['old_archive'],manifest['archive'],manifest['wheel']}
+          need(len(names)==4 and {p.name for p in root.iterdir()}==names, 'unexpected_artifact_set')
+          def members(z):
+              infos=z.infolist(); names=[x.filename for x in infos]
+              need(len(infos)<=20000 and len(names)==len(set(names)), 'zip_inventory_invalid')
+              need(sum(x.file_size for x in infos)<=1024**3, 'zip_too_large')
+              for x in infos:
+                  p=pathlib.PurePosixPath(x.filename)
+                  need(not p.is_absolute() and '..' not in p.parts and '\\' not in x.filename and not stat.S_ISLNK(x.external_attr>>16), 'unsafe_zip_member')
+              return set(names)
+          def read(z, name, limit):
+              info=z.getinfo(name); need(0 < info.file_size <= limit, 'invalid_member_size')
+              return z.read(info)
+          def check_zip(key, commit, abi):
+              with zipfile.ZipFile(bounded(root/manifest[key], 1040*1024**2)) as z:
+                  names=members(z)
+                  version=read(z,'cifereca/VERSION',256).decode().strip()
+                  need(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+\-]{0,80}',version) is not None,'invalid_version')
+                  expected=f'cifereca-full-{version}-linux-x86_64-py{abi}-{commit[:12]}.zip'
+                  need(manifest[key]==expected,'archive_name_mismatch')
+                  wheel=f'cifereca-{version}-py3-none-any.whl'; prefix='cifereca/offline-wheels/'
+                  raw=read(z,prefix+wheel,128*1024**2)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as w:
+                      members(w)
+                      identity=json.loads(read(w,'cifereca/_build_identity.json',4096))
+                  need(identity.get('commit_sha')==commit and identity.get('build_version')==version and identity.get('origin')=='git_clean_checkout','embedded_identity_mismatch')
+                  provenance=json.loads(read(z,prefix+'wheelhouse-provenance.json',1024**2))
+                  rows=provenance.get('wheels')
+                  need(provenance.get('schema')==1 and type(rows) is list and 0<len(rows)<=512,'wheelhouse_manifest_invalid')
+                  expected_wheels={prefix+r['filename'] for r in rows}
+                  need(len(expected_wheels)==len(rows) and expected_wheels=={n for n in names if n.startswith(prefix) and n.endswith('.whl')},'wheel_inventory_mismatch')
+                  for r in rows:
+                      with z.open(prefix+r['filename']) as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+                      need(digest==r['sha256'],'wheel_digest_mismatch')
+                  return wheel, hashlib.sha256(raw).hexdigest()
+          check_zip('old_archive',old,'312')
+          wheel,digest=check_zip('archive',target,'314')
+          need(wheel==manifest['wheel'],'standalone_wheel_name_mismatch')
+          with bounded(root/wheel,128*1024**2).open('rb') as f: need(hashlib.file_digest(f,'sha256').hexdigest()==digest,'standalone_wheel_mismatch')
+          # Closed validated list only. No shell eval and no candidate code execution.
+          (root.parent/'8724-sign-list').write_text('\n'.join(manifest[k] for k in ('old_archive','archive','wheel'))+'\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              for key in ('old_archive','archive','wheel'):
+                  print(f'{key}={manifest[key]}', file=output)
+          PY
+      - uses: sigstore/cosign-installer@v4.1.1
+        with:
+          cosign-release: 'v3.0.6'
+      - name: Sign and verify official qualification bytes (not a release)
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/8724-signed"
+          identity="https://github.com/pzia/cifereca/.github/workflows/release.yml@refs/heads/main"
+          mapfile -t files < "$RUNNER_TEMP/8724-sign-list"
+          [[ ${#files[@]} == 3 ]]
+          for name in "${files[@]}"; do
+            artifact="$root/$name"
+            cosign sign-blob --yes --bundle "$artifact.sigstore.json" "$artifact"
+            cosign verify-blob "$artifact" --bundle "$artifact.sigstore.json" \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-github-workflow-repository pzia/cifereca \
+              --certificate-github-workflow-ref refs/heads/main \
+              --certificate-github-workflow-sha "$GITHUB_SHA"
+          done
+          [[ $(find "$root" -mindepth 1 -maxdepth 1 -type f | wc -l) == 7 ]]
+      - name: Upload signed qualification artifact only
+        uses: actions/upload-artifact@v4
+        with:
+          name: 8724-signed-qualification
+          path: |
+            ${{ runner.temp }}/8724-signed/qualification.json
+            ${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.old_archive }}
+            ${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.old_archive }}.sigstore.json
+            ${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.archive }}
+            ${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.archive }}.sigstore.json
+            ${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.wheel }}
+            ${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.wheel }}.sigstore.json
+          retention-days: 2
+          if-no-files-found: error
