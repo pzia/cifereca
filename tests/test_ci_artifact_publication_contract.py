@@ -20,6 +20,19 @@ NODE24_ARTIFACT_WORKFLOWS = frozenset({
 EXACT_ARTIFACT_ACTIONS = {"e2e-smoke.yml": "v7.0.2"}
 
 PUBLIC_ARTIFACT_PATHS = {
+    "release.yml": (
+        "${{ runner.temp }}/8724-unsigned/qualification.json",
+        "${{ runner.temp }}/8724-unsigned/${{ steps.qualification_files.outputs.old_archive }}",
+        "${{ runner.temp }}/8724-unsigned/${{ steps.qualification_files.outputs.archive }}",
+        "${{ runner.temp }}/8724-unsigned/${{ steps.qualification_files.outputs.wheel }}",
+        "${{ runner.temp }}/8724-signed/qualification.json",
+        "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.old_archive }}",
+        "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.old_archive }}.sigstore.json",
+        "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.archive }}",
+        "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.archive }}.sigstore.json",
+        "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.wheel }}",
+        "${{ runner.temp }}/8724-signed/${{ steps.boundary.outputs.wheel }}.sigstore.json",
+    ),
     "provider-ast-inventory.yml": (
         "provider-ast-responsibilities.json", "provider-core-loc.json",
         "provider-business-coupling.json",
@@ -92,7 +105,7 @@ def test_exact_public_artifact_allowlist_and_two_day_retention():
             workflow.name, "v6" if workflow.name in NODE24_ARTIFACT_WORKFLOWS else "v4"
         )
         action = f"uses: actions/upload-artifact@{version}"
-        expected_count = 2 if workflow.name == "e2e-smoke.yml" else 1
+        expected_count = 2 if workflow.name in {"e2e-smoke.yml", "release.yml"} else 1
         assert data.count("uses: actions/upload-artifact@") == expected_count, workflow.name
         assert data.count(action) == expected_count, workflow.name
         paths = []
