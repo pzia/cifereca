@@ -14,6 +14,9 @@ on:
       - "scripts/ci_provider_core_coupling_inventory.py"
       - "scripts/ci_provider_coupling_delta_gate.py"
       - "scripts/ci-full-release-install-gate.py"
+      - "scripts/ci-8724-native-runtime.py"
+      - "scripts/recovery-bootstrap.py"
+      - "tests/test_core_p0_8724_*.py"
       - "tests/headless_t3_witness.py"
       - "tests/headless_t3_packages.py"
       - "scripts/prepare-admitted-wheelhouse.py"
@@ -35,6 +38,9 @@ on:
       - "scripts/ci_provider_core_coupling_inventory.py"
       - "scripts/ci_provider_coupling_delta_gate.py"
       - "scripts/ci-full-release-install-gate.py"
+      - "scripts/ci-8724-native-runtime.py"
+      - "scripts/recovery-bootstrap.py"
+      - "tests/test_core_p0_8724_*.py"
       - "tests/headless_t3_witness.py"
       - "tests/headless_t3_packages.py"
       - "scripts/prepare-admitted-wheelhouse.py"
@@ -46,6 +52,12 @@ on:
       - "VERSION"
       - ".github/workflows/core-full-install.yml"
   workflow_dispatch:
+    inputs:
+      recovery_signed_run_id:
+        description: "Run autorisé contenant 8724-signed-qualification (signatures officielles requises)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -84,3 +96,85 @@ jobs:
         run: |
           gh auth setup-git --hostname github.com
           python scripts/ci-full-release-install-gate.py
+
+  runtime-recovery-native:
+    name: Native recovery staging (Ubuntu 26.04, Python 3.12 and 3.14)
+    needs: full-install
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install target OS desktop prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o APT::Update::Error-Mode=any
+          sudo apt-get install -y --no-install-recommends python3-venv python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth dbus-x11 bubblewrap python3-httpx python3-packaging python3-cryptography python3-apsw
+          /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3,14)'
+          python -c 'import sys; assert sys.version_info[:2] == (3,12)'
+      - name: Prepare independently admitted 3.12 and 3.14 wheelhouses
+        run: |
+          set -euo pipefail
+          old_python="$(command -v python)"
+          git worktree add --detach "$RUNNER_TEMP/8724-old-source" "$GITHUB_SHA"
+          "$old_python" -m pip install --disable-pip-version-check "setuptools>=69" wheel "packaging>=24,<26" "httpx>=0.28.1,<0.29"
+          (cd "$RUNNER_TEMP/8724-old-source"; "$old_python" scripts/prepare-admitted-wheelhouse.py)
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/8724-py314"
+          target="$RUNNER_TEMP/8724-py314/bin/python"
+          "$target" -m pip install --disable-pip-version-check "setuptools>=69" wheel "packaging>=24,<26" "httpx>=0.28.1,<0.29"
+          "$target" scripts/prepare-admitted-wheelhouse.py
+          echo "RECOVERY_PY312=$old_python" >> "$GITHUB_ENV"
+      - name: Exercise native staging and missing historic interpreter
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: |
+          set -euo pipefail
+          xvfb-run -a "$RUNNER_TEMP/8724-py314/bin/python" scripts/ci-8724-native-runtime.py \
+            --old-source "$RUNNER_TEMP/8724-old-source" --new-source "$GITHUB_WORKSPACE" \
+            --python312 "$RECOVERY_PY312" --python314 /usr/bin/python3
+      - name: Exercise full release install and rollback on target ABI
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git --hostname github.com
+          xvfb-run -a "$RUNNER_TEMP/8724-py314/bin/python" scripts/ci-full-release-install-gate.py
+      # Never fabricate an official signature or alter release trust. This
+      # optional gate consumes an explicitly admitted existing artifact only.
+      # An absent input does NOT qualify signed recovery.
+      - name: Validate explicit signed fixture run
+        if: github.event_name == 'workflow_dispatch' && inputs.recovery_signed_run_id != ''
+        env:
+          FIXTURE_RUN_ID: ${{ inputs.recovery_signed_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$FIXTURE_RUN_ID" =~ ^[0-9]+$ ]]
+      - name: Obtain admitted signed qualification artifacts
+        if: github.event_name == 'workflow_dispatch' && inputs.recovery_signed_run_id != ''
+        uses: actions/download-artifact@v6
+        with:
+          name: 8724-signed-qualification
+          run-id: ${{ inputs.recovery_signed_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/8724-signed-qualification
+      - name: Install official signature verifier
+        if: github.event_name == 'workflow_dispatch' && inputs.recovery_signed_run_id != ''
+        uses: sigstore/cosign-installer@v4.1.1
+        with:
+          cosign-release: "v3.0.6"
+      - name: Exercise complete signed recovery on fixture
+        if: github.event_name == 'workflow_dispatch' && inputs.recovery_signed_run_id != ''
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: |
+          set -euo pipefail
+          xvfb-run -a "$RUNNER_TEMP/8724-py314/bin/python" scripts/ci-8724-native-runtime.py \
+            --old-source "$RUNNER_TEMP/8724-old-source" --new-source "$GITHUB_WORKSPACE" \
+            --python312 "$RECOVERY_PY312" --python314 /usr/bin/python3 \
+            --signed-artifacts "$RUNNER_TEMP/8724-signed-qualification" \
+            --target-commit "$GITHUB_SHA" --cosign "$(command -v cosign)"

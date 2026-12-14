@@ -379,7 +379,7 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                     blockers.add("transaction_identity_mismatch")
                     continue
                 state = tx.get("state")
-                if state not in _FINAL | _UNFINISHED:
+                if state not in _FINAL | _UNFINISHED | {"runtime_reconstructed"}:
                     blockers.add("transaction_state_unknown")
                     continue
                 core = tx.get("core")
@@ -387,7 +387,16 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                 if type(core) is not dict or type(packages) is not dict:
                     blockers.add("transaction_proof_invalid")
                     continue
+                from .updater_runtime_reconstruction import reconstruction_history_peer
+                try:
+                    peer = reconstruction_history_peer(root, folder.name, tx)
+                except updater.UpdateError:
+                    # No GC if either half of the immutable evidence is missing.
+                    blockers.add("transaction_proof_invalid")
+                    continue
                 references: set[str] = set()
+                if peer is not None:
+                    references.add(_name_id("transaction", peer))
                 for key in ("before_current", "before_previous", "after"):
                     value = core.get(key)
                     if value is None:
@@ -437,7 +446,7 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                     generation=transaction_id,
                     installed_at=_transaction_retention_timestamp(tx),
                     owned_by_updater=True,
-                    pinned=state in _UNFINISHED,
+                    pinned=state in _UNFINISHED or peer is not None,
                     references=tuple(sorted(references)),
                 ))
     # Apply the Core current/previous pins after all released objects have

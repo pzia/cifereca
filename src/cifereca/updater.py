@@ -286,8 +286,17 @@ def _python_version(exe: str) -> tuple[int, int, int] | None:
 
 
 def select_python(explicit: str | None = None) -> str:
+    if explicit is not None:
+        # An explicit interpreter is a requirement, not a preference. In
+        # particular, a failed recovery Python must never silently select
+        # the historical runtime or another ABI.
+        resolved = (shutil.which(explicit) if os.sep not in explicit else explicit)
+        version = _python_version(resolved) if resolved else None
+        if version and version >= (3, 11, 0):
+            return str(resolved)
+        raise UpdateError("Python explicitement sélectionné indisponible ou incompatible")
     candidates: list[str] = []
-    for value in (explicit, os.environ.get("CIFERECA_PYTHON"), sys.executable, "python3.14", "python3.13", "python3.12", "python3.11", "python3"):
+    for value in (os.environ.get("CIFERECA_PYTHON"), sys.executable, "python3.14", "python3.13", "python3.12", "python3.11", "python3"):
         if value and value not in candidates:
             candidates.append(value)
     for candidate in candidates:
@@ -307,7 +316,10 @@ def _copy_source(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, ignore=ignore)
 
 
-def _create_venv(release: Path, python: str) -> Path:
+def _create_venv(release: Path, python: str, *, environment: dict[str, str] | None = None,
+                 quarantine_hours: int | None = None) -> Path:
+    if (environment is None) != (quarantine_hours is None):
+        raise UpdateError("recovery_venv_context_invalid")
     # P0 #2770: inspect the complete offline wheel inventory *before* venv
     # creation. A missing/modified proof must not start a pip installation.
     # The manifest belongs to a trusted, signed release archive; standalone
@@ -318,7 +330,8 @@ def _create_venv(release: Path, python: str) -> Path:
         from .wheelhouse_quarantine import verify_wheelhouse
         from .plugins.python_quarantine import QuarantineRejected, quarantine_diagnostic
         try:
-            verified = verify_wheelhouse(wheelhouse, core_version=version)
+            verified = verify_wheelhouse(wheelhouse, core_version=version,
+                                         **({"quarantine_hours": quarantine_hours} if quarantine_hours is not None else {}))
         except QuarantineRejected as exc:
             raise UpdateError(quarantine_diagnostic(exc)) from None
         core_wheels = sorted(wheelhouse.glob(f"cifereca-{version}-*.whl"))
@@ -334,9 +347,11 @@ def _create_venv(release: Path, python: str) -> Path:
     # PyGObject/GTK stays a system dependency, therefore the release venv may
     # see system site-packages. All cifereca Python runtime dependencies are,
     # however, installed from the bundled offline wheelhouse.
+    kwargs = {"env": environment} if environment is not None else {}
+    isolation = ["-I"] if environment is not None else []
     proc = _run_bounded_process(
-        [python, "-m", "venv", "--system-site-packages", str(venv)],
-        timeout=300, check=False, text=True, capture_output=True,
+        [python, *isolation, "-m", "venv", "--system-site-packages", str(venv)],
+        timeout=300, check=False, text=True, capture_output=True, **kwargs,
     )
     if proc.returncode != 0:
         raise UpdateError("Création du venv de release impossible")
@@ -344,10 +359,11 @@ def _create_venv(release: Path, python: str) -> Path:
     if not py.is_file():
         raise UpdateError("Python du venv absent")
     command = [
-        str(py), "-m", "pip", "install", "--disable-pip-version-check",
+        str(py), *isolation, "-m", "pip", *(["--isolated"] if environment is not None else []),
+        "install", "--disable-pip-version-check",
         "--no-index", "--find-links", str(wheelhouse), "--ignore-installed", f"cifereca=={version}",
     ]
-    proc = _run_bounded_process(command, timeout=900, text=True, capture_output=True, check=False)
+    proc = _run_bounded_process(command, timeout=900, text=True, capture_output=True, check=False, **kwargs)
     if proc.returncode != 0:
         raise UpdateError("Installation du package dans le venv impossible")
     return venv
@@ -418,18 +434,23 @@ def _launcher_content(command: str, root: Path) -> str:
     target = root / "current" / ".venv" / "bin" / (
         "python" if command == PYTHON_COMMAND else command
     )
-    if command == PYTHON_COMMAND:
-        # Check active release at invocation time; never use system Python.
-        quoted = shlex.quote(str(target))
-        return (
-            "#!/bin/sh\n"
-            f"if [ ! -x {quoted} ]; then\n"
-            '  echo "cifereca-python: active interpreter unavailable" >&2\n'
-            "  exit 127\n"
-            "fi\n"
-            f'exec {quoted} "$@"\n'
-        )
-    return f'#!/bin/sh\nexec "{target}" "$@"\n'
+    if command == DEV_COMMAND:
+        # Preserve the exact historical wrapper used by retirement ownership.
+        return f'#!/bin/sh\nexec "{target}" "$@"\n'
+    python = shlex.quote(str(root / "current" / ".venv" / "bin" / "python"))
+    quoted = shlex.quote(str(target))
+    return (
+        "#!/bin/sh\n"
+        f"if [ ! -x {python} ] || ! {python} -I -S -c 'pass' >/dev/null 2>&1; then\n"
+        f'  echo "{command}: active interpreter unavailable; use authenticated recovery distribution" >&2\n'
+        "  exit 127\n"
+        "fi\n"
+        f"if [ ! -x {quoted} ]; then\n"
+        f'  echo "{command}: active entry point unavailable; use authenticated recovery distribution" >&2\n'
+        "  exit 127\n"
+        "fi\n"
+        f'exec {quoted} "$@"\n'
+    )
 
 
 def _current_retires_dev_launcher(root: Path) -> bool:
@@ -582,6 +603,12 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
     if transactions.is_symlink():
         raise UpdateError("Nettoyage refusé : journal de transactions non sûr")
     if transactions.is_dir():
+        from .updater_runtime_reconstruction import guard_pending_reconstruction
+        try:
+            guard_pending_reconstruction(root)
+        except UpdateError:
+            return {"retained": len(releases), "removed": 0,
+                    "protected": len(protected), "deferred": 1}
         for directory in transactions.iterdir():
             if directory.is_symlink():
                 raise UpdateError("Nettoyage refusé : transaction non sûre")
@@ -595,7 +622,7 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
                 }
             if transaction.get("state") not in {
                 "applied", "rolled_back", "update_failed_restored",
-                "reconciled_degraded",
+                "reconciled_degraded", "runtime_reconstructed",
             }:
                 raise UpdateError("Nettoyage refusé : état de transaction inconnu")
 
@@ -962,15 +989,41 @@ def _create_update_transaction(
     old_current: Path | None,
     old_previous: Path | None,
     package_ids: list[str],
+    *,
+    reconstruction: tuple[str, ...] | None = None,
+    recovery_stage: dict[str, Any] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
+    binding = None
+    if recovery_stage is not None and reconstruction is None:
+        raise UpdateError("recovery_stage_unqualified")
+    if reconstruction is not None:
+        from . import updater_runtime_reconstruction as recovery
+        # Already inside the canonical package lease; the caller must also
+        # own the updater lease. Recompute the exact parent plan here, not
+        # before a potentially long staging operation.
+        binding, parent_raw = recovery.child_binding(root, *reconstruction)
+        parent = json.loads(parent_raw)
+        if (old_current != _path_from_identity(parent["core"]["before_current"])
+                or old_previous != _path_from_identity(parent["core"]["before_previous"])
+                or old_current is None or release == old_current
+                or release.parent != root / "releases" or release.is_symlink()
+                or not release.is_dir()):
+            raise UpdateError("recovery_child_core_mismatch")
+        package_ids = sorted(set(package_ids) | set(parent["packages"]))
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     token = hashlib.sha256(f"{release}:{time.time_ns()}".encode()).hexdigest()[:12]
     transaction_id = f"{stamp}-{token}"
     final = _transaction_path(root, transaction_id)
-    tmp = final.parent / f".{transaction_id}.{os.getpid()}.tmp"
+    tmp_parent = final.parent
+    if recovery_stage is not None:
+        from .updater_reconstruction_install import _scratch
+        # Keep an interrupted private snapshot outside the published journal
+        # store. Preserve it for audit; a retry may publish a fresh child.
+        tmp_parent = _scratch(root)
+    tmp = tmp_parent / f".{transaction_id}.{os.getpid()}.tmp"
     packages: dict[str, Any] = {}
     final.parent.mkdir(parents=True, exist_ok=True)
-    tmp.mkdir(parents=True, exist_ok=False)
+    tmp.mkdir(parents=True, exist_ok=False, mode=0o700 if recovery_stage is not None else 0o777)
     try:
         for raw_id in sorted(set(package_ids)):
             package_id = _safe_package_id(raw_id)
@@ -994,12 +1047,38 @@ def _create_update_transaction(
             },
             "packages": packages,
         }
+        if binding is not None:
+            # Exact original bytes and parent binding are published together
+            # with the prepared child, before any Core pointer is switched.
+            for key, row in parent["packages"].items():
+                if packages[key]["before"] != row["before"]:
+                    raise UpdateError("recovery_child_package_evidence_mismatch")
+            recovery.persist_original_parent(tmp, binding, parent_raw)
+            transaction["runtime_reconstruction"] = binding
+            if recovery_stage is not None:
+                # The exact backup payload is needed by history/rollback even
+                # though the preserving operation never writes live packages.
+                if (tmp / "plugins").is_dir():
+                    for directory, _, filenames in os.walk(tmp / "plugins"):
+                        for filename in filenames:
+                            with open(Path(directory) / filename, "rb") as file:
+                                os.fsync(file.fileno())
+                        recovery._sync_directory(Path(directory))
+                transaction["recovery_stage"] = recovery_stage
         _write_json_atomic(tmp / "transaction.json", transaction)
+        if binding is not None:
+            recovery._sync_directory(tmp)
         os.replace(tmp, final)
+        if binding is not None:
+            recovery._sync_directory(final.parent)
+            if tmp_parent != final.parent:
+                recovery._sync_directory(tmp_parent)
         _write_json_atomic(release / TRANSACTION_FILE, {"schema": 1, "id": transaction_id})
         return final, transaction
     except Exception as exc:
-        shutil.rmtree(tmp, ignore_errors=True)
+        if reconstruction is None:
+            shutil.rmtree(tmp, ignore_errors=True)
+        # In recovery preserve even a partial staging envelope for diagnosis.
         if isinstance(exc, UpdateError):
             raise
         raise UpdateError("Snapshot transactionnel des plugins impossible") from exc
@@ -1124,37 +1203,55 @@ def _verify_restored_transaction_state(root: Path, transaction: dict[str, Any]) 
 @_serial_package_snapshot_operation
 def _complete_transaction_restore(root: Path, path: Path, transaction: dict[str, Any], state: str) -> None:
     """Idempotently complete a failed update or an interrupted voluntary rollback."""
+    # Discard stale proofs before a new restoration attempt. The original
+    # transaction identities and snapshots remain unchanged.
+    proof = {"structure": "not_verified", "core": "not_run", "plugins": "not_run"}
+    transaction["restoration_proof"] = proof
+    transaction.pop("restoration", None)
     _save_transaction(path, transaction, state)
     errors: list[str] = []
     try:
         _restore_transaction_packages(path, transaction)
-    except Exception as exc:
+    except Exception:
         errors.append("plugins")
     core = transaction.get("core") if isinstance(transaction.get("core"), dict) else {}
+    before = _path_from_identity(core.get("before_current"))
     try:
-        _restore_release_links(
-            root,
-            _path_from_identity(core.get("before_current")),
-            _path_from_identity(core.get("before_previous")),
-        )
-        if _path_from_identity(core.get("before_current")) is not None:
+        _restore_release_links(root, before, _path_from_identity(core.get("before_previous")))
+        if before is not None:
             _write_launchers(root)
-            transaction["restoration"] = _smoke_restored_plugins(
-                _path_from_identity(core["before_current"]), transaction,
-            )
         else:
             for command in (*PUBLIC_COMMANDS, PYTHON_COMMAND):
                 (bin_dir() / command).unlink(missing_ok=True)
             _retire_managed_dev_launcher(root)
-    except Exception as exc:
+    except Exception:
         errors.append("core")
+    # Check structural identity before executing the restored runtime. Never
+    # execute plugins from an unverified restoration, even if links exist.
     if not errors:
         try:
             _verify_restored_transaction_state(root, transaction)
+            proof["structure"] = "verified"
         except Exception:
-            # Never mark an unproven restore successful. Preserve the
-            # transaction for a safe later reconciliation; do not leak paths.
             errors.append("verification")
+    if not errors and before is not None:
+        try:
+            smoke = _smoke(before) or {}
+            proof["core"] = "passed"
+            proof["desktop"] = ("passed" if smoke.get("desktop_ready") is True
+                                else "not_ready")
+        except Exception:
+            proof["core"] = "failed"
+            errors.append("runtime_smoke_failed")
+        if not errors:
+            try:
+                transaction["restoration"] = _smoke_restored_plugins(before, transaction)
+                proof["plugins"] = "passed"
+            except Exception:
+                proof["plugins"] = "failed"
+                errors.append("core")
+    elif not errors:
+        proof["core"] = proof["plugins"] = "not_applicable"
     if errors:
         transaction["restoration_errors"] = errors
         _save_transaction(path, transaction, "restoration_incomplete")
@@ -1164,6 +1261,10 @@ def _complete_transaction_restore(root: Path, path: Path, transaction: dict[str,
 
 
 def _recover_incomplete_transactions(root: Path) -> list[str]:
+    from .updater_runtime_reconstruction import guard_pending_reconstruction
+    # An applied child with an unreceived parent must never enter a generic
+    # restore of the obsolete runtime. Explicit receipt/resume is required.
+    guard_pending_reconstruction(root)
     recovered: list[str] = []
     base = root / "transactions"
     if not base.is_dir():
@@ -1177,6 +1278,32 @@ def _recover_incomplete_transactions(root: Path) -> list[str]:
             recovered.append(str(transaction.get("id") or path.name))
     return recovered
 
+
+@_serial_updater_operation
+def resume_runtime_reconstruction(child_id: str, *, expected_commit: str | None = None,
+                                  expected_sha256: str | None = None) -> dict[str, Any]:
+    """Resume a sealed reconstruction, or receive an already applied child.
+
+    Only a sealed preserving-mode child may resume prepared/applying; no
+    download, new install, live plugin writer, rollback or GC is invoked.
+    """
+    from .updater_runtime_reconstruction import resume_applied_child, _read_bound_journal
+    root = install_root()
+    _, _, child = _read_bound_journal(root, child_id)
+    if expected_commit is not None or expected_sha256 is not None:
+        from .updater_direct_recovery import _target
+        target = _target(expected_commit, expected_sha256)
+        core = child.get('core', {}).get('after') or {}
+        provenance = core.get('provenance', {})
+        if (core.get('commit') != target['commit'] or provenance.get('commit') != target['commit']
+                or provenance.get('sha256') != target['sha256'] or provenance.get('verification') != 'official_sigstore'):
+            raise UpdateError('recovery_signed_target_mismatch')
+    if child.get("state") in {"prepared", "applying"} and "recovery_stage" in child:
+        from .updater_reconstruction_install import activate_prepared
+        receipt = activate_prepared(root, child_id)
+    else:
+        receipt = resume_applied_child(root, child_id)
+    return {"ok": True, "state": "runtime_reconstructed", **receipt}
 
 
 def recovery_inspect(root: Path | None = None) -> dict[str, Any]:
@@ -1217,6 +1344,19 @@ def recovery_inspect(root: Path | None = None) -> dict[str, Any]:
                              "action": "manual_review"})
                 continue
             state = transaction.get("state")
+            if state == "recovery_intent":
+                rows.append({"id": identifier, "state": "recovery_intent",
+                             "reasons": ["direct_recovery_intent_pending"], "action": "manual_review"})
+                continue
+            if state == "runtime_reconstructed":
+                from .updater_runtime_reconstruction import validate_terminal_parent
+                try:
+                    validate_terminal_parent(root, directory.name)
+                except UpdateError:
+                    rows.append({"id": identifier, "state": "unreadable",
+                                 "reasons": ["runtime_reconstruction_receipt_invalid"],
+                                 "action": "manual_review"})
+                continue
             if state in final_states and transaction.get("id") == directory.name:
                 continue
             reasons: set[str] = set()
@@ -1324,6 +1464,8 @@ def _preflight_incomplete_recovery(root: Path) -> None:
                 f"transaction={row['id']} reason={code}; "
                 "diagnostic: cifereca-update --recovery-inspect --json"
             )
+    from .updater_runtime_reconstruction import guard_pending_reconstruction
+    guard_pending_reconstruction(root)
 
 
 def _previous_reconciliation_plan(root: Path, transaction_id: str) -> dict[str, Any]:
@@ -1712,6 +1854,10 @@ def _restore_release_links(root: Path, old_current: Path | None, old_previous: P
         previous_link.unlink(missing_ok=True)
 
 
+# Internal call boundary, not a public provenance flag or environment bypass.
+_ARCHIVE_RECONSTRUCTION_AUTHORITY = object()
+
+
 @_serial_updater_operation
 def install_source(
     source: Path,
@@ -1721,7 +1867,21 @@ def install_source(
     dry_run: bool = False,
     provenance: dict[str, str] | None = None,
     backup_persistent: bool = False,
+    _reconstruction: tuple[str, ...] | None = None,
+    _reconstruction_authority: object | None = None,
 ) -> dict[str, Any]:
+    if _reconstruction is not None:
+        if (_reconstruction_authority is not _ARCHIVE_RECONSTRUCTION_AUTHORITY
+                or dry_run or not python or not provenance
+                or provenance.get("verification") != "official_sigstore"):
+            raise UpdateError("recovery_verified_archive_required")
+        from .updater_reconstruction_install import install_preserving_runtime
+        source = source.resolve()
+        _, version = step("metadata", _metadata, source)
+        py = step("python_selection", select_python, python)
+        return install_preserving_runtime(source, install_root(), version=version,
+                                          python=py, provenance=provenance,
+                                          reconstruction=_reconstruction)
     if not dry_run:
         _preflight_incomplete_recovery(install_root())
     source = source.resolve()
@@ -2073,8 +2233,21 @@ def install_archive(
     expected_sha256: str | None = None,
     signature: Path | None = None,
     require_official: bool = False,
+    reconstruction: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    if not dry_run:
+    if reconstruction is not None:
+        if (dry_run or not require_official or signature is None or not python
+                or type(reconstruction) is not tuple or len(reconstruction) not in {2, 4}
+                or (reconstruction[0] == "direct" and len(reconstruction) != 2)
+                or any(type(v) is not str for v in reconstruction)):
+            raise UpdateError("recovery_verified_archive_required")
+        # Read-only eligibility before archive work; rederived under both
+        # leases by the canonical staging/transaction path after verification.
+        from .updater_runtime_reconstruction import child_binding, guard_pending_reconstruction
+        if reconstruction[0] != 'direct':
+            guard_pending_reconstruction(install_root())
+            child_binding(install_root(), *reconstruction)
+    elif not dry_run:
         _preflight_incomplete_recovery(install_root())
     try:
         archive = step("resolve_archive", resolve_archive, archive)
@@ -2107,6 +2280,10 @@ def install_archive(
                 raise UpdateError("dependency_provenance_unavailable")
             if official:
                 provenance["commit"] = step("manifest_validation", _official_archive_commit, source)
+            if reconstruction is not None:
+                return install_source(source, python=python, keep=keep,
+                                      provenance=provenance, _reconstruction=reconstruction,
+                                      _reconstruction_authority=_ARCHIVE_RECONSTRUCTION_AUTHORITY)
             return install_source(source, python=python, keep=keep, dry_run=dry_run,
                                   provenance=provenance, backup_persistent=True)
         # Historical internal snapshot consumer. Never infer trust from a
@@ -2208,7 +2385,7 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
         for path in sorted(item for item in transaction_root.iterdir() if item.is_dir()):
             transaction = _read_transaction(path)
             state = str(transaction.get("state") or "")
-            if state in {"prepared", "applying", "restoring", "rolling_back", "restoration_incomplete"}:
+            if state in {"prepared", "applying", "restoring", "rolling_back", "restoration_incomplete", "recovery_intent"}:
                 incomplete.append({"id": str(transaction.get("id") or path.name), "state": state})
     retained = _releases(root)
     retention = {
@@ -2420,6 +2597,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="Appliquer la maintenance supervisée avec --acknowledge SHA256")
     p.add_argument("--recovery-reconcile", metavar="TRANSACTION_ID",
                    help="Plan de réconciliation ciblée (lecture seule sauf --acknowledge)")
+    p.add_argument("--recovery-resume", metavar="CHILD_TRANSACTION_ID",
+                   help="Reprendre une reconstruction scellée, sans réinstallation ni purge")
+    p.add_argument("--recovery-plan", metavar="PARENT_TRANSACTION_ID",
+                   help="Plan read-only de reconstruction du runtime")
+    p.add_argument("--recovery-parent", metavar="PARENT_TRANSACTION_ID",
+                   help="Reconstruire le runtime signé; ID de parent ou direct")
+    p.add_argument("--recovery-target-commit", metavar="COMMIT")
+    p.add_argument("--recovery-target-sha256", metavar="SHA256")
     p.add_argument("--acknowledge", metavar="SHA256",
                    help="Validation explicite du plan exact --recovery-reconcile")
     p.add_argument("--rollback", action="store_true")
@@ -2429,6 +2614,31 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--python")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
+    recovery_target = (a.recovery_target_commit, a.recovery_target_sha256)
+    has_recovery_target = any(v is not None for v in recovery_target)
+    if has_recovery_target and (
+            not all(recovery_target) or (a.recovery_plan is None and a.recovery_parent is None)
+            or a.recovery_parent == 'direct'):
+        p.error("La cible exacte exige commit et SHA256 avec --recovery-plan ou un parent existant")
+    if a.recovery_plan == 'direct' and not has_recovery_target:
+        p.error("--recovery-plan direct exige --recovery-target-commit et --recovery-target-sha256")
+    if a.recovery_plan is not None and (
+            any(value is not None and value is not False for key, value in vars(a).items()
+                if key not in {"recovery_plan", "json", "keep", "recovery_target_commit", "recovery_target_sha256"})
+            or a.keep != MIN_RETAINED_RELEASES):
+        p.error("--recovery-plan est exclusif (sauf --json)")
+    if a.recovery_parent is not None and (
+            not a.archive or not a.signature or not a.python or not a.acknowledge
+            or any(value is not None and value is not False for key, value in vars(a).items()
+                   if key not in {"recovery_parent", "archive", "signature", "python", "acknowledge",
+                                  "expected_sha256", "json", "keep", "recovery_target_commit", "recovery_target_sha256"})
+            or a.keep != MIN_RETAINED_RELEASES):
+        p.error("--recovery-parent exige ZIP, --signature, --python et --acknowledge; autres modes exclus")
+    if a.recovery_resume is not None and (
+            any(value is not None and value is not False for key, value in vars(a).items()
+                if key not in {"recovery_resume", "json", "keep"})
+            or a.keep != MIN_RETAINED_RELEASES):
+        p.error("--recovery-resume est exclusif (sauf --json)")
     if (a.expected_sha256 is not None or a.signature is not None) and (not a.archive or a.github is not None
             or a.rollback or a.status or a.recovery_inspect or a.recovery_reconcile is not None
             or a.retention_inspect or a.retention_plan or a.maintenance_transactions
@@ -2446,7 +2656,13 @@ def main(argv: list[str] | None = None) -> int:
                      or a.maintenance_all or a.apply or a.acknowledge or a.to or a.python):
         p.error("--status incompatible avec installation, restauration ou maintenance")
     try:
-        if a.maintenance_all:
+        if a.recovery_resume is not None:
+            result = resume_runtime_reconstruction(a.recovery_resume)
+        elif a.recovery_plan is not None:
+            from .updater_runtime_reconstruction import runtime_reconstruction_plan
+            result = runtime_reconstruction_plan(install_root(), a.recovery_plan,
+                target_commit=a.recovery_target_commit, target_sha256=a.recovery_target_sha256)
+        elif a.maintenance_all:
             if (a.maintenance_core_releases or a.maintenance_staging
                     or a.maintenance_transactions or a.maintenance_plugins
                     or a.maintenance_dev_backups or a.maintenance_core_backups
@@ -2581,9 +2797,12 @@ def main(argv: list[str] | None = None) -> int:
             if not a.archive:
                 p.error("archive ZIP requise (ou utiliser --github [branche|tag|commit])")
             with update_operation("archive", stream=sys.stderr):
+                reconstruction = (a.recovery_parent, a.acknowledge) + (recovery_target if has_recovery_target else ())
+                kwargs = ({"reconstruction": reconstruction}
+                          if a.recovery_parent is not None else {})
                 result = install_archive(a.archive, python=a.python, keep=a.keep, dry_run=a.dry_run,
                                          expected_sha256=a.expected_sha256, signature=a.signature,
-                                         require_official=True)
+                                         require_official=True, **kwargs)
         _print(result, a.json)
         return 1 if a.status and not result["ok"] else 0
     except KeyboardInterrupt:
