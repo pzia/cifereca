@@ -790,7 +790,11 @@ def apply_snapshot(
         # Normal snapshot updates apply the same backup retention policy as
         # explicit maintenance, but only AFTER activation/smoke is committed.
         # Failure of the optional post-commit sweep cannot undo a valid update.
-        result["retention_cleanup"] = _postcommit_dev_backup_retention()
+        from .updater_runtime_reconstruction import delegated_recovery_retention_deferred
+        if delegated_recovery_retention_deferred(updater.install_root()):
+            result["retention_cleanup"] = {"status": "deferred_recovery", "removed": 0}
+        else:
+            result["retention_cleanup"] = _postcommit_dev_backup_retention()
         if restart:
             app = updater._command_path(updater.install_root() / "current", "cifereca")
             try:
