@@ -62,7 +62,7 @@ def test_dev_ownership_bytes_unchanged(tmp_path):
     assert updater._launcher_content(updater.DEV_COMMAND, tmp_path) == f'#!/bin/sh\nexec "{path}" "$@"\n'
 
 
-@pytest.mark.parametrize("mode", ["broken", "retry", "identity_mismatch", "plugin_failure", "first_install"])
+@pytest.mark.parametrize("mode", ["broken", "retry", "identity_mismatch", "plugin_failure", "first_install", "runtime_drift"])
 def test_restoration_proof_separates_structure_and_runtime(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -84,7 +84,7 @@ def test_restoration_proof_separates_structure_and_runtime(tmp_path, monkeypatch
             (root / "current").symlink_to(current)
     def verify(root, tx):
         calls.append("verify")
-        if mode == "identity_mismatch":
+        if mode == "identity_mismatch" or (mode == "runtime_drift" and calls.count("verify") == 2):
             raise updater.UpdateError("mismatch")
         if mode != "first_install":
             assert (root / "current").resolve() == old
@@ -124,10 +124,16 @@ def test_restoration_proof_separates_structure_and_runtime(tmp_path, monkeypatch
         assert calls == ["verify"]
         assert saved["restoration_proof"]["structure"] == "not_verified"
     elif mode == "plugin_failure":
-        assert calls == ["verify", "smoke", "plugin_smoke"]
+        assert calls == ["verify", "smoke", "plugin_smoke", "verify"]
         assert saved["restoration_proof"]["plugins"] == "failed"
+    elif mode == "runtime_drift":
+        assert calls == ["verify", "smoke", "verify"]
+        assert saved["restoration_proof"]["structure"] == "not_verified"
+        assert saved["restoration_proof"]["core"] == "failed"
+        assert saved["restoration_proof"]["plugins"] == "not_run"
+        assert saved["restoration_errors"] == ["runtime_smoke_failed", "verification"]
     else:
-        assert calls == ["verify", "smoke"]
+        assert calls == ["verify", "smoke", "verify"]
         assert saved["restoration_proof"]["structure"] == "verified"
         assert saved["restoration_proof"]["core"] == "failed"
         assert saved["restoration_errors"] == ["runtime_smoke_failed"]

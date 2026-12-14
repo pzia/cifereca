@@ -11,7 +11,7 @@ from cifereca import updater as u
 from cifereca import updater_runtime_reconstruction as r
 from cifereca import updater_reconstruction_install as ri
 from cifereca import updater_direct_recovery as direct
-from test_core_p0_8724_reconstruction_install import recovery, _assert_user_unchanged, PARENT
+from tests.test_core_p0_8724_reconstruction_install import recovery, _assert_user_unchanged, PARENT
 
 TARGET = 'b' * 40
 

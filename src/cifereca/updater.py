@@ -1252,6 +1252,16 @@ def _complete_transaction_restore(root: Path, path: Path, transaction: dict[str,
                 errors.append("core")
     elif not errors:
         proof["core"] = proof["plugins"] = "not_applicable"
+    # The smoke executes restored code and can change the observed package
+    # store. Recheck even after a failed smoke: a stale structural proof
+    # must never qualify either a successful rollback or reconstruction.
+    if before is not None and proof["structure"] == "verified":
+        try:
+            _verify_restored_transaction_state(root, transaction)
+        except Exception:
+            proof["structure"] = "not_verified"
+            transaction.pop("restoration", None)
+            errors.append("verification")
     if errors:
         transaction["restoration_errors"] = errors
         _save_transaction(path, transaction, "restoration_incomplete")

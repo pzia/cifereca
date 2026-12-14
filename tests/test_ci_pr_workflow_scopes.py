@@ -211,7 +211,7 @@ def test_dataset_only_edits_cannot_disable_manual_smoke_contract():
         "core-install.yml",
         (
             "  installed-core:\n",
-            "python-version: [\"3.11\", \"3.12\", \"3.13\"]",
+            "python-version: [\"3.11\", \"3.12\", \"3.13\", \"3.14\"]",
             "python -m pip wheel --no-deps --no-build-isolation",
             "bash scripts/ci-smoke-installed-wheel.sh",
         ),
