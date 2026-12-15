@@ -1,4 +1,4 @@
-"""Temporary #8722 native observations; never alter a verdict or retain a widget."""
+"""#8722 native replay evidence; never retain a widget or alter production behavior."""
 from __future__ import annotations
 
 import re
@@ -33,6 +33,27 @@ def _diff(after, before, key):
     return after["n3_epub_" + key] - before["n3_epub_" + key]
 
 
+def require_warm_surface(same, same_child, receipt, current, used):
+    """Prove a retained exact paint or a distinct new physical resolution."""
+    assert current, "warm document not current"
+    if all(same) and same_child:
+        assert receipt[0] == "cold" and receipt[3] == 0, "retained child not proven"
+        return
+    assert not same[1] and not same_child, "warm request/child not renewed"
+    assert receipt[:4] == ("warm", 1, 0, 0), "warm exact hit not proven"
+    serial = receipt[4]
+    assert serial > 0 and serial not in used, "warm child proof reused"
+    used.add(serial)
+
+
+def require_warm_totals(fields, calls):
+    """All physical work, not just the eight painted surfaces, is accounted for."""
+    assert tuple(fields[1:10]) == (0,) * 9, "warm N3 work or inflight"
+    assert fields[11] == 0, "warm N3 off GTK thread"
+    assert fields[0] == fields[10] == len(calls), "unattributed warm N3 hit"
+    assert all(delta == (1, 0, 0) for delta in calls), "warm call not a pure hit"
+
+
 class NativeReplayTrace:
     def __init__(self, loader, resource, source_path, gtk_thread):
         self._physical = loader._epub_physical
@@ -43,6 +64,9 @@ class NativeReplayTrace:
         self._cold = {}
         self._warm_base = None
         self._warm_calls = 0
+        self._warm_call_deltas = []
+        self._warm_seen = set()
+        self._used_warm_children = set()
         self._off_thread = 0
         self._original = loader.load_exact_epub
         self._patch = patch.object(loader, "load_exact_epub", new=self._observe_load)
@@ -67,10 +91,13 @@ class NativeReplayTrace:
         before = self._physical.stats()
         child = self._original(source, **kwargs)
         after = self._physical.stats()
-        self._children[child] = (phase, *(_diff(after, before, key)
-                                          for key in ("hit", "miss", "failed")))
+        delta = tuple(_diff(after, before, key) for key in ("hit", "miss", "failed"))
+        serial = 0
         if phase == "warm":
             self._warm_calls += 1
+            self._warm_call_deltas.append(delta)
+            serial = self._warm_calls
+        self._children[child] = (phase, *delta, serial)
         return child
 
     def begin_warm(self):
@@ -85,16 +112,25 @@ class NativeReplayTrace:
             same_widget = old[0]() is widget
             same = (same_widget, old[1]() is request, old[2]() is texture,
                     same_widget and old[3] == widget._generation)
-        if phase == "cold":
-            # GObject weak refs track the native instance, not a recycled
-            # Python id; the request is a plain Python object.
-            self._cold[key] = (widget.weak_ref(), ref(request), texture.weak_ref(), widget._generation)
         child = request._child
-        receipt = self._children.get(child, ("unknown", 0, 0, 0)) if child is not None else ("unknown", 0, 0, 0)
+        unknown = ("unknown", 0, 0, 0, 0)
+        receipt = self._children.get(child, unknown) if child is not None else unknown
         check = widget._document_check
         current = int(callable(check) and check() is True)
-        fields = (phase, route, variant, *(int(value) for value in same), *receipt, current)
+        fields = (phase, route, variant, *(int(value) for value in same), *receipt[:4], current)
         print("P2_8722_SURFACE=" + ":".join(map(str, fields)), flush=True)
+        if phase == "cold":
+            assert key not in self._cold
+            assert current and receipt[0] == "cold" and receipt[3] == 0
+            # GObject weak refs track the native instance, not a recycled
+            # Python id; the request and its child are plain Python objects.
+            self._cold[key] = (widget.weak_ref(), ref(request), texture.weak_ref(),
+                               widget._generation, ref(child))
+        else:
+            assert old is not None and key not in self._warm_seen
+            require_warm_surface(same, old[4]() is child, receipt, current,
+                                 self._used_warm_children)
+            self._warm_seen.add(key)
 
     def finish(self):
         before = self._warm_base
@@ -103,3 +139,7 @@ class NativeReplayTrace:
                   before["inflight"], after["inflight"], self._warm_calls, self._off_thread)
         print("P2_8722_TOTAL=" + ":".join(map(str, fields)), flush=True)
         self.stop()
+        expected = {(route, variant) for route in ("library", "recent", "search", "loans")
+                    for variant in ("list", "detail")}
+        assert self._cold.keys() == self._warm_seen == expected, "incomplete replay surfaces"
+        require_warm_totals(fields, self._warm_call_deltas)
