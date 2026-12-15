@@ -21,7 +21,7 @@ Repères du dépôt :
 
 ## Diagnostiquer une source sans modifier la bibliothèque
 
-Le [registre des outils P1 #3913](docs/CORE-P1-3913-DIAGNOSTIC-TOOLS.md)
+Le [registre des outils de diagnostic #3913](docs/CORE-P1-3913-DIAGNOSTIC-TOOLS.md)
 distingue commandes de lecture locale, accès fournisseur, opérations
 modificatrices, rapports ciblés et exports de journaux/traces bruts.
 

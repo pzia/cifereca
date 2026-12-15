@@ -324,3 +324,50 @@ def test_retired_root_diagnose_is_not_confused_with_plugin_diagnose():
     assert "la commande racine `diagnose` est supprimée" in text
     assert "| `kobo-audit" not in text
     assert "| `kobo-resume-preview" not in text
+
+
+def test_kobo_triage_uses_current_cli_and_never_legacy_network_commands():
+    commands, _ = _strings_from_parser_calls()
+    document = DOC.read_text(encoding="utf-8")
+    retired = {"kobo-audit", "kobo-resume-preview", "kobo-sync", "kobo-backup", "kobo-resume"}
+    assert not retired.intersection(commands)
+    assert {"kobo-sync-edition", "kobo-relink-canonical", "acquisition-audit", "adept-diagnostic"} <= commands
+    rows = [line for line in document.splitlines() if line.startswith("|")]
+    for name in retired:
+        assert all(f"\x60{name}\x60" not in row and f"\x60{name} " not in row
+                   and f"\x60cifereca-cli {name}\x60" not in row
+                   and f"\x60cifereca-cli {name} " not in row for row in rows)
+    assert "ticket P0 #3909**, clôturé completed" in document
+
+
+def test_core_direct_entrypoints_are_classified_in_existing_registry():
+    from cifereca.core.plugin_entrypoint_inventory import _has_cli_entrypoint
+
+    root = ROOT / "src/cifereca"
+    # Installed scripts are registered in pyproject; the remaining entries
+    # are explicit read-only tools or internal children, not new public CLIs.
+    classified = {
+        "__main__.py": "cifereca",
+        "cli.py": "cifereca-cli",
+        "updater.py": "cifereca-update",
+        "dev_updater.py": "cifereca-update-dev",
+        "plugin_test_runner.py": "cifereca-plugin-test",
+        "core/plugin_entrypoint_inventory.py": "cifereca.core.plugin_entrypoint_inventory",
+        "core/library_wal_image.py": "library_wal_image.py",
+        "core/missing_placements_cli.py": "cifereca.core.missing_placements_cli",
+        "core/capture_session_export.py": "cifereca.core.capture_session_export",
+        "core/library_reconciliation.py": "cifereca.core.library_reconciliation",
+        "core/notice_consolidator_worker.py": "notice_consolidator_worker.py",
+    }
+    found = {
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*.py")
+        if _has_cli_entrypoint(ast.parse(path.read_text(encoding="utf-8")))
+    }
+    assert found == set(classified), {
+        "unclassified": sorted(found - set(classified)),
+        "removed": sorted(set(classified) - found),
+    }
+    document = DOC.read_text(encoding="utf-8")
+    assert all(value in document for value in classified.values())
+    assert "ne doit pas être lancé directement par Backlog" in document
