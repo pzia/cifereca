@@ -7,6 +7,9 @@ never GETs content, invokes ADEPT, creates a receipt or publishes SQLite B.
 from __future__ import annotations
 
 from .source_context import source_context_epoch
+from .plugin_exception_evidence import PluginExceptionEvidence
+from ..diagnostics import _core_journal_record
+from ..diagnostic_task_context import diagnostic_task_reference
 
 from dataclasses import replace
 from inspect import getattr_static
@@ -257,6 +260,7 @@ def qualify_selected_offers(
         library_root=library_root)
 
     rights = list(snapshot.rights)
+    exception_evidence = PluginExceptionEvidence()
     for i, row, key in candidates:
         if key in satisfied:
             continue
@@ -305,6 +309,7 @@ def qualify_selected_offers(
             # only syntactically valid Python names from the exception itself
             # and the fixed CPython "cannot import name" prefix.
             import_details = ""
+            import_name = None
             if isinstance(error, ImportError):
                 raw_name = error.name
                 import_name = (
@@ -335,13 +340,36 @@ def qualify_selected_offers(
                 import_details = (
                     f" import_name={import_name} import_symbol={import_symbol}"
                 )
-            _LOG.info(
+            message = (
                 "EVENT canonical selected_offer provider_id=%s product_id=%s "
                 "outcome=unknown phase=provider_preflight reason=%s "
-                "exception_type=%s%s",
-                scope.provider_id, key.right_id, reason, type(error).__name__,
-                import_details,
-            )
+                "exception_type=%s%s"
+            ) % (scope.provider_id, key.right_id, reason, type(error).__name__, import_details)
+            # Keep the existing closed business observation for legacy handlers;
+            # its canonical representation carries the actual local cause.
+            extra = None
+            try:
+                session_type = type(session)
+                entrypoint = f"{session_type.__module__}.{session_type.__qualname__}.{reader_name}"
+                detail = {
+                    "provider_id": scope.provider_id, "product_id": key.right_id,
+                    "phase": "provider_preflight", "reason": reason,
+                    "entrypoint": entrypoint,
+                    **exception_evidence.observe(
+                        error, phase="provider_preflight",
+                        scope=(*coordinates, snapshot.branch, entrypoint),
+                        import_name=import_name if import_name != "unknown" else None,
+                    ),
+                }
+                reference = diagnostic_task_reference()
+                if reference is not None:
+                    detail["task_ref"] = reference
+                extra = _core_journal_record(
+                    "PLUGIN", "provider_preflight", "unknown", message, detail,
+                )
+            except Exception:
+                pass  # Keep the original event if optional enrichment fails.
+            _LOG.info("%s", message, extra=extra)
             continue
         if cancelled():
             raise Cancelled("canonical_offer_preflight_cancelled")

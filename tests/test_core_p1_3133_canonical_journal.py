@@ -475,3 +475,52 @@ def test_standalone_line_parser_supports_thread_and_legacy_log_syntax():
         assert match is not None
         assert match["body"] == body
         assert match["logger"].startswith("cifereca")
+
+
+def test_plugin_exception_repetitions_are_physical_events_and_raw_export(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from cifereca.brokers import DiagnosticsBrokerImpl
+    from cifereca.core.plugin_exception_evidence import PluginExceptionEvidence
+
+    path = tmp_path / "cifereca.log"
+    monkeypatch.setattr("cifereca.paths.log_file", lambda: path)
+    monkeypatch.setattr(logging_utils, "_diagnostic_level", "normal")
+    logger = logging.getLogger("cifereca")
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    handler = _writer(path)
+    handler.setFormatter(logging_utils.CanonicalEventFormatter(
+        "%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s"
+    ))
+    logger.addHandler(handler)
+    diag = Diagnostics(level="normal")
+    probe = PluginExceptionEvidence()
+    try:
+        for index in range(1042):
+            try:
+                raise RuntimeError("fixture-4430 repeated synthetic cause")
+            except RuntimeError as error:
+                detail = probe.observe(error, phase="activation", scope=("fixture-plugin",))
+                diag._add_core_plugin_activation_failure({
+                    "plugin": "fixture-plugin", "phase": "activation",
+                    "occurrence_index": index, **detail,
+                })
+        broker = DiagnosticsBrokerImpl(SimpleNamespace(diagnostics=diag))
+        report = broker.events(search="fixture-4430 repeated synthetic cause")
+        assert report["total"] == 1042
+        events = []
+        for offset in range(0, 1042, 100):
+            events.extend(broker.events(search="fixture-4430 repeated synthetic cause",
+                                        offset=offset, limit=100)["events"])
+        assert len({event["event_id"] for event in events}) == 1042
+        assert [event["detail"]["exception_occurrence"] for event in events] == list(range(1, 1043))
+        assert sum("traceback" in event["detail"] for event in events) == 17
+        raw = json.loads(broker.export_raw_journal())["events"]
+        assert [event["event_id"] for event in raw] == [event["event_id"] for event in events]
+        assert [event["detail"] for event in raw] == [event["detail"] for event in events]
+        assert all(stat.S_IMODE(file.stat().st_mode) == 0o600 for file in tmp_path.glob("cifereca.log*"))
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        handler.close()

@@ -505,3 +505,35 @@ def test_native_v2_selected_offer_is_validated_before_legacy_projection(rig, var
     assert refs(db)[1] == int(good)
     assert len(db.placements()) == int(good)
     assert db.entitlements() == []
+
+
+def test_preflight_actual_cause_is_attached_to_the_same_canonical_occurrence(rig, caplog):
+    from cifereca.diagnostic_task_context import diagnostic_task_scope
+    from cifereca.logging_utils import CanonicalEventFormatter
+    import json
+
+    service, db, root = rig
+    _, downloads = _enabled(service, root)
+
+    def selected(_account, **kwargs):
+        try:
+            raise ModuleNotFoundError("synthetic module absent", name="fixture_4430_missing")
+        except ModuleNotFoundError as cause:
+            raise RuntimeError("synthetic outer") from cause
+
+    service.session.rights_selected_delivery_offer_snapshot = selected
+    with caplog.at_level(logging.INFO, logger="cifereca"), diagnostic_task_scope():
+        result = synchronize_account_source(service, service.account)
+    assert result["canonical_execution"]["pending"] == 1
+    assert downloads == [] and db.placements() == [] and refs(db)[1] == 0
+    record, = [r for r in caplog.records if "EVENT canonical selected_offer " in r.getMessage()]
+    formatted = CanonicalEventFormatter("%(message)s").format(record)
+    payload = json.loads(formatted.removeprefix("DIAG_JSON "))
+    detail = payload["detail"]
+    assert payload["status"] == "unknown"
+    assert payload["task_ref"] == detail["task_ref"]
+    assert detail["provider_id"] == service.account.provider_id
+    assert detail["exception_chain"][1]["type"] == "builtins.ModuleNotFoundError"
+    assert detail["exception_chain"][1]["import"] == {"module": "fixture_4430_missing", "loaded": False}
+    assert "synthetic outer" in detail["traceback"]
+    assert "synthetic outer" not in record.getMessage()

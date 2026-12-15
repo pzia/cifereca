@@ -215,3 +215,38 @@ def test_mixed_namespace_is_not_evicted_by_retirement(tmp_path, manager, monkeyp
     monkeypatch.setitem(sys.modules, name, mixed)
     manager.set_enabled("lifetime.mixed", False)
     assert sys.modules[name] is mixed
+
+
+def test_activation_failure_keeps_one_canonical_event_with_actual_foreign_origin(
+    tmp_path, manager, monkeypatch, caplog,
+):
+    from types import ModuleType
+    import logging
+    from cifereca.diagnostics import Diagnostics
+    from cifereca.diagnostic_task_context import diagnostic_task_scope
+    from cifereca.logging_utils import CanonicalEventFormatter
+
+    manager.diagnostics = Diagnostics(level="normal")
+    helper = "fixture_4430_foreign_cached"
+    foreign = ModuleType(helper)
+    foreign.__file__ = str(tmp_path / "foreign" / (helper + ".py"))
+    monkeypatch.setitem(sys.modules, helper, foreign)
+    archive, _, module, _ = _archive(
+        tmp_path, "evidence", "1.0", "local", helper_name=helper,
+    )
+    with caplog.at_level(logging.INFO, logger="cifereca"), diagnostic_task_scope():
+        manager.install(archive)
+    assert manager.status("lifetime.evidence").state == "error"
+    assert manager.service("lifetime.evidence") is None
+    assert sys.modules[helper] is foreign and module not in sys.modules
+    records = [r for r in caplog.records if r.getMessage() == "plugin activation"]
+    assert len(records) == 1
+    payload = json.loads(CanonicalEventFormatter("%(message)s").format(records[0]).removeprefix("DIAG_JSON "))
+    detail = payload["detail"]
+    assert payload["task_ref"] == detail["task_ref"]
+    assert detail["plugin"] == "lifetime.evidence"
+    assert detail["exception_chain"][1]["namespace_conflict"]["file"] == foreign.__file__
+    assert detail["exception_chain"][1]["namespace_conflict"]["module"] == helper
+    assert detail["traceback_state"] == "full"
+    row, = [r for r in manager.diagnostics.snapshot() if r["operation"] == "plugin activation"]
+    assert row["task_ref"] == payload["task_ref"]
