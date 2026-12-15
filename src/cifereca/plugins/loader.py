@@ -85,7 +85,15 @@ def assert_package_imports_available(root: Path) -> None:
     resolved = root.resolve()
     for name in package_import_names(resolved):
         if name in sys.modules and not _within_package(sys.modules[name], resolved):
-            raise PluginActivationError("plugin import namespace already occupied")
+            error = PluginActivationError("plugin import namespace already occupied")
+            try:
+                from ..core.plugin_exception_evidence import loaded_module_origin
+                error._cifereca_namespace_origin = {
+                    **loaded_module_origin(name), "expected_root": str(resolved),
+                }
+            except Exception:
+                pass  # The diagnostic cannot change the refusal.
+            raise error
 
 
 @contextmanager

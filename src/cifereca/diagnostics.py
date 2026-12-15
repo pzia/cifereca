@@ -52,6 +52,13 @@ def _core_journal_record(category: str, operation: str, status: str,
     return {"_cifereca_journal_payload": payload}
 
 
+def _log_core_plugin_activation_failure(fields: dict[str, Any]) -> None:
+    message = "plugin activation"
+    logging.getLogger("cifereca").error(
+        message, extra=_core_journal_record("PLUGIN", message, "error", message, fields),
+    )
+
+
 @dataclass
 class DiagnosticEntry:
     timestamp: str
@@ -164,6 +171,18 @@ class Diagnostics:
             # The persistent write can fail independently, but must never
             # change the provider/business result or stringify hostile data.
             pass
+
+    def _add_core_plugin_activation_failure(self, detail: dict[str, Any]) -> None:
+        """One Core-owned activation occurrence, not a generic plugin claim."""
+        if self.enabled:
+            entry = DiagnosticEntry(
+                timestamp=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                category="PLUGIN", operation="plugin activation", status="error",
+                detail=detail, task_ref=detail.get("task_ref"),
+            )
+            with self._lock:
+                self._items.append(entry)
+        _log_core_plugin_activation_failure(detail)
 
     def add_core_loan_acsm_action(self, event: object) -> None:
         """Core-attested terminal fact, never a generic plugin diagnostic."""

@@ -20,6 +20,9 @@ from cifereca.plugin_api import (
 )
 
 from ..core.activation_scoped_broker import ActivationBrokerResolver
+from ..core.plugin_exception_evidence import PluginExceptionEvidence
+from ..diagnostic_task_context import diagnostic_task_reference
+from ..diagnostics import Diagnostics, _log_core_plugin_activation_failure
 from .categories import CategoryRegistry
 from .configuration import PluginConfigError, PluginConfigStore, defaults_for_schema, schema_scope
 from .dependency import DependencyIssue, topological_order, validate_dependencies
@@ -570,6 +573,7 @@ class PluginManager:
             order = sorted(candidates)
 
         pending = list(order)
+        exception_evidence = PluginExceptionEvidence()
         while pending:
             progressed = False
             next_pending: list[str] = []
@@ -647,7 +651,28 @@ class PluginManager:
                     record.reason = "activation_failed"
                     record.reason_detail = {"exception": type(exc).__name__}
                     record.error = str(exc)
-                    self._diag("plugin activation", "error", {"plugin": plugin_id, "error": str(exc)})
+                    try:
+                        descriptor = record.descriptor
+                        detail = {
+                            "plugin": plugin_id, "package": descriptor.package_id,
+                            "entrypoint": descriptor.entrypoint, "phase": "activation",
+                            "error": str(exc),
+                            **exception_evidence.observe(
+                                exc, phase="activation",
+                                scope=(descriptor.package_id, plugin_id, descriptor.entrypoint),
+                            ),
+                        }
+                        reference = diagnostic_task_reference()
+                        if reference is not None:
+                            detail["task_ref"] = reference
+                        if isinstance(self.diagnostics, Diagnostics):
+                            self.diagnostics._add_core_plugin_activation_failure(detail)
+                        elif self.diagnostics is None:
+                            _log_core_plugin_activation_failure(detail)
+                        else:
+                            self._diag("plugin activation", "error", detail)
+                    except Exception:
+                        pass  # Diagnostics must not change activation or cleanup.
                 progressed = True
 
             if not next_pending:
