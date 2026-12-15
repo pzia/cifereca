@@ -1,4 +1,4 @@
-# P1 #3913 — registre opératoire des outils de diagnostic
+# #3913 — registre opératoire des outils de diagnostic
 
 **Référence actualisée pour #5842 (13/11/2026).** L'entrée opérateur recommandée est
 `cifereca-cli` ; les analyseurs spécialisés restent autonomes pour les données
@@ -93,8 +93,8 @@ ne jamais choisir arbitrairement un compte dans une identité tierce.
 | `loans` ; `history` ; `search TERME [--scope all|physical|digital|unknown] [--provider P] [--field all|title|author|isbn|subject]` | **N** | Parcours métiers pouvant appeler `connect_configured()` puis interroger un fournisseur. Ne pas employer pour un diagnostic local passif. |
 | `catalog-scan [--refresh-covers]` | **M** | Scan et réconciliation du catalogue local : écritures possibles ; ne pas confondre avec `catalog-list`. |
 | `acquisition-reconcile` | **M** | Réconciliation des acquisitions interrompues/prêts/catalogue ; pas un outil de lecture seule. |
-| `kobo-sync [--quiet]` ; `kobo-backup [--quiet]` | **N+M** | Backup/acquisition Kobo, alias `kobo-backup` conservé. |
-| `kobo-resume --credential C --confirm-downloads [--retry-scope-blocked --confirm-reauthorized]` | **N+M** | Reprise ciblée Kobo, peut télécharger ; confirmations avant connexion. |
+| `kobo-sync-edition --credential C --item E --confirm [--trace]` | **N+M** | Livraison canonique d'une édition exacte ; confirmation avant ouverture Core, `--trace` active des diagnostics privés pouvant contenir des URL signées. |
+| `kobo-relink-canonical --credential C --identity I --account-id A --item E --right R --branch B [--kind purchase|loan] --placement PL --path CHEMIN [--undo OP] [--confirm TOKEN]` | O (aperçu) ; **M** avec token exact | Relocalisation hors réseau d'une Placement canonique déjà attestée ; pas de nouveau droit ni acquisition. Pour inverser une opération, remettre physiquement le fichier à son chemin d'origine avant l'aperçu. |
 | `identity-directory [identity_id] [directory_name] [--dry-run] [--abort]` | **M** sauf aperçu `--dry-run` | Migration, rollback/rescan des répertoires ; ne pas employer pour rechercher un fichier manquant. |
 | `plugin install ZIP [--no-activate]` ; `plugin enable|disable PLUGIN_ID` ; `plugin remove PACKAGE_ID [--version V]` ; `plugin rollback PACKAGE_ID` ; `plugin priority PLUGIN_ID N` ; `plugin config-set PLUGIN_ID JSON [--scope-id ID]` ; `plugin deps-repair` | **M** | Installation/suppression/configuration et dépendances locales ; hors diagnostic. |
 
@@ -127,7 +127,7 @@ interactive : les actions utilisateur peuvent être **N+M** ; la validation
 séparée du fichier n'est jamais une commande de synchronisation ou une preuve
 de prêt. Cf. `docs/CORE-P1-4093-GUI-CAPTURE.md`.
 
-**Retrait #5842 :** la famille `cifereca-cli paris-adept` entière, y compris `accounts`, `list`, `bind`, `unbind` et les audits, previews et validations, n'est plus exposée. Les fonctions de preuve et les liaisons Core/SQLite subsistent pour les traitements métiers autorisés. Un **diagnostic ADEPT multicomptes**, neutre et hors réseau, est différé en **P2 #5841**. Les anciennes documentations Paris/ADEPT décrivent des procédures historiques non exécutables via la CLI actuelle. Les anciens noms `kobo-audit` et `kobo-resume-preview` ne figurent pas non plus dans le parseur actuel.
+**Retrait #5842 :** la famille `cifereca-cli paris-adept` entière, y compris `accounts`, `list`, `bind`, `unbind` et les audits, previews et validations, n'est plus exposée. Les fonctions de preuve et les liaisons Core/SQLite subsistent pour les traitements métiers autorisés. Le **diagnostic ADEPT multicomptes**, initialement différé en **P2 #5841**, est désormais exposé par `adept-diagnostic` (#5843), dans la portée locale décrite ci-dessus. Les anciennes documentations Paris/ADEPT décrivent des procédures historiques non exécutables via la CLI actuelle. Les anciens noms `kobo-audit` et `kobo-resume-preview` ne figurent pas non plus dans le parseur actuel.
 
 **Analyseur externe Kobo (#3252, script hors Core)** : `scripts/kobo_final_verdict_summary.py` (O — lecture locale uniquement). Depuis la racine du dépôt, lancer `python -m scripts.kobo_final_verdict_summary CHEMIN-PRIVE.zip` pour extraire les compteurs fermés des rejets finaux. N'ouvre pas le Core, ne modifie aucune donnée, ne déclenche aucune connexion ni acquisition et ne publie aucun contenu brut du ZIP. Le dossier `scripts/` ne fait pas partie du package Core installable.
 
@@ -172,6 +172,21 @@ Les **cinq** scripts installés dans `pyproject.toml` sont `cifereca`
 `cifereca-update` (mise à jour), `cifereca-update-dev` (snapshot de
 développement), `cifereca-plugin-test` (contrôle de package).
 Les deux `update` modifient l'installation : **M**, jamais une lecture seule.
+
+**Sous-processus internes Core, non recommandables comme commandes opérateur :**
+`src/cifereca/core/notice_consolidator_worker.py` est le worker Linux de
+consolidation descriptive et de rejeu santé fournisseur (`--provider-health-replay`).
+Le parent Core fournit une enveloppe JSON bornée sur stdin, des faits admis,
+les sources vérifiées et leur empreinte ; le worker applique limites de CPU,
+mémoire et confinement seccomp avant exécution du plugin. Il ne constitue pas
+une CLI autonome de diagnostic, ne doit pas être lancé directement par Backlog
+et ne confère aucun droit, accès réseau ou preuve de publication. Le lecteur
+`library_wal_image.py` est également un enfant interne du rapprochement local.
+Les modules Core installés avec garde `__main__` ou parseur sont vérifiés par
+le même détecteur AST que les points d'entrée plugins, dans le test de dérive
+`tests/test_core_p1_3913_diagnostic_tool_inventory.py` ; aucun import ou lancement
+des candidats inventoriés.
+
 
 Scripts autonomes identifiés par recherche du code (`__main__` /
 `ArgumentParser`), regroupés par responsabilité :
@@ -272,16 +287,16 @@ Les wrappers environnementaux ne doivent pas être exécutés par le rôle backl
 | Numilog : structure HTML inconnue, capture **déjà disponible** | `python3 scripts/numilog_html_shape.py --context book-detail CHEMIN.html` | JSON de forme ; jamais la page privée brute en issue publique. |
 | BnF-Prêt : ACSM obtenu mais livre absent | `cifereca-cli acquisition-audit --provider bnf-pret --identity I --verify-files --json` | Distinguer reçu/staging, transfert ADEPT, Placement final, OriginLink. Statut partiel des prêts ≠ retour attesté. |
 | BnF-Prêt : signal DOM d'emprunt introuvable dans une capture **déjà disponible** | `python3 scripts/bnf_borrow_dom_probe.py --page detail < PAGE_PRIVEE.html` (ou `--page profile`) | Seulement la structure DOM et le statut de reconnaissance ; **ne qualifie jamais le consentement, le quota, l'éligibilité ou l'autorisation de POST**. Ne pas publier le HTML privé. |
-| Kobo : état local ou rattrapage envisagé | `cifereca-cli kobo-audit` puis `kobo-resume-preview --credential C` | Aucun téléchargement sans commande de reprise explicitement consentie. |
+| Kobo : état local ou rattrapage envisagé | `cifereca-cli acquisition-audit --provider kobo --identity I --credential C --account-id A --verify-files --json` | Audit local exact. Si une livraison d'édition est explicitement demandée et admise, `kobo-sync-edition` avec `--confirm` ; jamais comme sonde. |
 | Échec d'install d'un plugin | `cifereca-cli plugin diagnose PLUGIN_ID` | Version/manifest et diagnostic plugin ; `plugin deps-repair` est une mutation, pas une sonde. |
 
 ## Cas limites et responsabilités
 
 1. **0/1/N sources** : choisir par `sync list` ; `sync run` et `acquisition-audit` refusent les ambiguïtés. La seule identité n'autorise jamais une source étrangère.
 2. **Lecture d'une source ≠ exhaustivité** : inventaire partiel, une page HTML, un HTTP 200, un ACSM ou un fichier de staging n'attestent ni droit complet, ni EPUB vérifié, ni OriginLink.
-3. **Rapport ZIP ≠ journal brut ZIP ≠ trace HTTP ZIP** : producteur et schéma différents. Le lecteur Numilog accepte spécifiquement **le journal brut canonique**, **pas** `sync --report` ni `--trace-export`.
+3. **Rapport ZIP ≠ journal brut ZIP ≠ trace HTTP ZIP** : producteur et schéma différents. Le lecteur `numilog_delivery_diagnose.py` accepte spécifiquement **le journal brut canonique**, **pas** `sync --report` ni `--trace-export`. Le lecteur distinct `cifereca_numilog_capture_replay.py` analyse les captures HTTP historiques, ciblées et GUI déjà disponibles ; avec le validateur public optionnel `cifereca.plugin_api.capture_session_zip`, il vérifie les membres et empreintes du ZIP GUI ouvert et accepte son enveloppe jusqu'à 3004 membres. Les autres formats et anciens Core restent limités à 2001 membres ; les limites de lecture de l'index (4 Mio) et des corps restent inchangées. Aucun de ces verdicts ne prouve une acquisition.
 4. **Backlog ne lance rien** : il choisit l'outil déjà livré, fournit la commande et les précautions au propriétaire/à l'utilisateur, puis qualifie les preuves reçues. Un outil de correction ne devient pas un audit par son nom.
-5. **Frontière de clôture #3913** : les scripts Python directs de `scripts/`, les wrappers shell CI/environnements identifiés et les points d'entrée installés sont classés et couverts par un garde de dérive. Le contrat ZIP v1 producteur/lecteur est partagé depuis #4003 et #4004 ; le test end-to-end #4009 vérifie sa délégation réelle. La **preuve métier** post-staging → Placement → OriginLink relève du **ticket P0 #3909**, qui demeure ouvert et interdit d'annoncer une publication sans attestation. Aucune suppression de wrapper historique ni changement de moteur par ce registre.
+5. **Frontière de clôture #3913** : les scripts Python directs de `scripts/`, les wrappers shell CI/environnements identifiés et les points d'entrée installés sont classés et couverts par un garde de dérive. Le contrat ZIP v1 producteur/lecteur est partagé depuis #4003 et #4004 ; le test end-to-end #4009 vérifie sa délégation réelle. La **preuve métier** post-staging → Placement → OriginLink relève du **ticket P0 #3909**, clôturé completed ; sa réception historique ne permet pas d'annoncer une nouvelle publication sans attestation. Aucune suppression de wrapper historique ni changement de moteur par ce registre.
 
 **Code de référence :** `src/cifereca/cli.py`, `src/cifereca/support_diagnostic.py`,
 `src/cifereca/core/{acquisition_audit,sync_report,diagnostic_journal_zip,library_reconciliation,library_wal_image}.py`,
