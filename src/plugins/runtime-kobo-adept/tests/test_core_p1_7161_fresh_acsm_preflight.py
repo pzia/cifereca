@@ -6,7 +6,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from cifereca_kobo_adept_runtime import KoboAdeptRuntime
+from cifereca_kobo_adept_runtime import KoboAdeptError, KoboAdeptRuntime
 from cifereca.plugin_api import AdeptFulfillmentNotSubmitted, AttentionRequired, RuntimeDispatchNotSubmitted
 
 
@@ -119,4 +119,38 @@ def test_kobo_non_submission_proof_is_only_pre_command(tmp_path, before_dispatch
     assert (type(err.value) is RuntimeDispatchNotSubmitted) is before_dispatch
     assert err.value.code == local_refusal.code
     assert calls == ([] if before_dispatch else [["download", "request", "-", "--json"]])
+    assert not target.exists()
+
+
+
+@pytest.mark.parametrize("fresh,competing,code", [
+    (caps(names=["reader-a"]), caps(names=[]), None),
+    (caps(names=[]), caps(names=["reader-a"]), "adept_profile_required"),
+    (caps(names=["reader-a"], available=False), caps(names=["reader-a"]),
+     "unsupported_format"),
+    (caps(names=["reader-a"]), caps(names=["reader-a"], available=False), None),
+    (caps(names="reader-a"), caps(names=["reader-a"]), "kobo_adept_invalid_response"),
+])
+def test_preflight_reads_its_own_fresh_snapshot_despite_shared_cache_update(
+    tmp_path, fresh, competing, code,
+):
+    target = tmp_path / "unused.epub"
+    runtime, calls = rig(fresh, target)
+    original = runtime.capabilities
+
+    def interleaved():
+        result = original()
+        # Deterministic interleaving: another read replaces the shared cache
+        # after this invocation obtained its own response.
+        runtime._capabilities_cache = competing
+        return result
+
+    runtime.capabilities = interleaved
+    if code is None:
+        assert runtime.preflight_acsm_profile("reader-a") is True
+    else:
+        with pytest.raises((AttentionRequired, KoboAdeptError)) as exc:
+            runtime.preflight_acsm_profile("reader-a")
+        assert exc.value.code == code
+    assert calls == [["capabilities", "--json"]]
     assert not target.exists()
