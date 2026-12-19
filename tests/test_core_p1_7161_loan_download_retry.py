@@ -1,5 +1,6 @@
 """#7161: bounded attempts on exact existing loans, with real SQLite."""
 from dataclasses import replace
+import logging
 
 import pytest
 
@@ -272,7 +273,7 @@ def test_pause_does_not_gate_a_separately_confirmed_owned_download(rig):
 
 
 @pytest.mark.parametrize("kind", ["loan", "purchase"])
-def test_local_adept_profile_refusal_is_visible_before_any_pause(rig, kind):
+def test_local_adept_profile_refusal_is_visible_before_any_pause(rig, kind, caplog):
     from types import SimpleNamespace
     from cifereca.core.adept_runtime_preflight import AdeptProfileUnavailable
     from cifereca.core.canonical_sync_stage import persist_attested_source_references
@@ -287,8 +288,15 @@ def test_local_adept_profile_refusal_is_visible_before_any_pause(rig, kind):
     def refuse_profile(*_):
         raise AdeptProfileUnavailable("canonical_adept_preflight_unavailable")
 
-    outcome, = run(service, account, snapshot, root, lock_path, {source}, refuse_profile)
+    with caplog.at_level(logging.INFO, logger="cifereca"):
+        outcome, = run(service, account, snapshot, root, lock_path, {source}, refuse_profile)
     assert outcome.reason == "canonical_adept_profile_attention"
+    terminal, = [record.getMessage() for record in caplog.records
+                 if record.getMessage().startswith("TRACE canonical_flow ")
+                 and " phase=terminal " in record.getMessage()]
+    assert terminal.endswith(
+        f"phase=terminal code=failed reason=canonical_adept_profile_attention kind={kind}"
+    )
     row, = review_loan_download_retries(service, identity_id=source.scope.identity_id)
     assert row.source == source
     assert row.profile_refused_at > 0

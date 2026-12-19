@@ -13,6 +13,7 @@ import logging
 import secrets
 
 from .source_convergence import SourceKey
+from .adept_runtime_preflight import preflight_failure_reason
 
 _LOG = logging.getLogger("cifereca")
 _PHASES = frozenset({
@@ -36,6 +37,7 @@ _REASONS = frozenset({
     "canonical_recovery_failed", "canonical_delivery_failed",
     "drm_unresolved", "canonical_receipt_failed", "canonical_promotion_failed",
     "loan_download_paused", "persisted_adept_attention",
+    "canonical_adept_profile_attention",
     "canonical_runtime_attention", "persisted_runtime_attention", "canonical_runtime_preflight_refused",
     "canonical_publication_failed",
     "stock_origin_unproven", "stock_receipt_unproven",
@@ -84,15 +86,17 @@ class CanonicalFlowTrace:
                     or not isinstance(error, Exception)):
                 return
             scope = key.scope
+            reason = preflight_failure_reason(error)
+            detail = f" adept_preflight_reason={reason}" if reason else ""
             _LOG.warning(
                 "TRACE convergence code=canonical_%s_failed run_ref=%s "
                 "item_ref=%s phase=%s identity_id=%s provider_id=%s "
                 "credential_id=%s account_id=%s branch=%s edition_id=%s "
-                "right_id=%s kind=%s error=%s",
+                "right_id=%s kind=%s%s error=%s",
                 phase, self.run_ref, self.item_ref(key), phase,
                 scope.identity_id, scope.provider_id, scope.credential_id,
                 scope.account_id, key.branch, key.edition_id, key.right_id,
-                key.kind, error,
+                key.kind, detail, error,
                 exc_info=(type(error), error, error.__traceback__),
             )
         except Exception:
