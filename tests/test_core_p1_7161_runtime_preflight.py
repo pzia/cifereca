@@ -3,7 +3,10 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from cifereca.core.adept_runtime_preflight import require_fresh_acsm_capability
+from cifereca.core.adept_runtime_preflight import (
+    AdeptProfileUnavailable, preflight_failure_reason, require_fresh_acsm_capability,
+)
+from cifereca.plugin_api.errors import AttentionRequired, UserFacingError
 
 
 def fixture(*, outcome=True, replace=False, revoke=False, missing=False):
@@ -49,19 +52,68 @@ def test_current_profile_checks_fresh_runtime_and_scope_twice():
     ]
 
 
-@pytest.mark.parametrize("scenario,kwargs", [
-    ("negative", {"outcome": False}),
-    ("non_boolean", {"outcome": 1}),
-    ("missing_method", {"missing": True}),
-    ("runtime_failure", {"outcome": RuntimeError("private token")}),
-    ("rotated_registry", {"replace": True}),
-    ("revoked_scope", {"revoke": True}),
+@pytest.mark.parametrize("kwargs,expected", [
+    ({"outcome": False}, "negative_preflight"),
+    ({"outcome": 1}, "negative_preflight"),
+    ({"missing": True}, "missing_preflight_contract"),
+    ({"outcome": RuntimeError("private token")}, "runtime_preflight_exception"),
+    ({"outcome": AttentionRequired("private token", code="adept_profile_required")},
+     "runtime_adept_profile_required"),
+    ({"outcome": AttentionRequired("private token", code="unsupported_format")},
+     "runtime_unsupported_format"),
+    ({"outcome": UserFacingError("private token", code="kobo_adept_invalid_response")},
+     "runtime_kobo_adept_invalid_response"),
+    ({"outcome": UserFacingError("private token", code="private token")},
+     "runtime_preflight_exception"),
+    ({"replace": True}, "registry_changed"),
+    ({"revoke": True}, "scope_revoked"),
 ])
-def test_unavailable_or_revoked_never_grants_capability(scenario, kwargs):
+def test_unavailable_or_revoked_never_grants_capability(kwargs, expected):
     service, lease, calls = fixture(**kwargs)
-    with pytest.raises(ValueError, match="^canonical_adept_preflight_unavailable$"):
+    with pytest.raises(AdeptProfileUnavailable,
+                       match="^canonical_adept_preflight_unavailable$") as exc:
         require_fresh_acsm_capability(service, "reader-a", scope_current=lease)
+    assert preflight_failure_reason(exc.value) == expected
     assert all("private token" not in str(row) for row in calls)
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("manager_missing", "missing_manager"),
+    ("lookup_failed", "runtime_lookup_failed"),
+    ("manager_changed", "manager_replaced"),
+    ("runtime_changed", "runtime_replaced"),
+])
+def test_preflight_context_refusals_are_distinguished(kind, expected):
+    service, lease, calls = fixture()
+    original = service._required_plugin_service
+    if kind == "manager_missing":
+        service._plugin_manager = None
+    elif kind == "lookup_failed":
+        def fail(_key):
+            raise RuntimeError("private token")
+        service._required_plugin_service = fail
+    elif kind == "manager_changed":
+        runtime = original("runtime.kobo-adept")
+        def check(_name):
+            service._plugin_manager = NS(registry_generation=3)
+            return True
+        runtime.preflight_acsm_profile = check
+    else:
+        runtime = original("runtime.kobo-adept")
+        services = iter([runtime, NS()])
+        service._required_plugin_service = lambda _key: next(services)
+    with pytest.raises(AdeptProfileUnavailable,
+                       match="^canonical_adept_preflight_unavailable$") as exc:
+        require_fresh_acsm_capability(service, "reader-a", scope_current=lease)
+    assert preflight_failure_reason(exc.value) == expected
+
+
+def test_unattested_reason_is_not_promoted_to_a_diagnostic_code():
+    error = AdeptProfileUnavailable("adept_borrower_profile_changed")
+    assert preflight_failure_reason(error) is None
+    error._preflight_reason = "private token"
+    assert preflight_failure_reason(error) is None
+    assert preflight_failure_reason(RuntimeError("negative_preflight")) is None
 
 
 @pytest.mark.parametrize("name", ["", " a", "-x", "a\n", "x" * 129, None])
@@ -74,8 +126,10 @@ def test_malformed_cli_name_is_refused_without_runtime_call(name):
 
 def test_initially_revoked_scope_does_not_call_runtime():
     service, lease, calls = fixture()
-    with pytest.raises(ValueError, match="^canonical_adept_preflight_unavailable$"):
+    with pytest.raises(AdeptProfileUnavailable,
+                       match="^canonical_adept_preflight_unavailable$") as exc:
         require_fresh_acsm_capability(
             service, "reader-a", scope_current=lambda: False,
         )
+    assert preflight_failure_reason(exc.value) == "scope_not_current"
     assert calls == []

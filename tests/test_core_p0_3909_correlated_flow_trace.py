@@ -193,3 +193,43 @@ def test_trace_sink_failure_is_non_blocking(monkeypatch):
     monkeypatch.setattr("cifereca.core.canonical_flow_trace._LOG.info", broken)
     trace.emit(source, "receipt", "start")  # no crash, no grant
     assert calls == [True]
+
+
+
+def test_adept_preflight_reason_is_in_the_same_canonical_failure_record(caplog):
+    from types import SimpleNamespace as NS
+    from cifereca.core.adept_runtime_preflight import (
+        AdeptProfileUnavailable, require_fresh_acsm_capability,
+    )
+    from cifereca.logging_utils import CanonicalEventFormatter
+    from cifereca.plugin_api.errors import AttentionRequired
+
+    def refused(_name):
+        raise AttentionRequired("synthetic private token", code="adept_profile_required")
+
+    runtime = NS(preflight_acsm_profile=refused)
+    service = NS(_plugin_manager=NS(registry_generation=1),
+                 _required_plugin_service=lambda _key: runtime)
+    trace = CanonicalFlowTrace()
+    source = SourceKey(
+        ProviderRightsScope("I", "P", "C", "A"),
+        "E", "R", "loan", "loans",
+    )
+    with caplog.at_level(logging.WARNING, logger="cifereca"):
+        try:
+            require_fresh_acsm_capability(service, "reader-a", scope_current=lambda: True)
+        except AdeptProfileUnavailable as error:
+            assert str(error) == "canonical_adept_preflight_unavailable"
+            trace.failure(source, "delivery", error)
+        else:
+            raise AssertionError("preflight unexpectedly admitted")
+    record, = [r for r in caplog.records
+               if r.getMessage().startswith("TRACE convergence code=canonical_delivery_failed ")]
+    message = record.getMessage()
+    assert f"run_ref={trace.run_ref}" in message
+    assert f"item_ref={trace.item_ref(source)}" in message
+    assert "adept_preflight_reason=runtime_adept_profile_required" in message
+    assert "error=canonical_adept_preflight_unavailable" in message
+    formatted = CanonicalEventFormatter("%(message)s").format(record)
+    assert "adept_preflight_reason=runtime_adept_profile_required" in formatted
+    assert "synthetic private token" not in formatted

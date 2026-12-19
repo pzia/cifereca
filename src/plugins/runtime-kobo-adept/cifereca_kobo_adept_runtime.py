@@ -550,13 +550,20 @@ class KoboAdeptRuntime:
     def _caps(self):
         value = getattr(self, '_capabilities_cache', None)
         if value is None: value = self.capabilities()
+        return self._caps_from(value)
+
+    @staticmethod
+    def _caps_from(value):
         caps = value.get('capabilities', value)
         if not isinstance(caps, dict):
             raise KoboAdeptError('Capabilities Kobo-Adept invalides.',code='kobo_adept_invalid_response')
         return caps
 
     def _available(self, *keys):
-        value = self._caps()
+        return self._available_in(self._caps(), *keys)
+
+    @staticmethod
+    def _available_in(value, *keys):
         for key in keys:
             if not isinstance(value, dict): return False
             value = value.get(key)
@@ -580,10 +587,13 @@ class KoboAdeptRuntime:
         if type(fresh) is not dict:
             raise KoboAdeptError('Capabilities Kobo-Adept invalides.',
                                  code='kobo_adept_invalid_response')
-        if not self._available('download', 'acsm'):
+        # Evaluate both predicates against this invocation's fresh response,
+        # not a shared cache that another capability read can replace.
+        caps = self._caps_from(fresh)
+        if not self._available_in(caps, 'download', 'acsm'):
             raise AttentionRequired('Capability de téléchargement indisponible.',
                                     code='unsupported_format')
-        adept = self._caps().get('adept')
+        adept = caps.get('adept')
         ready = adept.get('fetch_capable_profiles') if type(adept) is dict else None
         if (type(ready) is not list or len(ready) > 2048
                 or any(type(name) is not str or not name
