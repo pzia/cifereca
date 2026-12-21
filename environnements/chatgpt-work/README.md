@@ -1,6 +1,6 @@
-# VM ChatGPT Work / Ubuntu — tests GTK4 Cifereca
+# Ubuntu 24.04 `noble` — recette GTK4 rootless Cifereca
 
-Recette reproductible pour tester la vraie IHM GTK4/libadwaita de Cifereca dans une VM **ChatGPT Work Ubuntu 24.04 x86_64**, sans bureau et sans installation système.
+Recette reproductible pour tester la vraie IHM GTK4/libadwaita de Cifereca dans une VM ou un conteneur **Ubuntu 24.04 `noble` x86_64**, sans bureau et sans installation système (dossier nommé `chatgpt-work/` pour des raisons historiques).
 
 Aucun paquet .deb n'est versionné. Le bootstrap télécharge les paquets Ubuntu signés dans runtime/apt/archives/, les extrait sous runtime/root/ et crée .venv/. Ces répertoires sont ignorés par Git.
 

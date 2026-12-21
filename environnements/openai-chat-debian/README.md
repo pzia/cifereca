@@ -1,4 +1,4 @@
-# OpenAI Chat Debian 13 — recette GTK4 Cifereca
+# Debian 13 `trixie` — recette GTK4 rootless Cifereca
 
 Pour l'usage **E2E UX**, commencer par [le guide transversal](../E2E-UX.md)
 (choix de la machine, commande complète, preuves attendues, cas DNS hors service,
@@ -6,8 +6,8 @@ distinction entre runtime local rootless et E2E sur runners GitHub standard).
 
 
 Recette reproductible pour exécuter et tester Cifereca dans un environnement
-**OpenAI Chat Debian 13 (trixie) x86_64 / Python 3.13**, sans installation
-système.
+**Debian 13 (`trixie`) x86_64 / Python 3.13**, sans installation
+système (dossier nommé `openai-chat-debian/` pour des raisons historiques).
 
 Le bootstrap télécharge les paquets Debian signés dans un cache local puis les
 extrait sous `runtime/root/`. Aucun `sudo`, `apt install` système ou changement
@@ -43,8 +43,8 @@ Il ne construit **aucun paquet Ubuntu** et n'exécute pas le bootstrap Debian.
    Publier uniquement ces deux fichiers avec `actions/upload-artifact`,
    `retention-days: 1`, `if-no-files-found: error`. Ne pas inclure de
    checkout, journaux, captures ou fichiers privés dans l'artefact.
-2. Depuis l'agent sans réseau, utiliser **le connecteur GitHub** connecté
-   pour lire les artefacts du run et télécharger le ZIP Actions dans le
+2. Depuis l'environnement sans réseau, utiliser **l'intégration ou l'API GitHub**
+   disponible pour lire les artefacts du run et télécharger le ZIP Actions dans le
    conteneur courant ; ce transfert ne nécessite pas la résolution DNS
    GitHub par la VM. Décompresser le ZIP (il contient le TAR et SHA256SUMS).
 3. Depuis la racine de Cifereca, vérifier et décompresser le TAR avec le
@@ -107,7 +107,7 @@ python3-packaging python3-httpx
 ```
 
 
-## Cas OpenAI Chat / conteneur Debian sans DNS sortant
+## Cas d'environnement Debian 13 sans DNS sortant
 
 Ce cas est fréquent dans les sessions d'agent : l'hôte est bien Debian 13,
 Xvfb/FFmpeg peuvent déjà être présents, mais `apt-get` ne peut pas résoudre

@@ -45,7 +45,7 @@ malgré divergence). Les catégories `FORCÉ` peuvent détruire des commits qui
 n'existent pas sur main.
 
 Journal CSV progressif : `/tmp/cifereca-purge-stream.csv`, imprimé en fin
-d'exécution. Les suppressions GitHub ne sont **pas** réalisées par ChatGPT :
+d'exécution. Les suppressions GitHub ne sont **pas** réalisées par un agent :
 l'utilisateur lance explicitement `--apply` depuis son poste.
 
 Test hors réseau :

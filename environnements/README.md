@@ -22,7 +22,7 @@ Une recette peut fournir du bootstrap rootless, des lanceurs, des tests de valid
 
 ### GTK4 sur Ubuntu 24.04 : cache GitHub Releases
 
-Pour les runners Ubuntu 24.04 Noble et les VM ChatGPT Work, utiliser le
+Pour les runners et VM Ubuntu 24.04 `noble`, utiliser le
 [workflow de publication d'un cache Ubuntu séparé](chatgpt-work/GITHUB_RELEASE_CACHE.md).
 Il produit une prerelease GitHub avec des `.deb` Ubuntu et `SHA256SUMS`, sur
 approbation manuelle ; **ne pas utiliser l'asset Debian 13 sur Ubuntu**.
@@ -46,7 +46,7 @@ Puis utiliser **une seule** recette :
 | Hôte | Recette à utiliser |
 | --- | --- |
 | Debian 13 `trixie`, Python 3.13, x86_64 | `environnements/openai-chat-debian/` |
-| ChatGPT Work Ubuntu 24.04 `noble`, Python 3.12, x86_64 | `environnements/chatgpt-work/` |
+| Ubuntu 24.04 `noble`, Python 3.12, x86_64 | `environnements/chatgpt-work/` |
 
 Ne pas reconstruire visuellement l'application et ne pas remplacer GTK par une
 maquette lorsque la demande porte sur une capture ou une vidéo de Cifereca :
@@ -102,7 +102,7 @@ devenue indisponible.
 
 ### `openai-chat-debian/`
 
-Environnement Debian 13 / OpenAI GTK de référence :
+Environnement Debian 13 `trixie` GTK4 rootless de référence (nom de dossier historique) :
 
 - GTK4/libadwaita rootless ;
 - Python/GTK isolé ;
@@ -115,15 +115,15 @@ Cette recette répond à la question « la machine/runtime permet-elle d'exécut
 
 ### `chatgpt-work/`
 
-Environnement de travail spécifique à ChatGPT Work / Ubuntu 24.04 :
+Environnement de travail Ubuntu 24.04 `noble` GTK4 rootless (nom de dossier historique) :
 
 - bootstrap GTK rootless ;
 - HOME/XDG isolés ;
 - lancement Cifereca ;
 - headless et capture ;
-- boucle de travail UX dans la VM.
+- boucle de travail UX dans l'environnement isolé.
 
-Cette recette répond à la question « comment reproduire la machine de travail ChatGPT Work ? ».
+Cette recette répond à la question « comment reproduire la recette Ubuntu 24.04 rootless ? ».
 
 ## Environnement, simulation et tests
 
