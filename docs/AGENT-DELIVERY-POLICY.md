@@ -23,7 +23,7 @@ Une fixture HTTP et un vrai plugin redémarré en environnement jetable prouvent
 
 ## Objectif
 
-Plusieurs fils ChatGPT travaillent **asynchroniquement**. Le dépôt GitHub est
+Plusieurs agents ou sessions travaillent **de façon asynchrone**. Le dépôt GitHub est
 la seule source partagée d'avancement ; l'utilisateur n'est **pas** un agent de
 recette IHM disponible en continu. **Une validation IHM manuelle de l'utilisateur
 n'est jamais requise par défaut pour fusionner et fermer un ticket.**

@@ -6,8 +6,8 @@ l'archive Debian 13 déjà publiée : ses dépendances binaires ne sont pas comp
 ## Solution immédiate : publier depuis le cache **déjà téléchargé** sur Work
 
 Quand les runners GitHub Actions ne résolvent plus les miroirs APT Ubuntu, **ne
-pas recommencer le téléchargement des paquets**. Sur la VM Ubuntu 24.04
-ChatGPT Work qui contient déjà des `.deb` dans
+pas recommencer le téléchargement des paquets**. Sur une VM ou un environnement Ubuntu 24.04
+`noble` isolé qui contient déjà des `.deb` dans
 `environnements/chatgpt-work/runtime/apt/archives/` :
 
 ```bash

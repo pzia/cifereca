@@ -115,7 +115,7 @@ fournit les sources et mentions de licences des paquets redistribués.
 ## Périmètre et preuve UX
 
 - **Debian 13 trixie amd64, Python 3.13 seulement** : jamais Debian/Ubuntu
-  mélangés ; pour Ubuntu ChatGPT Work, suivre
+  mélangés ; pour Ubuntu 24.04 `noble`, suivre
   [`chatgpt-work/README.md`](../chatgpt-work/README.md).
 - Un `check_import` réussi qualifie l'environnement, et
   `test_ui.py` qualifie Xvfb/XTEST sur un mini programme ; **ni l'un ni

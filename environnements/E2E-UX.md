@@ -32,13 +32,13 @@ command -v ffmpeg || true
 - **Debian 13 `trixie`, Python 3.13, amd64** :
   `environnements/openai-chat-debian/` — runtime **rootless** (pas de
   `apt install` système, pas de `sudo`, pas de `pip install gi`).
-- **ChatGPT Work Ubuntu 24.04 `noble`, Python 3.12, amd64** :
+- **Ubuntu 24.04 `noble`, Python 3.12, amd64** (dossier historique `chatgpt-work`) :
   `environnements/chatgpt-work/` — `./work bootstrap` puis
   `./work check-import`, selon son README.
 - Sinon : l'hôte n'est pas couvert. Ne jamais mélanger des paquets Ubuntu
   et Debian ni remplacer la vraie interface par une maquette.
 
-Les anciennes archives GTK jointes aux conversations ne sont **pas** des
+D'anciennes archives GTK hors dépôt ne sont **pas** des
 sources de recette : utiliser uniquement les fichiers versionnés du dépôt.
 
 ## 3. Debian 13 : installer et qualifier le runtime local

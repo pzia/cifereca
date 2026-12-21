@@ -87,8 +87,8 @@ La PR #148 a migré `gen-dataset/` vers `simulation/`, seul banc fonctionnel de 
 
 `environnements/` décrit des recettes machine/runtime, pas une seconde simulation :
 
-- `openai-chat-debian/` : recette Debian/OpenAI GTK de référence ;
-- `chatgpt-work/` : recette de travail Ubuntu/ChatGPT Work.
+- `openai-chat-debian/` : recette Debian 13 `trixie` GTK4 rootless de référence ;
+- `chatgpt-work/` : recette Ubuntu 24.04 `noble` GTK4 rootless.
 
 ## Index des handoffs
 
