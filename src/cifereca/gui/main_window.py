@@ -149,7 +149,7 @@ class MainWindow(Adw.ApplicationWindow):
     _search_enter_sequence = SearchStateField("enter_sequence")
 
     NAV_ITEMS = [
-        ("dashboard", "Accueil", "view-dashboard-symbolic"),
+        ("dashboard", "Accueil", "go-home-symbolic"),
         ("search", "Recherche", "system-search-symbolic"),
         ("library", "Bibliothèque", "accessories-dictionary-symbolic"),
         ("recent", "Récents", "document-open-recent-symbolic"),
