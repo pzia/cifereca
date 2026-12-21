@@ -111,7 +111,16 @@ class DetailPanel(Gtk.Box):
         status = Adw.StatusPage()
         status.set_title(title)
         status.set_description(description)
-        status.set_icon_name(icon)
+        # A symbolic name is not necessarily installed in the current theme.
+        # Preserve explicitly supported icons; otherwise prefer a standard
+        # document glyph, or just the accessible title and description.
+        display = self.get_display()
+        if display is not None:
+            theme = Gtk.IconTheme.get_for_display(display)
+            if icon and theme.has_icon(icon):
+                status.set_icon_name(icon)
+            elif icon and theme.has_icon("document-open-symbolic"):
+                status.set_icon_name("document-open-symbolic")
         status.set_vexpand(True)
         self._append_content(status)
 
