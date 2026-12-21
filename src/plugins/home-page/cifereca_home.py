@@ -703,7 +703,7 @@ class HomePlugin:
             reporter('Accueil: broker identities indisponible','degraded',detail={'broker':'identities'},level='normal')
         return self
     def pages(self):
-        return [UiPageContribution('dashboard','Accueil','view-dashboard-symbolic',0,self.build,'usage')]
+        return [UiPageContribution('dashboard','Accueil','go-home-symbolic',0,self.build,'usage')]
     def build(self,host):
         public=set(PUBLIC_PROVIDERS)
         # Resolve optional provider services by their public Core041 contract, never

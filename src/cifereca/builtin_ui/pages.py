@@ -7,7 +7,7 @@ class Pages:
 
     def pages(self):
         definitions = [
-            ("dashboard", "Accueil", "view-dashboard-symbolic", "usage"),
+            ("dashboard", "Accueil", "go-home-symbolic", "usage"),
             ("search", "Recherche", "system-search-symbolic", "usage"),
             ("public_catalogue", "Catalogue public", "view-list-symbolic", "usage"),
             ("library", "Bibliothèque", "accessories-dictionary-symbolic", "usage"),
