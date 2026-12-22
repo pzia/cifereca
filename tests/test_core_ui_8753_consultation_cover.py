@@ -86,8 +86,12 @@ class Row:
         self.key = args[0]
 
 
+class ConsultationWindow(NS):
+    """Weak-referenceable host, like the native MainWindow."""
+
+
 def consultation_window(service):
-    return NS(service=service, config=service.config,
+    return ConsultationWindow(service=service, config=service.config,
               _library_all_profiles=True, _library_consultation_group=None,
               _identity_context_generation=0, _library_scope_generation=0,
               _recent_refresh_generation=1, _route_display_token=object())
