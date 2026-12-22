@@ -255,3 +255,93 @@ def test_native_search_holdings_callbacks_reject_replaced_source():
     assert shown[0][1][1] is second
     new_error(RuntimeError("current failure"))
     assert shown[-1][0] == "error" and shown[-1][1][1] is second
+
+
+# The exact aggregate cover path is exercised through real GTK list cells and
+# DetailPanel/selection controllers on the same real Core worker projection.
+from tests.test_core_ui_8753_consultation_cover import consultation_book
+
+
+@pytest.mark.parametrize("route", ["recent", "loans"])
+def test_native_consultation_cover_list_and_detail(consultation_book, monkeypatch, route):
+    gi = pytest.importorskip("gi")
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+    if not Gtk.init_check() or Gdk.Display.get_default() is None:
+        pytest.skip("native GTK display unavailable")
+    Adw.init()
+    from pathlib import Path
+    from time import monotonic, sleep
+    from cifereca.gui.book_widgets import BookListCell, BookListItem
+    from cifereca.gui.detail_panel import DetailPanel
+    from cifereca.gui.consultation_inventory import select_inventory
+    from cifereca.gui.recent_detail_controller import recent_selected
+    from cifereca.gui.recent_time import format_recent_timestamp
+    from tests.test_core_ui_8753_consultation_cover import (
+        consultation_window, recent_fixture, loan_fixture,
+        _open_n2, _close_n2, valid_png, URL,
+    )
+
+    service, _, physical = consultation_book
+    window = consultation_window(service)
+    loader = _open_n2(window)
+    top = Gtk.Window()
+    cell = BookListCell(window)
+    detail = DetailPanel(window)
+    try:
+        if route == "recent":
+            physical.unlink()  # prove a cold local EPUB can restore the image
+            row, _, _ = recent_fixture(window, row_factory=BookListItem)
+        else:
+            loader._path(URL).write_bytes(valid_png())
+            row, _, _ = loan_fixture(window, monkeypatch, row_factory=BookListItem)
+        store = Gio.ListStore.new(BookListItem)
+        selection = Gtk.SingleSelection.new(store)
+        selection.set_autoselect(False)
+        selection.set_can_unselect(True)
+        page = NS(detail=detail, selection=selection)
+        setattr(window, "recent_page" if route == "recent" else "loan_page", page)
+        window._add_local_book_actions = lambda *_: None
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.append(cell)
+        box.append(detail)
+        stack = Gtk.Stack()
+        stack.add_named(box, route)
+        stack.set_visible_child_name(route)
+        window.view_stack = stack
+        top.set_child(stack)
+        top.set_default_size(1100, 700)
+        top.present()
+        def selected(*_args):
+            selected_row = selection.get_selected_item()
+            if route == "recent":
+                recent_selected(window, selected_row, Path=Path,
+                                format_recent_timestamp=format_recent_timestamp)
+            else:
+                select_inventory(window, "loans", selected_row)
+        selection.connect("notify::selected-item", selected)
+        store.append(row)
+        cell.bind(row)
+        selection.set_selected(0)
+        header = detail._last_header_cover()
+        assert header is not None
+        context = GLib.MainContext.default()
+        deadline = monotonic() + 8
+        while (cell.cover.picture.get_paintable() is None
+               or header.picture.get_paintable() is None) and monotonic() < deadline:
+            if not context.iteration(False):
+                sleep(.002)
+        assert cell.cover.picture.get_paintable() is not None
+        assert header.picture.get_paintable() is not None
+        assert loader.stats()["download_ok"] == 0
+        assert loader.stats()["download_failed"] == 0
+        assert service.current_identity.identity_id == "bob"
+        guard = cell.cover._document_check
+        assert guard()
+        window._library_scope_generation += 1
+        assert not guard()
+    finally:
+        cell.unbind()
+        top.destroy()
+        _close_n2(window)

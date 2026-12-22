@@ -20,7 +20,10 @@ def _timestamp(row):
     return value if type(value) in (int, float) else 0
 
 
-def read_consultation_recent(service, *, identity_id, witness, limit=100):
+def read_consultation_recent(service, *, identity_id, witness, limit=100,
+                             cover_sources=None):
+    if cover_sources is not None:
+        cover_sources.clear()
     if witness is not None and witness[5] is None:
         return []
     if not _aggregate(witness):
@@ -34,6 +37,7 @@ def read_consultation_recent(service, *, identity_id, witness, limit=100):
     if identity_id not in roster:
         return []
     rows = []
+    pending_covers = {}
     seen = set()
     duplicates = set()
     for owner in sorted(witness[6] & roster):
@@ -61,6 +65,10 @@ def read_consultation_recent(service, *, identity_id, witness, limit=100):
                 item["_consultation_recent_foreign"] = True
                 item["_consultation_recent_key"] = f"recent:{len(owner)}:{owner}:{placement}"
                 item["local"] = True
+                if cover_sources is not None:
+                    source = _recent_cover_source(raw, owner=owner)
+                    if source is not None:
+                        pending_covers[id(item)] = source
             rows.append((occurrence, item))
     result = [item for key, item in rows if key not in duplicates]
     # Do not allow a crafted real placement to alias a foreign display key.
@@ -69,7 +77,33 @@ def read_consultation_recent(service, *, identity_id, witness, limit=100):
     result = [item for item in result
               if keys[item.get("_consultation_recent_key", item["placement_id"])] == 1]
     result.sort(key=_timestamp, reverse=True)
-    return result[:limit]
+    result = result[:limit]
+    if cover_sources is not None:
+        cover_sources.update({
+            item["_consultation_recent_key"]: (item, pending_covers[id(item)])
+            for item in result if id(item) in pending_covers
+        })
+    return result
+
+
+def _recent_cover_source(raw, *, owner):
+    # The worker already read this exact owner's Core Recent row. Reuse
+    # the profile-view packet checks, before discarding private fields.
+    if (raw.get("identity_id") != owner
+            or raw.get("_library_view_owner") not in (None, owner)):
+        return None
+    from .local_detail_cover import exact_recent_detail_cover
+    from ..core.notice_c_local_origin_projection import valid_local_public_c_link
+    from ..core.consultation_cover import recent_selected_cover
+    if raw.get("_exact_local_cover_evidence") is not None:
+        return exact_recent_detail_cover(raw, active_identity_id=owner)
+    link = raw.get("_public_canonical_cover_link")
+    if link is not None:
+        return link if valid_local_public_c_link(
+            link, identity_id=owner, artifact_id=raw.get("artifact_id"),
+            placement_id=raw.get("placement_id"),
+        ) else None
+    return recent_selected_cover(raw, owner=owner)
 
 
 def foreign_recent_current(window, item):
@@ -92,6 +126,7 @@ def invalidate_consultation_recent(window):
     window._recent_loaded_generation = -1
     window._recent_entries_cache = []
     window._recent_objects = {}
+    window._consultation_recent_cover_sources = None
     window.recent_page.detail.empty("Récupérations récentes", "Actualisez cette vue.")
     window._render_recent([])
     visible = getattr(getattr(window, "view_stack", None), "get_visible_child_name", None)

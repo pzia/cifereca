@@ -364,8 +364,16 @@ class DocumentCoverService:
         """Install a newer exact source snapshot; notify viewers after unlock."""
         self._register_snapshot(snapshot, only_if_absent=False)
 
+    def register_consultation_selected(self, snapshot: CoverSourceSnapshot) -> None:
+        """A selected cache-only read cannot displace an existing EPUB proof."""
+        if (type(snapshot) is not CoverSourceSnapshot or snapshot.embedded is not None
+                or snapshot.scope.kind not in ("placement", "loan")):
+            raise TypeError("expected selected consultation snapshot")
+        self._register_snapshot(snapshot, only_if_absent=False, preserve_embedded=True)
+
     def _register_snapshot(
         self, snapshot: CoverSourceSnapshot, *, only_if_absent: bool,
+        preserve_embedded: bool = False,
     ) -> None:
         """CAS on presence for Core read-through, never notify under N2 lock.
 
@@ -379,6 +387,10 @@ class DocumentCoverService:
             if self._closed:
                 raise RuntimeError("cover service is closed")
             previous = self._snapshots.get(snapshot.scope)
+            if preserve_embedded and previous is not None and previous.embedded is not None:
+                # The adapter's own bounded registry may have evicted the
+                # stronger packet while N2 still owns its exact snapshot.
+                raise ValueError("cannot replace embedded cover with consultation URL")
             if only_if_absent and previous is not None:
                 return
             if previous is not None:

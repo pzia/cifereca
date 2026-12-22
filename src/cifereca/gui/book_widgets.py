@@ -990,8 +990,20 @@ class BookListCell(Gtk.Box):
         item._cover_document_ref = current.document
         self._thumbnail_changed(item)
 
+    def _bind_consultation_cover(self, item):
+        from .consultation_cover import bind_consultation_cover
+        epoch = self._bind_epoch
+        bind_consultation_cover(
+            self.window, item, self.cover, variant="list",
+            current=lambda: (self._bind_epoch == epoch and self._bound_key == item.key
+                             and self._thumbnail_item is item),
+        )
+
     def _thumbnail_changed(self, item: BookListItem) -> None:
         if self._thumbnail_item is not item or self._bound_key != item.key:
+            return
+        if getattr(item, "_consultation_cover_route", None) is not None:
+            self._bind_consultation_cover(item)
             return
         document = getattr(item, "_cover_document_ref", None)
         service = getattr(self.window, "document_covers", None)
@@ -1140,7 +1152,9 @@ class BookListCell(Gtk.Box):
             self.cover.reset()
             # No fallback URL for a private plugin receipt.
             return
-        if native is not None:
+        if getattr(item, "_consultation_cover_route", None) is not None:
+            self._bind_consultation_cover(item)
+        elif native is not None:
             self._canonical_bound_evidence = native
             self._bind_plugin_native_cover(item, native)
         elif document is not None and service is not None:

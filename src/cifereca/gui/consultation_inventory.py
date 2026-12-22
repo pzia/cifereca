@@ -50,6 +50,8 @@ def render_inventory(window, kind, *, row_factory):
                           f"Profil : {owner_label} · {label} : {item.date or '—'}",
                           "Cache local", None)
         row._consultation_inventory_observation = item
+        if kind == "loans":
+            row._consultation_cover_route = kind
         objects[item.key] = item
         rows.append(row)
     if state is not None:
@@ -81,6 +83,9 @@ def select_inventory(window, kind, row):
             else ("Inventaire fournisseur", "Non actualisé"),
         )),),
     ))
+    if kind == "loans":
+        from .consultation_cover import bind_consultation_detail
+        bind_consultation_detail(window, page, row)
     from .consultation_profile_navigation import profile_navigation
     receipt = object()
     page._consultation_navigation_receipt = receipt
@@ -117,9 +122,13 @@ def refresh_inventory(window, kind, *, control=None, reuse=False):
     if scope is None or scope[5] is None or not scope[6]:
         return
     service, _, viewer, _, _, _, members = scope
+    cover_sources = {}
+    state["cover_account_epoch"] = getattr(service, "_account_context_epoch", None)
 
     def work():
-        return read_inventory_observations(service, members=members, viewer=viewer, kind=kind)
+        return read_inventory_observations(
+            service, members=members, viewer=viewer, kind=kind, cover_sources=cover_sources,
+        )
 
     def done(rows):
         if (getattr(window, "_closed", False) or not aggregate_inventory_active(window)
@@ -127,6 +136,7 @@ def refresh_inventory(window, kind, *, control=None, reuse=False):
                 or not _same_library_scope(scope, _library_scope(window))):
             return
         state["rows"] = rows
+        state["cover_sources"] = cover_sources
         if kind == "loans":
             window._render_loans()
         else:

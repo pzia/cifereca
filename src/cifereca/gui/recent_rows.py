@@ -68,8 +68,9 @@ def project_recent_rows(
         if item.get("_consultation_recent_foreign") is True:
             owner_label = consultation_profile_label(identity_service, item.get("identity_id"))
             temporal = f"{temporal} · Profil : {owner_label}"
-        packet = item.get("_exact_local_cover_evidence")
-        link = item.get("_public_canonical_cover_link")
+        foreign = item.get("_consultation_recent_foreign") is True
+        packet = None if foreign else item.get("_exact_local_cover_evidence")
+        link = None if foreign else item.get("_public_canonical_cover_link")
         safe_link = (
             packet is None and occurrences[key] == 1
             and valid_local_public_c_link(
@@ -86,7 +87,7 @@ def project_recent_rows(
         # downgrade silently to the descriptive legacy thumbnail URL.
         legacy_url = (
             item.get("thumbnail_url")
-            if packet is None and link is None and occurrences[key] == 1
+            if not foreign and packet is None and link is None and occurrences[key] == 1
             else None
         )
         row = row_factory(
@@ -101,6 +102,8 @@ def project_recent_rows(
             # Selection authority is this exact worker occurrence, not
             # the placement's display key or a matching thumbnail.
             row._recent_source_item = item
+            if foreign:
+                row._consultation_cover_route = "recent"
         if occurrences[key] > 1 and hasattr(row, "__dict__"):
             # A selection of either duplicate must not open the other row's
             # detail (including a wrongly attributed physical cover).

@@ -74,8 +74,10 @@ def _history_rows(service, owner):
             yield from rows
 
 
-def read_inventory_observations(service, *, members, viewer, kind):
+def read_inventory_observations(service, *, members, viewer, kind, cover_sources=None):
     """Project only native, owner-qualified cache rows; retain independent keys."""
+    if cover_sources is not None:
+        cover_sources.clear()
     if (kind not in ("loans", "history") or type(members) is not frozenset
             or type(viewer) is not str or not viewer
             or any(type(owner) is not str or not owner for owner in members)):
@@ -85,6 +87,7 @@ def read_inventory_observations(service, *, members, viewer, kind):
         return ()
     epoch = source_context_epoch(service)
     observations = {}
+    pending_covers = {}
     conflicts = set()
     for owner in sorted(members & roster):
         identity = service.identity_by_id(owner)
@@ -94,6 +97,12 @@ def read_inventory_observations(service, *, members, viewer, kind):
             rows = unambiguous_loan_rows(loan_display_rows(service, owner))
         else:
             rows = tuple(_history_rows(service, owner))
+        if service.identity_by_id(owner) is not identity or source_context_epoch(service) != epoch:
+            return ()
+        owner_covers = {}
+        if kind == "loans" and cover_sources is not None:
+            from .consultation_cover import loan_consultation_sources
+            owner_covers = loan_consultation_sources(service, rows, owner=owner, epoch=epoch)
         if service.identity_by_id(owner) is not identity or source_context_epoch(service) != epoch:
             return ()
         for row in rows:
@@ -123,9 +132,16 @@ def read_inventory_observations(service, *, members, viewer, kind):
             if key in observations:
                 conflicts.add(key)
             observations[key] = view
+            if kind == "loans" and (source := owner_covers.get(loan_source_key(row))) is not None:
+                pending_covers[key] = (view, source)
             if len(observations) > 20000:
                 # A truncated cohort cannot prove key uniqueness.
                 return ()
     if source_context_epoch(service) != epoch:
         return ()
+    if cover_sources is not None:
+        cover_sources.update({
+            key: pair for key, pair in pending_covers.items()
+            if key not in conflicts and observations.get(key) is pair[0]
+        })
     return tuple(value for key, value in observations.items() if key not in conflicts)
