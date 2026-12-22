@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from .recent_time import format_recent_timestamp
+from .consultation_profile_label import consultation_profile_label
 from ..core.local_cover_evidence import VerifiedLocalCoverEvidence
 from ..core.notice_c_local_origin_projection import valid_local_public_c_link
 
@@ -40,6 +41,7 @@ def project_recent_rows(
     items: Iterable[dict[str, Any]], *,
     row_factory: Callable[..., Any],
     provider_display_name: Callable[[str], str] | None = None,
+    identity_service: object = None,
 ) -> tuple[list[Any], dict[str, dict[str, Any]]]:
     """Return display rows and the keyed items, without mutating input data.
 
@@ -64,7 +66,8 @@ def project_recent_rows(
         temporal = format_recent_timestamp(item.get("acquired_at"))
         label = recent_provider_label(provider, provider_display_name)
         if item.get("_consultation_recent_foreign") is True:
-            temporal = f"{temporal} · Profil : {item['identity_id']}"
+            owner_label = consultation_profile_label(identity_service, item.get("identity_id"))
+            temporal = f"{temporal} · Profil : {owner_label}"
         packet = item.get("_exact_local_cover_evidence")
         link = item.get("_public_canonical_cover_link")
         safe_link = (

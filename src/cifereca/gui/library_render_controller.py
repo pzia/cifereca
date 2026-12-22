@@ -181,6 +181,7 @@ def render_recent(window, items: list[dict[str, Any]] | None = None, *, perf_cou
     rows, window._recent_objects = project_recent_rows(
         items, row_factory=BookListItem,
         provider_display_name=provider_display_name,
+        identity_service=getattr(window, "service", None),
     )
     window._recent_ambiguous_keys = frozenset(
         row.key for row in rows if getattr(row, "_recent_ambiguous_key", False) is True
