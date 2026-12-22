@@ -7,6 +7,7 @@ from ..core.notice_c_local_origin_projection import valid_local_public_c_link
 from .local_detail_cover import exact_recent_detail_cover
 from .detail_model import book_detail_presentation
 from .recent_rows import recent_provider_label
+from .consultation_profile_label import consultation_profile_label
 
 
 def recent_selected(window, row, *, Path, format_recent_timestamp) -> None:
@@ -56,7 +57,7 @@ def recent_selected(window, row, *, Path, format_recent_timestamp) -> None:
             badges=("Consultation interprofils", "Local"),
             group_title="Récupération",
             rows=[
-                ("Profil", owner),
+                ("Profil", consultation_profile_label(window.service, owner)),
                 ("Récupéré", format_recent_timestamp(item.get("acquired_at"), detailed=True)),
                 ("Provenance", recent_provider_label(
                     str(item.get("provider_id") or "local"),

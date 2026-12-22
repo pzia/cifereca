@@ -5,6 +5,7 @@ from ..core.consultation_inventory import read_inventory_observations
 from ..task_queue import TaskPriority
 from .library_refresh import _library_scope, _same_library_scope
 from .detail_model import book_detail_presentation
+from .consultation_profile_label import consultation_profile_label
 
 
 def aggregate_inventory_active(window):
@@ -44,8 +45,9 @@ def render_inventory(window, kind, *, row_factory):
     objects = {}
     for item in visible:
         label = "Échéance observée" if kind == "loans" else "Emprunt observé"
+        owner_label = consultation_profile_label(getattr(window, "service", None), item.owner)
         row = row_factory(item.key, item.title, item.author,
-                          f"Profil : {item.owner} · {label} : {item.date or '—'}",
+                          f"Profil : {owner_label} · {label} : {item.date or '—'}",
                           "Cache local", None)
         row._consultation_inventory_observation = item
         objects[item.key] = item
@@ -68,11 +70,12 @@ def select_inventory(window, kind, row):
             or getattr(row, "_consultation_inventory_observation", None) is not item):
         page.detail.empty("Observation indisponible", "Actualisez la consultation locale.")
         return
+    owner_label = consultation_profile_label(getattr(window, "service", None), item.owner)
     page.detail.show_presentation(book_detail_presentation(
         title=item.title, subtitle=item.author, thumbnail=None,
         badges=("Observation locale", "Disponibilité non vérifiée"),
         section_rows=(("Provenance", (
-            ("Profil", item.owner), ("Source", item.provider),
+            ("Profil", owner_label), ("Source", item.provider),
             ("Support", item.medium), ("Date observée", item.date or "—"),
             ("Retour observé", item.returned or "—") if kind == "history"
             else ("Inventaire fournisseur", "Non actualisé"),
@@ -90,7 +93,7 @@ def select_inventory(window, kind, row):
     action = profile_navigation(window, item.owner, route=kind, current=current)
     if action is not None and current():
         from gi.repository import Gtk
-        button = Gtk.Button(label=f"Ouvrir le profil {item.owner} · {item.provider}")
+        button = Gtk.Button(label=f"Ouvrir le profil {owner_label} · {item.provider}")
         button.set_tooltip_text("Quitter la consultation. Choisir ensuite le compte et l’action réelle ; aucun renouvellement ni téléchargement automatique.")
         button.connect("clicked", action)
         page.detail.add_actions([button])
