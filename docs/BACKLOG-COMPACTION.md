@@ -371,3 +371,36 @@ La revue exacte, DONE, contrôles des références actives, empreintes,
 génération, main et preuves restent indispensables. Aucune purge par âge.
 Les exclusions historiques restent inchangées. Le cron nominal est H:24 UTC
 depuis #8616. L'autorisation ne vaut pas réception d'une exécution.
+
+
+### #8748 — calendrier nocturne redondant (activation distincte)
+
+H:24 UTC reste le déclencheur historique pour tous les modes. Les six ticks
+supplémentaires 03:07, 03:47, 04:07, 04:47, 05:07, 05:27 Europe/Paris
+ne sélectionnent que le host FLUX réconcilié, avec les switches destructifs
+explicitement faux et `BACKLOG_NIGHTLY_REDUNDANT_ENABLED=true`. Sans cette
+variable, ils ne lancent aucun job productif ; les autres jobs planifiés,
+y compris la sonde et le pilote one-shot, gardent H:24. Syntaxe native :
+https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule.
+Le wall-clock Paris réel reste seul juge de la fenêtre [03:00,05:40).
+Neuf ticks nominaux ne constituent pas neuf admissions ni une garantie de livraison.
+
+Le host réconcilié utilise le port GitStage existant et un reçu technique
+borné `staging/backlog/nightly-flux-admission-v1`, lié au SHA du pilote reçu.
+Il ne remplace ni `nightly-cursor-v1` ni `flow-cursor-v1`. Le premier tick
+autorisé initialise/se ferme pour toute sa date Paris, afin de ne pas cumuler
+d'éventuels passages historiques déjà exécutés avant activation. Dès une date
+ultérieure, maximum trois claims par nuit civile, tous ticks confondus ;
+le run_id est unique dans cette nuit, run_attempt=1 demeure obligatoire.
+CAS exact, lecture distante et nouvelle vérification du main, du pilote,
+du budget API et de la fenêtre avant le writer natif. Slot consommé même si
+ack perdu, budget natif différé ou fenêtre écoulée après claim. Date régressée,
+receipt invalide ou drift : refus, aucun rejeu automatique. Aucune modification
+du quota natif par lot. Une fois armé, le plafond reste appliqué à H:24 même
+si la variable de redondance est remise à false ; ne jamais supprimer ou
+réinitialiser le reçu pour retrouver un budget. Activation uniquement après
+autorisation propriétaire distincte, réception exacte et vérification de
+l'absence de writer ancien en cours ; aucun réglage automatique de variables.
+Observer sept nuits après la première nuit scellée : passage utile, proposition,
+budget/rate/admission deferred, refus et hors fenêtre distincts, cible >=5/7
+nuits avec passage FLUX reçu. Un succès Actions seul n'est pas une preuve.

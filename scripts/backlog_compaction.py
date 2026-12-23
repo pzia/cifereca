@@ -456,7 +456,7 @@ def public_projection(snap):
 STAGE_PREFIX = "refs/heads/staging/backlog/p0-"
 def stage_ref(n):
     if type(n) is str:
-        require(n in ("cursor-v2", "flow-cursor-v1", "nightly-cursor-v1") or bool(re.fullmatch(r"issue-[1-9]\d*-[0-9a-f]{64}", n)), "invalid unit staging key")
+        require(n in ("cursor-v2", "flow-cursor-v1", "nightly-cursor-v1", "nightly-flux-admission-v1") or bool(re.fullmatch(r"issue-[1-9]\d*-[0-9a-f]{64}", n)), "invalid unit staging key")
         return "refs/heads/staging/backlog/" + n
     return STAGE_PREFIX + str(number(n))
 
@@ -536,7 +536,7 @@ class GitStage:
         return commit
 
     def _replace_cursor(self, key, previous, raw):
-        require(key in ("cursor-v2", "flow-cursor-v1", "nightly-cursor-v1"), "invalid cursor key")
+        require(key in ("cursor-v2", "flow-cursor-v1", "nightly-cursor-v1", "nightly-flux-admission-v1"), "invalid cursor key")
         if previous is not None:
             checked_sha(previous)
         require(self.remote_head(key) == previous, "cursor ref drift")
@@ -563,6 +563,10 @@ class GitStage:
     def replace_nightly_cursor(self, previous, raw):
         require(type(raw) is bytes and 0 < len(raw) <= 4096, "invalid nightly cursor size")
         return self._replace_cursor("nightly-cursor-v1", previous, raw)
+
+    def replace_nightly_flux_admission(self, previous, raw):
+        require(type(raw) is bytes and 0 < len(raw) <= 4096, "invalid nightly admission size")
+        return self._replace_cursor("nightly-flux-admission-v1", previous, raw)
 
     def purge(self, n, commit):
         require(type(n) is str and n.startswith("issue-"), "legacy staging is read-only")

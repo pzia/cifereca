@@ -7,6 +7,7 @@ import pytest
 from scripts import backlog_compaction as core
 from scripts import backlog_delegation as delegation
 from scripts import backlog_nightly as nightly
+from scripts import backlog_nightly_admission as admission
 from scripts import backlog_flow as flow
 
 SHA = "a" * 40
@@ -132,6 +133,8 @@ class Stage:
         self.raw = None
         self.writes = []
     def remote_head(self, key):
+        if key == admission.KEY:
+            return None
         assert key == nightly.CURSOR
         return self.revision
     def read_remote(self, key, revision):
@@ -678,3 +681,125 @@ def test_missing_nightly_mode_never_defaults_to_general_writer(monkeypatch):
                     clock=lambda: WINTER)
     native.assert_not_called()
     assert not stage.writes
+
+
+class AdmissionStage(Stage):
+    def __init__(self):
+        super().__init__()
+        self.admission_revision = None
+        self.admission_raw = None
+        self.admission_writes = 0
+
+    def remote_head(self, key):
+        if key == admission.KEY:
+            return self.admission_revision
+        return super().remote_head(key)
+
+    def read_remote(self, key, revision):
+        if key == admission.KEY:
+            assert revision == self.admission_revision
+            return self.admission_raw
+        return super().read_remote(key, revision)
+
+    def replace_nightly_flux_admission(self, previous, raw):
+        core.require(previous == self.admission_revision, "cursor ref drift")
+        self.admission_writes += 1
+        self.admission_revision = "%040x" % (100 + self.admission_writes)
+        self.admission_raw = raw
+        return self.admission_revision
+
+
+@pytest.mark.parametrize("flow_status", ["FLOW_CURSOR_PROPOSAL", "FLOW_BUDGET_DEFERRED"])
+def test_redundant_reconciled_only_and_sticky_quota(monkeypatch, capsys, flow_status):
+    native = pilot_ports(monkeypatch)
+    native.return_value["status"] = flow_status
+    stage = AdmissionStage()
+    config = reconciled_queue(stage)
+    pilot = stage.revision, stage.raw
+    latest_plan = Mock(side_effect=AssertionError("unexpected delegated plan lookup"))
+    monkeypatch.setattr(nightly, "latest_plan", latest_plan)
+
+    def tick(n, now, cron=admission.LEGACY_CRON, switch="true", current=SHA):
+        nightly.run(dict(config, GITHUB_SHA=current, GITHUB_RUN_ID=str(n),
+                         **{admission.SWITCH: switch, admission.CRON: cron}),
+                    current, token="fake", stage=stage, clock=lambda: now)
+
+    tick(1, WINTER, admission.EXTRA_CRONS[0])
+    tick(2, WINTER, switch="false")
+    native.assert_not_called()
+    assert admission.decode(stage.admission_raw, pilot[0])["sealed"] is True
+    now = WINTER + dt.timedelta(days=1)
+    tick(3, now, admission.EXTRA_CRONS[0])
+    tick(3, now)
+    tick(4, now, switch="false")
+    tick(5, now, admission.EXTRA_CRONS[1], current="b" * 40)
+    tick(6, now, switch="false")
+    assert native.call_count == 3
+    assert admission.decode(stage.admission_raw, pilot[0])["runs"] == ["3", "4", "5"]
+    tick(7, now + dt.timedelta(days=1), switch="false")
+    assert native.call_count == 4 and stage.admission_writes == 5
+    assert (stage.revision, stage.raw) == pilot and len(stage.writes) == 1
+    latest_plan.assert_not_called()
+    delegation.run_stock.assert_not_called()
+    delegation.run_flow_purge.assert_not_called()
+    output = capsys.readouterr().out
+    assert output.count("NIGHTLY_ADMISSION_SEALED") == 1
+    assert output.count("NIGHTLY_ADMISSION_CLAIMED") == 4
+    assert output.count("NIGHTLY_ADMISSION_DEFERRED") == 3
+
+
+@pytest.mark.parametrize("mode", ["pilot", "queue"])
+def test_extra_tick_cannot_admit_unreconciled_mode(monkeypatch, mode):
+    native = pilot_ports(monkeypatch)
+    config = dict(pilot_env() if mode == "pilot" else env(), **{
+        nightly.MODE: mode, admission.SWITCH: "true", admission.CRON: admission.EXTRA_CRONS[0]})
+    stage = AdmissionStage()
+    with pytest.raises(core.Refusal, match="extra tick requires reconciled"):
+        nightly.run(config, SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    native.assert_not_called()
+    core.WriteAPI.assert_not_called()
+    assert not stage.writes and not stage.admission_writes
+
+
+def test_extra_tick_cannot_admit_probe(monkeypatch):
+    with pytest.raises(core.Refusal, match="invalid nightly probe schedule"):
+        nightly.probe(dict(probe_env(), **{admission.CRON: admission.EXTRA_CRONS[0]}),
+                      SHA, token="fake", clock=lambda: WINTER)
+
+
+def test_native_failure_consumes_slot_without_replay(monkeypatch):
+    native = pilot_ports(monkeypatch)
+    stage = AdmissionStage()
+    config = dict(reconciled_queue(stage), **{
+        admission.SWITCH: "true", admission.CRON: admission.LEGACY_CRON})
+    nightly.run(dict(config, GITHUB_RUN_ID="1"), SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    now = WINTER + dt.timedelta(days=1)
+    native.side_effect = core.Refusal("uncertain native mutation")
+    with pytest.raises(core.Refusal, match="uncertain native mutation"):
+        nightly.run(dict(config, GITHUB_RUN_ID="2"), SHA, token="fake", stage=stage, clock=lambda: now)
+    nightly.run(dict(config, GITHUB_RUN_ID="2"), SHA, token="fake", stage=stage, clock=lambda: now)
+    assert native.call_count == 1
+    assert admission.decode(stage.admission_raw, stage.revision)["runs"] == ["2"]
+
+
+def test_workflow_extra_ticks_are_restricted_to_reconciled_flux():
+    from pathlib import Path
+    import re
+    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/backlog-compaction.yml").read_text()
+    assert "cron: '24 * * * *'" in workflow
+    for cron in admission.EXTRA_CRONS:
+        assert f"cron: '{cron}'\n      timezone: 'Europe/Paris'" in workflow
+    chunks = re.split(r"^  ([a-z][a-z-]+):\n", workflow.split("jobs:\n", 1)[1], flags=re.M)
+    jobs = dict(zip(chunks[1::2], chunks[2::2]))
+    for name in ("stock-preview-scheduled", "flow", "flow-compact", "nightly-probe"):
+        assert "github.event.schedule == '24 * * * *'" in jobs[name]
+        assert admission.SWITCH not in jobs[name]
+    host = jobs["nightly"]
+    assert "github.event.schedule == '24 * * * *' ||" in host
+    assert "vars.BACKLOG_NIGHTLY_REDUNDANT_ENABLED == 'true'" in host
+    assert "vars.BACKLOG_NIGHTLY_MODE == 'queue'" in host
+    assert "vars.BACKLOG_NIGHTLY_RECONCILED_PILOT_SHA != ''" in host
+    for name in nightly.PILOT_FORBIDDEN:
+        assert f"vars.{name} == 'false'" in host
+    assert "group: backlog-compaction\n      cancel-in-progress: false" in host
+    assert "permissions:\n      contents: write\n      issues: write" in host
