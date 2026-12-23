@@ -53,7 +53,9 @@ def flow(prepared, monkeypatch):
     return c,service,broker,preview,target,temp,content
 
 
-def test_exact_admission_publishes_once(flow):
+def test_exact_admission_publishes_once(flow, caplog):
+    caplog.set_level('INFO', logger='cifereca')
+    caplog.clear()
     c,service,broker,preview,target,temp,content=flow
     a=preview(); assert a is not None
     assert broker.admit_existing_import(a,confirmed=True,rights_confirmed=False) is None
@@ -62,6 +64,10 @@ def test_exact_admission_publishes_once(flow):
     assert broker.admit_existing_import(a,confirmed=True,rights_confirmed=True) is None
     assert work().status=='published'
     assert work().status=='consent_consumed'
+    assert [m for m in caplog.messages if m.startswith('reader-import phase=')] == [
+        'reader-import phase=projection verdict=published reason=status',
+        'reader-import phase=consent verdict=consent_consumed reason=status',
+    ]
     assert final.reader_import_visible(c.storage,target,a.plan.operation_id)
     assert target.read_bytes()==content==(c.root/'book.epub').read_bytes()
     assert c.storage.count('origin_links')==1 and c.storage.count('entitlements')==0
@@ -94,13 +100,15 @@ def test_revoke_after_consent(flow,change):
     assert not target.exists() and c.storage.count('origin_links')==0
 
 
-def test_fresh_consent_after_ready_failure(flow,monkeypatch):
+def test_fresh_consent_after_ready_failure(flow,monkeypatch,caplog):
+    caplog.set_level('INFO', logger='cifereca')
     c,service,broker,preview,target,temp,content=flow
     a=preview(); work=broker.admit_existing_import(a,confirmed=True,rights_confirmed=True)
     with monkeypatch.context() as m:
         def fail(*args,**kwargs): raise OSError('injected')
         m.setattr(final,'_commit_reader_manual_placement',fail)
         assert work().status=='reconciliation_required'
+        assert 'reader-import phase=finalization verdict=reconciliation_required reason=os_error' in caplog.messages
     assert target.exists() and not final.reader_import_visible(c.storage,target,a.plan.operation_id)
     b=preview(); assert b is not None and b.plan.operation_id==a.plan.operation_id
     assert broker.admit_existing_import(b,confirmed=True,rights_confirmed=True)().status=='published'
@@ -117,11 +125,13 @@ def test_fresh_stage_then_publish(flow):
     assert target.read_bytes()==content
 
 
-def test_postcommit_projection_failure_is_not_failed_import(flow):
+def test_postcommit_projection_failure_is_not_failed_import(flow, caplog):
+    caplog.set_level('INFO', logger='cifereca')
     c,service,broker,preview,target,temp,content=flow
     def fail(*a,**kw): raise OSError('injected projection failure')
     service.catalog_index_path=fail
     a=preview(); assert broker.admit_existing_import(a,confirmed=True,rights_confirmed=True)().status=='published_projection_pending'
+    assert 'reader-import phase=projection verdict=published_projection_pending reason=os_error' in caplog.messages
     assert final.reader_import_visible(c.storage,target,a.plan.operation_id)
     assert c.storage.count('origin_links')==1
     assert broker.admit_existing_import(preview(),confirmed=True,rights_confirmed=True) is None

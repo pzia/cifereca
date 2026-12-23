@@ -302,12 +302,14 @@ def test_existing_private_root_symlink_is_not_followed(context, tmp_path):
     assert context.storage.count('acquisition_ledger') == 0
 
 
-def test_journal_failure_does_not_create_final_placement(context, monkeypatch):
+def test_journal_failure_does_not_create_final_placement(context, monkeypatch, caplog):
+    caplog.set_level('INFO', logger='cifereca')
     def fail(*args, **kwargs):
         raise sqlite3.OperationalError('interrupted')
     monkeypatch.setattr(context.storage, 'acquisition_put', fail)
     result = consent(plan(context))()
     assert result.status == 'reconciliation_required'
+    assert 'reader-import phase=receipt_write verdict=reconciliation_required reason=unexpected_error' in caplog.messages
     assert context.storage.count('acquisition_ledger') == 0
     assert list((context.library/'A').iterdir()) == []
     root = data_dir()/'acquisition-work'/'reader-import'
@@ -400,3 +402,24 @@ def test_candidate_budget_refuses_without_stage(context):
     assert p.comparison == 'comparison_unbounded'
     assert stage.admit_reader_import(p, confirmed=True) is None
     assert context.storage.count('acquisition_ledger') == 0
+
+
+@pytest.mark.parametrize('point,error,phase,reason', [
+    ('_stage_root', ValueError('reader_stage_root_overlap'), 'stage_root', 'reader_stage_root_overlap'),
+    ('_stage_root', ValueError('injected'), 'stage_root', 'value_error'),
+    ('_new_stage', OSError('injected'), 'stage_write', 'os_error'),
+])
+def test_import_failure_reports_actual_worker_phase(context, monkeypatch, caplog, point, error, phase, reason):
+    caplog.set_level('INFO', logger='cifereca')
+    p = plan(context)
+    source = context.root/'book.epub'
+    original = source.read_bytes()
+    def fail(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(stage, point, fail)
+    result = consent(p)()
+    assert result.status == 'reconciliation_required' and result.operation_id is None
+    events = [m for m in caplog.messages if m.startswith('reader-import phase=')]
+    assert events == [f'reader-import phase={phase} verdict=reconciliation_required reason={reason}']
+    assert context.storage.count('acquisition_ledger') == context.storage.count('placements') == 0
+    assert source.read_bytes() == original
