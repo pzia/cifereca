@@ -13,6 +13,7 @@ from uuid import uuid4
 import time
 import hashlib
 import logging
+import sqlite3
 from contextlib import ExitStack
 from inspect import getattr_static
 from pathlib import Path
@@ -1134,6 +1135,29 @@ def _opening_source_phase_outcomes(self, accounts, outcomes, reasons, failed_con
     }
 
 
+def _opening_identity_failure_category(exc: Exception) -> str:
+    """Closed classification of the observed exception, not its causal proof."""
+    from ..plugin_api import Cancelled
+
+    cls = type(exc)
+    if issubclass(cls, Cancelled):
+        return "cancelled"
+    if cls is ProviderConfigurationError and len(exc.args) == 1:
+        if type(exc.args[0]) is str and exc.args[0] == "loan_source_scope_changed":
+            return "loan_source_scope_changed"
+    if issubclass(cls, ProviderConfigurationError):
+        return "provider_configuration"
+    if issubclass(cls, sqlite3.Error):
+        return "sqlite_error"
+    if issubclass(cls, OSError):
+        return "os_error"
+    if issubclass(cls, ValueError):
+        return "value_error"
+    if issubclass(cls, RuntimeError):
+        return "runtime_error"
+    return "unexpected_error"
+
+
 def _record_opening_identity_receipt(logger, *, run_id, identity_id, status, detail):
     """Publish the persisted identity phase through the existing canonical journal."""
     from ..diagnostic_task_context import diagnostic_task_reference
@@ -1159,6 +1183,9 @@ def _record_opening_identity_receipt(logger, *, run_id, identity_id, status, det
         fields["source_receipt_coverage"] = "truncated" if receipt["truncated"] else "retained_groups"
     if "error" in detail:
         fields["identity_failure_code"] = detail["error"]
+    if "identity_failure_phase" in detail and "identity_failure_category" in detail:
+        fields["identity_failure_phase"] = detail["identity_failure_phase"]
+        fields["identity_failure_category"] = detail["identity_failure_category"]
     execution = detail.get("canonical_execution")
     if (type(execution) is dict and set(execution) == set(CANONICAL_EXECUTION_STATUSES)
             and all(type(count) is int and count >= 0 for count in execution.values())):
@@ -1239,6 +1266,8 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
         def reason(source_id, code):
             source_reasons.setdefault(source_id, set()).add(code)
 
+        # Last reached identity phase, not a new transaction or authority.
+        identity_phase = "account_selection"
         try:
             loans: list[Loan] = []
             # Preserve the exact positive observation for each upstream
@@ -1256,6 +1285,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                 [a for a in self.accounts_for_identity(identity.identity_id) if self.sync_source_enabled(a)],
                 key=lambda a: (a.provider_id, a.credential_id, a.unique_id),
             )
+            identity_phase = "source_coordination"
             for account in accounts:
                 source_id = self.sync_source_id(account)
                 # A provider exception leaves this source failed, never successful.
@@ -1517,12 +1547,14 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                     # logger.exception would serialize a provider-controlled
                     # traceback, including credentials or a signed ACSM URL.
                     logger.warning("TRACE loans sync error code=loan_source_failed")
+            identity_phase = "loan_sort"
             loans.sort(key=lambda row: (str(row.due_at or "9999"), row.title.casefold()))
             # A batch may be rejected atomically on a later owner collision.
             # Do not publish its uncommitted positive loans in last_loans.
             detail["loans"] = len(loans)
             if provider_errors:
                 detail["provider_errors"] = provider_errors
+            identity_phase = "scope_revalidation"
             # The identity batch may span multiple provider GETs. An earlier
             # typed reader must still be registered under its exact scope
             # after the last account read, before a single rights write.
@@ -1536,10 +1568,12 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
             # Current Paris/BnF plugins still publish unknown/partial digital
             # coverage. Only an explicit exhaustive, currently bound typed
             # result authorizes a scoped missing-loan transition.
+            identity_phase = "scope_selection"
             complete_scopes = {
                 scope for source_id, scope in complete_by_source.items()
                 if source_outcomes.get(source_id) == "success"
             }
+            identity_phase = "loan_persistence"
             if complete_scopes:
                 # Negative evidence uses the Core helper directly; keep the
                 # LibraryService public method signature unchanged.
@@ -1550,6 +1584,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                 )
             else:
                 lifecycle = self._persist_active_loans(identity.identity_id, loans)
+            identity_phase = "observation_receipts"
             all_loans.extend(loans)
             for account, session, scope, observed in typed_observations:
                 # Cache is a positive read optimization, never a source of
@@ -1577,7 +1612,9 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                         _cache_validated_typed_loan_observation(self, account, observed)
                     except Exception:
                         logger.warning("TRACE typed loan cache failed code=loan_cache_unavailable")
+            identity_phase = "lifecycle_summary"
             detail["realized"] = lifecycle["returned_realized"] + lifecycle["expired_realized"]
+            identity_phase = "legacy_acquisition"
             for loan in loans:
                 if any(
                     source_consent_configured(self, account)
@@ -1663,6 +1700,7 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                                     "process": result.get("process", {})}
                     detail.setdefault("acquisition_errors", []).append(issue)
                     self.diagnostics.add("ACQUISITION", "loan sync", "error" if result["status"] == "retryable_error" else "warning", detail=issue, level="errors")
+            identity_phase = "identity_status"
             if errors or attention or any(
                 state == "partial" for state in source_outcomes.values()
             ):
@@ -1677,11 +1715,13 @@ def _opening_sync_locked(self, progress: Callable[[dict[str, Any]], None] | None
                 )
             else:
                 status = "success"
+            identity_phase = "receipt_commit"
             committed_loan_receipts.extend(identity_loan_receipts)
-        except Exception:
-            # Persist a stable reason, never an identity/storage/provider
-            # exception that may disclose database paths or loan credentials.
+        except Exception as exc:
+            # Preserve the conservative batch verdict and the original counters.
             errors += 1; status = "failed"; detail["error"] = "opening_sync_failed"
+            detail["identity_failure_phase"] = identity_phase
+            detail["identity_failure_category"] = _opening_identity_failure_category(exc)
             # An identity-level persistence/coordination failure invalidates
             # confirmation of the entire batch, even when a provider replied.
             source_outcomes = {

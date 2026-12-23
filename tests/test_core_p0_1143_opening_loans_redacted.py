@@ -189,6 +189,14 @@ def test_identity_level_failure_keeps_safe_persistent_cause_and_other_identity(
 ):
     service = _service(tmp_path)
     try:
+        paris, kobo, numilog = _accounts(service)
+        calls = []
+
+        def read(account, **_kw):
+            calls.append(account.provider_id)
+            return []
+
+        attach_opening_loan_reader(service, read)
         original = service._persist_active_loans
         def failure_for_first(identity_id, loans):
             if identity_id == "default":
@@ -199,9 +207,17 @@ def test_identity_level_failure_keeps_safe_persistent_cause_and_other_identity(
         by_identity = {row["identity_id"]: row for row in result["identities"]}
         assert by_identity["default"]["status"] == "failed"
         assert by_identity["default"]["error"] == "opening_sync_failed"
+        assert by_identity["default"]["identity_failure_phase"] == "loan_persistence"
+        assert by_identity["default"]["identity_failure_category"] == "os_error"
         assert by_identity["alex"]["status"] == "success"
+        assert "identity_failure_phase" not in by_identity["alex"]
+        assert calls == ["kobo", "paris", "numilog"]
+        assert _state(service, paris)["status"] == _state(service, kobo)["status"] == "failed"
+        assert _state(service, numilog)["status"] == "success"
         row = service.storage.latest_sync_run("default")
         assert row["detail"]["error"] == "opening_sync_failed"
+        assert row["detail"]["identity_failure_phase"] == "loan_persistence"
+        assert row["detail"]["identity_failure_category"] == "os_error"
         assert PRIVATE not in json.dumps(row) + json.dumps(result)
     finally:
         service.close()

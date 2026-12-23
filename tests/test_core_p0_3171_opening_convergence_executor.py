@@ -8,6 +8,8 @@ guess rights or retry a one-use ACSM.
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
+import sqlite3
 
 import pytest
 
@@ -53,7 +55,8 @@ def _grant(service, account, source, snapshot):
     set_source_acquisition_consent(service, account, source, allowed=True)
 
 
-def test_opening_consent_get_and_second_opening_are_idempotent(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail_identity", [False, True])
+def test_opening_consent_get_and_second_opening_are_idempotent(tmp_path, monkeypatch, caplog, fail_identity):
     service, account, source, snapshot, session, reads = rig(tmp_path, monkeypatch)
     _lock_paths(monkeypatch, tmp_path)
     try:
@@ -74,8 +77,42 @@ def test_opening_consent_get_and_second_opening_are_idempotent(tmp_path, monkeyp
             )
 
         service._canonical_right_delivery = delivered
-        first = service.opening_sync()
+        original_persist = service._persist_active_loans
+
+        def fail_after_publication(identity_id, loans):
+            if identity_id == "default":
+                assert file.read_bytes() == BYTES
+                assert len(service.storage.placements()) == 1
+                raise sqlite3.OperationalError("synthetic identity persistence failure")
+            return original_persist(identity_id, loans)
+
+        if fail_identity:
+            monkeypatch.setattr(service, "_persist_active_loans", fail_after_publication)
+        with caplog.at_level(logging.INFO, logger="cifereca"):
+            first = service.opening_sync()
         own = next(row for row in first["identities"] if row["identity_id"] == "default")
+        if fail_identity:
+            assert own["status"] == "failed"
+            assert own["error"] == "opening_sync_failed"
+            assert own["identity_failure_phase"] == "loan_persistence"
+            assert own["identity_failure_category"] == "sqlite_error"
+            assert any(row["status"] == "failed" and "identity_batch_failed" in row["reasons"]
+                       for row in own["source_phase_outcomes"]["items"])
+            persisted = service.storage.latest_sync_run("default")
+            assert persisted["status"] == "failed"
+            assert persisted["detail"]["identity_failure_phase"] == "loan_persistence"
+            assert persisted["detail"]["identity_failure_category"] == "sqlite_error"
+            event, = [rec._cifereca_journal_payload for rec in caplog.records
+                      if getattr(rec, "_cifereca_journal_payload", {}).get("operation") == "opening sync identity"
+                      and rec._cifereca_journal_payload["detail"]["run_ref"] == persisted["sync_run_id"]]
+            assert event["detail"]["identity_failure_phase"] == "loan_persistence"
+            assert event["detail"]["identity_failure_category"] == "sqlite_error"
+            assert event["detail"]["canonical_execution"]["downloaded"] == 1
+            assert next(row for row in first["identities"] if row["identity_id"] == "alex")["status"] == "success"
+            monkeypatch.setattr(service, "_persist_active_loans", original_persist)
+        else:
+            assert "identity_failure_phase" not in own
+            assert "identity_failure_category" not in own
         assert own["canonical_execution"]["downloaded"] == 1
         assert own["canonical_execution"]["failed"] == 0
         assert own["new_acquisitions"] == 1
