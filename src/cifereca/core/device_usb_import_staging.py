@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 import stat
@@ -28,6 +29,74 @@ from .device_usb_managed_scan import (
     UsbReaderInventory, UsbInventoryEntry, _file_stamp, snapshot_reader_entry,
 )
 from .device_usb_inventory_review import ReaderDocumentReview, _review_bytes
+
+
+_LOG = logging.getLogger("cifereca")
+# Exact existing invariant codes, not arbitrary exception messages.
+_IMPORT_ERROR_CODES = frozenset({
+    "reader_final_bytes_unverified",
+    "reader_final_candidate_changed",
+    "reader_final_candidate_missing",
+    "reader_final_context_changed",
+    "reader_final_directory_changed",
+    "reader_final_file_unverified",
+    "reader_final_independent_copy_required",
+    "reader_final_journal_changed",
+    "reader_final_journal_unverified",
+    "reader_final_name_conflict",
+    "reader_final_not_admitted",
+    "reader_final_profile_unverified",
+    "reader_final_review_changed",
+    "reader_final_scope_changed",
+    "reader_final_source_changed",
+    "reader_final_stage_changed",
+    "reader_final_stream_changed",
+    "reader_final_temporary_unexpected",
+    "reader_stage_bytes_unverified",
+    "reader_stage_directory_changed",
+    "reader_stage_directory_unverified",
+    "reader_stage_inode_changed",
+    "reader_stage_path_invalid",
+    "reader_stage_root_overlap",
+    "reader_stage_scope_changed",
+    "reader_stream_bindings_unbounded",
+    "reader_stream_bytes_unverified",
+    "reader_stream_capture_interrupted",
+    "reader_stream_copy_changed",
+    "reader_stream_copy_incomplete",
+    "reader_stream_copy_interrupted",
+    "reader_stream_destination_changed",
+    "reader_stream_disk_changed",
+    "reader_stream_disk_unverified",
+    "reader_stream_grew",
+    "reader_stream_lease_unverified",
+    "reader_stream_mount_unverified",
+    "reader_stream_nested_mount",
+    "reader_stream_residue_budget",
+    "reader_stream_residue_scan_unbounded",
+    "reader_stream_residue_unknown",
+    "reader_stream_roots_overlap",
+    "reader_stream_roots_unverified",
+    "reader_stream_scope_changed",
+    "reader_stream_short",
+    "reader_stream_size_unavailable",
+    "reader_stream_source_changed",
+    "reader_stream_space_unavailable",
+    "reader_stream_spool_unverified",
+})
+
+
+def _import_error_reason(exc: Exception) -> str:
+    if (type(exc) in (ValueError, OSError) and len(exc.args) == 1
+            and type(exc.args[0]) is str and exc.args[0] in _IMPORT_ERROR_CODES):
+        return exc.args[0]
+    if isinstance(exc, OSError):
+        return "os_error"
+    if isinstance(exc, ValueError):
+        return "value_error"
+    if isinstance(exc, RuntimeError):
+        return "runtime_error"
+    return "unexpected_error"
 
 
 _TTL = 300
@@ -412,61 +481,72 @@ def admit_reader_import(plan: _Plan, *, confirmed: bool,
     once = Lock()
     used = False
 
-    def work():
+    def execute(outcome, mark_phase):
         nonlocal used
         publication_committed = False
         with once:
             if used:
-                return ReaderImportResult("consent_consumed")
+                return outcome("consent_consumed")
             used = True
         try:
+            mark_phase("initial_scope")
             if _final_context is not None:
                 with plan.storage._lock, plan.storage._connect() as db:
                     if not _final_context[0]() or _final_context[1](db) is not True:
-                        return ReaderImportResult("scope_changed")
+                        return outcome("scope_changed")
+            mark_phase("lease")
             with (InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True) as lease,
                   ExitStack() as resources):
                 def current():
                     return (lease.consumer_current() and _current(plan)
                             and (cancelled is None or cancelled() is False)
                             and (_final_context is None or _final_context[0]()))
+                mark_phase("scope")
                 if not current():
-                    return ReaderImportResult("scope_changed")
+                    return outcome("scope_changed")
                 # Same SHA/title classification must still match the exact
                 # diff the user confirmed, under the canonical lease.
+                mark_phase("comparison")
                 if _comparison(plan.storage, plan.inventory.identity_id,
                                plan.entry, plan.review) != (plan.comparison, plan.comparison_witness):
-                    return ReaderImportResult("comparison_changed")
+                    return outcome("comparison_changed")
                 from .device_usb_import_stream import _ReaderStream, _open_reader_stream, _reader_stream_size
                 from .device_usb_inventory_review import _review_epub_stream
+                mark_phase("source")
                 if _final_context is not None and _reader_stream_size(plan.entry.size, plan.entry.format_hint):
                     if not _final_context[2]():
-                        return ReaderImportResult("scope_changed")
+                        return outcome("scope_changed")
+                    mark_phase("stream")
                     content = resources.enter_context(_open_reader_stream(
                         plan.broker, plan.scope, plan.mountpoint, plan.inventory, plan.entry,
                         lease=lease, current=current,
                     ))
+                    mark_phase("source_review")
                     review = _review_epub_stream(content.stream, plan.entry.format_hint)
                     if not content.current():
-                        return ReaderImportResult("source_changed")
+                        return outcome("source_changed")
                 else:
                     content = snapshot_reader_entry(identity_id=plan.inventory.identity_id,
                         binding=plan.binding, mountpoint=plan.mountpoint,
                         inventory=plan.inventory, entry=plan.entry)
                     if content is None:
-                        return ReaderImportResult("source_changed")
+                        return outcome("source_changed")
+                    mark_phase("source_review")
                     review = _review_bytes(content, plan.entry.format_hint)
                 if review != plan.review or not current():
-                    return ReaderImportResult("source_changed")
+                    return outcome("source_changed")
                 def finish(root, staged_status):
                     nonlocal publication_committed
                     if _final_context is None:
-                        return ReaderImportResult(staged_status, plan.operation_id)
+                        mark_phase("stage_complete")
+                        return outcome(staged_status, plan.operation_id)
+                    mark_phase("finalization")
                     from .device_usb_import_finalization import finalize_staged_reader_import
                     memory, sql, physical = _final_context
                     result = finalize_staged_reader_import(plan, stage_root=root, content=content,
                         shared_lock=lease, context_current=physical, transaction_guard=sql)
                     publication_committed = True
+                    mark_phase("projection")
                     # The atomic B commit is now durable. Catalogue projection is
                     # separate and may be repaired by the existing local scan;
                     # never report a failed import or retry B on projection error.
@@ -477,54 +557,78 @@ def admit_reader_import(plan: _Plan, *, confirmed: bool,
                     try:
                         if (not current() or not physical()
                                 or not reader_import_visible(plan.storage, target, plan.operation_id)):
-                            return ReaderImportResult("published_projection_pending", plan.operation_id)
+                            return outcome("published_projection_pending", plan.operation_id)
                         indexed = plan.service.catalog_index_path(target, identity_id=plan.inventory.identity_id)
                         if type(indexed) is not dict or indexed.get("status") != "indexed" or indexed.get("artifact_id") != result.artifact_id:
-                            return ReaderImportResult("published_projection_pending", plan.operation_id)
-                    except Exception:
-                        return ReaderImportResult("published_projection_pending", plan.operation_id)
-                    return ReaderImportResult("published" if result.changed else "already_published", plan.operation_id)
+                            return outcome("published_projection_pending", plan.operation_id)
+                    except Exception as exc:
+                        return outcome("published_projection_pending", plan.operation_id,
+                                       reason=_import_error_reason(exc))
+                    return outcome("published" if result.changed else "already_published", plan.operation_id)
+                mark_phase("prestage_scope")
                 if _final_context is not None:
                     with plan.storage._lock, plan.storage._connect() as db:
                         if not _final_context[0]() or _final_context[1](db) is not True:
-                            return ReaderImportResult("scope_changed")
+                            return outcome("scope_changed")
                 if not current() or (_final_context is not None and not _final_context[2]()):
-                    return ReaderImportResult("scope_changed")
+                    return outcome("scope_changed")
+                mark_phase("stage_root")
                 root = _stage_root(plan, stream=content) if type(content) is _ReaderStream else _stage_root(plan)
+                mark_phase("receipt_read")
                 row = plan.storage.acquisition_get(plan.operation_id)
                 if row is not None:
+                    mark_phase("receipt_verify")
                     if (_final_context is not None and row.get("status") in ("reader_import_prepared", "reader_import_ready")
                             and current()):
                         return finish(root, "stage_reused")
                     if not _receipt_matches(plan, row, root) or not current():
-                        return ReaderImportResult("reconciliation_required")
+                        return outcome("reconciliation_required", reason="receipt_or_context_changed")
                     return finish(root, "stage_reused")
+                mark_phase("stage_write")
                 path, pin = _new_stage(plan, root, content, current)
                 if not current():
                     # No receipt/adoption for interrupted pre-journal bytes.
                     # Leave private residue for explicit reconciliation.
-                    return ReaderImportResult("reconciliation_required")
+                    return outcome("reconciliation_required", reason="context_changed")
                 metadata = _stage_metadata(plan, root, path, pin)
+                mark_phase("receipt_write")
                 plan.storage.acquisition_put(dict(acquisition_id=plan.operation_id,
                     provider_id="manual", credential_id="manual", account_id=None,
                     entitlement_id=None, identity_id=plan.inventory.identity_id,
                     item_id=plan.entry.sha256, status=_STATUS,
                     strategy="manual_reader_stage", executor="core", metadata=metadata),
                     insert_only=True)
+                mark_phase("receipt_readback")
                 row = plan.storage.acquisition_get(plan.operation_id)
                 if (not _receipt_matches(plan, row, root) or row.get("metadata") != metadata
                         or not current()):
-                    return ReaderImportResult("reconciliation_required")
+                    return outcome("reconciliation_required", reason="receipt_or_context_changed")
                 return finish(root, "staged")
         except LockBusyError:
-            return ReaderImportResult("busy")
-        except (OSError, ValueError, RuntimeError):
-            if publication_committed:
-                return ReaderImportResult("published_projection_pending", plan.operation_id)
-            return ReaderImportResult("reconciliation_required")
-        except Exception:
-            if publication_committed:
-                return ReaderImportResult("published_projection_pending", plan.operation_id)
+            return outcome("busy", reason="lock_busy")
+        except Exception as exc:
             # Storage failure must never fall back to another writer.
-            return ReaderImportResult("reconciliation_required")
+            reason = _import_error_reason(exc)
+            if publication_committed:
+                return outcome("published_projection_pending", plan.operation_id, reason=reason)
+            return outcome("reconciliation_required", reason=reason)
+
+    def work():
+        # Invocation-local diagnostics (including concurrent/repeated calls).
+        # Emit once after the lease/resources have exited, independently of GTK.
+        phase = "consent"
+        detail = "status"
+
+        def mark_phase(value):
+            nonlocal phase
+            phase = value
+
+        def outcome(status, operation_id=None, *, reason="status"):
+            nonlocal detail
+            detail = reason
+            return ReaderImportResult(status, operation_id)
+
+        result = execute(outcome, mark_phase)
+        _LOG.info("reader-import phase=%s verdict=%s reason=%s", phase, result.status, detail)
+        return result
     return work
