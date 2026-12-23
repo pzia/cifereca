@@ -115,7 +115,8 @@ def test_window_closes_after_claim_and_slot_stays_consumed():
 
 
 @pytest.mark.parametrize("cron", [admission.LEGACY_CRON, *admission.EXTRA_CRONS])
-def test_schedule_switch_exact(cron):
+def test_schedule_switch_exact(cron, monkeypatch):
+    monkeypatch.setattr(admission, "ACTIVATION_ALLOWED", True)
     assert admission.enabled({admission.SWITCH: "true", admission.CRON: cron})
     if cron != admission.LEGACY_CRON:
         with pytest.raises(core.Refusal, match="schedule admission"):
@@ -124,7 +125,8 @@ def test_schedule_switch_exact(cron):
         assert not admission.enabled({admission.CRON: cron})
 
 
-def test_unrecognized_schedule_refused():
+def test_unrecognized_schedule_refused(monkeypatch):
+    monkeypatch.setattr(admission, "ACTIVATION_ALLOWED", True)
     assert not admission.enabled({})
     with pytest.raises(core.Refusal, match="schedule admission"):
         admission.enabled({admission.SWITCH: "true", admission.CRON: "* * * * *"})
@@ -158,3 +160,16 @@ def test_real_git_lease_race_and_unchanged_pilot(tmp_path, monkeypatch):
     assert admission.decode(second.read_remote(admission.KEY, rev), pilot)["runs"] == ["3"]
     assert second.remote_head("nightly-cursor-v1") == pilot
     assert second.remote_head("flow-cursor-v1") == flux
+
+
+@pytest.mark.parametrize("cron", [None, admission.LEGACY_CRON])
+def test_static_lock_overrides_repository_switch(cron):
+    assert admission.ACTIVATION_ALLOWED is False
+    assert not admission.enabled({admission.SWITCH: "true", admission.CRON: cron})
+
+
+@pytest.mark.parametrize("cron", admission.EXTRA_CRONS)
+def test_static_lock_refuses_extra_schedule(cron):
+    assert admission.ACTIVATION_ALLOWED is False
+    with pytest.raises(core.Refusal, match="schedule admission"):
+        admission.enabled({admission.SWITCH: "true", admission.CRON: cron})

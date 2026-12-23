@@ -12,10 +12,12 @@ LEGACY_CRON = "24 * * * *"
 EXTRA_CRONS = ("7,47 3,4 * * *", "7,27 5 * * *")
 ZONE = ZoneInfo("Europe/Paris")
 LIMIT = 3
+# Activation is a separately reviewed code/workflow change, never a variable alone.
+ACTIVATION_ALLOWED = False
 
 
 def enabled(env):
-    active = env.get(SWITCH) == "true"
+    active = ACTIVATION_ALLOWED is True and env.get(SWITCH) == "true"
     cron = env.get(CRON)
     core.require(cron in (LEGACY_CRON, *EXTRA_CRONS) if active else
                  cron in (None, LEGACY_CRON), "invalid nightly schedule admission")

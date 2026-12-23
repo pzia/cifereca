@@ -375,17 +375,31 @@ depuis #8616. L'autorisation ne vaut pas réception d'une exécution.
 
 ### #8748 — calendrier nocturne redondant (activation distincte)
 
-H:24 UTC reste le déclencheur historique pour tous les modes. Les six ticks
-supplémentaires 03:07, 03:47, 04:07, 04:47, 05:07, 05:27 Europe/Paris
-ne sélectionnent que le host FLUX réconcilié, avec les switches destructifs
-explicitement faux et `BACKLOG_NIGHTLY_REDUNDANT_ENABLED=true`. Sans cette
-variable, ils ne lancent aucun job productif ; les autres jobs planifiés,
-y compris la sonde et le pilote one-shot, gardent H:24. Syntaxe native :
+**Livraison fermée :** `backlog_nightly_admission.ACTIVATION_ALLOWED = False`.
+La variable `BACKLOG_NIGHTLY_REDUNDANT_ENABLED=true` ne peut pas ouvrir ce
+verrou. Le workflow reste strictement identique à sa version historique :
+aucun nouveau cron, aucune modification du déclencheur preview sur push,
+aucun nouveau passage productif. H:24 UTC, la sonde, le pilote one-shot et
+les autres modes restent inchangés. La fusion de cette tranche ne modifie
+pas le fichier workflow, donc ne déclenche pas son preview de changement.
+Si un reçu d'admission existe malgré le verrou fermé, refuser plutôt que
+le contourner, l'écraser ou rétablir un chemin non comptabilisé.
+
+**Candidat d'activation, non déployé :** six ticks supplémentaires 03:07,
+03:47, 04:07, 04:47, 05:07, 05:27 Europe/Paris. Le diff workflow candidat
+est conservé au commit `01302e9afaa3877683ed824c063df0a4c5b11df9` (#8760).
+Une PR distincte, sur mandat propriétaire, devra réintroduire et recevoir
+le calendrier (expressions `7,47 3,4 * * *` et `7,27 5 * * *`, timezone
+Europe/Paris), la restriction des autres jobs à H:24 et la sélection du
+host FLUX réconcilié avec switches destructifs explicitement faux et switch
+dédié true, puis ouvrir le verrou statique sous garde. Aucun changement de
+variable seul ne suffit. Avant cette future fusion, vérifier que le push
+du workflow ne peut pas lancer un preview non autorisé. Syntaxe native :
 https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule.
 Le wall-clock Paris réel reste seul juge de la fenêtre [03:00,05:40).
 Neuf ticks nominaux ne constituent pas neuf admissions ni une garantie de livraison.
 
-Le host réconcilié utilise le port GitStage existant et un reçu technique
+Après activation autorisée, le host réconcilié utilise le port GitStage existant et un reçu technique
 borné `staging/backlog/nightly-flux-admission-v1`, lié au SHA du pilote reçu.
 Il ne remplace ni `nightly-cursor-v1` ni `flow-cursor-v1`. Le premier tick
 autorisé initialise/se ferme pour toute sa date Paris, afin de ne pas cumuler
@@ -397,8 +411,9 @@ du budget API et de la fenêtre avant le writer natif. Slot consommé même si
 ack perdu, budget natif différé ou fenêtre écoulée après claim. Date régressée,
 receipt invalide ou drift : refus, aucun rejeu automatique. Aucune modification
 du quota natif par lot. Une fois armé, le plafond reste appliqué à H:24 même
-si la variable de redondance est remise à false ; ne jamais supprimer ou
-réinitialiser le reçu pour retrouver un budget. Activation uniquement après
+si la variable de redondance est remise à false. La fermeture statique
+ultérieure avec reçu existant refuse tout passage réconcilié, sans supprimer
+ni réinitialiser le reçu pour retrouver un budget. Activation uniquement après
 autorisation propriétaire distincte, réception exacte et vérification de
 l'absence de writer ancien en cours ; aucun réglage automatique de variables.
 Observer sept nuits après la première nuit scellée : passage utile, proposition,

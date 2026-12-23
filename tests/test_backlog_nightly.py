@@ -711,6 +711,7 @@ class AdmissionStage(Stage):
 
 @pytest.mark.parametrize("flow_status", ["FLOW_CURSOR_PROPOSAL", "FLOW_BUDGET_DEFERRED"])
 def test_redundant_reconciled_only_and_sticky_quota(monkeypatch, capsys, flow_status):
+    monkeypatch.setattr(admission, "ACTIVATION_ALLOWED", True)
     native = pilot_ports(monkeypatch)
     native.return_value["status"] = flow_status
     stage = AdmissionStage()
@@ -750,6 +751,7 @@ def test_redundant_reconciled_only_and_sticky_quota(monkeypatch, capsys, flow_st
 
 @pytest.mark.parametrize("mode", ["pilot", "queue"])
 def test_extra_tick_cannot_admit_unreconciled_mode(monkeypatch, mode):
+    monkeypatch.setattr(admission, "ACTIVATION_ALLOWED", True)
     native = pilot_ports(monkeypatch)
     config = dict(pilot_env() if mode == "pilot" else env(), **{
         nightly.MODE: mode, admission.SWITCH: "true", admission.CRON: admission.EXTRA_CRONS[0]})
@@ -768,6 +770,7 @@ def test_extra_tick_cannot_admit_probe(monkeypatch):
 
 
 def test_native_failure_consumes_slot_without_replay(monkeypatch):
+    monkeypatch.setattr(admission, "ACTIVATION_ALLOWED", True)
     native = pilot_ports(monkeypatch)
     stage = AdmissionStage()
     config = dict(reconciled_queue(stage), **{
@@ -782,11 +785,20 @@ def test_native_failure_consumes_slot_without_replay(monkeypatch):
     assert admission.decode(stage.admission_raw, stage.revision)["runs"] == ["2"]
 
 
-def test_workflow_extra_ticks_are_restricted_to_reconciled_flux():
+def test_workflow_schedule_matches_static_activation_lock():
     from pathlib import Path
     import re
     workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/backlog-compaction.yml").read_text()
     assert "cron: '24 * * * *'" in workflow
+    if admission.ACTIVATION_ALLOWED is not True:
+        # The delivery must preserve the historic trigger, including preview pushes.
+        # No added schedule event and no push caused by a workflow-only change here.
+        assert re.findall(r"^\s*- cron: '([^']+)'", workflow, re.M) == [admission.LEGACY_CRON]
+        assert admission.SWITCH not in workflow
+        assert admission.CRON not in workflow
+        assert "      - 'scripts/backlog_stock_preview.py'" in workflow
+        assert "      - '.github/workflows/backlog-compaction.yml'" in workflow
+        return
     for cron in admission.EXTRA_CRONS:
         assert f"cron: '{cron}'\n      timezone: 'Europe/Paris'" in workflow
     chunks = re.split(r"^  ([a-z][a-z-]+):\n", workflow.split("jobs:\n", 1)[1], flags=re.M)
@@ -803,3 +815,53 @@ def test_workflow_extra_ticks_are_restricted_to_reconciled_flux():
         assert f"vars.{name} == 'false'" in host
     assert "group: backlog-compaction\n      cancel-in-progress: false" in host
     assert "permissions:\n      contents: write\n      issues: write" in host
+
+
+@pytest.mark.parametrize("cron", [None, admission.LEGACY_CRON])
+def test_closed_activation_preserves_reconciled_legacy_tick(monkeypatch, cron):
+    assert admission.ACTIVATION_ALLOWED is False
+    native = pilot_ports(monkeypatch)
+    stage = AdmissionStage()
+    config = reconciled_queue(stage)
+    before = stage.revision, stage.raw
+    nightly.run(dict(config, GITHUB_RUN_ID="1",
+                     **{admission.SWITCH: "true", admission.CRON: cron}),
+                SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    native.assert_called_once()
+    assert (stage.revision, stage.raw) == before
+    assert stage.admission_writes == 0 and stage.admission_revision is None
+    delegation.run_stock.assert_not_called()
+    delegation.run_flow_purge.assert_not_called()
+
+
+@pytest.mark.parametrize("cron", admission.EXTRA_CRONS)
+def test_closed_activation_rejects_extra_tick_even_if_switch_true(monkeypatch, cron):
+    assert admission.ACTIVATION_ALLOWED is False
+    native = pilot_ports(monkeypatch)
+    stage = AdmissionStage()
+    config = reconciled_queue(stage)
+    with pytest.raises(core.Refusal, match="invalid nightly schedule admission"):
+        nightly.run(dict(config, GITHUB_RUN_ID="1",
+                         **{admission.SWITCH: "true", admission.CRON: cron}),
+                    SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    native.assert_not_called()
+    core.ReadOnlyAPI.assert_not_called()
+    core.WriteAPI.assert_not_called()
+    assert stage.admission_writes == 0
+
+
+def test_closed_activation_never_bypasses_existing_admission_receipt(monkeypatch):
+    assert admission.ACTIVATION_ALLOWED is False
+    native = pilot_ports(monkeypatch)
+    stage = AdmissionStage()
+    config = reconciled_queue(stage)
+    proposal = admission.prepare(stage, stage.revision, WINTER, "1")
+    admission.commit(stage, stage.revision, proposal, lambda: WINTER)
+    receipt = stage.admission_revision, stage.admission_raw
+    with pytest.raises(core.Refusal, match="admission exists while activation locked"):
+        nightly.run(dict(config, GITHUB_RUN_ID="2", **{admission.SWITCH: "true"}),
+                    SHA, token="fake", stage=stage, clock=lambda: WINTER)
+    native.assert_not_called()
+    core.WriteAPI.assert_not_called()
+    assert (stage.admission_revision, stage.admission_raw) == receipt
+    assert stage.admission_writes == 1

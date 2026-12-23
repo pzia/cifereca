@@ -412,7 +412,11 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
     # Once armed, the quota also applies to legacy ticks when extra ticks
     # are disabled. Never silently fall back to an unmetered same-night path.
     admission_state = None
-    if pilot_receipt is not None and (redundant or stage.remote_head(admission.KEY) is not None):
+    admission_revision = stage.remote_head(admission.KEY) if pilot_receipt is not None else None
+    if admission.ACTIVATION_ALLOWED is not True:
+        # A closed delivery must not initialize a lease or bypass an existing one.
+        core.require(admission_revision is None, "nightly admission exists while activation locked")
+    if pilot_receipt is not None and (redundant or admission_revision is not None):
         proposal = admission.prepare(stage, pilot_revision, clock(), env.get("GITHUB_RUN_ID"))
         if proposal is None:
             emit("NIGHTLY_ADMISSION_DEFERRED")
