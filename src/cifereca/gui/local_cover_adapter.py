@@ -91,6 +91,33 @@ class LocalCoverEvidenceAdapter:
                 self._known.popitem(last=False)
             return facts.scope
 
+    def register_consultation_selected(self, service, evidence):
+        """Use the same placement revision allocator; never downgrade an EPUB."""
+        from ..core.consultation_cover import SelectedConsultationCover
+        if (type(service) is not DocumentCoverService
+                or type(evidence) is not SelectedConsultationCover
+                or evidence.scope.kind != "placement"):
+            raise TypeError("expected selected consultation placement")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("local cover adapter closed")
+            old = self._known.get(evidence.scope)
+            if (old is not None and type(old[0]) is VerifiedLocalCoverEvidence
+                    and old[0].embedded is not None):
+                return None
+            same = old is not None and old[0] == evidence
+            revision = old[1] if same else self._issued + 1
+            service.register_consultation_selected(CoverSourceSnapshot(
+                scope=evidence.scope, revision=revision, candidates=(evidence.candidate,),
+            ))
+            if not same:
+                self._issued = revision
+            self._known[evidence.scope] = (evidence, revision)
+            self._known.move_to_end(evidence.scope)
+            while len(self._known) > self._limit:
+                self._known.popitem(last=False)
+            return evidence.scope
+
     def bind_audit_observer(self, owner, covers: DocumentCoverService) -> None:
         """Bind on the GUI owner thread; close detaches only this binding."""
         with self._lock:

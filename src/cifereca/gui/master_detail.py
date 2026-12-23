@@ -81,6 +81,7 @@ def _same_book_row_presentation(old: BookListItem, new: BookListItem) -> bool:
         # Recent's detail and local actions also consume the original
         # occurrence, even when the visible fields and N2 are unchanged.
         "_recent_source_item",
+        "_consultation_inventory_observation",
         # Search may have no image packet yet, but its source object still
         # owns the detail request. Do not retain an obsolete occurrence.
         "_canonical_search_source",

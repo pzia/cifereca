@@ -66,6 +66,8 @@ def recent_selected(window, row, *, Path, format_recent_timestamp) -> None:
             ],
             metadata=item.get("metadata"),
         ))
+        from .consultation_cover import bind_consultation_detail
+        bind_consultation_detail(window, window.recent_page, row)
         # Only the existing explicit foreign-copy admission is available.
         window._add_local_book_actions(detail, item)
         return

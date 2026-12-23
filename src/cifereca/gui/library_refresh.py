@@ -118,6 +118,7 @@ def retire_outdated_recent_snapshot(window):
         window._recent_loaded_scope = None
         window._recent_loaded_generation = -1
         window._recent_entries_cache = []
+        window._consultation_recent_cover_sources = None
         return True
     return False
 
@@ -448,13 +449,16 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
     identity_id = identity.identity_id if identity is not None else None
     generation = self._identity_context_generation
     scope = _recent_scope(self)
+    cover_sources = {}
+    cover_account_epoch = getattr(service, "_account_context_epoch", None)
     def work() -> list[dict[str, Any]]:
         # This already-admitted recent/SQLite read is scoped to the captured
         # Core instance and identity. UI navigation or window teardown is
         # not source revocation; only GTK delivery belongs to those guards.
         # The Core read accepts an explicit identity and no supplier GET.
         from cifereca.gui.consultation_recent import read_consultation_recent
-        return read_consultation_recent(service, identity_id=identity_id, witness=scope)
+        return read_consultation_recent(service, identity_id=identity_id,
+                                        witness=scope, cover_sources=cover_sources)
     def ok(items: list[dict[str, Any]]) -> None:
         if (getattr(self, "_closed", False) or self.service is not service or
                 request_generation != self._recent_refresh_generation):
@@ -471,6 +475,9 @@ def refresh_recent(self, control: Gtk.Widget | None = None) -> None:
             return
         self._recent_loaded_generation = generation
         self._recent_loaded_scope = scope
+        self._consultation_recent_cover_sources = (
+            scope, request_generation, cover_account_epoch, cover_sources,
+        )
         self._show_recent_entries(items)
     def err(exc: BaseException) -> None:
         if (getattr(self, "_closed", False) or self.service is not service or

@@ -114,6 +114,7 @@ class LoanSupplierCoverRegistry:
             # four epochs at the call site before trusting equality here.
             same = (
                 prior is not None
+                and type(prior[0]) is VerifiedLoanSupplierCover
                 and prior[0].source_item is evidence.source_item
                 and prior[0].document == evidence.document
                 and prior[0].candidate == evidence.candidate
@@ -131,6 +132,28 @@ class LoanSupplierCoverRegistry:
             while len(self._known) > self._limit:
                 self._known.popitem(last=False)
             return evidence.document
+
+    def register_consultation_selected(self, service, evidence):
+        """Use the same loan DocumentRef and revision allocator as profile mode."""
+        from ..core.consultation_cover import SelectedConsultationCover
+        if (type(service) is not DocumentCoverService
+                or type(evidence) is not SelectedConsultationCover
+                or evidence.scope.kind != "loan"):
+            raise TypeError("expected selected consultation loan")
+        with self._lock:
+            prior = self._known.get(evidence.scope)
+            same = prior is not None and prior[0] == evidence
+            revision = prior[1] if same else self._issued + 1
+            service.register_consultation_selected(CoverSourceSnapshot(
+                scope=evidence.scope, revision=revision, candidates=(evidence.candidate,),
+            ))
+            if not same:
+                self._issued = revision
+            self._known[evidence.scope] = (evidence, revision)
+            self._known.move_to_end(evidence.scope)
+            while len(self._known) > self._limit:
+                self._known.popitem(last=False)
+            return evidence.scope
 
 
 def register_exact_loan_supplier(
