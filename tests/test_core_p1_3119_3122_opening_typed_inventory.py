@@ -274,6 +274,8 @@ def test_earlier_typed_scope_rechecked_after_second_account_read(tmp_path):
         summary = service.opening_sync()
         assert first_calls == [first] and second_calls == [second]
         assert result_for(summary)["status"] == "failed"
+        assert result_for(summary)["identity_failure_phase"] == "scope_revalidation"
+        assert result_for(summary)["identity_failure_category"] == "loan_source_scope_changed"
         assert service.storage.entitlements(provider_id="paris") == []
         assert service.storage.cache_get("account", _loan_cache_key(first)) is None
         assert service.storage.cache_get("account", _loan_cache_key(second)) is None
