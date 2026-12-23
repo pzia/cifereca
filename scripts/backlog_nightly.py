@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from . import backlog_compaction as core
 from . import backlog_delegation as delegation
 from . import backlog_flow as flow
+from . import backlog_nightly_admission as admission
 from . import backlog_stock_controller as controller
 
 PREFIX = "BACKLOG-NIGHTLY-PLAN v1\n"
@@ -171,6 +172,8 @@ def latest_probe(api, current):
 def probe(env, current, *, token, clock=lambda: dt.datetime.now(dt.timezone.utc)):
     """Actual schedule and owner channel, no writer, GitStage or cursor CAS."""
     probe_context(env, current)
+    core.require(env.get(admission.CRON) in (None, admission.LEGACY_CRON),
+                 "invalid nightly probe schedule")
     now = clock()
     if not in_window(now):
         emit("NIGHTLY_PROBE_OUTSIDE_WINDOW", main_sha=current,
@@ -375,14 +378,19 @@ def queue_pilot_receipt(env, stage):
 
 def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone.utc)):
     context(env, current)
+    redundant = admission.enabled(env)
+    extra_tick = env.get(admission.CRON) in admission.EXTRA_CRONS
     now = clock()
     if not in_window(now):
         emit("NIGHTLY_OUTSIDE_WINDOW")
         return
     core.require(env.get(MODE) in ("pilot", "queue"), "explicit nightly mode required")
     if env[MODE] == "pilot":
+        core.require(not extra_tick, "extra tick requires reconciled nightly FLUX")
         return run_pilot(env, current, token=token, stage=stage, clock=clock, now=now)
     pilot_receipt = queue_pilot_receipt(env, stage)
+    core.require(not extra_tick or pilot_receipt is not None,
+                 "extra tick requires reconciled nightly FLUX")
     deadline = time.monotonic() + DEADLINE_SECONDS
     # This API only observes the plan; all native writers get a fresh bounded
     # port, whose own guards and actual quota remain authoritative.
@@ -401,6 +409,33 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
     if not enough(read, flow.FLOW_STANDING_MAX_API_REQUESTS):
         emit("NIGHTLY_RATE_DEFERRED", **cost(read, core.MAX_API_REQUESTS))
         return
+    # Once armed, the quota also applies to legacy ticks when extra ticks
+    # are disabled. Never silently fall back to an unmetered same-night path.
+    admission_state = None
+    admission_revision = stage.remote_head(admission.KEY) if pilot_receipt is not None else None
+    if admission.ACTIVATION_ALLOWED is not True:
+        # A closed delivery must not initialize a lease or bypass an existing one.
+        core.require(admission_revision is None, "nightly admission exists while activation locked")
+    if pilot_receipt is not None and (redundant or admission_revision is not None):
+        proposal = admission.prepare(stage, pilot_revision, clock(), env.get("GITHUB_RUN_ID"))
+        if proposal is None:
+            emit("NIGHTLY_ADMISSION_DEFERRED")
+            return
+        revision, admission_state = admission.commit(stage, pilot_revision, proposal, clock)
+        if admission_state["sealed"]:
+            emit("NIGHTLY_ADMISSION_SEALED", day=admission_state["day"], cursor_sha=revision)
+            return
+        emit("NIGHTLY_ADMISSION_CLAIMED", day=admission_state["day"], cursor_sha=revision,
+             admitted=len(admission_state["runs"]))
+        # A lost acknowledgement or drift after claim consumes the slot.
+        core.require(latest_pilot(read) == (comment, request, digest), "reconciled nightly pilot receipt drift")
+        delegation.verify_comment(read, comment)
+        core.main_guard(read, current)
+        core.require(stage.remote_head(CURSOR) == pilot_revision, "reconciled nightly pilot cursor drift")
+        core.require(stage.remote_head(admission.KEY) == revision, "nightly admission cursor drift")
+        if not enough(read, flow.FLOW_STANDING_MAX_API_REQUESTS):
+            emit("NIGHTLY_RATE_DEFERRED", **cost(read, core.MAX_API_REQUESTS))
+            return
     fapi = core.WriteAPI(token)
     def accept(rows):
         emit("NIGHTLY_FLOW_OBSERVATIONS", results=rows)
@@ -408,6 +443,8 @@ def run(env, current, *, token, stage, clock=lambda: dt.datetime.now(dt.timezone
 
     if pilot_receipt is not None:
         core.require(in_window(clock()), "reconciled nightly FLUX window elapsed")
+        if admission_state is not None:
+            core.require(admission.night(clock()) == admission_state["day"], "nightly admission day changed")
     result = flow.run_flow(env, current, now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                            engine=core, api=fapi, stage=stage, accept=accept)
     if pilot_receipt is not None:
