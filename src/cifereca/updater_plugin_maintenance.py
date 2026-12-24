@@ -19,6 +19,7 @@ from typing import Any
 from .updater_retention_inventory import inspect_core_transaction_history
 from .updater_retention_plugins import (
     _identity, _overlay_attested_transaction_pins, inspect_plugin_version_history,
+    _read_json_nofollow,
 )
 from .updater_retention_cross_store import inspect_transaction_plugin_references
 
@@ -44,21 +45,31 @@ def _sync(directory: Path) -> None:
         os.close(fd)
 
 
-def _plan(runtime: Path, packages: Path, *, now: float) -> tuple[list[tuple[Path, str]], str]:
-    core = inspect_core_transaction_history(runtime, now=now)
-    plugin = inspect_plugin_version_history(packages, now=now)
-    if (set(core["blockers"]) - _KNOWN_CORE_BLOCKERS
-            or set(plugin["blockers"]) - _KNOWN_PLUGIN_BLOCKERS):
+def _plan(runtime: Path, packages: Path, *, now: float, strict_24h: bool = False) -> tuple[list[tuple[Path, str]], str]:
+    policy = {"strict_24h": True} if strict_24h else {}
+    core = inspect_core_transaction_history(runtime, now=now, **policy)
+    plugin = inspect_plugin_version_history(packages, now=now, **policy)
+    core_allowed = _KNOWN_CORE_BLOCKERS | ({"release_ownership_unqualified"} if strict_24h else set())
+    plugin_allowed = _KNOWN_PLUGIN_BLOCKERS | ({"plugin_version_ownership_unqualified"} if strict_24h else set())
+    if (set(core["blockers"]) - core_allowed
+            or set(plugin["blockers"]) - plugin_allowed):
         raise ValueError("plugin_gc_inventory_unqualified")
     cross = inspect_transaction_plugin_references(
         runtime, plugin.get("plan"), core_transaction_plan=core.get("plan"),
-        _include_internal_resolved_refs=True,
+        _include_internal_resolved_refs=True, **policy,
     )
-    if (set(cross["blockers"]) - _KNOWN_REFERENCE_BLOCKERS
+    ref_allowed = _KNOWN_REFERENCE_BLOCKERS | ({"plugin_reference_ownership_unqualified"} if strict_24h else set())
+    if (set(cross["blockers"]) - ref_allowed
             or cross.get("retention_edges_qualified") is not True
-            or cross.get("unresolved_edges") != 0):
+            or cross.get("unresolved_retained_edges" if strict_24h else "unresolved_edges") != 0):
         raise ValueError("plugin_gc_cross_store_unqualified")
     retained = cross.pop("_resolved_retained_plugin_ids", None)
+    protected_packages = set()
+    if strict_24h:
+        from .updater_rollback_retirement import retained_transaction_packages
+        if type(retained) is not list:
+            raise ValueError("plugin_gc_cross_store_unqualified")
+        protected_packages = retained_transaction_packages(runtime, core["plan"])
     planned = _overlay_attested_transaction_pins(plugin.get("plan"), retained)
     if (type(planned) is not dict
             or planned.get("safe_to_apply") is not False
@@ -98,7 +109,7 @@ def _plan(runtime: Path, packages: Path, *, now: float) -> tuple[list[tuple[Path
                     "plugin_version", package.name + "\0" + version.name,
                 )
                 seen.add(identity)
-                if identity in candidate_ids:
+                if identity in candidate_ids and package.name not in protected_packages:
                     entries.append((version, identity))
     if not candidate_ids.issubset(seen):
         raise ValueError("plugin_gc_candidate_disappeared")
@@ -197,25 +208,37 @@ def _finish_interrupted(packages: Path, quarantine: Path) -> None:
 def plugin_history_maintenance(
     runtime_root: Path, packages_root: Path, *,
     now: float | None = None, apply: bool = False,
-    acknowledge: str | None = None,
+    acknowledge: str | None = None, strict_24h: bool = False,
 ) -> dict[str, Any]:
     """Plan and explicitly apply only qualified historical plugin versions."""
     from . import updater
     runtime, packages = Path(runtime_root), Path(packages_root)
     instant = time.time() if now is None else now
+    policy = {"strict_24h": True} if strict_24h else {}
     if not apply:
-        entries, proof = _plan(runtime, packages, now=instant)
+        entries, proof = _plan(runtime, packages, now=instant, **policy)
         return {
             "schema": _SCHEMA, "mode": "plan", "safe_to_apply": False,
             "candidate_versions": len(entries), "acknowledgement_sha256": proof,
         }
     if type(acknowledge) is not str or _HEX.fullmatch(acknowledge) is None:
         raise ValueError("plugin_gc_acknowledgement_required")
+    from .core.plugin_package_mutation_lock import package_mutation_lease
     with updater._exclusive_updater_lock(runtime):
-        with updater._trusted_package_lease():
-            entries, proof = _plan(runtime, packages, now=instant)
+        with (package_mutation_lease(packages) if strict_24h else updater._trusted_package_lease()):
+            entries, proof = _plan(runtime, packages, now=instant, **policy)
             if proof != acknowledge:
                 raise ValueError("plugin_gc_plan_changed")
+            if strict_24h and packages.is_dir():
+                from .updater_rollback_retirement import retire_expired_plugin_rollback_links
+                core_report = inspect_core_transaction_history(runtime, now=instant, strict_24h=True)
+                if any(r["decision"] == "candidate" and r["object_id"].startswith("release:")
+                       for r in core_report["plan"]["objects"]):
+                    raise ValueError("plugin_gc_core_history_pending")
+                retire_expired_plugin_rollback_links(runtime, packages, now=instant)
+                fresh, fresh_proof = _plan(runtime, packages, now=instant, **policy)
+                if fresh_proof != proof or fresh != entries:
+                    raise ValueError("plugin_gc_plan_changed")
             quarantine = packages.parent / ".cifereca-plugin-gc"
             if quarantine.is_symlink():
                 raise ValueError("plugin_gc_quarantine_unsafe")
@@ -231,6 +254,10 @@ def plugin_history_maintenance(
                 raise ValueError("plugin_gc_quarantine_unsafe")
             removed = 0
             for source, identity in entries:
+                if strict_24h:
+                    pointer = _read_json_nofollow(source.parent / "current.json")
+                    if source.name in (pointer.get("active"), pointer.get("previous")):
+                        raise ValueError("plugin_gc_version_still_referenced")
                 token = sha256(identity.encode()).hexdigest()
                 receipt = quarantine / (token + ".json")
                 destination = quarantine / token

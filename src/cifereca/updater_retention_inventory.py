@@ -323,6 +323,7 @@ def inspect_core_transaction_history(root: Path, *, now: float, strict_24h: bool
     # dependencies. The preview never changes a pointer or a journal.
     expired_journals: dict[str, str] = {}
     unresolved_journals: set[str] = set()
+    missing_snapshots: set[str] = set()
     previous_id: str | None = None
     observed: dict[str, str] = {}
     releases_valid = not releases.is_symlink()
@@ -479,7 +480,9 @@ def inspect_core_transaction_history(root: Path, *, now: float, strict_24h: bool
                     references.add(snapshot_id)
                 elif any(type(v) is dict and type(v.get("before")) is dict
                          and v["before"].get("exists") for v in packages.values()):
-                    blockers.add("missing_transaction_snapshot")
+                    missing_snapshots.add(transaction_id)
+                    if not strict_24h:
+                        blockers.add("missing_transaction_snapshot")
                     references.add(_name_id("missing_snapshot_proof", folder.name))
                 objects.append(RetentionObject(
                     object_id=transaction_id,
@@ -522,6 +525,8 @@ def inspect_core_transaction_history(root: Path, *, now: float, strict_24h: bool
         # Old candidate journals are counted separately, not silently healed.
         if unresolved_journals - candidates:
             blockers.add("unresolved_transaction_reference")
+        if missing_snapshots - candidates:
+            blockers.add("missing_transaction_snapshot")
         preview = {
             "strict_24h_preview": True,
             "expired_journals_with_unresolved_core_references": len(unresolved_journals & candidates),

@@ -26,7 +26,8 @@ from .updater_retention_inventory import (
     _transaction_retention_timestamp, inspect_core_transaction_history,
 )
 
-_ALLOWED = {"partial_store_coverage", "inventory_only_no_gc_implementation"}
+_ALLOWED = {"partial_store_coverage", "inventory_only_no_gc_implementation",
+            "release_ownership_unqualified"}
 
 
 def _identity(info):
@@ -159,6 +160,24 @@ def retire_expired_core_rollback_links(root: Path, *, now: float) -> dict:
             return {"retired_links": retired, "previous_removed": previous_removed}
 
 
+def retained_transaction_packages(root: Path, plan: dict) -> set[str]:
+    """Protect whole package trees referenced by retained transactions."""
+    decisions = {r["object_id"]: r["decision"] for r in plan["objects"]}
+    protected_packages = set()
+    transactions = root / "transactions"
+    if transactions.is_dir():
+        for folder in transactions.iterdir():
+            tx = _read_transaction_for_inspection(folder)
+            decision = decisions.get(_name_id("transaction", folder.name))
+            if (tx.get("id") != folder.name or type(tx.get("packages")) is not dict
+                    or decision not in ("retain", "candidate")
+                    or tx.get("state") not in _FINAL | {"runtime_reconstructed"}):
+                raise ValueError("plugin_rollback_retirement_transaction_unqualified")
+            if decision == "retain":
+                protected_packages.update(tx["packages"])
+    return protected_packages
+
+
 def retire_expired_plugin_rollback_links(root: Path, packages: Path, *, now: float) -> dict:
     """Retire only previous pointers of packages outside live transactions.
 
@@ -180,19 +199,7 @@ def retire_expired_plugin_rollback_links(root: Path, packages: Path, *, now: flo
                     or core.get("rollback_links_requiring_retirement") != 0
                     or core.get("previous_requires_retirement") is not False):
                 raise ValueError("plugin_rollback_retirement_core_unqualified")
-            decisions = {r["object_id"]: r["decision"] for r in plan["objects"]}
-            protected_packages = set()
-            transactions = root / "transactions"
-            if transactions.is_dir():
-                for folder in transactions.iterdir():
-                    tx = _read_transaction_for_inspection(folder)
-                    decision = decisions.get(_name_id("transaction", folder.name))
-                    if (tx.get("id") != folder.name or type(tx.get("packages")) is not dict
-                            or decision not in ("retain", "candidate")
-                            or tx.get("state") not in _FINAL | {"runtime_reconstructed"}):
-                        raise ValueError("plugin_rollback_retirement_transaction_unqualified")
-                    if decision == "retain":
-                        protected_packages.update(tx["packages"])
+            protected_packages = retained_transaction_packages(root, plan)
             plugin = inspect_plugin_version_history(packages, now=now, strict_24h=True)
             if set(plugin["blockers"]) - {
                 "cross_store_references_unqualified", "inventory_only_no_gc_implementation",

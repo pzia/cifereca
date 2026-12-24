@@ -566,7 +566,8 @@ def _release_installed_at(release: Path) -> float | None:
         return None
 
 
-def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None = None) -> dict[str, int]:
+def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None = None,
+        strict_24h: bool = False, now: float | None = None) -> dict[str, int]:
     """Post-commit cleanup: retain last 24 h AND >=2 restorable generations.
 
     Core symlink targets and any incomplete transaction are fail-closed.
@@ -574,8 +575,9 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
     transactional rollback restores BOTH Core symlinks, not just current.
     No plugin version store, user state, backup, or transaction is purged.
     """
-    keep = max(MIN_RETAINED_RELEASES, int(keep))
-    now = time.time()
+    keep = 0 if strict_24h else max(MIN_RETAINED_RELEASES, int(keep))
+    now = time.time() if now is None else now
+    policy = {"strict_24h": True} if strict_24h else {}
     releases_root = root / "releases"
     if releases_root.is_symlink():
         raise UpdateError("Nettoyage refusé : répertoire de releases non sûr")
@@ -631,11 +633,11 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
     # before_previous release. Reuse the exact Core 24h + min2 retention
     # closure before any physical release GC; never invent a separate TTL.
     # Missing/contradictory transaction proofs defer the whole cleanup.
-    if transactions.is_dir():
+    if strict_24h or transactions.is_dir():
         from .updater_retention_inventory import (
             _name_id, inspect_core_transaction_history,
         )
-        inventory = inspect_core_transaction_history(root, now=now)
+        inventory = inspect_core_transaction_history(root, now=now, **policy)
         plan = inventory.get("plan")
         blockers = set(inventory.get("blockers", ()))
         critical = {
@@ -667,7 +669,8 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
                 raise UpdateError("Nettoyage refusé : plan de rétention invalide")
             if not str(row.get("object_id", "")).startswith("release:"):
                 continue
-            if "referenced" not in row["reasons"]:
+            if (row.get("decision") != "retain" if strict_24h
+                    else "referenced" not in row["reasons"]):
                 continue
             target = by_id.get(row["object_id"])
             if target is None:
@@ -715,7 +718,9 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
         # physical GC too. An old mtime or a similarly named directory is
         # not permission to destroy a legacy/manual release.
         try:
-            owned, _installed = _release_receipt_proof(releases_root, release.name)
+            owned, _installed = _release_receipt_proof(
+                releases_root, release.name, **({"require_installed_at": True} if strict_24h else {}),
+            )
         except (OSError, ValueError, UnicodeError, OverflowError):
             owned = False
         if not owned:
@@ -740,8 +745,10 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
         # candidate transaction journals currently outlive their releases,
         # so later inventories can legitimately contain dangling old refs.
         # The updater-level OS lock must serialize cooperative writers.
-        if transactions.is_dir() and removed == 0:
-            refreshed = inspect_core_transaction_history(root, now=time.time())
+        if (strict_24h or transactions.is_dir()) and removed == 0:
+            refreshed = inspect_core_transaction_history(
+                root, now=now if strict_24h else time.time(), **policy,
+            )
             fresh_plan = refreshed.get("plan")
             fresh_blockers = set(refreshed.get("blockers", ()))
             if (type(fresh_plan) is not dict

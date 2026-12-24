@@ -17,11 +17,12 @@ _SCHEMA = "cifereca.updater.core-release-maintenance/1"
 _ALLOWED_BLOCKERS = {"partial_store_coverage", "inventory_only_no_gc_implementation"}
 
 
-def _plan(root: Path, *, now: float, keep: int) -> tuple[tuple[str, ...], str]:
+def _plan(root: Path, *, now: float, keep: int, strict_24h: bool = False) -> tuple[tuple[str, ...], str]:
     from . import updater
-    report = inspect_core_transaction_history(root, now=now)
+    report = inspect_core_transaction_history(root, now=now, **({"strict_24h": True} if strict_24h else {}))
+    allowed = _ALLOWED_BLOCKERS | ({"release_ownership_unqualified"} if strict_24h else set())
     plan = report.get("plan")
-    if (set(report.get("blockers", ())) - _ALLOWED_BLOCKERS
+    if (set(report.get("blockers", ())) - allowed
             or type(plan) is not dict or type(plan.get("objects")) is not list):
         raise ValueError("core_release_gc_inventory_unqualified")
     rows = plan["objects"]
@@ -36,7 +37,7 @@ def _plan(root: Path, *, now: float, keep: int) -> tuple[tuple[str, ...], str]:
     if root.is_symlink() or (root.exists() and not root.is_dir()):
         raise ValueError("core_release_gc_unsafe_runtime")
     releases = updater._releases(root)
-    keep = max(updater.MIN_RETAINED_RELEASES, keep)
+    keep = 0 if strict_24h else max(updater.MIN_RETAINED_RELEASES, keep)
     ordered = sorted(
         releases,
         key=lambda item: (
@@ -64,15 +65,18 @@ def _plan(root: Path, *, now: float, keep: int) -> tuple[tuple[str, ...], str]:
 def core_release_maintenance(
     runtime_root: Path, *, now: float | None = None,
     keep: int = 2, apply: bool = False,
-    acknowledge: str | None = None,
+    acknowledge: str | None = None, strict_24h: bool = False,
 ) -> dict:
     from . import updater
     root = Path(runtime_root)
     instant = time.time() if now is None else now
-    if type(keep) is not int or keep < 2:
+    if type(keep) is not int or (keep < 0 if strict_24h else keep < 2):
         raise ValueError("core_release_gc_invalid_floor")
+    if strict_24h:
+        keep = 0
+    policy = {"strict_24h": True} if strict_24h else {}
     if not apply:
-        names, proof = _plan(root, now=instant, keep=keep)
+        names, proof = _plan(root, now=instant, keep=keep, **policy)
         return {
             "schema": _SCHEMA, "mode": "plan", "safe_to_apply": False,
             "candidate_releases": len(names), "minimum_generations": keep,
@@ -82,17 +86,25 @@ def core_release_maintenance(
         raise ValueError("core_release_gc_acknowledgement_required")
     with updater._exclusive_updater_lock(root):
         with updater._trusted_package_lease():
-            names, proof = _plan(root, now=instant, keep=keep)
+            names, proof = _plan(root, now=instant, keep=keep, **policy)
             if proof != acknowledge:
                 raise ValueError("core_release_gc_plan_changed")
+            if strict_24h and root.is_dir():
+                from .updater_rollback_retirement import retire_expired_core_rollback_links
+                retire_expired_core_rollback_links(root, now=instant)
+                fresh, _ = _plan(root, now=instant, keep=keep, **policy)
+                if not set(fresh).issubset(names):
+                    raise ValueError("core_release_gc_plan_changed")
             if not names:
                 return {"schema": _SCHEMA, "mode": "apply", "removed": 0}
             result = updater._gc(
                 root, keep, approved_release_names=frozenset(names),
+                **({"strict_24h": True, "now": instant} if strict_24h else {}),
             )
             return {
                 "schema": _SCHEMA, "mode": "apply",
-                "removed": result["removed"], "deferred": result["deferred"],
+                "removed": result["removed"],
+                "deferred": max(result["deferred"], int(strict_24h and result["removed"] < len(names))),
             }
 
 

@@ -31,12 +31,12 @@ def _sync(directory: Path) -> None:
         os.close(fd)
 
 
-def _plan(runtime: Path, backups: Path, now: float) -> tuple[list[tuple[Path, str]], str]:
+def _plan(runtime: Path, backups: Path, now: float, strict_24h: bool = False) -> tuple[list[tuple[Path, str]], str]:
     # A restoration-incomplete transaction may still need its pre-activation
     # backup. Do not reclaim while any such transaction exists.
     from .updater_dev_backup_maintenance import _no_incomplete_transaction
     _no_incomplete_transaction(runtime)
-    report = inspect_core_preactivation_backups(backups, now=now)
+    report = inspect_core_preactivation_backups(backups, now=now, **({"strict_24h": True} if strict_24h else {}))
     plan = report.get("plan")
     if (set(report.get("blockers", ())) - {
             "core_backup_dependencies_unqualified",
@@ -142,20 +142,22 @@ def _resume(backups: Path, quarantine: Path) -> None:
 def core_backup_maintenance(
     runtime_root: Path, backups_root: Path, *, now: float | None = None,
     apply: bool = False, acknowledge: str | None = None,
+    strict_24h: bool = False,
 ) -> dict:
     """Qualified plan; destructive execution requires an exact acknowledged hash."""
     from . import updater
     runtime, backups = Path(runtime_root), Path(backups_root)
     instant = time.time() if now is None else now
+    policy = {"strict_24h": True} if strict_24h else {}
     if not apply:
-        selected, digest = _plan(runtime, backups, instant)
+        selected, digest = _plan(runtime, backups, instant, **policy)
         return {"schema": _SCHEMA, "mode": "plan", "safe_to_apply": False,
                 "candidate_backups": len(selected), "acknowledgement_sha256": digest}
     if type(acknowledge) is not str or _SHA.fullmatch(acknowledge) is None:
         raise ValueError("core_backup_gc_acknowledgement_required")
     with updater._exclusive_updater_lock(runtime):
         with updater._trusted_package_lease():
-            selected, digest = _plan(runtime, backups, instant)
+            selected, digest = _plan(runtime, backups, instant, **policy)
             if digest != acknowledge:
                 raise ValueError("core_backup_gc_plan_changed")
             quarantine = backups.parent / ".cifereca-core-backup-gc"
