@@ -1,6 +1,4 @@
 """Synthetic HTTP fixtures; no real supplier requests or files."""
-import json
-
 import httpx
 import pytest
 
@@ -19,7 +17,10 @@ def session(monkeypatch):
     def handler(request):
         calls.append(request)
         assert responses, "Unexpected request"
-        return responses.pop(0)
+        original = responses.pop(0)
+        # MockTransport must expose an unread stream, like a real HTTP socket.
+        return httpx.Response(original.status_code, headers=original.headers,
+                              stream=httpx.ByteStream(original.content))
 
     client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
     monkeypatch.setattr(ia.HTTPX_TRANSPORT, "client", lambda **kw: client)
