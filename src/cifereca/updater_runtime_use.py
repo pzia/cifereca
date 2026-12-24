@@ -47,15 +47,15 @@ def ensure_reader_lock(root: Path) -> None:
     os.close(fd)
 
 
-def _legacy_reader_present(root: Path, packages: Path) -> bool:
+def _legacy_reader_present(root: Path, packages: Path, *, proc: Path = Path("/proc")) -> bool:
     # Pre-lease launchers carry the managed interpreter/entrypoint path in
     # argv. Inspect command line and cwd, never environment or user content.
     # A same-user process whose observation fails ambiguously defers cleanup.
-    proc = Path("/proc")
     if not proc.is_dir() or not sys.platform.startswith("linux"):
         raise ValueError("runtime_reader_observation_unavailable")
     prefixes = tuple(os.fsencode(str(p.absolute()).rstrip("/") + "/")
                      for p in (root, packages))
+    unqualified = False
     for process in proc.iterdir():
         if not process.name.isdecimal() or int(process.name) == os.getpid():
             continue
@@ -65,23 +65,23 @@ def _legacy_reader_present(root: Path, packages: Path) -> bool:
             with (process / "cmdline").open("rb") as stream:
                 raw = stream.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
-                raise ValueError("runtime_reader_observation_unqualified")
+                unqualified = True
+                continue
             if not raw:  # no userspace argv (e.g. exited/zombie)
                 continue
             if any(prefix in arg for arg in raw.split(b"\0") for prefix in prefixes):
                 return True
-            try:
-                cwd = os.fsencode(os.readlink(process / "cwd")).rstrip(b"/") + b"/"
-            except PermissionError:
-                # The cooperative lease covers all new managed entrypoints.
-                # For inaccessible same-user cwd we cannot qualify absence.
-                raise ValueError("runtime_reader_observation_unqualified") from None
+            cwd = os.fsencode(os.readlink(process / "cwd")).rstrip(b"/") + b"/"
             if any(cwd.startswith(prefix) for prefix in prefixes):
                 return True
         except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
-            raise ValueError("runtime_reader_observation_unqualified") from None
+            # Keep looking for positive evidence of a managed reader. An
+            # incomplete observation can never establish their absence.
+            unqualified = True
+    if unqualified:
+        raise ValueError("runtime_reader_observation_unqualified")
     return False
 
 
