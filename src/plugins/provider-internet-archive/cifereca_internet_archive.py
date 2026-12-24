@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict, Counter
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import logging
 import re
 from threading import Lock
@@ -19,7 +21,7 @@ from cifereca.plugin_api import (
 )
 from ia_metadata import (
     COLLECTION, MAX_PAGES, PAGE_SIZE, SEARCH_FIELDS,
-    bibliography, edition_evidence, inventory, search_params, valid_id,
+    bibliography, delivery_candidates, edition_evidence, inventory, search_params, valid_id,
 )
 
 VERSION = "0.1.0"
@@ -58,9 +60,17 @@ def _reserve(host):
 
 
 def _cooldown(host, value):
-    # No automatic retry. An unparseable HTTP-date receives a conservative
-    # fallback; explicit long server delays are not shortened.
-    seconds = int(value) if re.fullmatch(r"[0-9]{1,10}", value or "") else 60
+    # No automatic retry. Respect both standard Retry-After forms.
+    seconds = 60
+    if type(value) is str and re.fullmatch(r"[0-9]{1,10}", value):
+        seconds = int(value)
+    elif type(value) is str and len(value) <= 128:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is not None:
+                seconds = max(0, date.astimezone(timezone.utc).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            pass
     with _RATE_LOCK:
         _NEXT[host] = max(_NEXT[host], time.monotonic() + max(seconds, 1))
 
@@ -115,11 +125,13 @@ class InternetArchiveSession(ProviderSession):
         if not self.connected or self.credentials or self.accounts:
             raise ProviderError("Internet Archive : session publique non disponible")
 
-    def _json(self, url, params=()):
+    def _json(self, url, params=(), *, fresh=False):
         self._public()
         key = (url, tuple(params))
         cached = self._cache.get(key)
-        if cached is not None:
+        if fresh:
+            self._cache.pop(key, None)
+        elif cached is not None:
             timestamp, raw = cached
             if time.monotonic() - timestamp < 300:
                 self._cache.move_to_end(key)
@@ -294,8 +306,19 @@ class InternetArchiveSession(ProviderSession):
             source_credential=self.credential_id,
         )
 
+    def _delivery_evidence(self, item):
+        """Reobserve exact item without a cached grant; no delivery or offer."""
+        identifier = self._item_id(item)
+        payload = self._json(f"{IA}/metadata/{identifier}", (("extended_err", "1"),), fresh=True)
+        try:
+            return delivery_candidates(payload, identifier)
+        except ValueError as exc:
+            raise ProviderError(f"Internet Archive : preuve fichier non attestée ({exc})") from exc
+
     def acquisition_offers(self, item):
         self._item_id(item)
+        # The public broker cannot yet enforce expected source hashes and
+        # exact attested storage routes before publication. Fail closed.
         return []
 
 

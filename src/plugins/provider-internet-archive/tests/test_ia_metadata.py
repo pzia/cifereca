@@ -58,3 +58,61 @@ def test_openlibrary_reciprocal_binding():
     assert edition_evidence(data, "OL123M", "sample-book")["title"] == "Original edition"
     with pytest.raises(ValueError, match="identity"):
         edition_evidence(data, "OL123M", "other")
+
+
+def _file(**changes):
+    return dict({"name": "sample.pdf", "format": "Text PDF", "source": "derivative",
+                 "size": "123", "sha1": "a" * 40, "md5": "b" * 32}, **changes)
+
+
+def _delivery(**changes):
+    from ia_metadata import CC0
+    return {"metadata": book(licenseurl=CC0), "files": [_file(**changes)]}
+
+
+def test_exact_candidates_remain_evidence_only():
+    from ia_metadata import delivery_candidates
+    payload = _delivery()
+    payload["files"].append(_file(name="sample book.epub", format="EPUB"))
+    candidates = delivery_candidates(payload, "sample-book")
+    assert len(candidates) == 2
+    assert candidates[0]["url"] == "https://archive.org/download/sample-book/sample.pdf"
+    assert candidates[1]["url"].endswith("/sample%20book.epub")
+    assert {x["format"] for x in candidates} == {"epub", "pdf"}
+    assert candidates[0]["evidence_id"] != candidates[1]["evidence_id"]
+    assert delivery_candidates(payload, "sample-book") == candidates
+    payload["files"][0]["sha1"] = "c" * 40
+    assert delivery_candidates(payload, "sample-book")[0]["evidence_id"] != candidates[0]["evidence_id"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"name": "../sample.pdf"}, {"name": "sample.epub"},
+    {"size": "268435457"}, {"size": "0"}, {"sha1": None},
+    {"md5": "wrong"}, {"private": "true"}, {"drm": "unknown"},
+    {"rights": "all rights reserved"}, {"source": "unknown"},
+    {"licenseurl": "https://creativecommons.org/licenses/by/4.0/"},
+])
+def test_file_refusals(changes):
+    from ia_metadata import delivery_candidates
+    assert delivery_candidates(_delivery(**changes), "sample-book") == ()
+
+
+@pytest.mark.parametrize("changes", [
+    {"licenseurl": None}, {"licenseurl": ["https://creativecommons.org/publicdomain/zero/1.0/"]},
+    {"licenseurl": "https://creativecommons.org/publicdomain/mark/1.0/"},
+    {"rights": "US public domain"}, {"territory": "US"},
+    {"access-restricted-item": "true"}, {"private": "true"},
+])
+def test_item_refusals(changes):
+    from ia_metadata import delivery_candidates
+    payload = _delivery()
+    payload["metadata"].update(changes)
+    assert delivery_candidates(payload, "sample-book") == ()
+
+
+def test_absent_license_not_inferred_from_date():
+    from ia_metadata import delivery_candidates
+    payload = _delivery()
+    del payload["metadata"]["licenseurl"]
+    payload["metadata"]["date"] = "1850"
+    assert delivery_candidates(payload, "sample-book") == ()

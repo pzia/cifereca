@@ -1,6 +1,9 @@
 """Pure descriptive parsing for Internet Archive, never an acquisition grant."""
 import re
 from datetime import date
+from hashlib import sha256
+import json
+from urllib.parse import quote
 from unicodedata import category
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
@@ -150,3 +153,65 @@ def edition_evidence(payload, edition, identifier):
             "publishers": strings(payload.get("publishers")),
             "isbn_13": strings(payload.get("isbn_13"), 32),
             "isbn_10": strings(payload.get("isbn_10"), 32)}
+
+
+# Initial, deliberately narrow evidence policy: the source explicitly claims
+# CC0 worldwide. This does not certify uploader authority, file accessibility,
+# absence of DRM or a Core acquisition admission.
+CC0 = "https://creativecommons.org/publicdomain/zero/1.0/"
+_CC0_SPELLINGS = {CC0, CC0.rstrip("/"), CC0.replace("https:", "http:"),
+                  CC0.replace("https:", "http:").rstrip("/")}
+_MAX_FILE = 256 * 1024 * 1024
+
+
+def _cc0_only(record, *, required):
+    for key in ("licenseurl", "rights"):
+        if key not in record:
+            if key == "licenseurl" and required:
+                return False
+            continue
+        value = record[key]
+        if type(value) is not str or value not in _CC0_SPELLINGS:
+            return False
+    # Unknown territorial/access terms are not permissions.
+    return not any(key in record for key in (
+        "rightsstatement", "rightsstatements", "license", "territory",
+        "territories", "access", "access-restrictions", "restricted",
+        "encrypted", "drm"))
+
+
+def delivery_candidates(payload, identifier):
+    """Pure evidence preparation, NOT an AcquisitionOffer or a delivery grant.
+
+    No request, file write, inferred rights, or automatic fallback. Every
+    candidate is bound to the exact metadata item and one exact file. The
+    canonical /download URL is not a storage-server bypass. Until Core can
+    enforce the route and expected bytes, the candidates remain internal.
+    """
+    _, restricted, files = inventory(payload, identifier)
+    metadata = payload["metadata"]
+    if restricted or not _cc0_only(metadata, required=True) or not _cc0_only(payload, required=False):
+        return ()
+    raw_by_name = {single(entry.get("name"), 256): entry for entry in payload["files"]}
+    candidates = []
+    for row in files:
+        entry = raw_by_name[row["name"]]
+        fmt = "epub" if row["format"] == "EPUB" else "pdf"
+        if (row["restricted"] or not row["safe_name"]
+                or not row["name"].lower().endswith("." + fmt)
+                or row["size"] is None or row["size"] > _MAX_FILE
+                or row["sha1"] is None or row["md5"] is None
+                or row["source"] not in ("original", "derivative")
+                or not _cc0_only(entry, required=False)):
+            continue
+        evidence = {
+            "identifier": identifier, "name": row["name"],
+            "format": fmt, "upstream_format": row["format"],
+            "source": row["source"], "size": row["size"],
+            "sha1": row["sha1"], "md5": row["md5"], "declared_license": CC0,
+            "url": "https://archive.org/download/" + identifier + "/" + quote(row["name"], safe=""),
+        }
+        token = sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=True).encode()).hexdigest()
+        candidates.append(dict(evidence, evidence_id=token))
+    return tuple(candidates)
