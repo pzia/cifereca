@@ -67,7 +67,7 @@ def _installed_at(value: Any) -> float | None:
         return None
 
 
-def inspect_plugin_version_history(packages_root: Path, *, now: float) -> dict[str, Any]:
+def inspect_plugin_version_history(packages_root: Path, *, now: float, strict_24h: bool = False) -> dict[str, Any]:
     """Inventory version generations per plugin package, not an apply permit.
 
     Validate the package manifest, updater-generated install receipt, and
@@ -87,7 +87,7 @@ def inspect_plugin_version_history(packages_root: Path, *, now: float) -> dict[s
             "plan": None,
         }
     if not packages_root.exists():
-        plan = plan_retention([], now=now)
+        plan = plan_retention([], now=now, strict_24h=strict_24h)
         return {
             "schema": "cifereca.updater.plugin-retention-inventory/1",
             "safe_to_apply": False,
@@ -179,7 +179,7 @@ def inspect_plugin_version_history(packages_root: Path, *, now: float) -> dict[s
                 installed_at=installed_at,
                 owned_by_updater=receipt_ok,
                 active=pointer_ok and version == active,
-                pinned=not pointer_ok or version in (active, previous),
+                pinned=not pointer_ok or version == active or (not strict_24h and version == previous),
             ))
         if pointer_ok and (
             (active is not None and active not in observed_versions)
@@ -189,7 +189,7 @@ def inspect_plugin_version_history(packages_root: Path, *, now: float) -> dict[s
         if not observed_versions and pointer_ok and (active is not None or previous is not None):
             blockers.add("unresolved_plugin_pointer")
 
-    plan = plan_retention(objects, now=now)
+    plan = plan_retention(objects, now=now, strict_24h=strict_24h)
     return {
         "schema": "cifereca.updater.plugin-retention-inventory/1",
         "safe_to_apply": False,
@@ -256,6 +256,7 @@ def inspect_updater_retention_readonly(
     runtime_root: Path, packages_root: Path, *, now: float,
     backups_root: Path | None = None,
     core_backups_root: Path | None = None,
+    strict_24h: bool = False,
 ) -> dict[str, Any]:
     """One redacted projection for the independently qualified store families.
 
@@ -265,12 +266,12 @@ def inspect_updater_retention_readonly(
     """
     from .updater_retention_inventory import inspect_core_transaction_history
 
-    core = inspect_core_transaction_history(runtime_root, now=now)
-    plugins = inspect_plugin_version_history(packages_root, now=now)
+    core = inspect_core_transaction_history(runtime_root, now=now, strict_24h=strict_24h)
+    plugins = inspect_plugin_version_history(packages_root, now=now, strict_24h=strict_24h)
     from .updater_retention_cross_store import inspect_transaction_plugin_references
     cross_store = inspect_transaction_plugin_references(
         runtime_root, plugins.get("plan"), core_transaction_plan=core.get("plan"),
-        _include_internal_resolved_refs=True,
+        _include_internal_resolved_refs=True, strict_24h=strict_24h,
     )
     # Never return the opaque *set* of referenced version IDs to the CLI:
     # count-only public diagnostics remain unchanged. The pinned versions are
@@ -282,14 +283,15 @@ def inspect_updater_retention_readonly(
     backups = None
     if backups_root is not None:
         from .updater_retention_backups import inspect_dev_updater_backups
-        backups = inspect_dev_updater_backups(backups_root, now=now)
+        backups = inspect_dev_updater_backups(backups_root, now=now, strict_24h=strict_24h)
     core_backups = None
     if core_backups_root is not None:
         from .updater_retention_core_backups import inspect_core_preactivation_backups
-        core_backups = inspect_core_preactivation_backups(core_backups_root, now=now)
+        core_backups = inspect_core_preactivation_backups(core_backups_root, now=now, strict_24h=strict_24h)
     from .updater_retention_staging import inspect_persistent_staging
     staging = inspect_persistent_staging(
         runtime_root, packages_root, core_backups_root=core_backups_root, now=now,
+        strict_24h=strict_24h,
     )
     coverage = set(core["coverage"]) | set(plugins["coverage"]) | set(staging["coverage"])
     blockers = set(core["blockers"]) | set(plugins["blockers"]) | set(staging["blockers"])
@@ -326,4 +328,10 @@ def inspect_updater_retention_readonly(
         "blockers": sorted(blockers | {"partial_store_coverage"}),
         "plans": plans,
         "cross_store_reference_inspection": cross_store,
+        **({"strict_24h_preview": True,
+            "pointer_retirement_implemented": False,
+            "rollback_links_requiring_retirement": core.get("rollback_links_requiring_retirement"),
+            "previous_requires_retirement": core.get("previous_requires_retirement"),
+            "expired_journals_with_unresolved_core_references": core.get("expired_journals_with_unresolved_core_references")}
+           if strict_24h else {}),
     }

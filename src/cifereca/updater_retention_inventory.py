@@ -5,6 +5,7 @@ projection. Under-qualified stores remain out of GC eligibility, not a permit.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import math
 from hashlib import sha256
@@ -16,7 +17,7 @@ import re
 from typing import Any
 
 from . import updater
-from .updater_retention import RetentionObject, plan_retention
+from .updater_retention import WINDOW_SECONDS, RetentionObject, plan_retention
 
 
 _FINAL = {"applied", "rolled_back", "update_failed_restored"}
@@ -114,7 +115,7 @@ def _read_transaction_for_inspection(folder: Path) -> dict[str, Any]:
 _MAX_RELEASE_RECEIPT_BYTES = 64 * 1024
 
 
-def _release_receipt_proof(releases: Path, entry: str) -> tuple[bool, float | None]:
+def _release_receipt_proof(releases: Path, entry: str, *, require_installed_at: bool = False) -> tuple[bool, float | None]:
     """Validate a Core install receipt using anchored, bounded NOFOLLOW reads.
 
     A pathname check alone can be raced between is_file() and read_text().
@@ -154,6 +155,8 @@ def _release_receipt_proof(releases: Path, entry: str) -> tuple[bool, float | No
         return False, None
     stamp = value.get("installed_at")
     if stamp is None:
+        if require_installed_at:
+            return False, None
         # Legacy installed releases predate installed_at. Directory mtime is
         # a conservative fallback, not a provenance proof by itself.
         timestamp = directory_info.st_mtime
@@ -278,7 +281,7 @@ def _release_transaction_pointer(releases: Path, name: str) -> str | None:
     return _name_id("transaction", identity)
 
 
-def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any]:
+def inspect_core_transaction_history(root: Path, *, now: float, strict_24h: bool = False) -> dict[str, Any]:
     """Return a bounded read-only projection; **never** an apply plan.
 
     This B2 tranche inventories releases and transaction envelopes only.
@@ -300,6 +303,11 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
     if transactions.is_symlink():
         blockers.add("unsafe_transactions_root")
 
+    # Strict preview: obsolete rollback edges are distinct from execution
+    # dependencies. The preview never changes a pointer or a journal.
+    expired_journals: dict[str, str] = {}
+    unresolved_journals: set[str] = set()
+    previous_id: str | None = None
     observed: dict[str, str] = {}
     releases_valid = not releases.is_symlink()
     if releases_valid and releases.is_dir():
@@ -318,7 +326,9 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                 release_id = _name_id("release", item.name)
                 observed[item.name] = release_id
                 try:
-                    owned, installed_at = _release_receipt_proof(releases, item.name)
+                    owned, installed_at = _release_receipt_proof(
+                        releases, item.name, require_installed_at=strict_24h,
+                    )
                 except (OSError, ValueError, UnicodeError, OverflowError):
                     owned, installed_at = False, None
                 if not owned:
@@ -352,7 +362,11 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                 or target.is_symlink() or not target.is_dir()):
             blockers.add("unresolved_core_pointer")
         else:
-            pins.add(observed[target.name])
+            identity = observed[target.name]
+            if strict_24h and name == "previous":
+                previous_id = identity
+            else:
+                pins.add(identity)
 
     if not transactions.is_symlink() and transactions.is_dir():
         entries = sorted(transactions.iterdir(), key=lambda p: p.name)
@@ -416,10 +430,21 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                             continue
                         # Ordinary missing references remain fail-closed.
                         references.add(_name_id("missing_core_proof", folder.name + ":" + key))
-                        blockers.add("unresolved_transaction_reference")
+                        unresolved_journals.add(_name_id("transaction", folder.name))
+                        if not strict_24h:
+                            blockers.add("unresolved_transaction_reference")
                     else:
                         references.add(observed[target.name])
                 transaction_id = _name_id("transaction", folder.name)
+                timestamp = _transaction_retention_timestamp(tx)
+                if (strict_24h and state in _FINAL and peer is None
+                        and timestamp is not None and now - timestamp >= WINDOW_SECONDS):
+                    after = updater._path_from_identity(core.get("after"))
+                    # Only a qualified terminal journal bound to this exact
+                    # release can have its rollback edge proposed for expiry.
+                    if (after is not None and after.is_absolute()
+                            and after.parent == releases and after.name in observed):
+                        expired_journals[transaction_id] = observed[after.name]
                 snapshot = folder / "plugins"
                 if snapshot.is_symlink():
                     blockers.add("unsafe_transaction_snapshot")
@@ -444,7 +469,7 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                     object_id=transaction_id,
                     store="transactions", unit="updater",
                     generation=transaction_id,
-                    installed_at=_transaction_retention_timestamp(tx),
+                    installed_at=timestamp,
                     owned_by_updater=True,
                     pinned=state in _UNFINISHED or peer is not None,
                     references=tuple(sorted(references)),
@@ -462,7 +487,35 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
         )
         for o in objects
     ]
-    plan = plan_retention(objects, now=now)
+    expired_edges: dict[str, str] = {}
+    if strict_24h:
+        for index, obj in enumerate(objects):
+            if (obj.store == "core_releases" and obj.owned_by_updater
+                    and obj.installed_at is not None
+                    and now - obj.installed_at >= WINDOW_SECONDS
+                    and len(obj.references) == 1
+                    and expired_journals.get(obj.references[0]) == obj.object_id):
+                expired_edges[obj.object_id] = obj.references[0]
+                objects[index] = replace(obj, references=())
+    plan = plan_retention(objects, now=now, strict_24h=strict_24h)
+    preview = {}
+    if strict_24h:
+        candidates = {row["object_id"] for row in plan["objects"]
+                      if row["decision"] == "candidate"}
+        # An unresolved reference from retained history remains a blocker.
+        # Old candidate journals are counted separately, not silently healed.
+        if unresolved_journals - candidates:
+            blockers.add("unresolved_transaction_reference")
+        preview = {
+            "strict_24h_preview": True,
+            "expired_journals_with_unresolved_core_references": len(unresolved_journals & candidates),
+            "rollback_links_requiring_retirement": sum(
+                release_id not in candidates and journal_id in candidates
+                for release_id, journal_id in expired_edges.items()
+            ),
+            "previous_requires_retirement": previous_id in candidates,
+            "pointer_retirement_implemented": False,
+        }
     return {
         "schema": "cifereca.updater.retention-inventory/1",
         "safe_to_apply": False,
@@ -470,4 +523,5 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
         "pending_stores": list(_PENDING_STORES),
         "blockers": sorted(blockers | set(plan["blockers"])),
         "plan": plan,
+        **preview,
     }

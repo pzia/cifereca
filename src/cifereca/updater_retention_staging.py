@@ -34,6 +34,7 @@ def inspect_persistent_staging(
     runtime_root: Path, package_root: Path, *,
     core_backups_root: Path | None = None,
     now: float,
+    strict_24h: bool = False,
 ) -> dict[str, Any]:
     """Inspect known staging envelopes only; every object remains pinned."""
     objects: list[RetentionObject] = []
@@ -117,7 +118,7 @@ def inspect_persistent_staging(
     else:
         coverage.add("plugin_install_staging")
 
-    plan = plan_retention(objects, now=now)
+    plan = plan_retention(objects, now=now, strict_24h=strict_24h)
     return {
         "schema": "cifereca.updater.staging-inventory/1",
         "safe_to_apply": False,
