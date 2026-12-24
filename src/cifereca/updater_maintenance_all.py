@@ -41,7 +41,9 @@ def _stores(runtime: Path, packages: Path, dev_backups: Path,
          (runtime, packages, core_backups), {}, "candidate_stages"),
     )
     if strict_24h:
-        return tuple((name, executor, args,
+        from .updater_rollback_retirement import rollback_dependency_maintenance
+        return (("rollback_dependencies", rollback_dependency_maintenance,
+                 (runtime, packages), {}, "candidate_rollbacks"),) + tuple((name, executor, args,
                       {**options, **({"strict_24h": True} if name != "staging" else {})}, key)
                      for name, executor, args, options, key in stores)
     return stores
@@ -157,6 +159,8 @@ def maintenance_all(
                     outcome[name] = {
                         "status": "deferred" if result.get("deferred") else "complete",
                         "removed": result["removed"],
+                        **({"retired_rollbacks": result["retired_rollbacks"]}
+                           if "retired_rollbacks" in result else {}),
                     }
                 except (ValueError, OSError, updater.UpdateError):
                     outcome[name] = {"status": "deferred", "removed": 0,

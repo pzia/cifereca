@@ -30,6 +30,8 @@ from .paths import config_dir, data_dir, database_file, state_dir
 from .update_progress import (step, update_phase, update_operation, skip_update_phase,
                               child_progress_receiver, SMOKE_FAILURE_CODES, SMOKE_COUNT_FIELDS)
 from .update_child import run_plugin_child, ChildOutputError
+# Capture the executing interpreter tree before any activation symlink switch.
+from .updater_runtime_use import ensure_reader_lock, LOCK_NAME
 
 PROJECT_NAME = "cifereca"
 PROJECT_DIR_NAME = "cifereca"
@@ -76,6 +78,22 @@ class ReleasePluginSmokeError(UpdateError):
 _UPDATER_THREAD_LOCK = threading.RLock()
 _UPDATER_LOCK_DEPTH = threading.local()
 _UPDATER_INHERITED_LOCK_FD_ENV = "CIFERECA_UPDATER_INHERITED_LOCK_FD"
+_RETENTION_SCOPE = threading.local()
+
+
+@contextmanager
+def _defer_postcommit_retention():
+    previous = getattr(_RETENTION_SCOPE, "deferred", False)
+    _RETENTION_SCOPE.deferred = True
+    try:
+        yield
+    finally:
+        _RETENTION_SCOPE.deferred = previous
+
+
+def _retention_is_deferred() -> bool:
+    return (getattr(_RETENTION_SCOPE, "deferred", False)
+            or getattr(_UPDATER_LOCK_DEPTH, "borrowed", False))
 
 
 @contextmanager
@@ -439,6 +457,12 @@ def _launcher_content(command: str, root: Path) -> str:
         return f'#!/bin/sh\nexec "{target}" "$@"\n'
     python = shlex.quote(str(root / "current" / ".venv" / "bin" / "python"))
     quoted = shlex.quote(str(target))
+    reader = ""
+    if command != "cifereca-update":
+        lock = shlex.quote(str(root / LOCK_NAME))
+        reader = (f"if [ ! -f {lock} ] || [ -L {lock} ]; then exit 75; fi\n"
+                  f"exec 9< {lock} || exit 75\n"
+                  "flock -s -w 30 9 || exit 75\n")
     return (
         "#!/bin/sh\n"
         f"if [ ! -x {python} ] || ! {python} -I -S -c 'pass' >/dev/null 2>&1; then\n"
@@ -449,7 +473,7 @@ def _launcher_content(command: str, root: Path) -> str:
         f'  echo "{command}: active entry point unavailable; use authenticated recovery distribution" >&2\n'
         "  exit 127\n"
         "fi\n"
-        f'exec {quoted} "$@"\n'
+        + reader + f'exec {quoted} "$@"\n'
     )
 
 
@@ -492,6 +516,7 @@ def _write_launchers(root: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     directory = bin_dir()
     directory.mkdir(parents=True, exist_ok=True)
+    ensure_reader_lock(root)
     commands = [*PUBLIC_COMMANDS, PYTHON_COMMAND]
     dev_target = root / "current" / ".venv" / "bin" / DEV_COMMAND
     if _current_retires_dev_launcher(root):
@@ -1900,6 +1925,21 @@ def _restore_release_links(root: Path, old_current: Path | None, old_previous: P
 _ARCHIVE_RECONSTRUCTION_AUTHORITY = object()
 
 
+def _strict_postcommit_cleanup(root: Path) -> dict[str, Any]:
+    """Single production cleanup policy; no user floor or extra configuration."""
+    from .updater_postcommit_retention import postcommit_updater_retention
+    results = postcommit_updater_retention(
+        root, _plugin_packages_root(), state_dir(create=False) / "dev-updates",
+        state_dir(create=False) / "update-backups", strict_24h=True,
+    )
+    release = results.get("releases", {})
+    return {
+        "removed": release.get("removed"),
+        "deferred": int(any(item.get("status") != "complete" for item in results.values())),
+        "other_stores": results,
+    }
+
+
 @_serial_updater_operation
 def install_source(
     source: Path,
@@ -2028,22 +2068,14 @@ def install_source(
     # Finalization is the commit boundary. Cleanup is optional post-commit
     # work: neither an I/O failure nor Ctrl-C here may restore a committed
     # transaction whose historical dependencies may already be collected.
-    try:
-        cleanup_result = step("cleanup", _gc, root, keep)
-    except Exception:
-        cleanup_result = {"removed": None, "deferred": 1, "reason": "cleanup_failed"}
-    from .updater_postcommit_retention import postcommit_updater_retention
-    try:
-        cleanup_result["other_stores"] = postcommit_updater_retention(
-            root,
-            _plugin_packages_root(),
-            state_dir(create=False) / "dev-updates",
-            state_dir(create=False) / "update-backups",
-        )
-    except Exception:
-        cleanup_result["other_stores"] = {
-            "status": "deferred", "removed": None, "reason": "cleanup_failed",
-        }
+    if _retention_is_deferred():
+        skip_update_phase("cleanup")
+        cleanup_result = {"removed": 0, "deferred": 1, "reason": "parent_update_pending"}
+    else:
+        try:
+            cleanup_result = step("cleanup", _strict_postcommit_cleanup, root)
+        except Exception:
+            cleanup_result = {"removed": None, "deferred": 1, "reason": "cleanup_failed"}
     result.update({
         "release": str(release),
         "current": str(_symlink_target(root / "current") or ""),
@@ -2447,7 +2479,7 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
     retained = _releases(root)
     retention = {
         "max_age_hours": RELEASE_RETENTION_SECONDS // 3600,
-        "minimum_generations": MIN_RETAINED_RELEASES,
+        "minimum_generations": 0,
         "retained_generations": len(retained),
         "last_cleanup_at": None,
         "last_removed": None,
@@ -2462,9 +2494,8 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
                 if type(saved.get("removed")) is int:
                     retention["last_removed"] = saved["removed"]
                 if type(saved.get("minimum_generations")) is int:
-                    retention["effective_minimum_generations"] = max(
-                        MIN_RETAINED_RELEASES, saved["minimum_generations"],
-                    )
+                    retention["effective_minimum_generations"] = saved["minimum_generations"]
+                    # Historical receipt is observational; current policy is zero.
         except (OSError, ValueError, UnicodeError):
             pass  # --status must never trigger a repair or full SHA traversal.
     integrity: dict[str, Any] = {"state": "not_requested", "core": "metadata_only"}
@@ -2681,7 +2712,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rollback", action="store_true")
     p.add_argument("--to")
     p.add_argument("--keep", type=int, default=MIN_RETAINED_RELEASES,
-                   help="Plancher de générations conservées (min 2) en plus des 24 h")
+                   help="Option historique dépréciée et ignorée : rétention 24 h sans plancher")
     p.add_argument("--python")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
@@ -2748,7 +2779,7 @@ def main(argv: list[str] | None = None) -> int:
                 install_root(), _plugin_packages_root(),
                 state_dir(create=False) / "dev-updates",
                 state_dir(create=False) / "update-backups",
-                keep=a.keep, apply=a.apply, acknowledge=a.acknowledge,
+                keep=a.keep, apply=a.apply, acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_core_releases:
             if (a.maintenance_all or a.maintenance_staging or a.maintenance_transactions
@@ -2762,7 +2793,7 @@ def main(argv: list[str] | None = None) -> int:
             from .updater_core_release_maintenance import core_release_maintenance
             result = core_release_maintenance(
                 install_root(), keep=a.keep, apply=a.apply,
-                acknowledge=a.acknowledge,
+                acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_staging:
             if (a.maintenance_all or a.maintenance_core_releases or a.maintenance_transactions or a.maintenance_plugins
@@ -2790,7 +2821,7 @@ def main(argv: list[str] | None = None) -> int:
             from .updater_core_backup_maintenance import core_backup_maintenance
             result = core_backup_maintenance(
                 install_root(), state_dir(create=False) / "update-backups",
-                apply=a.apply, acknowledge=a.acknowledge,
+                apply=a.apply, acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_dev_backups:
             if (a.maintenance_all or a.maintenance_core_releases or a.maintenance_staging or a.maintenance_core_backups or a.maintenance_transactions
@@ -2803,7 +2834,7 @@ def main(argv: list[str] | None = None) -> int:
             from .updater_dev_backup_maintenance import dev_backup_maintenance
             result = dev_backup_maintenance(
                 install_root(), state_dir(create=False) / "dev-updates",
-                apply=a.apply, acknowledge=a.acknowledge,
+                apply=a.apply, acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_plugins:
             if (a.maintenance_all or a.maintenance_core_releases or a.maintenance_staging or a.maintenance_core_backups or a.maintenance_dev_backups
@@ -2817,7 +2848,7 @@ def main(argv: list[str] | None = None) -> int:
             from .updater_plugin_maintenance import plugin_history_maintenance
             result = plugin_history_maintenance(
                 install_root(), _plugin_packages_root(), apply=a.apply,
-                acknowledge=a.acknowledge,
+                acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_transactions:
             if (a.maintenance_all or a.maintenance_core_releases or a.maintenance_staging or a.archive or a.github is not None or a.rollback or a.status
@@ -2830,7 +2861,7 @@ def main(argv: list[str] | None = None) -> int:
                 p.error("--maintenance-transactions incompatible avec ces options")
             from .updater_transaction_maintenance import transaction_maintenance
             result = transaction_maintenance(install_root(), apply=a.apply,
-                                             acknowledge=a.acknowledge)
+                                             acknowledge=a.acknowledge, strict_24h=True)
         elif a.retention_inspect or a.retention_plan:
             if (a.archive or a.github is not None or a.rollback or a.status
                     or a.recovery_inspect or a.recovery_reconcile is not None
@@ -2841,7 +2872,7 @@ def main(argv: list[str] | None = None) -> int:
             result = inspect_updater_retention_readonly(
                 install_root(), _plugin_packages_root(), now=time.time(),
                 backups_root=state_dir(create=False) / "dev-updates",
-                core_backups_root=state_dir(create=False) / "update-backups",
+                core_backups_root=state_dir(create=False) / "update-backups", strict_24h=True,
             )
             if a.retention_plan:
                 from .updater_retention_maintenance import retention_maintenance_plan

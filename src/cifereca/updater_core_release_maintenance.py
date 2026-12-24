@@ -5,6 +5,7 @@ post-commit _gc implementation; no parallel release GC algorithm is created.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
@@ -101,8 +102,9 @@ def core_release_maintenance(
         }
     if type(acknowledge) is not str or _SHA.fullmatch(acknowledge) is None:
         raise ValueError("core_release_gc_acknowledgement_required")
+    from .updater_runtime_use import collection_lease
     with updater._exclusive_updater_lock(root):
-        with updater._trusted_package_lease():
+        with updater._trusted_package_lease(), (collection_lease(root, updater._plugin_packages_root()) if strict_24h else nullcontext()):
             names, proof = _plan(root, now=instant, keep=keep, **policy)
             if proof != acknowledge:
                 raise ValueError("core_release_gc_plan_changed")

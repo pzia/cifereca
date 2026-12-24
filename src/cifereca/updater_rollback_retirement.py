@@ -247,7 +247,8 @@ def retire_expired_plugin_rollback_links(root: Path, packages: Path, *, now: flo
             return {"retired_links": retired}
 
 
-def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: float) -> dict:
+def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: float,
+                                          apply: bool = True, acknowledge: str | None = None) -> dict:
     """Expire a recent *terminal* rollback if an inactive dependency has aged.
 
     A new update must not renew old deployment trees for another 24 hours.
@@ -255,6 +256,7 @@ def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: fl
     the existing atomic receipt writer and the exact updater/package leases.
     No tree is deleted here; the normal executors re-plan after this receipt.
     """
+    from contextlib import nullcontext
     from .core.plugin_package_mutation_lock import package_mutation_lease
     root, packages = Path(root), Path(packages)
     if (type(now) not in (int, float) or not math.isfinite(now)
@@ -262,8 +264,8 @@ def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: fl
             or any(p.is_symlink() for path in (root, packages)
                    for p in (path, *path.parents))):
         raise ValueError("rollback_dependency_expiry_unsafe_root")
-    with updater._exclusive_updater_lock(root):
-        with package_mutation_lease(packages):
+    with (updater._exclusive_updater_lock(root) if apply else nullcontext()):
+        with (package_mutation_lease(packages) if apply else nullcontext()):
             core = inspect_core_transaction_history(root, now=now, strict_24h=True)
             plan = core.get("plan")
             if type(plan) is not dict or set(core["blockers"]) - _ALLOWED:
@@ -346,9 +348,44 @@ def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: fl
                 if len((json.dumps(updated, sort_keys=True) + "\n").encode()) > 32 * 1024 * 1024:
                     raise ValueError("rollback_dependency_expiry_receipt_too_large")
                 pending.append((folder, marker))
+            evidence = [(folder.name, marker["original_sha256"], marker["dependency_installed_at"])
+                        for folder, marker in pending]
+            digest = sha256(json.dumps([str(root), str(packages), evidence],
+                                       separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+            if not apply:
+                return {"mode": "plan", "candidate_rollbacks": len(pending),
+                        "acknowledgement_sha256": digest, "safe_to_apply": False}
+            if acknowledge is not None and digest != acknowledge:
+                raise ValueError("rollback_dependency_expiry_plan_changed")
             for folder, marker in pending:
                 tx = _read_transaction_for_inspection(folder)
                 updated = {**tx, "rollback_expired": marker}
                 _rollback_expiration(updated)
                 _replace_pointer(folder, tx, updated, name="transaction.json", limit=32 * 1024 * 1024)
             return {"retired_rollbacks": len(pending)}
+
+
+def rollback_dependency_maintenance(root: Path, packages: Path, *,
+                                    now: float | None = None, apply: bool = False,
+                                    acknowledge: str | None = None) -> dict:
+    """Explicit plan/apply phase before physical collection, no new GC writer."""
+    import re
+    import time
+    root, packages = Path(root), Path(packages)
+    instant = time.time() if now is None else now
+    if apply and (type(acknowledge) is not str or re.fullmatch(r"[a-f0-9]{64}", acknowledge) is None):
+        raise ValueError("rollback_dependency_expiry_acknowledgement_required")
+    if not root.exists() and not root.is_symlink():
+        digest = sha256(json.dumps([str(root), str(packages), []],
+                                   separators=(",", ":")).encode()).hexdigest()
+        if not apply:
+            return {"mode": "plan", "candidate_rollbacks": 0,
+                    "acknowledgement_sha256": digest, "safe_to_apply": False}
+        if digest != acknowledge:
+            raise ValueError("rollback_dependency_expiry_plan_changed")
+        return {"mode": "apply", "removed": 0, "retired_rollbacks": 0}
+    result = expire_terminal_rollback_dependencies(root, packages, now=instant,
+                                                    apply=apply, acknowledge=acknowledge)
+    if apply:
+        return {"mode": "apply", "removed": 0, **result}
+    return result

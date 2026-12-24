@@ -1087,7 +1087,6 @@ def test_retiring_dev_launcher_preserves_nonmanaged_entries(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_postcommit_cleanup_cannot_restore_committed_update(tmp_path, monkeypatch, interrupt):
-    from cifereca import updater_postcommit_retention
     root, old, packages, baseline = _transactional_update_fixture(tmp_path, monkeypatch)
     before = updater._symlink_target(root / "current")
     source = _release_with_plugin_manifest(tmp_path / "postcommit-source", "3.0.0")
@@ -1097,8 +1096,7 @@ def test_postcommit_cleanup_cannot_restore_committed_update(tmp_path, monkeypatc
             raise KeyboardInterrupt()
         raise OSError("cleanup unavailable")
 
-    monkeypatch.setattr(updater, "_gc", fail_cleanup)
-    monkeypatch.setattr(updater_postcommit_retention, "postcommit_updater_retention", lambda *a, **k: {})
+    monkeypatch.setattr(updater, "_strict_postcommit_cleanup", fail_cleanup)
     if interrupt:
         with pytest.raises(KeyboardInterrupt):
             updater.install_source(source)
@@ -1110,3 +1108,15 @@ def test_postcommit_cleanup_cannot_restore_committed_update(tmp_path, monkeypatc
     current = updater._symlink_target(root / "current")
     assert current != before and current.name.startswith("3.0.0-")
     assert updater._transaction_for_release(root, current)[1]["state"] == "applied"
+
+
+def test_outer_update_defers_inner_cleanup(tmp_path, monkeypatch):
+    root, old, packages, baseline = _transactional_update_fixture(tmp_path, monkeypatch)
+    source = _release_with_plugin_manifest(tmp_path / "nested-source", "3.0.0")
+    monkeypatch.setattr(updater, "_strict_postcommit_cleanup",
+                        lambda *a: pytest.fail("cleanup before parent commit"))
+    with updater._defer_postcommit_retention():
+        result = updater.install_source(source)
+        assert result["cleanup"]["reason"] == "parent_update_pending"
+    assert not updater._retention_is_deferred()
+    assert updater._transaction_for_release(root, updater._symlink_target(root / "current"))[1]["state"] == "applied"

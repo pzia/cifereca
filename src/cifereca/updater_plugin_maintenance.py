@@ -6,6 +6,7 @@ package, user files, or a plugin installation scratch directory.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
@@ -234,8 +235,9 @@ def plugin_history_maintenance(
     if type(acknowledge) is not str or _HEX.fullmatch(acknowledge) is None:
         raise ValueError("plugin_gc_acknowledgement_required")
     from .core.plugin_package_mutation_lock import package_mutation_lease
+    from .updater_runtime_use import collection_lease
     with updater._exclusive_updater_lock(runtime):
-        with (package_mutation_lease(packages) if strict_24h else updater._trusted_package_lease()):
+        with (package_mutation_lease(packages) if strict_24h else updater._trusted_package_lease()), (collection_lease(runtime, packages) if strict_24h else nullcontext()):
             entries, proof = _plan(runtime, packages, now=instant, **policy)
             if proof != acknowledge:
                 raise ValueError("plugin_gc_plan_changed")

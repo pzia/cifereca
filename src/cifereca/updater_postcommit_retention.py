@@ -46,16 +46,6 @@ def postcommit_updater_retention(
         engines = tuple((name, executor, args, {}, key)
                         for name, executor, args, key in stores)
     results: dict[str, dict[str, Any]] = {}
-    if strict_24h and runtime_root.is_dir():
-        from .updater_rollback_retirement import expire_terminal_rollback_dependencies
-        import time
-        try:
-            result = expire_terminal_rollback_dependencies(
-                runtime_root, package_root, now=time.time() if now is None else now)
-            results["rollback_dependencies"] = {"status": "complete", "removed": 0, **result}
-        except (ValueError, OSError, RuntimeError):
-            results["rollback_dependencies"] = {"status": "deferred", "removed": 0,
-                                                 "reason": "rollback_dependency_expiry_unqualified"}
     for store, executor, args, options, candidate_key in engines:
         try:
             kwargs = {**options, **({} if now is None else {"now": now})}
@@ -75,6 +65,8 @@ def postcommit_updater_retention(
             results[store] = {
                 "status": "deferred" if completed.get("deferred") else "complete",
                 "removed": completed["removed"],
+                **({"retired_rollbacks": completed["retired_rollbacks"]}
+                   if "retired_rollbacks" in completed else {}),
             }
         except Exception as exc:
             # A post-success maintenance failure is a deferred cleanup,
