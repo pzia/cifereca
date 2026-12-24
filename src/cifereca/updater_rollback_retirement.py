@@ -7,7 +7,9 @@ Not wired to production maintenance until the executor cutover is received.
 """
 from __future__ import annotations
 
+from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -16,12 +18,12 @@ from uuid import uuid4
 from . import updater
 from .updater_retention import WINDOW_SECONDS
 from .updater_retention_plugins import (
-    MAX_METADATA_BYTES, _identity as plugin_identity, _read_json_nofollow,
+    MAX_METADATA_BYTES, _identity as plugin_identity, _read_json_nofollow, _installed_at,
     _overlay_attested_transaction_pins, inspect_plugin_version_history,
 )
-from .updater_retention_cross_store import inspect_transaction_plugin_references
+from .updater_retention_cross_store import inspect_transaction_plugin_references, _version_refs
 from .updater_retention_inventory import (
-    _FINAL, _name_id, _read_transaction_for_inspection,
+    _FINAL, _name_id, _read_transaction_for_inspection, _rollback_expiration,
     _release_receipt_proof, _release_transaction_record,
     _transaction_retention_timestamp, inspect_core_transaction_history,
 )
@@ -145,7 +147,7 @@ def retire_expired_core_rollback_links(root: Path, *, now: float) -> dict:
                     and current is not None and previous is not None
                     and _name_id("release", previous.name) in candidates):
                 record = _release_transaction_record(releases, current.name)
-                if record is not None and record["schema"] == 2:
+                if record is not None and updater._release_rollback_expired(root, current):
                     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY |
                                  getattr(os, "O_NOFOLLOW", 0))
                     try:
@@ -173,7 +175,7 @@ def retained_transaction_packages(root: Path, plan: dict) -> set[str]:
                     or decision not in ("retain", "candidate")
                     or tx.get("state") not in _FINAL | {"runtime_reconstructed"}):
                 raise ValueError("plugin_rollback_retirement_transaction_unqualified")
-            if decision == "retain":
+            if decision == "retain" and not _rollback_expiration(tx):
                 protected_packages.update(tx["packages"])
     return protected_packages
 
@@ -242,3 +244,99 @@ def retire_expired_plugin_rollback_links(root: Path, packages: Path, *, now: flo
                 }, name="current.json", limit=MAX_METADATA_BYTES)
                 retired += 1
             return {"retired_links": retired}
+
+
+def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: float) -> dict:
+    """Expire a recent *terminal* rollback if an inactive dependency has aged.
+
+    A new update must not renew old deployment trees for another 24 hours.
+    Preserve the recent journal/snapshot and all original evidence. Reuse
+    the existing atomic receipt writer and the exact updater/package leases.
+    No tree is deleted here; the normal executors re-plan after this receipt.
+    """
+    from .core.plugin_package_mutation_lock import package_mutation_lease
+    root, packages = Path(root), Path(packages)
+    if (type(now) not in (int, float) or not math.isfinite(now)
+            or not root.is_dir()
+            or any(p.is_symlink() for path in (root, packages)
+                   for p in (path, *path.parents))):
+        raise ValueError("rollback_dependency_expiry_unsafe_root")
+    with updater._exclusive_updater_lock(root):
+        with package_mutation_lease(packages):
+            core = inspect_core_transaction_history(root, now=now, strict_24h=True)
+            plan = core.get("plan")
+            if type(plan) is not dict or set(core["blockers"]) - _ALLOWED:
+                raise ValueError("rollback_dependency_expiry_core_unqualified")
+            protected = updater._symlink_target(root / "current")
+            releases = root / "releases"
+            old_core = {}
+            if releases.is_dir():
+                for release in releases.iterdir():
+                    if release == protected:
+                        continue
+                    try:
+                        owned, stamp = _release_receipt_proof(
+                            releases, release.name, require_installed_at=True)
+                    except (OSError, ValueError, UnicodeError, OverflowError):
+                        continue
+                    if owned and stamp is not None and now - stamp >= WINDOW_SECONDS:
+                        old_core[release] = stamp
+            plugin = inspect_plugin_version_history(packages, now=now, strict_24h=True)
+            if set(plugin["blockers"]) - {
+                "cross_store_references_unqualified", "inventory_only_no_gc_implementation",
+                "plugin_version_ownership_unqualified",
+            }:
+                raise ValueError("rollback_dependency_expiry_plugin_unqualified")
+            cross = inspect_transaction_plugin_references(
+                root, plugin["plan"], core_transaction_plan=plan, strict_24h=True)
+            if cross.get("retention_edges_qualified") is not True:
+                raise ValueError("rollback_dependency_expiry_references_unqualified")
+            candidates = {row["object_id"] for row in plugin["plan"]["objects"]
+                          if row["decision"] == "candidate" and not row["reasons"]}
+            old_plugins = {}
+            if packages.is_dir():
+                for package in packages.iterdir():
+                    for version in package.iterdir():
+                        identity = plugin_identity("plugin_version", package.name + "\0" + version.name)
+                        if identity not in candidates:
+                            continue
+                        stamp = _installed_at(_read_json_nofollow(
+                            version / ".cifereca-install.json").get("installed_at"))
+                        if stamp is None or now - stamp < WINDOW_SECONDS:
+                            raise ValueError("rollback_dependency_expiry_evidence_changed")
+                        old_plugins[identity] = stamp
+            # Validate the complete set of ordinary terminal journals before
+            # writing any receipt. Incomplete operations remain untouched.
+            pending = []
+            transactions = root / "transactions"
+            for folder in sorted(transactions.iterdir()) if transactions.is_dir() else ():
+                tx = _read_transaction_for_inspection(folder)
+                if (tx.get("id") != folder.name
+                        or tx.get("state") not in _FINAL | {"runtime_reconstructed"}):
+                    raise ValueError("rollback_dependency_expiry_transaction_in_progress")
+                if (_rollback_expiration(tx) or tx.get("state") not in _FINAL
+                        or "runtime_reconstruction" in tx or "runtime_reconstruction_receipt" in tx
+                        or "reconciliation" in tx):
+                    continue
+                stamp = _transaction_retention_timestamp(tx)
+                if stamp is None or not 0 <= now - stamp < WINDOW_SECONDS:
+                    continue
+                dates = [old_core[path] for key in ("before_current", "before_previous", "after")
+                         if (path := updater._path_from_identity(tx["core"].get(key))) in old_core]
+                dates.extend(old_plugins[identity] for identity in _version_refs(tx) & old_plugins.keys())
+                if not dates:
+                    continue
+                marker = {
+                    "schema": 1, "reason": "dependency_age", "expired_at": now,
+                    "dependency_installed_at": min(dates),
+                    "original_sha256": sha256(json.dumps(
+                        tx, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest(),
+                }
+                updated = {**tx, "rollback_expired": marker}
+                _rollback_expiration(updated)
+                if len((json.dumps(updated, sort_keys=True) + "\n").encode()) > 32 * 1024 * 1024:
+                    raise ValueError("rollback_dependency_expiry_receipt_too_large")
+                pending.append((folder, tx, updated))
+            for folder, tx, updated in pending:
+                _replace_pointer(folder, tx, updated, name="transaction.json", limit=32 * 1024 * 1024)
+            return {"retired_rollbacks": len(pending)}

@@ -76,6 +76,37 @@ def _transaction_retention_timestamp(tx: dict[str, Any]) -> float | None:
     return updated
 
 
+def _rollback_expiration(tx: dict[str, Any]) -> bool:
+    """A terminal journal may retain its metadata without retaining rollback bytes.
+
+    The receipt binds the entire original journal, preserves its original
+    timestamps, and witnesses the age of an already qualified dependency.
+    An invalid receipt is not a missing receipt: readers must fail closed.
+    """
+    if "rollback_expired" not in tx:
+        return False
+    marker = tx["rollback_expired"]
+    finalized = _transaction_retention_timestamp(tx)
+    if (type(marker) is not dict or set(marker) != {
+            "schema", "reason", "expired_at", "dependency_installed_at", "original_sha256"}
+            or type(marker["schema"]) is not int or marker["schema"] != 1
+            or marker["reason"] != "dependency_age"
+            or tx.get("state") not in _FINAL
+            or "runtime_reconstruction" in tx or "runtime_reconstruction_receipt" in tx
+            or "reconciliation" in tx or finalized is None
+            or any(type(marker[k]) not in (int, float) or not math.isfinite(marker[k])
+                   for k in ("expired_at", "dependency_installed_at"))
+            or marker["expired_at"] < finalized
+            or marker["expired_at"] - marker["dependency_installed_at"] < WINDOW_SECONDS):
+        raise ValueError("invalid_transaction_rollback_expiration")
+    original = {key: value for key, value in tx.items() if key != "rollback_expired"}
+    digest = sha256(json.dumps(original, sort_keys=True, separators=(",", ":"),
+                               allow_nan=False).encode()).hexdigest()
+    if marker["original_sha256"] != digest:
+        raise ValueError("invalid_transaction_rollback_expiration")
+    return True
+
+
 def _read_transaction_for_inspection(folder: Path) -> dict[str, Any]:
     """Anchor each directory/receipt to a NOFOLLOW descriptor before reading.
 
@@ -109,6 +140,7 @@ def _read_transaction_for_inspection(folder: Path) -> dict[str, Any]:
     value = json.loads(raw.decode("utf-8"))
     if type(value) is not dict or value.get("schema") != updater.TRANSACTION_SCHEMA:
         raise ValueError("unqualified_journal")
+    _rollback_expiration(value)
     return value
 
 
@@ -428,7 +460,8 @@ def inspect_core_transaction_history(root: Path, *, now: float, strict_24h: bool
                 references: set[str] = set()
                 if peer is not None:
                     references.add(_name_id("transaction", peer))
-                for key in ("before_current", "before_previous", "after"):
+                rollback_expired = _rollback_expiration(tx)
+                for key in (() if rollback_expired else ("before_current", "before_previous", "after")):
                     value = core.get(key)
                     if value is None:
                         continue
@@ -478,7 +511,7 @@ def inspect_core_transaction_history(root: Path, *, now: float, strict_24h: bool
                         references=(transaction_id,),
                     ))
                     references.add(snapshot_id)
-                elif any(type(v) is dict and type(v.get("before")) is dict
+                elif not rollback_expired and any(type(v) is dict and type(v.get("before")) is dict
                          and v["before"].get("exists") for v in packages.values()):
                     missing_snapshots.add(transaction_id)
                     if not strict_24h:

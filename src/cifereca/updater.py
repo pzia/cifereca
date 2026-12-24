@@ -1152,6 +1152,22 @@ def _smoke_restored_plugins(release: Path, transaction: dict[str, Any]) -> dict[
     return {"plugin_count": len(rows), "managed_packages": sorted(package_ids)}
 
 
+def _release_rollback_expired(root: Path, release: Path) -> bool:
+    from .updater_retention_inventory import _release_transaction_record, _rollback_expiration
+    try:
+        record = _release_transaction_record(root / "releases", release.name)
+        if record is None:
+            return False
+        if record["schema"] == 2:
+            return True
+        tx = _read_transaction(_transaction_path(root, record["id"]))
+        if tx.get("id") != record["id"]:
+            raise ValueError("transaction_identity_mismatch")
+        return _rollback_expiration(tx)
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise UpdateError("Rollback refusé : preuve transactionnelle invalide") from exc
+
+
 def _transaction_for_release(root: Path, release: Path) -> tuple[Path, dict[str, Any]] | None:
     from .updater_retention_inventory import _release_transaction_record
     try:
@@ -1165,6 +1181,12 @@ def _transaction_for_release(root: Path, release: Path) -> tuple[Path, dict[str,
     transaction = _read_transaction(path)
     if transaction.get("id") != transaction_id:
         raise UpdateError(f"Identité de transaction incohérente pour {release.name}")
+    from .updater_retention_inventory import _rollback_expiration
+    try:
+        if _rollback_expiration(transaction):
+            return None
+    except ValueError as exc:
+        raise UpdateError("Rollback refusé : preuve transactionnelle invalide") from exc
     return path, transaction
 
 
@@ -1210,6 +1232,9 @@ def _verify_restored_transaction_state(root: Path, transaction: dict[str, Any]) 
 @_serial_package_snapshot_operation
 def _complete_transaction_restore(root: Path, path: Path, transaction: dict[str, Any], state: str) -> None:
     """Idempotently complete a failed update or an interrupted voluntary rollback."""
+    from .updater_retention_inventory import _rollback_expiration
+    if _rollback_expiration(transaction):
+        raise UpdateError("Rollback indisponible : historique expiré (24 h)")
     # Discard stale proofs before a new restoration attempt. The original
     # transaction identities and snapshots remain unchanged.
     proof = {"structure": "not_verified", "core": "not_run", "plugins": "not_run"}
@@ -2357,12 +2382,15 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
     current = _symlink_target(root / "current")
     previous = _symlink_target(root / "previous")
     current_transaction: dict[str, Any] | None = None
+    rollback_expired = False
     package_errors = 0
     compared = 0
     differences = 0
     files_hashed = 0
     if current and current.is_dir():
         linked = _transaction_for_release(root, current)
+        if linked is None:
+            rollback_expired = _release_rollback_expired(root, current)
         if linked:
             path, transaction = linked
             packages: dict[str, Any] = {}
@@ -2459,7 +2487,8 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
         "previous": str(previous or "") or None,
         "core_current": _core_identity(current),
         "core_previous": _core_identity(previous),
-        "rollback_candidate_present": bool(previous and previous.is_dir()),
+        "rollback_candidate_present": bool(previous and previous.is_dir() and not rollback_expired),
+        **({"rollback_expired": True} if rollback_expired else {}),
         "releases": [str(x) for x in retained],
         "release_retention": retention,
         "launchers": {x: str(bin_dir() / x) for x in (*PUBLIC_COMMANDS, PYTHON_COMMAND)},
@@ -2482,14 +2511,8 @@ def rollback(to: str | None = None) -> dict[str, Any]:
             "recovered_transactions": recovered,
         }
     current = _symlink_target(root / "current")
-    if current and current.is_dir():
-        from .updater_retention_inventory import _release_transaction_record
-        try:
-            record = _release_transaction_record(root / "releases", current.name)
-        except (OSError, ValueError, UnicodeError) as exc:
-            raise UpdateError("Rollback refusé : preuve transactionnelle invalide") from exc
-        if record is not None and record["schema"] == 2:
-            raise UpdateError("Rollback indisponible : historique expiré (24 h)")
+    if current and current.is_dir() and _release_rollback_expired(root, current):
+        raise UpdateError("Rollback indisponible : historique expiré (24 h)")
     candidates = _releases(root)
     target: Path | None = None
     if to:
