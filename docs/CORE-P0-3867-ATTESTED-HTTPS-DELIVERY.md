@@ -58,7 +58,9 @@ collision. Ce contrat ne certifie pas la licence, l'autorité du
 déclarant, ni la sélection/consentement métier : le provider et
 l'orchestration B doivent encore attester la liaison d'offre. Les hashes
 SHA1/MD5 sont des contrôles d'intégrité déclarés, pas des signatures.
-L'inspection EPUB stricte est appliquée ; la politique historique
-d'inspection PDF ne certifie pas l'absence de chiffrement, donc aucune
-nouvelle offre PDF ne doit en déduire une preuve DRM. Le mode opt-in
+L'inspection EPUB stricte est appliquée. En mode opt-in, une protection
+inconnue est refusée avant publication ; l'inspection PDF historique
+ne certifie pas l'absence de chiffrement, donc la publication PDF est
+délibérément refusée dans cette tranche jusqu'à une preuve qualifiée.
+Les consommateurs PDF historiques ne changent pas. Le mode opt-in
 ne doit être utilisé par un fournisseur qu'après réception complète.

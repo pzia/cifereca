@@ -3,6 +3,7 @@
 Trusted, cooperating plugins. The caller supplies an existing parent. Even
 overwrite=True never replaces a file. Return an absolute path on success.
 """
+from collections.abc import Mapping
 from contextlib import contextmanager, ExitStack
 from hashlib import file_digest, sha256, sha1, md5
 import re
@@ -160,7 +161,7 @@ def _attested_policy(source, limit):
     except (ValueError, TypeError) as exc:
         raise ProviderConfigurationError("http_attested_route_invalid") from exc
     headers = source.get("headers") or {}
-    _require(isinstance(headers, dict) and all(
+    _require(isinstance(headers, Mapping) and all(
         type(k) is str and k.lower() in {"accept", "accept-language", "user-agent"}
         and type(v) is str for k, v in headers.items()), "http_attested_headers_invalid")
     return True
@@ -314,16 +315,16 @@ def deliver(library, request, source, proof):
 def _deliver(library, request, source, manager, admission=None, capabilities=_CAPS):
     limit = source.get("max_bytes", _LIMIT)
     _require(type(limit) is int and 0 < limit <= _LIMIT, "http_limit_invalid")
-    attested = _attested_policy(source, limit)
-    if attested:
-        _require(admission is not None and admission.activation is not None,
-                 "http_attested_admission_required")
-        capabilities = set(capabilities) | {_ATTESTED_CAP}
     expected = str(request.get("format") or source.get("expected_format") or "").casefold()
     _require(not source.get("expected_format") or str(source["expected_format"]).casefold() == expected,
              "http_format_conflict")
     frozen = _freeze(dict(source, headers=dict(source.get("headers") or {}),
                           expected_format=expected, max_bytes=limit))
+    attested = _attested_policy(frozen, limit)
+    if attested:
+        _require(admission is not None and admission.activation is not None,
+                 "http_attested_admission_required")
+        capabilities = set(capabilities) | {_ATTESTED_CAP}
     path = Path(request.get("destination") or "")
     _require(path.name and ".." not in path.parts and "\x00" not in str(path), "http_destination_invalid")
     path = path.absolute()
@@ -374,6 +375,9 @@ def _deliver(library, request, source, manager, admission=None, capabilities=_CA
         _require(inspected.valid and inspected.media_format in {"pdf", "epub"}, "http_artifact_invalid")
         if inspected.protected is True:
             raise AttentionRequired("Artefact HTTP protégé.", code="http_artifact_protected")
+        if attested and inspected.protected is not False:
+            raise AttentionRequired("Protection de l’artefact HTTP non qualifiée.",
+                                    code="http_artifact_protection_unknown")
         digest = (_attested_digest(payload, stamp, frozen, current)
                   if attested else _digest(payload))
         if existing is not None:

@@ -276,7 +276,7 @@ def test_retired_transport_during_request(core, tmp_path, provider):
         assert not core.storage.placements() and not core.storage.artifacts()
 
 
-@pytest.mark.parametrize("outcome", ["ok", "size", "sha1", "md5", "redirect", "revoke", "collision"])
+@pytest.mark.parametrize("outcome", ["ok", "size", "sha1", "md5", "redirect", "revoke", "collision", "pdf_unknown"])
 def test_attested_public_broker_uses_selected_transport_and_verifies_before_publication(
     core, tmp_path, monkeypatch, outcome,
 ):
@@ -287,6 +287,8 @@ def test_attested_public_broker_uses_selected_transport_and_verifies_before_publ
     install(core, ORIGINAL, original=True)
     session = session_for(core, "gutenberg")
     content = epub()
+    if outcome == "pdf_unknown":
+        content = b"%PDF-1.4\n%%EOF"
     first, final = "https://books.example/get", "https://cdn.example/book.epub"
     source = {
         "url": first, "redirect_policy": "attested_https",
@@ -297,6 +299,9 @@ def test_attested_public_broker_uses_selected_transport_and_verifies_before_publ
         "headers": {"Accept": "application/epub+zip"},
     }
     destination = tmp_path / "selected.epub"
+    if outcome == "pdf_unknown":
+        source["expected_format"] = "pdf"
+        destination = tmp_path / "selected.pdf"
     if outcome == "size":
         source["expected_size"] += 1
     elif outcome == "sha1":
@@ -326,8 +331,8 @@ def test_attested_public_broker_uses_selected_transport_and_verifies_before_publ
             assert fetch(source, destination) == destination
             assert destination.read_bytes() == content
         else:
-            from cifereca.plugin_api import Conflict
-            with pytest.raises((ValueError, ProviderConfigurationError, Conflict)):
+            from cifereca.plugin_api import Conflict, AttentionRequired
+            with pytest.raises((ValueError, ProviderConfigurationError, Conflict, AttentionRequired)):
                 fetch(source, destination)
             if outcome == "collision":
                 assert destination.read_bytes() == b"existing"

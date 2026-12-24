@@ -298,6 +298,11 @@ class HttpTransport:
             timeout=timeout, max_bytes=size, max_redirects=min(redirects, 8),
             allowed_urls=tuple(allowed),
         )
+        allowed_types = source.get("allowed_content_types")
+        if allowed_types and receipt.content_type not in allowed_types:
+            # The target is a private broker stage, not a final placement;
+            # its owner cleans it on refusal. Never retry another URL.
+            raise UnsupportedOperation("transport.http: content-type attesté refusé")
         return receipt.path
 
     def close(self) -> None:
