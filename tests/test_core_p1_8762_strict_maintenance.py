@@ -18,6 +18,10 @@ def stores(tmp_path, monkeypatch):
     packages.mkdir()
     monkeypatch.setattr(updater, "_trusted_package_lease", nullcontext)
     monkeypatch.setattr(updater, "_plugin_packages_root", lambda: packages)
+    # The real kernel reader lease is exercised here; process observation
+    # has its own process-based tests, not unrelated CI worker dependencies.
+    from cifereca import updater_runtime_use
+    monkeypatch.setattr(updater_runtime_use, "_legacy_reader_present", lambda *a: False)
     return runtime, packages, dev, core
 
 
@@ -191,3 +195,24 @@ def test_legacy_previous_expiry_fences_both_fallbacks(stores, monkeypatch):
     assert execute(core_release_maintenance, runtime)["removed"] == 1
     assert not old.exists() and not (runtime / "previous").exists()
     assert (runtime / "current").resolve() == current
+
+
+def test_dependency_maintenance_plan_is_readonly_and_binds_journal(stores):
+    from cifereca.updater_rollback_retirement import rollback_dependency_maintenance
+    from tests.test_core_p1_8762_retention_inventory import snapshot
+    runtime, packages, _, _ = stores
+    current = release(runtime, "current-tree", 60, tx="tx-live")
+    old = release(runtime, "previous-tree", 3 * DAY)
+    (runtime / "current").symlink_to(current)
+    journal = transaction(runtime, "tx-live", 60, current, before=old)
+    before = snapshot(runtime)
+    plan = rollback_dependency_maintenance(runtime, packages, now=NOW)
+    assert plan["candidate_rollbacks"] == 1 and snapshot(runtime) == before
+    with pytest.raises(ValueError, match="plan_changed"):
+        rollback_dependency_maintenance(runtime, packages, now=NOW, apply=True,
+                                        acknowledge="0" * 64)
+    assert b"rollback_expired" not in (journal / "transaction.json").read_bytes()
+    result = rollback_dependency_maintenance(runtime, packages, now=NOW, apply=True,
+                                             acknowledge=plan["acknowledgement_sha256"])
+    assert result["retired_rollbacks"] == 1
+    assert updater._release_rollback_expired(runtime, current)

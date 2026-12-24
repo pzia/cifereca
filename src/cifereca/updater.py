@@ -457,6 +457,10 @@ def _launcher_content(command: str, root: Path) -> str:
         return f'#!/bin/sh\nexec "{target}" "$@"\n'
     python = shlex.quote(str(root / "current" / ".venv" / "bin" / "python"))
     quoted = shlex.quote(str(target))
+    startup = ""
+    if command == "cifereca":
+        hook = shlex.quote("from cifereca.updater import _startup_retention; _startup_retention()")
+        startup = f'if [ "$#" -eq 0 ]; then {python} -I -c {hook} >/dev/null 2>&1 || :; fi\n'
     reader = ""
     if command != "cifereca-update":
         lock = shlex.quote(str(root / LOCK_NAME))
@@ -473,7 +477,7 @@ def _launcher_content(command: str, root: Path) -> str:
         f'  echo "{command}: active entry point unavailable; use authenticated recovery distribution" >&2\n'
         "  exit 127\n"
         "fi\n"
-        + reader + f'exec {quoted} "$@"\n'
+        + startup + reader + f'exec {quoted} "$@"\n'
     )
 
 
@@ -1940,6 +1944,57 @@ def _strict_postcommit_cleanup(root: Path) -> dict[str, Any]:
     }
 
 
+_STARTUP_RETENTION_FILE = ".cifereca-retention-attempt.json"
+_STARTUP_RETENTION_INTERVAL = 15 * 60
+
+
+def _startup_retention() -> dict[str, Any]:
+    """Bounded-frequency maintenance on a normal managed GUI launch.
+
+    No timer/service/configuration and no write from status or dry-run.
+    A busy reader/updater never prevents GUI startup; retry on a later launch.
+    """
+    from .updater_runtime_use import _SELF_PREFIX
+    root = install_root()
+    if not _SELF_PREFIX.is_relative_to(root / "releases") or not (root / "current").is_symlink():
+        return {"status": "not_managed"}
+    receipt = root / _STARTUP_RETENTION_FILE
+    try:
+        with _exclusive_updater_lock(root):
+            now = time.time()
+            from .updater_retention_plugins import _read_json_nofollow
+            try:
+                saved = _read_json_nofollow(receipt)
+            except FileNotFoundError:
+                saved = {}
+            except (OSError, ValueError, UnicodeError):
+                return {"status": "deferred", "reason": "retention_attempt_receipt_invalid"}
+            last = saved.get("attempted_at")
+            if type(last) in (int, float) and 0 <= now - last < _STARTUP_RETENTION_INTERVAL:
+                return {"status": "not_due"}
+            result = _strict_postcommit_cleanup(root)
+            record = {"schema": 1, "attempted_at": now, "result": result}
+            # Private exclusive temp; do not follow a pre-existing temp link.
+            fd, name = tempfile.mkstemp(prefix=".retention-attempt-", dir=root)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(record, stream, sort_keys=True, allow_nan=False)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(name, receipt)
+                directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                Path(name).unlink(missing_ok=True)
+            return result
+    except Exception:
+        return {"status": "deferred", "reason": "startup_retention_unavailable"}
+
+
 @_serial_updater_operation
 def install_source(
     source: Path,
@@ -2498,6 +2553,18 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
                     # Historical receipt is observational; current policy is zero.
         except (OSError, ValueError, UnicodeError):
             pass  # --status must never trigger a repair or full SHA traversal.
+    attempt = root / _STARTUP_RETENTION_FILE
+    try:
+        from .updater_retention_plugins import _read_json_nofollow
+        saved_attempt = _read_json_nofollow(attempt)
+        last = saved_attempt.get("attempted_at")
+        if saved_attempt.get("schema") == 1 and type(last) in (int, float):
+            retention["last_startup_attempt_at"] = last
+            result = saved_attempt.get("result")
+            if type(result) is dict and type(result.get("deferred")) is int:
+                retention["last_startup_deferred"] = result["deferred"]
+    except (OSError, ValueError, UnicodeError):
+        pass
     integrity: dict[str, Any] = {"state": "not_requested", "core": "metadata_only"}
     if verify:
         count = current_transaction["package_count"] if current_transaction else 0
@@ -2572,6 +2639,18 @@ def rollback(to: str | None = None) -> dict[str, Any]:
     if not target or not target.is_dir():
         raise UpdateError("Aucune release de rollback disponible")
 
+    # An outer DevUpdater transaction must retain its restoration rights
+    # until parent smoke/commit. A user rollback gets the 24h policy.
+    if not _retention_is_deferred():
+        from .updater_retention_inventory import _release_receipt_proof
+        try:
+            owned, installed = _release_receipt_proof(
+                root / "releases", target.name, require_installed_at=True)
+        except (OSError, ValueError, UnicodeError, OverflowError):
+            owned, installed = False, None
+        if owned and installed is not None and time.time() - installed >= RELEASE_RETENTION_SECONDS:
+            raise UpdateError("Rollback indisponible : historique expiré (24 h)")
+
     managed_current = _release_plugin_manifest(current) if current and current.is_dir() else {}
     managed_target = _release_plugin_manifest(target)
     linked = _transaction_for_release(root, current) if current and current.is_dir() else None
@@ -2617,17 +2696,6 @@ def rollback(to: str | None = None) -> dict[str, Any]:
             "des packages, empreintes et activations n'est lié à la transaction. "
             "Aucun lien Core n'a été modifié. Voir le ticket #904."
         )
-    # Legacy Core-only fallback has no transaction receipt. Refuse an
-    # explicitly dated expired deployment, even after previous was unlinked.
-    # An unqualified legacy date cannot be used to authorize GC.
-    from .updater_retention_inventory import _release_receipt_proof
-    try:
-        owned, installed = _release_receipt_proof(
-            root / "releases", target.name, require_installed_at=True)
-    except (OSError, ValueError, UnicodeError, OverflowError):
-        owned, installed = False, None
-    if owned and installed is not None and time.time() - installed >= RELEASE_RETENTION_SECONDS:
-        raise UpdateError("Rollback indisponible : historique expiré (24 h)")
     step("smoke", _smoke, target)
     with update_phase("rollback"):
         if current and current.is_dir():

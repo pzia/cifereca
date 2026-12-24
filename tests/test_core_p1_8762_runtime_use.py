@@ -62,3 +62,39 @@ def test_lock_symlink_is_never_followed(tmp_path):
     with pytest.raises((ValueError, OSError)):
         use.ensure_reader_lock(root)
     assert outside.read_bytes() == b"untouched"
+
+
+def test_startup_retention_runs_once_per_interval(tmp_path, monkeypatch):
+    from cifereca import updater
+    root = tmp_path / "runtime"
+    release = root / "releases" / "current"
+    release.mkdir(parents=True)
+    (root / "current").symlink_to(release)
+    monkeypatch.setattr(updater, "install_root", lambda: root)
+    monkeypatch.setattr(use, "_SELF_PREFIX", release / ".venv")
+    monkeypatch.setattr(updater.time, "time", lambda: 2_000_000_000)
+    calls = []
+    def cleanup(path):
+        calls.append(path)
+        return {"removed": 3, "deferred": 0, "other_stores": {}}
+    monkeypatch.setattr(updater, "_strict_postcommit_cleanup", cleanup)
+    assert updater._startup_retention()["removed"] == 3
+    assert updater._startup_retention() == {"status": "not_due"}
+    assert calls == [root]
+
+
+def test_first_managed_application_entry_uses_shared_lease(tmp_path, monkeypatch):
+    from cifereca import updater
+    root = tmp_path / "runtime"
+    release = root / "releases" / "current"
+    release.mkdir(parents=True)
+    (root / "current").symlink_to(release)
+    monkeypatch.setattr(updater, "install_root", lambda: root)
+    monkeypatch.setattr(use, "_SELF_PREFIX", release / ".venv")
+    monkeypatch.setattr(use, "_legacy_reader_present", lambda *a: False)
+    monkeypatch.setattr(sys, "argv", ["cifereca", "--help"])
+    monkeypatch.setattr(updater, "_startup_retention", lambda: pytest.fail("help is not startup"))
+    with use.managed_application_lease():
+        with pytest.raises(ValueError, match="runtime_reader_busy"):
+            with use.collection_lease(root, tmp_path / "packages"):
+                pytest.fail("collection admitted")

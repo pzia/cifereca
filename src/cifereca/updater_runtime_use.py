@@ -106,3 +106,28 @@ def collection_lease(root: Path, packages: Path):
         yield
     finally:
         os.close(fd)
+
+
+@contextmanager
+def managed_application_lease():
+    """Cover the first launch after upgrading from pre-lease wrappers."""
+    import fcntl
+    from . import updater
+    root = updater.install_root()
+    if not _SELF_PREFIX.is_relative_to(root / "releases"):
+        yield
+        return
+    fd = _open_lock(root)
+    try:
+        inherited = False
+        try:
+            actual, expected = os.fstat(9), os.fstat(fd)
+            inherited = (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino)
+        except OSError:
+            pass
+        if not inherited and len(sys.argv) == 1:
+            updater._startup_retention()
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)

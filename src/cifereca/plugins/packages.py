@@ -171,6 +171,16 @@ class PackageStore:
             previous = candidates[0] if candidates else None
         if not previous:
             raise PackageInstallError(f"no rollback version available for {package_id}")
+        from cifereca.updater_retention import WINDOW_SECONDS
+        from cifereca.updater_retention_plugins import _installed_at, _read_json_nofollow
+        try:
+            installed = _installed_at(_read_json_nofollow(
+                self.version_root(package_id, previous) / ".cifereca-install.json"
+            ).get("installed_at"))
+        except (OSError, ValueError, UnicodeError):
+            installed = None
+        if installed is not None and datetime.now(timezone.utc).timestamp() - installed >= WINDOW_SECONDS:
+            raise PackageInstallError("rollback history expired (24h)")
         path = self._pointer_path(package_id)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"active": previous, "previous": active}, indent=2) + "\n", encoding="utf-8")
