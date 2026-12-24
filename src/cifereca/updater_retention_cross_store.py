@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .updater_retention_inventory import _read_transaction_for_inspection
+from .updater_retention_inventory import _read_transaction_for_inspection, _rollback_expiration
 
 _MAX_TX = 20_000
 _MAX_PACKAGES = 4096
@@ -61,6 +61,7 @@ def inspect_transaction_plugin_references(
     runtime_root: Path, plugin_version_plan: dict[str, Any] | None,
     *, core_transaction_plan: dict[str, Any] | None = None,
     _include_internal_resolved_refs: bool = False,
+    strict_24h: bool = False,
 ) -> dict[str, Any]:
     """Observe a bounded reference edge subset; **always** no-apply.
 
@@ -75,6 +76,7 @@ def inspect_transaction_plugin_references(
     refs: set[str] = set()
     retained_refs: set[str] = set()
     candidate_refs: set[str] = set()
+    retired_refs: set[str] = set()
     transactions_seen = 0
     # Only the Core retention plan can classify retained transactions.
     decisions: dict[str, str] = {}
@@ -147,7 +149,10 @@ def inspect_transaction_plugin_references(
                 classified = False
                 blockers.add("core_transaction_retention_unqualified")
             elif decision == "retain":
-                retained_refs.update(tx_refs)
+                if _rollback_expiration(tx):
+                    retired_refs.update(tx_refs)
+                else:
+                    retained_refs.update(tx_refs)
             elif decision == "candidate":
                 candidate_refs.update(tx_refs)
             transactions_seen += 1
@@ -201,8 +206,12 @@ def inspect_transaction_plugin_references(
     if not classified:
         retained_refs.clear()
         candidate_refs.clear()
+        retired_refs.clear()
     missing = refs - known_ids
-    if missing:
+    # In a fully classified strict preview, missing historical versions
+    # cited only by expired journals are not live rollback dependencies.
+    live_missing = (retained_refs - known_ids) if strict_24h and classified and complete else missing
+    if live_missing:
         plugin_plan_qualified = False
         blockers.add("transaction_plugin_version_missing")
     return {
@@ -213,6 +222,8 @@ def inspect_transaction_plugin_references(
         "plugin_version_edges": len(refs),
         "resolved_edges": len(refs & known_ids),
         "unresolved_edges": len(missing),
+        **({"expired_only_unresolved_edges": len(missing - live_missing),
+            "expired_rollback_plugin_edges": len(retired_refs)} if strict_24h else {}),
         "retention_edges_qualified": classified and complete,
         "retained_transaction_plugin_edges": len(retained_refs) if classified and complete else None,
         "resolved_retained_edges": len(retained_refs & known_ids) if classified and complete else None,

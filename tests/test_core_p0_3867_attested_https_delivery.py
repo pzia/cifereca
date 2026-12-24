@@ -637,3 +637,81 @@ def test_kobo_requester_pays_marker_does_not_bypass_revoked_core_admission(
         )
     assert requests == [FIRST]
     assert not (tmp_path / "blocked.epub").exists()
+
+
+@pytest.mark.parametrize("location", [
+    "https://cdn.example/other.epub",
+    "https://cdn.example/file.epub?different=1",
+    "https://cdn.example:444/file.epub",
+    "https://else.example/file.epub",
+])
+def test_exact_route_refuses_unattested_hop_before_get(tmp_path, monkeypatch, location):
+    initial = "https://books.provider.example/get"
+    target = tmp_path / "book.epub"
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(302, headers={"location": location})
+
+    _client(monkeypatch, handler)
+    with pytest.raises(ValueError, match="delivery_route_refused"):
+        delivery.download_attested_https(
+            producer="core.selected.delivery", url=initial, target=target,
+            timeout=5, admission_current=lambda: True,
+            allowed_urls=(initial, "https://cdn.example/file.epub"),
+        )
+    assert seen == [initial] and not target.exists()
+
+
+def test_exact_route_allows_only_declared_file(tmp_path, monkeypatch):
+    initial = "https://books.provider.example/get"
+    final = "https://cdn.example/book%20one.epub"
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        assert request.headers["accept-encoding"] == "identity"
+        assert "cookie" not in request.headers
+        if str(request.url) == initial:
+            return httpx.Response(302, headers={"location": final, "set-cookie": "x=1"})
+        return httpx.Response(200, content=b"test", headers={"content-type": "application/epub+zip"})
+
+    _client(monkeypatch, handler)
+    target = tmp_path / "book.epub"
+    result = delivery.download_attested_https(
+        producer="core.selected.delivery", url=initial, target=target,
+        timeout=5, admission_current=lambda: True, allowed_urls=(initial, final),
+    )
+    assert seen == [initial, final] and result.path == target
+    assert target.read_bytes() == b"test"
+
+
+@pytest.mark.parametrize("routes", [
+    (), ("https://other.example/book",),
+    ("https://books.provider.example/get", "http://cdn.example/book"),
+    ("https://books.provider.example/get", "https://cdn.example:444/book"),
+    ("https://books.provider.example/get", "https://cdn.example/a/../book"),
+    ("https://books.provider.example/get", "https://cdn.example/book?secret=1"),
+])
+def test_exact_route_invalid_before_network(tmp_path, monkeypatch, routes):
+    calls = _client(monkeypatch, lambda _: pytest.fail("no request"))
+    with pytest.raises(ValueError):
+        delivery.download_attested_https(
+            producer="core.selected.delivery", url="https://books.provider.example/get",
+            target=tmp_path / "book.epub", timeout=5, admission_current=lambda: True,
+            allowed_urls=routes,
+        )
+    assert not calls and not list(tmp_path.iterdir())
+
+
+def test_exact_route_no_authenticated_headers(tmp_path, monkeypatch):
+    url = "https://books.provider.example/get"
+    calls = _client(monkeypatch, lambda _: pytest.fail("no request"))
+    with pytest.raises(ValueError, match="delivery_route_headers_invalid"):
+        delivery.download_attested_https(
+            producer="core.selected.delivery", url=url, target=tmp_path / "book",
+            timeout=5, admission_current=lambda: True, allowed_urls=(url,),
+            headers={"Authorization": "synthetic-token"},
+        )
+    assert not calls

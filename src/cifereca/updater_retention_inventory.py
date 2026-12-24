@@ -5,6 +5,7 @@ projection. Under-qualified stores remain out of GC eligibility, not a permit.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import math
 from hashlib import sha256
@@ -16,7 +17,7 @@ import re
 from typing import Any
 
 from . import updater
-from .updater_retention import RetentionObject, plan_retention
+from .updater_retention import WINDOW_SECONDS, RetentionObject, plan_retention
 
 
 _FINAL = {"applied", "rolled_back", "update_failed_restored"}
@@ -75,6 +76,37 @@ def _transaction_retention_timestamp(tx: dict[str, Any]) -> float | None:
     return updated
 
 
+def _rollback_expiration(tx: dict[str, Any]) -> bool:
+    """A terminal journal may retain its metadata without retaining rollback bytes.
+
+    The receipt binds the entire original journal, preserves its original
+    timestamps, and witnesses the age of an already qualified dependency.
+    An invalid receipt is not a missing receipt: readers must fail closed.
+    """
+    if "rollback_expired" not in tx:
+        return False
+    marker = tx["rollback_expired"]
+    finalized = _transaction_retention_timestamp(tx)
+    if (type(marker) is not dict or set(marker) != {
+            "schema", "reason", "expired_at", "dependency_installed_at", "original_sha256"}
+            or type(marker["schema"]) is not int or marker["schema"] != 1
+            or marker["reason"] != "dependency_age"
+            or tx.get("state") not in _FINAL
+            or "runtime_reconstruction" in tx or "runtime_reconstruction_receipt" in tx
+            or "reconciliation" in tx or finalized is None
+            or any(type(marker[k]) not in (int, float) or not math.isfinite(marker[k])
+                   for k in ("expired_at", "dependency_installed_at"))
+            or marker["expired_at"] < finalized
+            or marker["expired_at"] - marker["dependency_installed_at"] < WINDOW_SECONDS):
+        raise ValueError("invalid_transaction_rollback_expiration")
+    original = {key: value for key, value in tx.items() if key != "rollback_expired"}
+    digest = sha256(json.dumps(original, sort_keys=True, separators=(",", ":"),
+                               allow_nan=False).encode()).hexdigest()
+    if marker["original_sha256"] != digest:
+        raise ValueError("invalid_transaction_rollback_expiration")
+    return True
+
+
 def _read_transaction_for_inspection(folder: Path) -> dict[str, Any]:
     """Anchor each directory/receipt to a NOFOLLOW descriptor before reading.
 
@@ -108,13 +140,14 @@ def _read_transaction_for_inspection(folder: Path) -> dict[str, Any]:
     value = json.loads(raw.decode("utf-8"))
     if type(value) is not dict or value.get("schema") != updater.TRANSACTION_SCHEMA:
         raise ValueError("unqualified_journal")
+    _rollback_expiration(value)
     return value
 
 
 _MAX_RELEASE_RECEIPT_BYTES = 64 * 1024
 
 
-def _release_receipt_proof(releases: Path, entry: str) -> tuple[bool, float | None]:
+def _release_receipt_proof(releases: Path, entry: str, *, require_installed_at: bool = False) -> tuple[bool, float | None]:
     """Validate a Core install receipt using anchored, bounded NOFOLLOW reads.
 
     A pathname check alone can be raced between is_file() and read_text().
@@ -154,6 +187,8 @@ def _release_receipt_proof(releases: Path, entry: str) -> tuple[bool, float | No
         return False, None
     stamp = value.get("installed_at")
     if stamp is None:
+        if require_installed_at:
+            return False, None
         # Legacy installed releases predate installed_at. Directory mtime is
         # a conservative fallback, not a provenance proof by itself.
         timestamp = directory_info.st_mtime
@@ -233,7 +268,7 @@ def _has_attested_abandoned_previous(root: Path, folder: Path, tx: dict[str, Any
         return False
 
 
-def _release_transaction_pointer(releases: Path, name: str) -> str | None:
+def _release_transaction_record(releases: Path, name: str) -> dict | None:
     """Read a Core-owned release's transaction pointer without following links.
 
     A missing pointer is legitimate for pre-transaction releases. A present
@@ -270,15 +305,31 @@ def _release_transaction_pointer(releases: Path, name: str) -> str | None:
         os.close(parent_fd)
     payload = json.loads(raw.decode("utf-8"))
     identity = payload.get("id") if type(payload) is dict else None
-    if (type(payload) is not dict or payload.get("schema") != 1
+    if (type(payload) is not dict or type(payload.get("schema")) is not int
+            or payload["schema"] not in (1, 2)
             or type(identity) is not str
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}", identity) is None
             or ".." in identity):
         raise ValueError("invalid_release_transaction_pointer")
-    return _name_id("transaction", identity)
+    if payload["schema"] == 2:
+        if (set(payload) != {"schema", "id", "release", "finalized_at", "expired_at"}
+                or payload["release"] != name
+                or any(type(payload[k]) not in (int, float)
+                       or not math.isfinite(payload[k])
+                       for k in ("finalized_at", "expired_at"))
+                or payload["expired_at"] - payload["finalized_at"] < WINDOW_SECONDS):
+            raise ValueError("invalid_expired_rollback_receipt")
+    return payload
 
 
-def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any]:
+def _release_transaction_pointer(releases: Path, name: str) -> str | None:
+    record = _release_transaction_record(releases, name)
+    if record is None or record["schema"] == 2:
+        return None
+    return _name_id("transaction", record["id"])
+
+
+def inspect_core_transaction_history(root: Path, *, now: float, strict_24h: bool = False) -> dict[str, Any]:
     """Return a bounded read-only projection; **never** an apply plan.
 
     This B2 tranche inventories releases and transaction envelopes only.
@@ -300,6 +351,12 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
     if transactions.is_symlink():
         blockers.add("unsafe_transactions_root")
 
+    # Strict preview: obsolete rollback edges are distinct from execution
+    # dependencies. The preview never changes a pointer or a journal.
+    expired_journals: dict[str, str] = {}
+    unresolved_journals: set[str] = set()
+    missing_snapshots: set[str] = set()
+    previous_id: str | None = None
     observed: dict[str, str] = {}
     releases_valid = not releases.is_symlink()
     if releases_valid and releases.is_dir():
@@ -318,7 +375,9 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                 release_id = _name_id("release", item.name)
                 observed[item.name] = release_id
                 try:
-                    owned, installed_at = _release_receipt_proof(releases, item.name)
+                    owned, installed_at = _release_receipt_proof(
+                        releases, item.name, require_installed_at=strict_24h,
+                    )
                 except (OSError, ValueError, UnicodeError, OverflowError):
                     owned, installed_at = False, None
                 if not owned:
@@ -352,7 +411,11 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                 or target.is_symlink() or not target.is_dir()):
             blockers.add("unresolved_core_pointer")
         else:
-            pins.add(observed[target.name])
+            identity = observed[target.name]
+            if strict_24h and name == "previous":
+                previous_id = identity
+            else:
+                pins.add(identity)
 
     if not transactions.is_symlink() and transactions.is_dir():
         entries = sorted(transactions.iterdir(), key=lambda p: p.name)
@@ -397,7 +460,8 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                 references: set[str] = set()
                 if peer is not None:
                     references.add(_name_id("transaction", peer))
-                for key in ("before_current", "before_previous", "after"):
+                rollback_expired = _rollback_expiration(tx)
+                for key in (() if rollback_expired else ("before_current", "before_previous", "after")):
                     value = core.get(key)
                     if value is None:
                         continue
@@ -416,10 +480,21 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                             continue
                         # Ordinary missing references remain fail-closed.
                         references.add(_name_id("missing_core_proof", folder.name + ":" + key))
-                        blockers.add("unresolved_transaction_reference")
+                        unresolved_journals.add(_name_id("transaction", folder.name))
+                        if not strict_24h:
+                            blockers.add("unresolved_transaction_reference")
                     else:
                         references.add(observed[target.name])
                 transaction_id = _name_id("transaction", folder.name)
+                timestamp = _transaction_retention_timestamp(tx)
+                if (strict_24h and state in _FINAL and peer is None
+                        and timestamp is not None and now - timestamp >= WINDOW_SECONDS):
+                    after = updater._path_from_identity(core.get("after"))
+                    # Only a qualified terminal journal bound to this exact
+                    # release can have its rollback edge proposed for expiry.
+                    if (after is not None and after.is_absolute()
+                            and after.parent == releases and after.name in observed):
+                        expired_journals[transaction_id] = observed[after.name]
                 snapshot = folder / "plugins"
                 if snapshot.is_symlink():
                     blockers.add("unsafe_transaction_snapshot")
@@ -436,15 +511,17 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
                         references=(transaction_id,),
                     ))
                     references.add(snapshot_id)
-                elif any(type(v) is dict and type(v.get("before")) is dict
+                elif not rollback_expired and any(type(v) is dict and type(v.get("before")) is dict
                          and v["before"].get("exists") for v in packages.values()):
-                    blockers.add("missing_transaction_snapshot")
+                    missing_snapshots.add(transaction_id)
+                    if not strict_24h:
+                        blockers.add("missing_transaction_snapshot")
                     references.add(_name_id("missing_snapshot_proof", folder.name))
                 objects.append(RetentionObject(
                     object_id=transaction_id,
                     store="transactions", unit="updater",
                     generation=transaction_id,
-                    installed_at=_transaction_retention_timestamp(tx),
+                    installed_at=timestamp,
                     owned_by_updater=True,
                     pinned=state in _UNFINISHED or peer is not None,
                     references=tuple(sorted(references)),
@@ -462,7 +539,37 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
         )
         for o in objects
     ]
-    plan = plan_retention(objects, now=now)
+    expired_edges: dict[str, str] = {}
+    if strict_24h:
+        for index, obj in enumerate(objects):
+            if (obj.store == "core_releases" and obj.owned_by_updater
+                    and obj.installed_at is not None
+                    and now - obj.installed_at >= WINDOW_SECONDS
+                    and len(obj.references) == 1
+                    and expired_journals.get(obj.references[0]) == obj.object_id):
+                expired_edges[obj.object_id] = obj.references[0]
+                objects[index] = replace(obj, references=())
+    plan = plan_retention(objects, now=now, strict_24h=strict_24h)
+    preview = {}
+    if strict_24h:
+        candidates = {row["object_id"] for row in plan["objects"]
+                      if row["decision"] == "candidate"}
+        # An unresolved reference from retained history remains a blocker.
+        # Old candidate journals are counted separately, not silently healed.
+        if unresolved_journals - candidates:
+            blockers.add("unresolved_transaction_reference")
+        if missing_snapshots - candidates:
+            blockers.add("missing_transaction_snapshot")
+        preview = {
+            "strict_24h_preview": True,
+            "expired_journals_with_unresolved_core_references": len(unresolved_journals & candidates),
+            "rollback_links_requiring_retirement": sum(
+                release_id not in candidates and journal_id in candidates
+                for release_id, journal_id in expired_edges.items()
+            ),
+            "previous_requires_retirement": previous_id in candidates,
+            "pointer_retirement_implemented": False,
+        }
     return {
         "schema": "cifereca.updater.retention-inventory/1",
         "safe_to_apply": False,
@@ -470,4 +577,5 @@ def inspect_core_transaction_history(root: Path, *, now: float) -> dict[str, Any
         "pending_stores": list(_PENDING_STORES),
         "blockers": sorted(blockers | set(plan["blockers"])),
         "plan": plan,
+        **preview,
     }

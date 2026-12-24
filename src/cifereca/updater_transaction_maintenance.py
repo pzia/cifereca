@@ -48,12 +48,13 @@ def _write_receipt(path: Path, record: dict) -> None:
     _sync_dir(path.parent)
 
 
-def _qualified(root: Path, *, now: float) -> tuple[dict, list[Path]]:
-    report = inspect_core_transaction_history(root, now=now)
+def _qualified(root: Path, *, now: float, strict_24h: bool = False) -> tuple[dict, list[Path]]:
+    report = inspect_core_transaction_history(root, now=now, **({"strict_24h": True} if strict_24h else {}))
+    allowed = _ALLOWED_BLOCKERS | ({"release_ownership_unqualified"} if strict_24h else set())
     plan = report.get("plan")
     blockers = set(report.get("blockers", ()))
     if (type(plan) is not dict or type(plan.get("objects")) is not list
-            or blockers - _ALLOWED_BLOCKERS
+            or blockers - allowed
             or set(plan.get("blockers", ())) - {"inventory_only_no_gc_implementation"}):
         raise ValueError("transaction_gc_inventory_incomplete")
     decisions = {row["object_id"]: row for row in plan["objects"]
@@ -164,7 +165,7 @@ def _resume_quarantine(root: Path, quarantine: Path) -> None:
 
 def transaction_maintenance(root: Path, *, apply: bool = False,
                             acknowledge: str | None = None,
-                            now: float | None = None) -> dict:
+                            now: float | None = None, strict_24h: bool = False) -> dict:
     """Plan or apply with the same OS lease as Core install and rollback.
 
     A write-ahead receipt survives rename/crash; pending folders are never
@@ -173,8 +174,9 @@ def transaction_maintenance(root: Path, *, apply: bool = False,
     from . import updater
     root = Path(root)
     now = time.time() if now is None else now
+    policy = {"strict_24h": True} if strict_24h else {}
     if not apply:
-        _, folders = _qualified(root, now=now)
+        _, folders = _qualified(root, now=now, **policy)
         digest = sha256("\n".join(p.name for p in folders).encode()).hexdigest()
         return {"schema": _SCHEMA, "mode": "plan", "safe_to_apply": False,
                 "candidate_transactions": len(folders), "acknowledgement_sha256": digest}
@@ -182,7 +184,7 @@ def transaction_maintenance(root: Path, *, apply: bool = False,
         raise ValueError("transaction_gc_acknowledgement_required")
     with updater._exclusive_updater_lock(root):
         with updater._trusted_package_lease():
-            _, folders = _qualified(root, now=now)
+            _, folders = _qualified(root, now=now, **policy)
             digest = sha256("\n".join(p.name for p in folders).encode()).hexdigest()
             if digest != acknowledge:
                 raise ValueError("transaction_gc_plan_changed")

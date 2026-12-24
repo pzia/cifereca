@@ -30,6 +30,8 @@ from .paths import config_dir, data_dir, database_file, state_dir
 from .update_progress import (step, update_phase, update_operation, skip_update_phase,
                               child_progress_receiver, SMOKE_FAILURE_CODES, SMOKE_COUNT_FIELDS)
 from .update_child import run_plugin_child, ChildOutputError
+# Capture the executing interpreter tree before any activation symlink switch.
+from .updater_runtime_use import ensure_reader_lock, LOCK_NAME
 
 PROJECT_NAME = "cifereca"
 PROJECT_DIR_NAME = "cifereca"
@@ -76,6 +78,22 @@ class ReleasePluginSmokeError(UpdateError):
 _UPDATER_THREAD_LOCK = threading.RLock()
 _UPDATER_LOCK_DEPTH = threading.local()
 _UPDATER_INHERITED_LOCK_FD_ENV = "CIFERECA_UPDATER_INHERITED_LOCK_FD"
+_RETENTION_SCOPE = threading.local()
+
+
+@contextmanager
+def _defer_postcommit_retention():
+    previous = getattr(_RETENTION_SCOPE, "deferred", False)
+    _RETENTION_SCOPE.deferred = True
+    try:
+        yield
+    finally:
+        _RETENTION_SCOPE.deferred = previous
+
+
+def _retention_is_deferred() -> bool:
+    return (getattr(_RETENTION_SCOPE, "deferred", False)
+            or getattr(_UPDATER_LOCK_DEPTH, "borrowed", False))
 
 
 @contextmanager
@@ -439,6 +457,16 @@ def _launcher_content(command: str, root: Path) -> str:
         return f'#!/bin/sh\nexec "{target}" "$@"\n'
     python = shlex.quote(str(root / "current" / ".venv" / "bin" / "python"))
     quoted = shlex.quote(str(target))
+    startup = ""
+    if command == "cifereca":
+        hook = shlex.quote("from cifereca.updater import _startup_retention; _startup_retention()")
+        startup = f'if [ "$#" -eq 0 ]; then {python} -I -c {hook} >/dev/null 2>&1 || :; fi\n'
+    reader = ""
+    if command != "cifereca-update":
+        lock = shlex.quote(str(root / LOCK_NAME))
+        reader = (f"if [ ! -f {lock} ] || [ -L {lock} ]; then exit 75; fi\n"
+                  f"exec 9< {lock} || exit 75\n"
+                  "flock -s -w 30 9 || exit 75\n")
     return (
         "#!/bin/sh\n"
         f"if [ ! -x {python} ] || ! {python} -I -S -c 'pass' >/dev/null 2>&1; then\n"
@@ -449,7 +477,7 @@ def _launcher_content(command: str, root: Path) -> str:
         f'  echo "{command}: active entry point unavailable; use authenticated recovery distribution" >&2\n'
         "  exit 127\n"
         "fi\n"
-        f'exec {quoted} "$@"\n'
+        + startup + reader + f'exec {quoted} "$@"\n'
     )
 
 
@@ -492,6 +520,7 @@ def _write_launchers(root: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     directory = bin_dir()
     directory.mkdir(parents=True, exist_ok=True)
+    ensure_reader_lock(root)
     commands = [*PUBLIC_COMMANDS, PYTHON_COMMAND]
     dev_target = root / "current" / ".venv" / "bin" / DEV_COMMAND
     if _current_retires_dev_launcher(root):
@@ -566,7 +595,8 @@ def _release_installed_at(release: Path) -> float | None:
         return None
 
 
-def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None = None) -> dict[str, int]:
+def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None = None,
+        strict_24h: bool = False, now: float | None = None) -> dict[str, int]:
     """Post-commit cleanup: retain last 24 h AND >=2 restorable generations.
 
     Core symlink targets and any incomplete transaction are fail-closed.
@@ -574,8 +604,9 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
     transactional rollback restores BOTH Core symlinks, not just current.
     No plugin version store, user state, backup, or transaction is purged.
     """
-    keep = max(MIN_RETAINED_RELEASES, int(keep))
-    now = time.time()
+    keep = 0 if strict_24h else max(MIN_RETAINED_RELEASES, int(keep))
+    now = time.time() if now is None else now
+    policy = {"strict_24h": True} if strict_24h else {}
     releases_root = root / "releases"
     if releases_root.is_symlink():
         raise UpdateError("Nettoyage refusé : répertoire de releases non sûr")
@@ -631,11 +662,11 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
     # before_previous release. Reuse the exact Core 24h + min2 retention
     # closure before any physical release GC; never invent a separate TTL.
     # Missing/contradictory transaction proofs defer the whole cleanup.
-    if transactions.is_dir():
+    if strict_24h or transactions.is_dir():
         from .updater_retention_inventory import (
             _name_id, inspect_core_transaction_history,
         )
-        inventory = inspect_core_transaction_history(root, now=now)
+        inventory = inspect_core_transaction_history(root, now=now, **policy)
         plan = inventory.get("plan")
         blockers = set(inventory.get("blockers", ()))
         critical = {
@@ -667,7 +698,8 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
                 raise UpdateError("Nettoyage refusé : plan de rétention invalide")
             if not str(row.get("object_id", "")).startswith("release:"):
                 continue
-            if "referenced" not in row["reasons"]:
+            if (row.get("decision") != "retain" if strict_24h
+                    else "referenced" not in row["reasons"]):
                 continue
             target = by_id.get(row["object_id"])
             if target is None:
@@ -715,7 +747,9 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
         # physical GC too. An old mtime or a similarly named directory is
         # not permission to destroy a legacy/manual release.
         try:
-            owned, _installed = _release_receipt_proof(releases_root, release.name)
+            owned, _installed = _release_receipt_proof(
+                releases_root, release.name, **({"require_installed_at": True} if strict_24h else {}),
+            )
         except (OSError, ValueError, UnicodeError, OverflowError):
             owned = False
         if not owned:
@@ -740,8 +774,10 @@ def _gc(root: Path, keep: int, *, approved_release_names: frozenset[str] | None 
         # candidate transaction journals currently outlive their releases,
         # so later inventories can legitimately contain dangling old refs.
         # The updater-level OS lock must serialize cooperative writers.
-        if transactions.is_dir() and removed == 0:
-            refreshed = inspect_core_transaction_history(root, now=time.time())
+        if (strict_24h or transactions.is_dir()) and removed == 0:
+            refreshed = inspect_core_transaction_history(
+                root, now=now if strict_24h else time.time(), **policy,
+            )
             fresh_plan = refreshed.get("plan")
             fresh_blockers = set(refreshed.get("blockers", ()))
             if (type(fresh_plan) is not dict
@@ -1145,19 +1181,41 @@ def _smoke_restored_plugins(release: Path, transaction: dict[str, Any]) -> dict[
     return {"plugin_count": len(rows), "managed_packages": sorted(package_ids)}
 
 
-def _transaction_for_release(root: Path, release: Path) -> tuple[Path, dict[str, Any]] | None:
-    link = release / TRANSACTION_FILE
-    if not link.is_file():
-        return None
+def _release_rollback_expired(root: Path, release: Path) -> bool:
+    from .updater_retention_inventory import _release_transaction_record, _rollback_expiration
     try:
-        raw = json.loads(link.read_text(encoding="utf-8"))
-        transaction_id = _safe_package_id(str(raw["id"]))
+        record = _release_transaction_record(root / "releases", release.name)
+        if record is None:
+            return False
+        if record["schema"] == 2:
+            return True
+        tx = _read_transaction(_transaction_path(root, record["id"]))
+        if tx.get("id") != record["id"]:
+            raise ValueError("transaction_identity_mismatch")
+        return _rollback_expiration(tx)
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise UpdateError("Rollback refusé : preuve transactionnelle invalide") from exc
+
+
+def _transaction_for_release(root: Path, release: Path) -> tuple[Path, dict[str, Any]] | None:
+    from .updater_retention_inventory import _release_transaction_record
+    try:
+        raw = _release_transaction_record(root / "releases", release.name)
+        if raw is None or raw["schema"] == 2:
+            return None
+        transaction_id = _safe_package_id(raw["id"])
     except Exception as exc:
         raise UpdateError(f"Référence de transaction invalide pour {release.name}") from exc
     path = _transaction_path(root, transaction_id)
     transaction = _read_transaction(path)
     if transaction.get("id") != transaction_id:
         raise UpdateError(f"Identité de transaction incohérente pour {release.name}")
+    from .updater_retention_inventory import _rollback_expiration
+    try:
+        if _rollback_expiration(transaction):
+            return None
+    except ValueError as exc:
+        raise UpdateError("Rollback refusé : preuve transactionnelle invalide") from exc
     return path, transaction
 
 
@@ -1203,6 +1261,9 @@ def _verify_restored_transaction_state(root: Path, transaction: dict[str, Any]) 
 @_serial_package_snapshot_operation
 def _complete_transaction_restore(root: Path, path: Path, transaction: dict[str, Any], state: str) -> None:
     """Idempotently complete a failed update or an interrupted voluntary rollback."""
+    from .updater_retention_inventory import _rollback_expiration
+    if _rollback_expiration(transaction):
+        raise UpdateError("Rollback indisponible : historique expiré (24 h)")
     # Discard stale proofs before a new restoration attempt. The original
     # transaction identities and snapshots remain unchanged.
     proof = {"structure": "not_verified", "core": "not_run", "plugins": "not_run"}
@@ -1868,6 +1929,72 @@ def _restore_release_links(root: Path, old_current: Path | None, old_previous: P
 _ARCHIVE_RECONSTRUCTION_AUTHORITY = object()
 
 
+def _strict_postcommit_cleanup(root: Path) -> dict[str, Any]:
+    """Single production cleanup policy; no user floor or extra configuration."""
+    from .updater_postcommit_retention import postcommit_updater_retention
+    results = postcommit_updater_retention(
+        root, _plugin_packages_root(), state_dir(create=False) / "dev-updates",
+        state_dir(create=False) / "update-backups", strict_24h=True,
+    )
+    release = results.get("releases", {})
+    return {
+        "removed": release.get("removed"),
+        "deferred": int(any(item.get("status") != "complete" for item in results.values())),
+        "other_stores": results,
+    }
+
+
+_STARTUP_RETENTION_FILE = ".cifereca-retention-attempt.json"
+_STARTUP_RETENTION_INTERVAL = 15 * 60
+
+
+def _startup_retention() -> dict[str, Any]:
+    """Bounded-frequency maintenance on a normal managed GUI launch.
+
+    No timer/service/configuration and no write from status or dry-run.
+    A busy reader/updater never prevents GUI startup; retry on a later launch.
+    """
+    from .updater_runtime_use import _SELF_PREFIX
+    root = install_root()
+    if not _SELF_PREFIX.is_relative_to(root / "releases") or not (root / "current").is_symlink():
+        return {"status": "not_managed"}
+    receipt = root / _STARTUP_RETENTION_FILE
+    try:
+        with _exclusive_updater_lock(root):
+            now = time.time()
+            from .updater_retention_plugins import _read_json_nofollow
+            try:
+                saved = _read_json_nofollow(receipt)
+            except FileNotFoundError:
+                saved = {}
+            except (OSError, ValueError, UnicodeError):
+                return {"status": "deferred", "reason": "retention_attempt_receipt_invalid"}
+            last = saved.get("attempted_at")
+            if type(last) in (int, float) and 0 <= now - last < _STARTUP_RETENTION_INTERVAL:
+                return {"status": "not_due"}
+            result = _strict_postcommit_cleanup(root)
+            record = {"schema": 1, "attempted_at": now, "result": result}
+            # Private exclusive temp; do not follow a pre-existing temp link.
+            fd, name = tempfile.mkstemp(prefix=".retention-attempt-", dir=root)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(record, stream, sort_keys=True, allow_nan=False)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(name, receipt)
+                directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                Path(name).unlink(missing_ok=True)
+            return result
+    except Exception:
+        return {"status": "deferred", "reason": "startup_retention_unavailable"}
+
+
 @_serial_updater_operation
 def install_source(
     source: Path,
@@ -1971,14 +2098,6 @@ def install_source(
             for package_id, row in transaction["packages"].items():
                 row["after"] = _package_identity(package_id)
             step("transaction_finalize", _save_transaction, transaction_path, transaction, "applied")
-            cleanup_result = step("cleanup", _gc, root, keep)
-            from .updater_postcommit_retention import postcommit_updater_retention
-            cleanup_result["other_stores"] = postcommit_updater_retention(
-                root,
-                _plugin_packages_root(),
-                state_dir(create=False) / "dev-updates",
-                state_dir(create=False) / "update-backups",
-            )
     except (Exception, KeyboardInterrupt) as update_exc:
         # Ctrl-C after Core activation must attempt the same safe transactional
         # restore as ordinary failures; never leave a success-looking state.
@@ -2000,6 +2119,18 @@ def install_source(
         if current is None or current.resolve() != release.resolve():
             shutil.rmtree(release, ignore_errors=True)
         raise update_exc
+
+    # Finalization is the commit boundary. Cleanup is optional post-commit
+    # work: neither an I/O failure nor Ctrl-C here may restore a committed
+    # transaction whose historical dependencies may already be collected.
+    if _retention_is_deferred():
+        skip_update_phase("cleanup")
+        cleanup_result = {"removed": 0, "deferred": 1, "reason": "parent_update_pending"}
+    else:
+        try:
+            cleanup_result = step("cleanup", _strict_postcommit_cleanup, root)
+        except Exception:
+            cleanup_result = {"removed": None, "deferred": 1, "reason": "cleanup_failed"}
     result.update({
         "release": str(release),
         "current": str(_symlink_target(root / "current") or ""),
@@ -2350,12 +2481,15 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
     current = _symlink_target(root / "current")
     previous = _symlink_target(root / "previous")
     current_transaction: dict[str, Any] | None = None
+    rollback_expired = False
     package_errors = 0
     compared = 0
     differences = 0
     files_hashed = 0
     if current and current.is_dir():
         linked = _transaction_for_release(root, current)
+        if linked is None:
+            rollback_expired = _release_rollback_expired(root, current)
         if linked:
             path, transaction = linked
             packages: dict[str, Any] = {}
@@ -2400,7 +2534,7 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
     retained = _releases(root)
     retention = {
         "max_age_hours": RELEASE_RETENTION_SECONDS // 3600,
-        "minimum_generations": MIN_RETAINED_RELEASES,
+        "minimum_generations": 0,
         "retained_generations": len(retained),
         "last_cleanup_at": None,
         "last_removed": None,
@@ -2415,11 +2549,22 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
                 if type(saved.get("removed")) is int:
                     retention["last_removed"] = saved["removed"]
                 if type(saved.get("minimum_generations")) is int:
-                    retention["effective_minimum_generations"] = max(
-                        MIN_RETAINED_RELEASES, saved["minimum_generations"],
-                    )
+                    retention["effective_minimum_generations"] = saved["minimum_generations"]
+                    # Historical receipt is observational; current policy is zero.
         except (OSError, ValueError, UnicodeError):
             pass  # --status must never trigger a repair or full SHA traversal.
+    attempt = root / _STARTUP_RETENTION_FILE
+    try:
+        from .updater_retention_plugins import _read_json_nofollow
+        saved_attempt = _read_json_nofollow(attempt)
+        last = saved_attempt.get("attempted_at")
+        if saved_attempt.get("schema") == 1 and type(last) in (int, float):
+            retention["last_startup_attempt_at"] = last
+            result = saved_attempt.get("result")
+            if type(result) is dict and type(result.get("deferred")) is int:
+                retention["last_startup_deferred"] = result["deferred"]
+    except (OSError, ValueError, UnicodeError):
+        pass
     integrity: dict[str, Any] = {"state": "not_requested", "core": "metadata_only"}
     if verify:
         count = current_transaction["package_count"] if current_transaction else 0
@@ -2452,7 +2597,8 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
         "previous": str(previous or "") or None,
         "core_current": _core_identity(current),
         "core_previous": _core_identity(previous),
-        "rollback_candidate_present": bool(previous and previous.is_dir()),
+        "rollback_candidate_present": bool(previous and previous.is_dir() and not rollback_expired),
+        **({"rollback_expired": True} if rollback_expired else {}),
         "releases": [str(x) for x in retained],
         "release_retention": retention,
         "launchers": {x: str(bin_dir() / x) for x in (*PUBLIC_COMMANDS, PYTHON_COMMAND)},
@@ -2475,6 +2621,8 @@ def rollback(to: str | None = None) -> dict[str, Any]:
             "recovered_transactions": recovered,
         }
     current = _symlink_target(root / "current")
+    if current and current.is_dir() and _release_rollback_expired(root, current):
+        raise UpdateError("Rollback indisponible : historique expiré (24 h)")
     candidates = _releases(root)
     target: Path | None = None
     if to:
@@ -2490,6 +2638,18 @@ def rollback(to: str | None = None) -> dict[str, Any]:
             target = next((x for x in candidates if current is None or x.resolve() != current.resolve()), None)
     if not target or not target.is_dir():
         raise UpdateError("Aucune release de rollback disponible")
+
+    # An outer DevUpdater transaction must retain its restoration rights
+    # until parent smoke/commit. A user rollback gets the 24h policy.
+    if not _retention_is_deferred():
+        from .updater_retention_inventory import _release_receipt_proof
+        try:
+            owned, installed = _release_receipt_proof(
+                root / "releases", target.name, require_installed_at=True)
+        except (OSError, ValueError, UnicodeError, OverflowError):
+            owned, installed = False, None
+        if owned and installed is not None and time.time() - installed >= RELEASE_RETENTION_SECONDS:
+            raise UpdateError("Rollback indisponible : historique expiré (24 h)")
 
     managed_current = _release_plugin_manifest(current) if current and current.is_dir() else {}
     managed_target = _release_plugin_manifest(target)
@@ -2620,7 +2780,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rollback", action="store_true")
     p.add_argument("--to")
     p.add_argument("--keep", type=int, default=MIN_RETAINED_RELEASES,
-                   help="Plancher de générations conservées (min 2) en plus des 24 h")
+                   help="Option historique dépréciée et ignorée : rétention 24 h sans plancher")
     p.add_argument("--python")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
@@ -2687,7 +2847,7 @@ def main(argv: list[str] | None = None) -> int:
                 install_root(), _plugin_packages_root(),
                 state_dir(create=False) / "dev-updates",
                 state_dir(create=False) / "update-backups",
-                keep=a.keep, apply=a.apply, acknowledge=a.acknowledge,
+                keep=a.keep, apply=a.apply, acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_core_releases:
             if (a.maintenance_all or a.maintenance_staging or a.maintenance_transactions
@@ -2701,7 +2861,7 @@ def main(argv: list[str] | None = None) -> int:
             from .updater_core_release_maintenance import core_release_maintenance
             result = core_release_maintenance(
                 install_root(), keep=a.keep, apply=a.apply,
-                acknowledge=a.acknowledge,
+                acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_staging:
             if (a.maintenance_all or a.maintenance_core_releases or a.maintenance_transactions or a.maintenance_plugins
@@ -2729,7 +2889,7 @@ def main(argv: list[str] | None = None) -> int:
             from .updater_core_backup_maintenance import core_backup_maintenance
             result = core_backup_maintenance(
                 install_root(), state_dir(create=False) / "update-backups",
-                apply=a.apply, acknowledge=a.acknowledge,
+                apply=a.apply, acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_dev_backups:
             if (a.maintenance_all or a.maintenance_core_releases or a.maintenance_staging or a.maintenance_core_backups or a.maintenance_transactions
@@ -2742,7 +2902,7 @@ def main(argv: list[str] | None = None) -> int:
             from .updater_dev_backup_maintenance import dev_backup_maintenance
             result = dev_backup_maintenance(
                 install_root(), state_dir(create=False) / "dev-updates",
-                apply=a.apply, acknowledge=a.acknowledge,
+                apply=a.apply, acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_plugins:
             if (a.maintenance_all or a.maintenance_core_releases or a.maintenance_staging or a.maintenance_core_backups or a.maintenance_dev_backups
@@ -2756,7 +2916,7 @@ def main(argv: list[str] | None = None) -> int:
             from .updater_plugin_maintenance import plugin_history_maintenance
             result = plugin_history_maintenance(
                 install_root(), _plugin_packages_root(), apply=a.apply,
-                acknowledge=a.acknowledge,
+                acknowledge=a.acknowledge, strict_24h=True,
             )
         elif a.maintenance_transactions:
             if (a.maintenance_all or a.maintenance_core_releases or a.maintenance_staging or a.archive or a.github is not None or a.rollback or a.status
@@ -2769,7 +2929,7 @@ def main(argv: list[str] | None = None) -> int:
                 p.error("--maintenance-transactions incompatible avec ces options")
             from .updater_transaction_maintenance import transaction_maintenance
             result = transaction_maintenance(install_root(), apply=a.apply,
-                                             acknowledge=a.acknowledge)
+                                             acknowledge=a.acknowledge, strict_24h=True)
         elif a.retention_inspect or a.retention_plan:
             if (a.archive or a.github is not None or a.rollback or a.status
                     or a.recovery_inspect or a.recovery_reconcile is not None
@@ -2780,7 +2940,7 @@ def main(argv: list[str] | None = None) -> int:
             result = inspect_updater_retention_readonly(
                 install_root(), _plugin_packages_root(), now=time.time(),
                 backups_root=state_dir(create=False) / "dev-updates",
-                core_backups_root=state_dir(create=False) / "update-backups",
+                core_backups_root=state_dir(create=False) / "update-backups", strict_24h=True,
             )
             if a.retention_plan:
                 from .updater_retention_maintenance import retention_maintenance_plan

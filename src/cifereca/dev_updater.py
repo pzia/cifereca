@@ -738,7 +738,8 @@ def apply_snapshot(
         core_result = None
         try:
             if core_zip is not None:
-                core_result = step("core_activation", updater.install_archive, core_zip, python=python, keep=max(keep, updater.MIN_RETAINED_RELEASES), dry_run=False)
+                with updater._defer_postcommit_retention():
+                    core_result = step("core_activation", updater.install_archive, core_zip, python=python, keep=keep, dry_run=False)
                 core_installed = True
             # The manifest is fully validated before mutation. The ordinal
             # marks the plugin currently attempted, NOT the number installed:
@@ -780,7 +781,8 @@ def apply_snapshot(
             current = updater._symlink_target(updater.install_root() / 'current')
             if core_zip is not None and old_current is not None and old_current.is_dir() and (core_installed or current != old_current):
                 try:
-                    step("rollback", updater.rollback, old_current.name)
+                    with updater._defer_postcommit_retention():
+                        step("rollback", updater.rollback, old_current.name)
                 except Exception:
                     restoration_errors.append('core')
             if restoration_errors:
@@ -793,8 +795,13 @@ def apply_snapshot(
         from .updater_runtime_reconstruction import delegated_recovery_retention_deferred
         if delegated_recovery_retention_deferred(updater.install_root()):
             result["retention_cleanup"] = {"status": "deferred_recovery", "removed": 0}
+        elif updater._retention_is_deferred():
+            result["retention_cleanup"] = {"status": "deferred_parent", "removed": 0}
         else:
-            result["retention_cleanup"] = _postcommit_dev_backup_retention()
+            try:
+                result["retention_cleanup"] = updater._strict_postcommit_cleanup(updater.install_root())
+            except Exception:
+                result["retention_cleanup"] = {"status": "deferred", "removed": None}
         if restart:
             app = updater._command_path(updater.install_root() / "current", "cifereca")
             try:

@@ -833,7 +833,7 @@ class _HTTPXTransportService:
         admission_current, headers=None, timeout: float = 20,
         max_bytes: int = 512 * 1024 * 1024, max_redirects: int = 8,
         max_duration: float = 900, on_url_refusal=None,
-        on_trace_url=None,
+        on_trace_url=None, allowed_urls=None,
     ):
         """Transport only for an already-admitted, source-bound HTTPS GET.
 
@@ -848,6 +848,7 @@ class _HTTPXTransportService:
             timeout=timeout, max_bytes=max_bytes,
             max_redirects=max_redirects, max_duration=max_duration,
             on_url_refusal=on_url_refusal, on_trace_url=on_trace_url,
+            **({} if allowed_urls is None else {"allowed_urls": allowed_urls}),
         )
 
     def async_client(self, *, producer: str, **options) -> httpx.AsyncClient:

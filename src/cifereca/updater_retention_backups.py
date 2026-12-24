@@ -124,7 +124,7 @@ def _read_receipt(directory: Path) -> dict[str, Any]:
     return record
 
 
-def inspect_dev_updater_backups(backups_root: Path, *, now: float) -> dict[str, Any]:
+def inspect_dev_updater_backups(backups_root: Path, *, now: float, strict_24h: bool = False) -> dict[str, Any]:
     """Conservatively qualify DevUpdater backups, never enable a GC action."""
     blockers: set[str] = {"cross_store_backup_dependencies_unqualified"}
     objects: list[RetentionObject] = []
@@ -179,7 +179,7 @@ def inspect_dev_updater_backups(backups_root: Path, *, now: float) -> dict[str, 
                 owned_by_updater=owned,
                 pinned=not owned,
             ))
-    plan = plan_retention(objects, now=now)
+    plan = plan_retention(objects, now=now, strict_24h=strict_24h)
     return {
         "schema": "cifereca.updater.dev-backup-inventory/1",
         "safe_to_apply": False,

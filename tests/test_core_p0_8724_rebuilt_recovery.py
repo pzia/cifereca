@@ -24,6 +24,8 @@ def test_broken_runtime_diagnostic(tmp_path, command, failure, root_name):
         # Real executable, not a Cifereca CLI or real Python 3.12.
         entry.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
         entry.chmod(0o755)
+    # Mirror _write_launchers: managed wrappers require the reader lease file.
+    updater.ensure_reader_lock(root)
     wrapper = tmp_path / "launcher"
     wrapper.write_text(updater._launcher_content(command, root))
     wrapper.chmod(0o755)

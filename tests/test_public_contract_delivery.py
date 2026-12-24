@@ -274,3 +274,65 @@ def test_retired_transport_during_request(core, tmp_path, provider):
         assert [path for path, _ in calls] == ["/book"] and len(transport.seen) == 1
         assert not list(dest.iterdir())
         assert not core.storage.placements() and not core.storage.artifacts()
+
+
+@pytest.mark.parametrize("outcome", ["ok", "size", "sha1", "md5", "redirect", "revoke", "collision"])
+def test_attested_public_broker_uses_selected_transport_and_verifies_before_publication(
+    core, tmp_path, monkeypatch, outcome,
+):
+    from hashlib import sha1, md5
+    from cifereca.plugin_api import HTTPX_TRANSPORT
+    from cifereca.providers import ProviderConfigurationError
+
+    install(core, ORIGINAL, original=True)
+    session = session_for(core, "gutenberg")
+    content = epub()
+    first, final = "https://books.example/get", "https://cdn.example/book.epub"
+    source = {
+        "url": first, "redirect_policy": "attested_https",
+        "allowed_urls": [first, final], "expected_size": len(content),
+        "expected_sha1": sha1(content, usedforsecurity=False).hexdigest(),
+        "expected_md5": md5(content, usedforsecurity=False).hexdigest(),
+        "max_bytes": len(content) + 1, "expected_format": "epub", "overwrite": False,
+        "headers": {"Accept": "application/epub+zip"},
+    }
+    destination = tmp_path / "selected.epub"
+    if outcome == "size":
+        source["expected_size"] += 1
+    elif outcome == "sha1":
+        source["expected_sha1"] = "0" * 40
+    elif outcome == "md5":
+        source["expected_md5"] = "0" * 32
+    elif outcome == "collision":
+        destination.write_bytes(b"existing")
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        assert request.headers["accept-encoding"] == "identity"
+        if str(request.url) == first:
+            if outcome == "revoke":
+                core.plugins.set_enabled(ORIGINAL, False)
+            return httpx.Response(302, headers={
+                "location": "https://cdn.example/other.epub" if outcome == "redirect" else final,
+            })
+        return httpx.Response(200, content=content, headers={"content-type": "application/epub+zip"})
+
+    monkeypatch.setattr(HTTPX_TRANSPORT, "public_client", lambda **kw: httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=False, trust_env=False))
+    with closing(session):
+        fetch = session.prepare_download(tmp_path)
+        if outcome == "ok":
+            assert fetch(source, destination) == destination
+            assert destination.read_bytes() == content
+        else:
+            from cifereca.plugin_api import Conflict
+            with pytest.raises((ValueError, ProviderConfigurationError, Conflict)):
+                fetch(source, destination)
+            if outcome == "collision":
+                assert destination.read_bytes() == b"existing"
+            else:
+                assert not destination.exists()
+        assert seen == ([first] if outcome in ("redirect", "revoke") else [first, final])
+        assert not list(tmp_path.glob(".http-*"))
+        assert not core.storage.entitlements() and not core.storage.artifacts()

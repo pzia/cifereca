@@ -30,3 +30,35 @@ Les erreurs HTTPX, de chemin, d’URL, de consentement, de limite et de réponse
 4. **Plugins/Agent B** : raccorder Numilog, Kobo, Paris et BnF-Prêt sans modifier les règles de POST authentifié, SSO, Vault ou recherche de catalogue ; éprouver les 302/307/308 vers un hébergeur tiers et les tests de session/compte révoqués.
 
 **Non-critère de clôture :** une CI de cette primitive ne suffit pas à clôturer #3867. Il faut vérifier l’utilisation effective par les fournisseurs concernés et une recette réseau réelle.
+
+
+## Extension opt-in #8758 — route exacte et intégrité du fichier public
+
+La primitive existante accepte facultativement `allowed_urls` (1 à 8 URL
+HTTPS canoniques, port standard, sans query ni fragment ni identifiants).
+Chaque GET, y compris après redirection, reste limité à cette liste ;
+les adresses DNS/pairs restent contrôlées par le client public existant.
+Aucun en-tête d'authentification ; transfert identity. Les anciens
+appelants ne changent pas.
+
+Le broker `http.public_download` accepte la politique
+`redirect_policy="attested_https"`, avec `allowed_urls`, `expected_size`,
+`expected_sha1`, `expected_md5`, format EPUB/PDF et overwrite=false.
+Ces contraintes sont indissociables, immuables pendant le transfert.
+La sélection exige la capacité optionnelle
+`transport.http.attested_https` et la méthode
+`fetch_attested(source, destination, *, admission_current)`.
+Un transport ancien n'est jamais sélectionné pour cette politique.
+Le callback provient du broker (activation, révision, source epoch,
+attachement, destination et stage) et non du fournisseur. L'appel utilise
+la primitive HTTPS existante, sans second writer final. Le broker
+contrôle la taille et les empreintes déclarées sur l'inode épinglé
+avant publication atomique, conserve son SHA256 et le refus de
+collision. Ce contrat ne certifie pas la licence, l'autorité du
+déclarant, ni la sélection/consentement métier : le provider et
+l'orchestration B doivent encore attester la liaison d'offre. Les hashes
+SHA1/MD5 sont des contrôles d'intégrité déclarés, pas des signatures.
+L'inspection EPUB stricte est appliquée ; la politique historique
+d'inspection PDF ne certifie pas l'absence de chiffrement, donc aucune
+nouvelle offre PDF ne doit en déduire une preuve DRM. Le mode opt-in
+ne doit être utilisé par un fournisseur qu'après réception complète.

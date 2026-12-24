@@ -4,7 +4,8 @@ Trusted, cooperating plugins. The caller supplies an existing parent. Even
 overwrite=True never replaces a file. Return an absolute path on success.
 """
 from contextlib import contextmanager, ExitStack
-from hashlib import file_digest
+from hashlib import file_digest, sha256, sha1, md5
+import re
 import logging
 import os
 from pathlib import Path
@@ -19,10 +20,13 @@ from ..artifact_inspection import inspect_artifact
 from ..plugin_api import AttentionRequired, Conflict
 from ..providers import ProviderConfigurationError
 from .source_context import source_context_epoch
+from .attested_https_delivery import validate_exact_https_route
 
 _LIMIT = 256 * 1024 * 1024
 _CAPS = frozenset({"transport.http", "transport.streaming", "transport.atomic"})
 _DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+_ATTESTED_CAP = "transport.http.attested_https"
+_ATTESTED_FIELDS = frozenset({"allowed_urls", "expected_size", "expected_sha1", "expected_md5"})
 
 
 def _require(condition, code):
@@ -81,7 +85,7 @@ def _guard(library, manager, receipt=None, *, activation=None):
         raise ProviderConfigurationError("http_lifecycle_busy") from exc
 
 
-def _select(library, manager, source, admission, capabilities):
+def _select(library, manager, source, admission, capabilities, *, attested=False):
     with _guard(library, manager, admission) as receipt:
         candidates = [
             row for row in manager.services("transport")
@@ -92,7 +96,7 @@ def _select(library, manager, source, admission, capabilities):
     accepted = []
     for row in candidates:
         matches = getattr(row.service, "matches", None)
-        fetch = getattr(row.service, "fetch", None)
+        fetch = getattr(row.service, "fetch_attested" if attested else "fetch", None)
         _require(callable(matches) and callable(fetch), "http_transport_invalid")
         with _guard(library, manager, receipt):
             _require(manager.service(row.plugin_id) is row.service, "http_transport_revoked")
@@ -132,6 +136,57 @@ def _pin(stack, directory, name, stamp):
 
 def _digest(stream):
     return file_digest(stream, "sha256").hexdigest()
+
+
+def _attested_policy(source, limit):
+    """Validate opt-in proof envelope before any filesystem or network I/O."""
+    enabled = source.get("redirect_policy") == "attested_https"
+    if not enabled:
+        _require(not (_ATTESTED_FIELDS & source.keys()), "http_attested_policy_required")
+        return False
+    _require(_ATTESTED_FIELDS.issubset(source.keys())
+             and type(source["expected_size"]) is int
+             and 0 < source["expected_size"] <= limit
+             and type(source["expected_sha1"]) is str
+             and re.fullmatch(r"[a-f0-9]{40}", source["expected_sha1"]) is not None
+             and type(source["expected_md5"]) is str
+             and re.fullmatch(r"[a-f0-9]{32}", source["expected_md5"]) is not None
+             and source.get("overwrite") is False
+             and source.get("allow_protected", False) is False
+             and source.get("allow_downgrade", False) is False,
+             "http_attested_evidence_invalid")
+    try:
+        validate_exact_https_route(source.get("url"), source["allowed_urls"])
+    except (ValueError, TypeError) as exc:
+        raise ProviderConfigurationError("http_attested_route_invalid") from exc
+    headers = source.get("headers") or {}
+    _require(isinstance(headers, dict) and all(
+        type(k) is str and k.lower() in {"accept", "accept-language", "user-agent"}
+        and type(v) is str for k, v in headers.items()), "http_attested_headers_invalid")
+    return True
+
+
+def _attested_digest(stream, stamp, source, current):
+    # Read the already-pinned inode once, with the same SHA256 receipt and
+    # the supplier's legacy checksums. These are byte equality evidence,
+    # not cryptographic proof of publisher authority.
+    _require(stamp[2] == source["expected_size"], "http_attested_size_mismatch")
+    digests = (sha256(), sha1(usedforsecurity=False), md5(usedforsecurity=False))
+    total = 0
+    while True:
+        _require(current(), "http_attested_admission_changed")
+        block = stream.read(1024 * 1024)
+        if not block:
+            break
+        total += len(block)
+        _require(total <= source["expected_size"], "http_attested_size_mismatch")
+        for digest in digests:
+            digest.update(block)
+    _require(total == source["expected_size"], "http_attested_size_mismatch")
+    _require(digests[1].hexdigest() == source["expected_sha1"]
+             and digests[2].hexdigest() == source["expected_md5"],
+             "http_attested_hash_mismatch")
+    return digests[0].hexdigest()
 
 
 def _same_dir(path, fd):
@@ -234,7 +289,7 @@ class PublicDownloadBroker:
                 _require(path.parent == parent, "http_destination_invalid")
                 _require(not {"handling", "drm", "protection"} & source.keys()
                          and source.get("expected_format") in ("epub", "pdf")
-                         and source.get("redirect_policy") == "same_origin"
+                         and source.get("redirect_policy") in ("same_origin", "attested_https")
                          and source.get("overwrite") is False, "http_invalid_source")
                 try:
                     result = _deliver(library, {"destination": path}, source, manager,
@@ -259,6 +314,11 @@ def deliver(library, request, source, proof):
 def _deliver(library, request, source, manager, admission=None, capabilities=_CAPS):
     limit = source.get("max_bytes", _LIMIT)
     _require(type(limit) is int and 0 < limit <= _LIMIT, "http_limit_invalid")
+    attested = _attested_policy(source, limit)
+    if attested:
+        _require(admission is not None and admission.activation is not None,
+                 "http_attested_admission_required")
+        capabilities = set(capabilities) | {_ATTESTED_CAP}
     expected = str(request.get("format") or source.get("expected_format") or "").casefold()
     _require(not source.get("expected_format") or str(source["expected_format"]).casefold() == expected,
              "http_format_conflict")
@@ -279,13 +339,22 @@ def _deliver(library, request, source, manager, admission=None, capabilities=_CA
         # Staging cleanup runs before closing either file descriptor.
         files = stack.enter_context(ExitStack())
         existing = _pin(files, directory, path.name, before) if before else None
-        receipt, fetch = _select(library, manager, frozen, admission, capabilities)
+        receipt, fetch = _select(library, manager, frozen, admission, capabilities,
+                                 **({"attested": True} if attested else {}))
         staged, fd, witnessed, pin_payload = stack.enter_context(_staging(parent, directory, files))
         with _guard(library, manager, receipt):
             _require(witnessed(), "http_stage_changed")
             _require(_stamp(directory, path.name, limit) == before, "http_delivery_changed")
+        def current():
+            try:
+                with _guard(library, manager, receipt):
+                    return witnessed() and _stamp(directory, path.name, limit) == before
+            except (ProviderConfigurationError, OSError):
+                return False
+
         try:
-            result = fetch(frozen, staged)
+            result = (fetch(frozen, staged, admission_current=current)
+                      if attested else fetch(frozen, staged))
         except FileNotFoundError as exc:
             # The transport may open its temporary file after network I/O.
             # Preserve independent errors, even if the destination also moved.
@@ -300,11 +369,13 @@ def _deliver(library, request, source, manager, admission=None, capabilities=_CA
         stamp = _stamp(fd, staged.name, limit)
         _require(stamp is not None, "http_result_missing")
         payload = pin_payload(stamp)
-        inspected = inspect_artifact(staged, expected)
+        inspected = inspect_artifact(staged, expected,
+                                     **({"strict_structure": True} if attested else {}))
         _require(inspected.valid and inspected.media_format in {"pdf", "epub"}, "http_artifact_invalid")
         if inspected.protected is True:
             raise AttentionRequired("Artefact HTTP protégé.", code="http_artifact_protected")
-        digest = _digest(payload)
+        digest = (_attested_digest(payload, stamp, frozen, current)
+                  if attested else _digest(payload))
         if existing is not None:
             _require(_digest(existing) == digest, "http_destination_occupied")
         with _guard(library, manager, receipt):
