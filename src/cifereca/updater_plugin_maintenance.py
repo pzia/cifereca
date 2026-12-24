@@ -113,9 +113,19 @@ def _plan(runtime: Path, packages: Path, *, now: float, strict_24h: bool = False
                     entries.append((version, identity))
     if not candidate_ids.issubset(seen):
         raise ValueError("plugin_gc_candidate_disappeared")
-    return entries, sha256(
-        "\n".join(sorted(identity for _, identity in entries)).encode("utf-8")
-    ).hexdigest()
+    proof = sha256("\n".join(sorted(identity for _, identity in entries)).encode("utf-8")).hexdigest()
+    if strict_24h:
+        evidence = {
+            "runtime": str(runtime), "packages": str(packages),
+            "ids": sorted(identity for _, identity in entries),
+            "core_plan": core, "plugin_plan": planned,
+            "protected_packages": sorted(protected_packages),
+            "pointers": {package.name: _read_json_nofollow(package / "current.json")
+                         for package in sorted(packages.iterdir())} if packages.is_dir() else {},
+        }
+        proof = sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":"),
+                                  allow_nan=False).encode()).hexdigest()
+    return entries, proof
 
 
 def _save_receipt(path: Path, *, source: Path, proof: str) -> None:
@@ -236,8 +246,10 @@ def plugin_history_maintenance(
                        for r in core_report["plan"]["objects"]):
                     raise ValueError("plugin_gc_core_history_pending")
                 retire_expired_plugin_rollback_links(runtime, packages, now=instant)
-                fresh, fresh_proof = _plan(runtime, packages, now=instant, **policy)
-                if fresh_proof != proof or fresh != entries:
+                fresh, _ = _plan(runtime, packages, now=instant, **policy)
+                # The acknowledged pointer retirement changes its digest;
+                # no new physical candidate is allowed after that change.
+                if fresh != entries:
                     raise ValueError("plugin_gc_plan_changed")
             quarantine = packages.parent / ".cifereca-plugin-gc"
             if quarantine.is_symlink():

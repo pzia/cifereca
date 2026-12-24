@@ -6,11 +6,15 @@ post-commit _gc implementation; no parallel release GC algorithm is created.
 from __future__ import annotations
 
 from hashlib import sha256
+import json
+import os
 from pathlib import Path
 import re
 import time
 
-from .updater_retention_inventory import _name_id, inspect_core_transaction_history
+from .updater_retention_inventory import (
+    _name_id, _release_transaction_record, inspect_core_transaction_history,
+)
 
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _SCHEMA = "cifereca.updater.core-release-maintenance/1"
@@ -59,6 +63,19 @@ def _plan(root: Path, *, now: float, keep: int, strict_24h: bool = False) -> tup
     proof = sha256(
         (str(root) + "\n" + str(keep) + "\n" + "\n".join(names)).encode()
     ).hexdigest()
+    if strict_24h:
+        # Bind the approved physical candidates AND rollback-link state. A
+        # zero-candidate plan can still retire a journal link, so a digest
+        # over candidate names alone is insufficient in the strict policy.
+        evidence = {
+            "root": str(root), "names": names, "plan": report,
+            "links": {name: os.readlink(root / name) if (root / name).is_symlink() else None
+                      for name in ("current", "previous")},
+            "pointers": {release.name: _release_transaction_record(root / "releases", release.name)
+                         for release in sorted(releases)},
+        }
+        proof = sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":"),
+                                  allow_nan=False).encode()).hexdigest()
     return names, proof
 
 

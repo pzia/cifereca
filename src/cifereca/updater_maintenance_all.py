@@ -120,8 +120,9 @@ def maintenance_all(
         }
     if type(acknowledge) is not str or _SHA.fullmatch(acknowledge) is None:
         raise ValueError("maintenance_all_acknowledgement_required")
+    from .core.plugin_package_mutation_lock import package_mutation_lease
     with updater._exclusive_updater_lock(runtime):
-        with updater._trusted_package_lease():
+        with (package_mutation_lease(packages) if strict_24h else updater._trusted_package_lease()):
             plans = _plans(stores, now, **policy)
             expected = _digest(
                 runtime, packages, dev_backups, core_backups, keep, plans)
