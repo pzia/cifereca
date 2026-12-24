@@ -243,3 +243,56 @@ def test_bad_expired_marker_is_not_a_legacy_install(tmp_path):
         updater._transaction_for_release(root, current)
     report = inspect_core_transaction_history(root, now=NOW, strict_24h=True)
     assert "invalid_release_transaction_pointer" in report["blockers"]
+
+
+def test_retire_plugin_previous_preserves_active_and_fences_fallback(tmp_path):
+    from cifereca.updater_rollback_retirement import retire_expired_plugin_rollback_links
+    from cifereca.plugins.packages import PackageStore
+    from cifereca.plugins.errors import PackageInstallError
+    root, packages = tmp_path / "runtime", tmp_path / "packages"
+    root.mkdir()
+    plugin(packages, "1.0", 4 * DAY)
+    plugin(packages, "2.0", 5 * DAY)
+    plugin(packages, "3.0", 6 * DAY, proof=False)
+    pointer = packages / "org.example.test" / "current.json"
+    write(pointer, {"active": "1.0", "previous": "2.0"})
+    before = (packages / "org.example.test" / "1.0" / "cifereca-plugin.json").read_bytes()
+    assert retire_expired_plugin_rollback_links(root, packages, now=NOW) == {"retired_links": 1}
+    store = PackageStore(packages)
+    assert store.pointer("org.example.test") == {"active": "1.0", "previous": None}
+    with pytest.raises(PackageInstallError, match="expired"):
+        store.rollback("org.example.test")
+    store.set_active("org.example.test", "1.0")
+    with pytest.raises(PackageInstallError, match="expired"):
+        store.rollback("org.example.test")
+    assert retire_expired_plugin_rollback_links(root, packages, now=NOW) == {"retired_links": 0}
+    assert (packages / "org.example.test" / "2.0").is_dir()
+    assert (packages / "org.example.test" / "1.0" / "cifereca-plugin.json").read_bytes() == before
+
+
+def test_retire_plugin_skips_whole_package_of_retained_transaction(tmp_path):
+    from cifereca.updater_rollback_retirement import retire_expired_plugin_rollback_links
+    root, packages = tmp_path / "runtime", tmp_path / "packages"
+    current = release(root, "current-tree", 60, tx="tx")
+    (root / "current").symlink_to(current)
+    transaction(root, "tx", 60, current, versions=["1.0"])
+    plugin(packages, "1.0", 3 * DAY)
+    plugin(packages, "2.0", 4 * DAY)
+    pointer = packages / "org.example.test" / "current.json"
+    write(pointer, {"active": "1.0", "previous": "2.0"})
+    before = pointer.read_bytes()
+    assert retire_expired_plugin_rollback_links(root, packages, now=NOW) == {"retired_links": 0}
+    assert pointer.read_bytes() == before
+
+
+def test_retire_plugin_refuses_unqualified_previous(tmp_path):
+    from cifereca.updater_rollback_retirement import retire_expired_plugin_rollback_links
+    root, packages = tmp_path / "runtime", tmp_path / "packages"
+    root.mkdir()
+    plugin(packages, "1.0", 3 * DAY)
+    plugin(packages, "2.0", 4 * DAY, proof=False)
+    pointer = packages / "org.example.test" / "current.json"
+    write(pointer, {"active": "1.0", "previous": "2.0"})
+    before = pointer.read_bytes()
+    assert retire_expired_plugin_rollback_links(root, packages, now=NOW) == {"retired_links": 0}
+    assert pointer.read_bytes() == before

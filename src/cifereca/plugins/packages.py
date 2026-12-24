@@ -132,13 +132,37 @@ class PackageStore:
         old = self.active_version(package_id)
         payload = {"active": version, "previous": old if old != version else self.pointer(package_id).get("previous")}
         path = self._pointer_path(package_id)
+        if old == version and self._rollback_expired(package_id):
+            payload["rollback_expired"] = True
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
 
+    def _rollback_expired(self, package_id: str) -> bool:
+        # Keep the existing public pointer() shape. A durable retirement
+        # marker must never be treated as an ordinary absent previous.
+        from cifereca.updater_retention_plugins import _read_json_nofollow
+        path = self._pointer_path(package_id)
+        if not path.exists() and not path.is_symlink():
+            return False
+        try:
+            record = _read_json_nofollow(path)
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise PackageInstallError("invalid package rollback pointer") from exc
+        if "rollback_expired" not in record:
+            return False
+        if (set(record) != {"active", "previous", "rollback_expired"}
+                or record["rollback_expired"] is not True
+                or record["previous"] is not None
+                or (record["active"] is not None and type(record["active"]) is not str)):
+            raise PackageInstallError("invalid expired package rollback receipt")
+        return True
+
     @_synchronized_package_write
     def rollback(self, package_id: str) -> str:
+        if self._rollback_expired(package_id):
+            raise PackageInstallError("rollback history expired (24h)")
         pointer = self.pointer(package_id)
         previous = pointer.get("previous")
         active = pointer.get("active") or self.active_version(package_id)

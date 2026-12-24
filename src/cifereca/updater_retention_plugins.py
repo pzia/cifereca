@@ -121,6 +121,11 @@ def inspect_plugin_version_history(packages_root: Path, *, now: float, strict_24
                 if any(v is not None and (type(v) is not str or not v) for v in values):
                     raise ValueError("invalid_pointer")
                 active, previous = values
+                if "rollback_expired" in record and (
+                        set(record) != {"active", "previous", "rollback_expired"}
+                        or record["rollback_expired"] is not True
+                        or previous is not None):
+                    raise ValueError("invalid_expired_plugin_pointer")
             except (OSError, UnicodeError, ValueError):
                 pointer_ok = False
                 blockers.add("plugin_pointer_unreadable")

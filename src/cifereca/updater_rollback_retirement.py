@@ -15,6 +15,11 @@ from uuid import uuid4
 
 from . import updater
 from .updater_retention import WINDOW_SECONDS
+from .updater_retention_plugins import (
+    MAX_METADATA_BYTES, _identity as plugin_identity, _read_json_nofollow,
+    _overlay_attested_transaction_pins, inspect_plugin_version_history,
+)
+from .updater_retention_cross_store import inspect_transaction_plugin_references
 from .updater_retention_inventory import (
     _FINAL, _name_id, _read_transaction_for_inspection,
     _release_receipt_proof, _release_transaction_record,
@@ -28,7 +33,7 @@ def _identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _replace_pointer(release, expected, receipt):
+def _replace_pointer(release, expected, receipt, *, name=updater.TRANSACTION_FILE, limit=4096):
     # Anchor the destination directory; refuse a foreign file or a changed
     # pointer. Exclusive temp creation prevents preexisting symlink writes.
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
@@ -36,29 +41,28 @@ def _replace_pointer(release, expected, receipt):
     try:
         folder = os.open(release.name, flags, dir_fd=parent)
         try:
-            name = updater.TRANSACTION_FILE
             tmp = "." + name + "." + uuid4().hex + ".tmp"
             source = os.open(name, os.O_RDONLY | os.O_NONBLOCK |
                              getattr(os, "O_NOFOLLOW", 0), dir_fd=folder)
             try:
                 info = os.fstat(source)
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                        or info.st_uid != os.getuid() or not 0 < info.st_size <= 4096):
+                        or info.st_uid != os.getuid() or not 0 < info.st_size <= limit):
                     raise ValueError("rollback_retirement_unsafe_pointer")
                 with os.fdopen(source, "rb", closefd=False) as stream:
-                    raw = stream.read(4097)
+                    raw = stream.read(limit + 1)
                 if len(raw) != info.st_size or json.loads(raw) != expected:
                     raise ValueError("rollback_retirement_pointer_changed")
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                              getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=folder)
                 try:
-                    with os.fdopen(fd, "wb", closefd=False) as stream:
-                        stream.write((json.dumps(receipt, sort_keys=True) + "\n").encode())
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                finally:
-                    os.close(fd)
-                try:
+                    try:
+                        with os.fdopen(fd, "wb", closefd=False) as stream:
+                            stream.write((json.dumps(receipt, sort_keys=True) + "\n").encode())
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                    finally:
+                        os.close(fd)
                     latest = os.stat(name, dir_fd=folder, follow_symlinks=False)
                     directory = os.stat(release.name, dir_fd=parent, follow_symlinks=False)
                     anchored = os.fstat(folder)
@@ -153,3 +157,81 @@ def retire_expired_core_rollback_links(root: Path, *, now: float) -> dict:
                     finally:
                         os.close(fd)
             return {"retired_links": retired, "previous_removed": previous_removed}
+
+
+def retire_expired_plugin_rollback_links(root: Path, packages: Path, *, now: float) -> dict:
+    """Retire only previous pointers of packages outside live transactions.
+
+    No version tree is removed. Even a retained transaction referring to a
+    different version of this package protects its complete package identity
+    (including current.json). Never infer ownership from a directory name.
+    """
+    from .core.plugin_package_mutation_lock import package_mutation_lease
+    root, packages = Path(root), Path(packages)
+    if (not root.is_dir() or not packages.is_dir()
+            or any(p.is_symlink() for path in (root, packages)
+                   for p in (path, *path.parents))):
+        raise ValueError("plugin_rollback_retirement_unsafe_root")
+    with updater._exclusive_updater_lock(root):
+        with package_mutation_lease(packages):
+            core = inspect_core_transaction_history(root, now=now, strict_24h=True)
+            plan = core.get("plan")
+            if (type(plan) is not dict or set(core["blockers"]) - _ALLOWED
+                    or core.get("rollback_links_requiring_retirement") != 0
+                    or core.get("previous_requires_retirement") is not False):
+                raise ValueError("plugin_rollback_retirement_core_unqualified")
+            decisions = {r["object_id"]: r["decision"] for r in plan["objects"]}
+            protected_packages = set()
+            transactions = root / "transactions"
+            if transactions.is_dir():
+                for folder in transactions.iterdir():
+                    tx = _read_transaction_for_inspection(folder)
+                    decision = decisions.get(_name_id("transaction", folder.name))
+                    if (tx.get("id") != folder.name or type(tx.get("packages")) is not dict
+                            or decision not in ("retain", "candidate")
+                            or tx.get("state") not in _FINAL | {"runtime_reconstructed"}):
+                        raise ValueError("plugin_rollback_retirement_transaction_unqualified")
+                    if decision == "retain":
+                        protected_packages.update(tx["packages"])
+            plugin = inspect_plugin_version_history(packages, now=now, strict_24h=True)
+            if set(plugin["blockers"]) - {
+                "cross_store_references_unqualified", "inventory_only_no_gc_implementation",
+                "plugin_version_ownership_unqualified",
+            }:
+                raise ValueError("plugin_rollback_retirement_inventory_unqualified")
+            cross = inspect_transaction_plugin_references(
+                root, plugin["plan"], core_transaction_plan=plan,
+                strict_24h=True, _include_internal_resolved_refs=True,
+            )
+            if (set(cross["blockers"]) - {"cross_store_other_edges_unqualified",
+                                         "plugin_reference_ownership_unqualified"}
+                    or cross.get("retention_edges_qualified") is not True
+                    or cross.get("unresolved_retained_edges") != 0
+                    or type(cross.get("_resolved_retained_plugin_ids")) is not list):
+                raise ValueError("plugin_rollback_retirement_references_unqualified")
+            planned = _overlay_attested_transaction_pins(
+                plugin["plan"], cross["_resolved_retained_plugin_ids"])
+            if type(planned) is not dict:
+                raise ValueError("plugin_rollback_retirement_plan_unqualified")
+            candidates = {r["object_id"] for r in planned["objects"]
+                          if r["decision"] == "candidate" and not r["reasons"]}
+            retired = 0
+            for package in sorted(packages.iterdir()):
+                if package.name in protected_packages:
+                    continue
+                pointer = _read_json_nofollow(package / "current.json")
+                previous, active = pointer.get("previous"), pointer.get("active")
+                if (type(previous) is not str or previous == active
+                        or plugin_identity("plugin_version", package.name + "\0" + previous)
+                        not in candidates):
+                    continue
+                if (set(pointer) != {"active", "previous"} or
+                        (active is not None and type(active) is not str)):
+                    raise ValueError("plugin_rollback_retirement_pointer_unqualified")
+                # The inventory has classified the exact version and retained
+                # transaction edges. Revalidate the pointer at the atomic write.
+                _replace_pointer(package, pointer, {
+                    "active": active, "previous": None, "rollback_expired": True,
+                }, name="current.json", limit=MAX_METADATA_BYTES)
+                retired += 1
+            return {"retired_links": retired}
