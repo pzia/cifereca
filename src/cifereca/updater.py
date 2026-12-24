@@ -2003,14 +2003,6 @@ def install_source(
             for package_id, row in transaction["packages"].items():
                 row["after"] = _package_identity(package_id)
             step("transaction_finalize", _save_transaction, transaction_path, transaction, "applied")
-            cleanup_result = step("cleanup", _gc, root, keep)
-            from .updater_postcommit_retention import postcommit_updater_retention
-            cleanup_result["other_stores"] = postcommit_updater_retention(
-                root,
-                _plugin_packages_root(),
-                state_dir(create=False) / "dev-updates",
-                state_dir(create=False) / "update-backups",
-            )
     except (Exception, KeyboardInterrupt) as update_exc:
         # Ctrl-C after Core activation must attempt the same safe transactional
         # restore as ordinary failures; never leave a success-looking state.
@@ -2032,6 +2024,26 @@ def install_source(
         if current is None or current.resolve() != release.resolve():
             shutil.rmtree(release, ignore_errors=True)
         raise update_exc
+
+    # Finalization is the commit boundary. Cleanup is optional post-commit
+    # work: neither an I/O failure nor Ctrl-C here may restore a committed
+    # transaction whose historical dependencies may already be collected.
+    try:
+        cleanup_result = step("cleanup", _gc, root, keep)
+    except Exception:
+        cleanup_result = {"removed": None, "deferred": 1, "reason": "cleanup_failed"}
+    from .updater_postcommit_retention import postcommit_updater_retention
+    try:
+        cleanup_result["other_stores"] = postcommit_updater_retention(
+            root,
+            _plugin_packages_root(),
+            state_dir(create=False) / "dev-updates",
+            state_dir(create=False) / "update-backups",
+        )
+    except Exception:
+        cleanup_result["other_stores"] = {
+            "status": "deferred", "removed": None, "reason": "cleanup_failed",
+        }
     result.update({
         "release": str(release),
         "current": str(_symlink_target(root / "current") or ""),
@@ -2574,6 +2586,17 @@ def rollback(to: str | None = None) -> dict[str, Any]:
             "des packages, empreintes et activations n'est lié à la transaction. "
             "Aucun lien Core n'a été modifié. Voir le ticket #904."
         )
+    # Legacy Core-only fallback has no transaction receipt. Refuse an
+    # explicitly dated expired deployment, even after previous was unlinked.
+    # An unqualified legacy date cannot be used to authorize GC.
+    from .updater_retention_inventory import _release_receipt_proof
+    try:
+        owned, installed = _release_receipt_proof(
+            root / "releases", target.name, require_installed_at=True)
+    except (OSError, ValueError, UnicodeError, OverflowError):
+        owned, installed = False, None
+    if owned and installed is not None and time.time() - installed >= RELEASE_RETENTION_SECONDS:
+        raise UpdateError("Rollback indisponible : historique expiré (24 h)")
     step("smoke", _smoke, target)
     with update_phase("rollback"):
         if current and current.is_dir():

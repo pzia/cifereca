@@ -141,13 +141,14 @@ def retire_expired_core_rollback_links(root: Path, *, now: float) -> dict:
             previous_removed = False
             current = updater._symlink_target(root / "current")
             previous = updater._symlink_target(root / "previous")
-            # Legacy releases with no marker retain the old previous link
-            # until a dated rollback-target guard is part of the cutover.
+            # A legacy current without a journal uses the dated fallback
+            # guard in rollback(). Other current releases must have a valid
+            # terminal expiration receipt before removing previous.
             if (report.get("previous_requires_retirement") is True
                     and current is not None and previous is not None
                     and _name_id("release", previous.name) in candidates):
                 record = _release_transaction_record(releases, current.name)
-                if record is not None and updater._release_rollback_expired(root, current):
+                if record is None or updater._release_rollback_expired(root, current):
                     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY |
                                  getattr(os, "O_NOFOLLOW", 0))
                     try:
@@ -321,6 +322,14 @@ def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: fl
                 stamp = _transaction_retention_timestamp(tx)
                 if stamp is None or not 0 <= now - stamp < WINDOW_SECONDS:
                     continue
+                after = updater._path_from_identity(tx["core"].get("after"))
+                if after is None or after.parent != releases or not after.is_dir():
+                    continue
+                owned, installed = _release_receipt_proof(releases, after.name, require_installed_at=True)
+                pointer = _release_transaction_record(releases, after.name)
+                if (not owned or installed is None or pointer is None
+                        or pointer["schema"] != 1 or pointer["id"] != folder.name):
+                    continue
                 dates = [old_core[path] for key in ("before_current", "before_previous", "after")
                          if (path := updater._path_from_identity(tx["core"].get(key))) in old_core]
                 dates.extend(old_plugins[identity] for identity in _version_refs(tx) & old_plugins.keys())
@@ -336,7 +345,10 @@ def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: fl
                 _rollback_expiration(updated)
                 if len((json.dumps(updated, sort_keys=True) + "\n").encode()) > 32 * 1024 * 1024:
                     raise ValueError("rollback_dependency_expiry_receipt_too_large")
-                pending.append((folder, tx, updated))
-            for folder, tx, updated in pending:
+                pending.append((folder, marker))
+            for folder, marker in pending:
+                tx = _read_transaction_for_inspection(folder)
+                updated = {**tx, "rollback_expired": marker}
+                _rollback_expiration(updated)
                 _replace_pointer(folder, tx, updated, name="transaction.json", limit=32 * 1024 * 1024)
             return {"retired_rollbacks": len(pending)}

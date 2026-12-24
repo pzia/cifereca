@@ -206,6 +206,7 @@ def inspect_transaction_plugin_references(
     if not classified:
         retained_refs.clear()
         candidate_refs.clear()
+        retired_refs.clear()
     missing = refs - known_ids
     # In a fully classified strict preview, missing historical versions
     # cited only by expired journals are not live rollback dependencies.

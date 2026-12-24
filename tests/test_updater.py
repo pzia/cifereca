@@ -1083,3 +1083,30 @@ def test_retiring_dev_launcher_preserves_nonmanaged_entries(tmp_path, monkeypatc
     assert not updater._retire_managed_dev_launcher(root)
     assert dest.lstat().st_ino == before.st_ino
     assert external.read_text() == updater._launcher_content(updater.DEV_COMMAND, root)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_postcommit_cleanup_cannot_restore_committed_update(tmp_path, monkeypatch, interrupt):
+    from cifereca import updater_postcommit_retention
+    root, old, packages, baseline = _transactional_update_fixture(tmp_path, monkeypatch)
+    before = updater._symlink_target(root / "current")
+    source = _release_with_plugin_manifest(tmp_path / "postcommit-source", "3.0.0")
+
+    def fail_cleanup(*args, **kwargs):
+        if interrupt:
+            raise KeyboardInterrupt()
+        raise OSError("cleanup unavailable")
+
+    monkeypatch.setattr(updater, "_gc", fail_cleanup)
+    monkeypatch.setattr(updater_postcommit_retention, "postcommit_updater_retention", lambda *a, **k: {})
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            updater.install_source(source)
+    else:
+        result = updater.install_source(source)
+        assert result["ok"] is True
+        assert result["cleanup"]["deferred"] == 1
+        assert result["cleanup"]["removed"] is None
+    current = updater._symlink_target(root / "current")
+    assert current != before and current.name.startswith("3.0.0-")
+    assert updater._transaction_for_release(root, current)[1]["state"] == "applied"

@@ -173,3 +173,21 @@ def test_dependency_expiry_refuses_modified_terminal_receipt(stores):
     with pytest.raises(updater.UpdateError, match="invalide"):
         updater._transaction_for_release(runtime, current)
     assert old.is_dir()
+
+
+def test_legacy_previous_expiry_fences_both_fallbacks(stores, monkeypatch):
+    runtime, _, _, _ = stores
+    current = release(runtime, "current-tree", 60)
+    old = release(runtime, "previous-tree", 3 * DAY)
+    (runtime / "current").symlink_to(current)
+    (runtime / "previous").symlink_to(old)
+    monkeypatch.setattr(updater, "install_root", lambda: runtime)
+    monkeypatch.setattr(updater.time, "time", lambda: NOW)
+    with pytest.raises(updater.UpdateError, match="historique expiré"):
+        updater.rollback()
+    with pytest.raises(updater.UpdateError, match="historique expiré"):
+        updater.rollback(old.name)
+    assert (runtime / "previous").resolve() == old
+    assert execute(core_release_maintenance, runtime)["removed"] == 1
+    assert not old.exists() and not (runtime / "previous").exists()
+    assert (runtime / "current").resolve() == current
