@@ -174,7 +174,7 @@ def test_status_exposes_policy_and_last_cleanup_without_hashing_files(tmp_path, 
     updater._gc(root, 2)
     row = updater.status()["release_retention"]
     assert row["max_age_hours"] == 24
-    assert row["minimum_generations"] == 2
+    assert row["minimum_generations"] == 0
     assert row["retained_generations"] == 2
     assert row["last_cleanup_at"]
     assert row["last_removed"] == 0

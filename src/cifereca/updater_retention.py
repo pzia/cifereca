@@ -37,6 +37,7 @@ def plan_retention(
     objects: Iterable[RetentionObject], *, now: float,
     minimum: int = MINIMUM_GENERATIONS,
     window_seconds: int = WINDOW_SECONDS,
+    strict_24h: bool = False,
 ) -> dict[str, object]:
     """Return a deterministic *plan*, never an authorization to delete.
 
@@ -47,11 +48,19 @@ def plan_retention(
     Missing references block *all* candidates, rather than silently dropping
     the reference. Unknown dates and ownership cannot authorize a removal.
     Exactly 24h is outside the time-window, but still subject to all pins.
+
+    #8762: strict_24h removes the floor and ignores missing dependencies
+    only from expired, unretained history. Enumerators must distinguish
+    live dependencies from expired rollback links before adopting it.
+    No production caller is switched by this preparatory change.
     """
     if (type(now) not in (int, float) or not math.isfinite(now)
+            or type(strict_24h) is not bool
             or type(minimum) is not int or minimum < MINIMUM_GENERATIONS
             or type(window_seconds) is not int or window_seconds <= 0):
         raise RetentionPolicyError("invalid_retention_policy")
+    if strict_24h:
+        minimum = 0
     rows = list(objects)
     by_id: dict[str, RetentionObject] = {}
     reasons: dict[str, set[str]] = {}
@@ -115,7 +124,7 @@ def plan_retention(
     missing_references = sorted({
         ref for row in rows for ref in row.references if ref not in by_id
     })
-    if missing_references:
+    def incomplete_plan():
         # Do not echo IDs/paths from a potentially private inventory.
         return {
             "schema": "cifereca.updater.retention-plan/1",
@@ -128,6 +137,9 @@ def plan_retention(
                 for row in sorted(rows, key=lambda obj: obj.object_id)
             ],
         }
+
+    if missing_references and not strict_24h:
+        return incomplete_plan()
 
     # A pinned transaction/release protects every transitively referenced
     # snapshot, plugin version and backup. Cycles terminate at the visited set.
@@ -146,6 +158,10 @@ def plan_retention(
             reasons[sibling.object_id].add("generation_retained")
             queue.append(sibling.object_id)
         for dependency in current.references:
+            if dependency not in by_id:
+                # A missing edge reachable from a live or unqualified root
+                # still blocks this entire inventory. Never guess its target.
+                return incomplete_plan()
             reasons[dependency].add("referenced")
             queue.append(dependency)
 

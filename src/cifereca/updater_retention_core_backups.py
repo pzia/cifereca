@@ -75,7 +75,7 @@ def _qualified_backup(backup: Path) -> tuple[bool, float | None]:
             os.close(fd)
 
 
-def inspect_core_preactivation_backups(backups_root: Path, *, now: float) -> dict[str, Any]:
+def inspect_core_preactivation_backups(backups_root: Path, *, now: float, strict_24h: bool = False) -> dict[str, Any]:
     """Return a redacted plan, never an authorization for physical deletion."""
     blockers: set[str] = {"core_backup_dependencies_unqualified"}
     objects: list[RetentionObject] = []
@@ -114,7 +114,7 @@ def inspect_core_preactivation_backups(backups_root: Path, *, now: float) -> dic
                 owned_by_updater=owned,
                 pinned=not owned,
             ))
-    plan = plan_retention(objects, now=now)
+    plan = plan_retention(objects, now=now, strict_24h=strict_24h)
     return {
         "schema": "cifereca.updater.core-backup-inventory/1",
         "safe_to_apply": False,

@@ -99,7 +99,8 @@ def test_cli_global_maintenance_plan_no_roots_created(tmp_path, monkeypatch, cap
     report = json.loads(capsys.readouterr().out)
     assert report["schema"] == "cifereca.updater.maintenance-all/1"
     assert report["mode"] == "plan"
-    assert len(report["stores"]) == 6
+    assert len(report["stores"]) == 7
+    assert report["stores"]["rollback_dependencies"]["candidates"] == 0
     assert not (tmp_path / "runtime").exists()
     assert not (tmp_path / "state").exists()
 

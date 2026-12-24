@@ -63,9 +63,9 @@ def _no_incomplete_transaction(runtime: Path) -> None:
             raise ValueError("dev_backup_gc_transaction_unknown")
 
 
-def _plan(runtime: Path, backups: Path, *, now: float) -> tuple[list[tuple[Path, str]], str]:
+def _plan(runtime: Path, backups: Path, *, now: float, strict_24h: bool = False) -> tuple[list[tuple[Path, str]], str]:
     _no_incomplete_transaction(runtime)
-    report = inspect_dev_updater_backups(backups, now=now)
+    report = inspect_dev_updater_backups(backups, now=now, **({"strict_24h": True} if strict_24h else {}))
     plan = report.get("plan")
     if (set(report["blockers"]) - _ALLOWED
             or type(plan) is not dict or type(plan.get("objects")) is not list
@@ -167,12 +167,14 @@ def _resume(backups: Path, quarantine: Path) -> None:
 def dev_backup_maintenance(
     runtime_root: Path, backups_root: Path, *, now: float | None = None,
     apply: bool = False, acknowledge: str | None = None,
+    strict_24h: bool = False,
 ) -> dict[str, Any]:
     from . import updater
     runtime, backups = Path(runtime_root), Path(backups_root)
     instant = time.time() if now is None else now
+    policy = {"strict_24h": True} if strict_24h else {}
     if not apply:
-        paths, digest = _plan(runtime, backups, now=instant)
+        paths, digest = _plan(runtime, backups, now=instant, **policy)
         return {
             "schema": _SCHEMA, "mode": "plan", "safe_to_apply": False,
             "candidate_backups": len(paths), "acknowledgement_sha256": digest,
@@ -181,7 +183,7 @@ def dev_backup_maintenance(
         raise ValueError("dev_backup_gc_acknowledgement_required")
     with updater._exclusive_updater_lock(runtime):
         with updater._trusted_package_lease():
-            paths, digest = _plan(runtime, backups, now=instant)
+            paths, digest = _plan(runtime, backups, now=instant, **policy)
             if digest != acknowledge:
                 raise ValueError("dev_backup_gc_plan_changed")
             quarantine = backups.parent / ".cifereca-dev-backup-gc"
