@@ -1,0 +1,61 @@
+{
+  "manifest": 1,
+  "package": {
+    "id": "org.cifereca.provider.internet-archive",
+    "version": "0.1.0",
+    "name": "Internet Archive / Open Library",
+    "publisher": "cifereca",
+    "plugin_api": ">=1.4.1,<2"
+  },
+  "plugins": [
+    {
+      "id": "provider.internet-archive",
+      "type": "provider.library",
+      "entrypoint": "cifereca_internet_archive:PLUGIN",
+      "display_name": "Internet Archive / Open Library",
+      "description": "Catalogue public documentaire, sans acquisition ni emprunt.",
+      "priority": 46,
+      "instantiation": "singleton_public",
+      "version": "0.1.0",
+      "help_text": "Recherche littérale dans internetarchivebooks, anglais par défaut (désactivable), 20 notices/page, max 100 pages, sans préchargement. Contact User-Agent requis. Détail MDAPI et enrichissement Open Library si édition et ocaid exacts. La présence de fichiers et les droits déclarés ne sont pas une autorisation de téléchargement. Aucun téléchargement, compte, prêt ou DRM dans cette tranche.",
+      "config_schema": {
+        "type": "object",
+        "x-cifereca-scope": "plugin",
+        "additionalProperties": false,
+        "properties": {
+          "contact": {
+            "type": "string",
+            "title": "Contact User-Agent",
+            "description": "Adresse e-mail de contact pour les API publiques."
+          },
+          "english_only": {
+            "type": "boolean",
+            "title": "Priorité aux livres anglais",
+            "default": true
+          },
+          "timeout_seconds": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 60,
+            "default": 20,
+            "title": "Délai réseau"
+          }
+        },
+        "required": [
+          "contact"
+        ]
+      },
+      "capabilities": [
+        "catalog.search",
+        "catalog.detail"
+      ],
+      "requires": [],
+      "recommends": [],
+      "system_requires": [],
+      "requires_brokers": [
+        "httpx"
+      ],
+      "requires_contracts": []
+    }
+  ]
+}
