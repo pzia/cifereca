@@ -160,3 +160,86 @@ def test_missing_plugin_version_of_live_transaction_remains_blocker(tmp_path):
     assert edges["unresolved_retained_edges"] == 1
     assert edges["expired_only_unresolved_edges"] == 0
     assert "transaction_plugin_version_missing" in edges["blockers"]
+
+
+def test_retire_current_link_and_resume_after_interruption(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from cifereca import updater_rollback_retirement as retirement
+    from cifereca.updater_retention_inventory import _release_transaction_record
+
+    root = tmp_path / "runtime"
+    current = release(root, "current-tree", 3 * DAY, tx="tx-old")
+    old = release(root, "previous-tree", 4 * DAY)
+    tx = transaction(root, "tx-old", 3 * DAY, current, before=old)
+    (root / "current").symlink_to(current)
+    (root / "previous").symlink_to(old)
+    monkeypatch.setattr(updater, "_trusted_package_lease", nullcontext)
+    original = (tx / "transaction.json").read_bytes()
+    replace = retirement._replace_pointer
+
+    def interrupted(*args):
+        replace(*args)
+        raise OSError("interruption after durable receipt")
+
+    monkeypatch.setattr(retirement, "_replace_pointer", interrupted)
+    with pytest.raises(OSError, match="interruption"):
+        retirement.retire_expired_core_rollback_links(root, now=NOW)
+    receipt = _release_transaction_record(root / "releases", current.name)
+    assert receipt["schema"] == 2 and receipt["id"] == "tx-old"
+    assert (root / "previous").is_symlink()
+    assert updater._transaction_for_release(root, current) is None
+    monkeypatch.setattr(retirement, "_replace_pointer", replace)
+    result = retirement.retire_expired_core_rollback_links(root, now=NOW)
+    assert result == {"retired_links": 0, "previous_removed": True}
+    assert not (root / "previous").is_symlink()
+    assert (root / "current").resolve() == current
+    assert old.is_dir() and current.is_dir()
+    assert (tx / "transaction.json").read_bytes() == original
+    assert retirement.retire_expired_core_rollback_links(root, now=NOW) == {
+        "retired_links": 0, "previous_removed": False}
+
+
+@pytest.mark.parametrize("target", [None, "previous-tree"])
+def test_expired_marker_fences_both_rollback_modes(tmp_path, monkeypatch, target):
+    root = tmp_path / "runtime"
+    current = release(root, "current-tree", 3 * DAY)
+    old = release(root, "previous-tree", 4 * DAY)
+    write(current / updater.TRANSACTION_FILE, {
+        "schema": 2, "id": "tx-old", "release": current.name,
+        "finalized_at": NOW - 3 * DAY, "expired_at": NOW})
+    (root / "current").symlink_to(current)
+    (root / "previous").symlink_to(old)
+    monkeypatch.setattr(updater, "install_root", lambda: root)
+    monkeypatch.setattr(updater, "_preflight_incomplete_recovery", lambda root: None)
+    monkeypatch.setattr(updater, "_recover_incomplete_transactions", lambda root: [])
+    monkeypatch.setattr(updater, "step", lambda label, function, *args: function(*args))
+    with pytest.raises(updater.UpdateError, match="historique expiré"):
+        updater.rollback(target)
+    assert (root / "current").resolve() == current
+    assert (root / "previous").resolve() == old
+
+
+def test_retirement_refuses_unfinished_transaction(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from cifereca.updater_rollback_retirement import retire_expired_core_rollback_links
+    root = tmp_path / "runtime"
+    current = release(root, "current-tree", 3 * DAY, tx="tx")
+    (root / "current").symlink_to(current)
+    transaction(root, "tx", 3 * DAY, current, state="prepared")
+    monkeypatch.setattr(updater, "_trusted_package_lease", nullcontext)
+    before = (current / updater.TRANSACTION_FILE).read_bytes()
+    with pytest.raises(ValueError, match="transaction_in_progress"):
+        retire_expired_core_rollback_links(root, now=NOW)
+    assert (current / updater.TRANSACTION_FILE).read_bytes() == before
+
+
+def test_bad_expired_marker_is_not_a_legacy_install(tmp_path):
+    root = tmp_path / "runtime"
+    current = release(root, "current-tree", 3 * DAY)
+    write(current / updater.TRANSACTION_FILE, {
+        "schema": 2, "id": "tx-old", "release": "wrong-tree",
+        "finalized_at": NOW - 3 * DAY, "expired_at": NOW})
+    with pytest.raises(updater.UpdateError, match="invalide"):
+        updater._transaction_for_release(root, current)
+    report = inspect_core_transaction_history(root, now=NOW, strict_24h=True)
+    assert "invalid_release_transaction_pointer" in report["blockers"]

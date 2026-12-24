@@ -236,7 +236,7 @@ def _has_attested_abandoned_previous(root: Path, folder: Path, tx: dict[str, Any
         return False
 
 
-def _release_transaction_pointer(releases: Path, name: str) -> str | None:
+def _release_transaction_record(releases: Path, name: str) -> dict | None:
     """Read a Core-owned release's transaction pointer without following links.
 
     A missing pointer is legitimate for pre-transaction releases. A present
@@ -273,12 +273,28 @@ def _release_transaction_pointer(releases: Path, name: str) -> str | None:
         os.close(parent_fd)
     payload = json.loads(raw.decode("utf-8"))
     identity = payload.get("id") if type(payload) is dict else None
-    if (type(payload) is not dict or payload.get("schema") != 1
+    if (type(payload) is not dict or type(payload.get("schema")) is not int
+            or payload["schema"] not in (1, 2)
             or type(identity) is not str
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}", identity) is None
             or ".." in identity):
         raise ValueError("invalid_release_transaction_pointer")
-    return _name_id("transaction", identity)
+    if payload["schema"] == 2:
+        if (set(payload) != {"schema", "id", "release", "finalized_at", "expired_at"}
+                or payload["release"] != name
+                or any(type(payload[k]) not in (int, float)
+                       or not math.isfinite(payload[k])
+                       for k in ("finalized_at", "expired_at"))
+                or payload["expired_at"] - payload["finalized_at"] < WINDOW_SECONDS):
+            raise ValueError("invalid_expired_rollback_receipt")
+    return payload
+
+
+def _release_transaction_pointer(releases: Path, name: str) -> str | None:
+    record = _release_transaction_record(releases, name)
+    if record is None or record["schema"] == 2:
+        return None
+    return _name_id("transaction", record["id"])
 
 
 def inspect_core_transaction_history(root: Path, *, now: float, strict_24h: bool = False) -> dict[str, Any]:

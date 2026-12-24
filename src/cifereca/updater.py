@@ -1146,12 +1146,12 @@ def _smoke_restored_plugins(release: Path, transaction: dict[str, Any]) -> dict[
 
 
 def _transaction_for_release(root: Path, release: Path) -> tuple[Path, dict[str, Any]] | None:
-    link = release / TRANSACTION_FILE
-    if not link.is_file():
-        return None
+    from .updater_retention_inventory import _release_transaction_record
     try:
-        raw = json.loads(link.read_text(encoding="utf-8"))
-        transaction_id = _safe_package_id(str(raw["id"]))
+        raw = _release_transaction_record(root / "releases", release.name)
+        if raw is None or raw["schema"] == 2:
+            return None
+        transaction_id = _safe_package_id(raw["id"])
     except Exception as exc:
         raise UpdateError(f"Référence de transaction invalide pour {release.name}") from exc
     path = _transaction_path(root, transaction_id)
@@ -2475,6 +2475,14 @@ def rollback(to: str | None = None) -> dict[str, Any]:
             "recovered_transactions": recovered,
         }
     current = _symlink_target(root / "current")
+    if current and current.is_dir():
+        from .updater_retention_inventory import _release_transaction_record
+        try:
+            record = _release_transaction_record(root / "releases", current.name)
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise UpdateError("Rollback refusé : preuve transactionnelle invalide") from exc
+        if record is not None and record["schema"] == 2:
+            raise UpdateError("Rollback indisponible : historique expiré (24 h)")
     candidates = _releases(root)
     target: Path | None = None
     if to:

@@ -266,12 +266,13 @@ def inspect_updater_retention_readonly(
     """
     from .updater_retention_inventory import inspect_core_transaction_history
 
-    core = inspect_core_transaction_history(runtime_root, now=now, strict_24h=strict_24h)
-    plugins = inspect_plugin_version_history(packages_root, now=now, strict_24h=strict_24h)
+    policy = {"strict_24h": True} if strict_24h else {}
+    core = inspect_core_transaction_history(runtime_root, now=now, **policy)
+    plugins = inspect_plugin_version_history(packages_root, now=now, **policy)
     from .updater_retention_cross_store import inspect_transaction_plugin_references
     cross_store = inspect_transaction_plugin_references(
         runtime_root, plugins.get("plan"), core_transaction_plan=core.get("plan"),
-        _include_internal_resolved_refs=True, strict_24h=strict_24h,
+        _include_internal_resolved_refs=True, **policy,
     )
     # Never return the opaque *set* of referenced version IDs to the CLI:
     # count-only public diagnostics remain unchanged. The pinned versions are
@@ -283,15 +284,15 @@ def inspect_updater_retention_readonly(
     backups = None
     if backups_root is not None:
         from .updater_retention_backups import inspect_dev_updater_backups
-        backups = inspect_dev_updater_backups(backups_root, now=now, strict_24h=strict_24h)
+        backups = inspect_dev_updater_backups(backups_root, now=now, **policy)
     core_backups = None
     if core_backups_root is not None:
         from .updater_retention_core_backups import inspect_core_preactivation_backups
-        core_backups = inspect_core_preactivation_backups(core_backups_root, now=now, strict_24h=strict_24h)
+        core_backups = inspect_core_preactivation_backups(core_backups_root, now=now, **policy)
     from .updater_retention_staging import inspect_persistent_staging
     staging = inspect_persistent_staging(
         runtime_root, packages_root, core_backups_root=core_backups_root, now=now,
-        strict_24h=strict_24h,
+        **policy,
     )
     coverage = set(core["coverage"]) | set(plugins["coverage"]) | set(staging["coverage"])
     blockers = set(core["blockers"]) | set(plugins["blockers"]) | set(staging["blockers"])
