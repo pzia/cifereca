@@ -118,3 +118,32 @@ def test_format_filter_is_not_authoritative_empty(session):
     result = s.search_with_response_facets("sample", content_types=("epub",))
     assert result.partial and result.catalogue_complete is False
     assert not calls
+
+
+def test_delivery_evidence_reobserves_and_never_grants_offer(session):
+    from ia_metadata import CC0
+    s, calls, responses = session
+    payload = {"metadata": book(licenseurl=CC0), "files": [
+        {"name": "sample.pdf", "format": "Text PDF", "source": "derivative",
+         "size": "123", "sha1": "a" * 40, "md5": "b" * 32}]}
+    responses.extend([search_response(book()), httpx.Response(200, json=payload),
+                      httpx.Response(200, json=dict(payload, metadata=book(
+                          licenseurl=CC0, **{"access-restricted-item": "true"})))])
+    item = s.search("sample")[0]
+    assert len(s._delivery_evidence(item)) == 1
+    assert s._delivery_evidence(item) == ()
+    assert s.acquisition_offers(item) == []
+    assert len(calls) == 3
+    assert item.downloadable is False and item.download_url is None
+
+
+@pytest.mark.parametrize("value,delay", [
+    ("120", 120), ("Tue, 14 Nov 2023 22:15:20 GMT", 120),
+    ("bad-date", 60), (None, 60), ("0", 1),
+])
+def test_retry_after_uses_both_standard_forms(monkeypatch, value, delay):
+    monkeypatch.setattr(ia, "_NEXT", {"archive.org": 0.0})
+    monkeypatch.setattr(ia.time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(ia.time, "time", lambda: 1700000000.0)
+    ia._cooldown("archive.org", value)
+    assert ia._NEXT["archive.org"] == 10 + delay
