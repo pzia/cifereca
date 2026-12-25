@@ -47,6 +47,7 @@ def event(code, *, source="core_events", **changes):
     ("adept_error", "cause Adobe précise n'est pas attestée"),
     ("kobo_adept_timeout", "peut avoir consommé le jeton"),
     ("kobo_adept_missing", "Exécutable Kobo-ADEPT introuvable"),
+    ("unsupported_format", "Capability ACSM indisponible"),
     ("kobo_adept_invalid_response", "Réponse Kobo-ADEPT incohérente"),
 ])
 @pytest.mark.parametrize("source", ["core_events", "app_log", "journal"])
@@ -147,6 +148,29 @@ def test_sanitized_broker_event_keeps_structured_code_for_guidance_only():
     assert adept_guidance_for_event(public[0]) == ""
 
 
+def test_acsm_capability_guidance_is_local_generic_and_non_destructive():
+    label = adept_guidance_for_event(
+        event("unsupported_format", operation="capabilities", returncode=0)
+    )
+    assert "cause native non distinguée par le contrat v8" in label
+    assert "namei, readlink et findmnt" in label
+    assert "kobo-adept tools status --json" in label
+    assert "Ne réinitialisez pas le profil." in label
+    assert "montage manquant" not in label
+    assert "lien cassé" not in label
+    assert PRIVATE not in label
+
+
+@pytest.mark.parametrize("operation", [
+    "profile list", "profile show", "loans list", "loans expired",
+    "status", "other", "unknown",
+])
+def test_acsm_capability_guidance_requires_capability_or_download_operation(operation):
+    assert adept_guidance_for_event(
+        event("unsupported_format", operation=operation)
+    ) == ""
+
+
 def test_journal_gtk_renderer_displays_closed_guidance_without_new_actions():
     root = Path(__file__).resolve().parents[1] / "cifereca_diagnostics_page.py"
     tree = ast.parse(root.read_text(encoding="utf-8"))
@@ -159,3 +183,4 @@ def test_journal_gtk_renderer_displays_closed_guidance_without_new_actions():
     assert "next_step = Gtk.Label(label=adept_advice, xalign=0)" in body
     assert "item.append(next_step)" in body
     assert "runner.submit" not in body
+

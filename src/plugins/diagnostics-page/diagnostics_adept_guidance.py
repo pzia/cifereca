@@ -47,6 +47,13 @@ _ADVICE = {
         "Exécutable Kobo-ADEPT introuvable. Vérifiez son installation "
         "et sa configuration avant toute opération."
     ),
+    "unsupported_format": (
+        "Capability ACSM indisponible, cause native non distinguée par le "
+        "contrat v8. Avant toute réinstallation ou modification de profil, "
+        "vérifiez les chemins et montages avec namei, readlink et findmnt, "
+        "puis l’état des outils avec kobo-adept tools status --json. "
+        "Ne réinitialisez pas le profil."
+    ),
     "kobo_adept_invalid_response": (
         "Réponse Kobo-ADEPT incohérente. Aucun succès d'import n'est "
         "attesté ; consultez les diagnostics de l'exécution."
@@ -105,9 +112,14 @@ def adept_guidance_for_event(row: object) -> str:
         "kobo_adept_timeout",
     } and operation != "download request":
         return ""
+    if code == "unsupported_format" and operation not in {
+        "capabilities", "download request",
+    }:
+        return ""
     advice = _ADVICE.get(code)
     if advice is None:
         return ""
     # Retryability is intentionally NOT used in the action text. Even a
     # native True flag does not attest that a one-use ACSM is safe to replay.
     return "ADEPT · " + advice + " Code : " + code
+
