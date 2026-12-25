@@ -145,3 +145,19 @@ def test_legacy_structured_already_fulfilled_code_remains_qualified():
     assert fields["code"] == code
     assert fields["retryable"] is False
     assert public_log_fields(log_message(fields)) == fields
+
+
+def test_local_acsm_preflight_refusal_survives_core_public_channels():
+    fields = from_runtime({
+        **event("unsupported_format", operation="capabilities"),
+        "returncode": 0,
+    }, "error")
+    assert fields["code"] == "unsupported_format"
+    assert fields["operation"] == "capabilities"
+    assert fields["returncode"] == 0
+    assert fields["status"] == "failed"
+    assert fields["retryable"] is False
+    assert public_fields(fields) == fields
+    assert public_log_fields(log_message(fields)) == fields
+    assert PRIVATE not in log_message(fields)
+

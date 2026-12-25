@@ -101,6 +101,10 @@ _RUNTIME_DIAGNOSTIC_FAILURE_CODES = frozenset({
     'kobo_adept_timeout', 'kobo_adept_launch_error',
     'kobo_adept_invalid_json', 'kobo_adept_invalid_utf8',
     'kobo_adept_invalid_response', 'kobo_adept_output_too_large',
+    # Local preflight refusal, not an upstream CLI error code. Keep the
+    # generic capability cause when contract v8 cannot qualify the native
+    # backend failure more precisely.
+    'unsupported_format',
 })
 
 # This bound applies to *every* JSON command, not only loan inventory reads.
@@ -569,12 +573,27 @@ class KoboAdeptRuntime:
             value = value.get(key)
         return value is True or (isinstance(value, dict) and value.get('available') is True)
 
+    def _report_preflight_refusal(self, code):
+        """Publish one closed diagnostic without changing the local refusal.
+
+        Transport failures already reported by run_json propagate before this
+        helper is called. Vendor fields, paths and native-tool details never
+        cross this boundary; contract v8 does not qualify their exact cause.
+        """
+        if code not in _RUNTIME_DIAGNOSTIC_FAILURE_CODES:
+            raise ValueError('invalid Kobo-Adept preflight diagnostic code')
+        self.last_run_diagnostic.update(
+            operation='capabilities', error_code=code, retryable=False,
+        )
+        self._report('Kobo-Adept capabilities', 'error', level='normal')
+
     def preflight_acsm_profile(self, profile):
         """Fresh, read-only CLI capability check before any ACSM execution.
 
         This does not authorize or consume a loan. Core may use it before
         recording a one-use attempt; the actual download repeats the check
-        immediately before entering the mutating CLI command.
+        immediately before entering the mutating CLI command. A refusal after
+        a successful capabilities read emits one closed diagnostic event.
         """
         if (type(profile) is not str or not profile or profile != profile.strip()
                 or profile.startswith('-') or len(profile) > 128
@@ -585,12 +604,18 @@ class KoboAdeptRuntime:
             self.contract()
         fresh = self.capabilities()  # always CLI read; never trust cached readiness
         if type(fresh) is not dict:
+            self._report_preflight_refusal('kobo_adept_invalid_response')
             raise KoboAdeptError('Capabilities Kobo-Adept invalides.',
                                  code='kobo_adept_invalid_response')
         # Evaluate both predicates against this invocation's fresh response,
         # not a shared cache that another capability read can replace.
-        caps = self._caps_from(fresh)
+        try:
+            caps = self._caps_from(fresh)
+        except KoboAdeptError:
+            self._report_preflight_refusal('kobo_adept_invalid_response')
+            raise
         if not self._available_in(caps, 'download', 'acsm'):
+            self._report_preflight_refusal('unsupported_format')
             raise AttentionRequired('Capability de téléchargement indisponible.',
                                     code='unsupported_format')
         adept = caps.get('adept')
@@ -602,9 +627,11 @@ class KoboAdeptRuntime:
                        or any(ord(char) < 32 or ord(char) == 127 for char in name)
                        for name in ready)
                 or len(ready) != len(set(ready))):
+            self._report_preflight_refusal('kobo_adept_invalid_response')
             raise KoboAdeptError('Liste des profils ADEPT invalides.',
                                  code='kobo_adept_invalid_response')
         if profile not in ready:
+            self._report_preflight_refusal('adept_profile_required')
             raise AttentionRequired(
                 'Le profil ADEPT choisi ne permet pas le fulfillment ACSM.',
                 code='adept_profile_required',
@@ -1116,3 +1143,4 @@ class Plugin:
 
 
 PLUGIN = Plugin()
+

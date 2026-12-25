@@ -21,6 +21,10 @@ ERROR_CODES = frozenset({
     "profile_missing", "invalid_profile", "kobo_adept_failed", "kobo_adept_missing",
     "kobo_adept_timeout", "kobo_adept_launch_error", "kobo_adept_invalid_json",
     "kobo_adept_invalid_utf8", "kobo_adept_invalid_response", "kobo_adept_output_too_large",
+    # Local preflight refusal produced by the installed adapter, not an
+    # upstream CLI error code. It remains generic when contract v8 cannot
+    # distinguish the native backend cause.
+    "unsupported_format",
 })
 # These are parser branches, not upstream CLI error codes. Never emit JSON
 # keys, output fragments or profile identifiers to explain a response error.
@@ -176,3 +180,4 @@ def public_log_fields(body: object) -> dict:
 
 def public_message(fields: dict) -> str:
     return "kobo_adept" + "".join(f" {key}={value}" for key, value in sorted(fields.items()))
+
