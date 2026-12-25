@@ -914,6 +914,22 @@ def main() -> int:
             visual_change_ratio = None
             if report.exists():
                 report_data = json.loads(report.read_text(encoding="utf-8"))
+                # Temporary #8766 diagnostic: fixed capture codes only.
+                if (name in {"capture-session-gtk-1366", "capture-session-text-gtk-1366"}
+                        and report_data.get("status") != "PASS"):
+                    failure_code = report_data.get("failure_code")
+                    allowed_capture_failures = frozenset({
+                        "capture_gtk_not_started", "capture_gtk_window_timeout",
+                        "capture_gtk_not_closed", "capture_gtk_shutdown_timeout",
+                        "capture_gtk_app_error", "capture_gtk_exception",
+                        "capture_gtk_journal_mismatch", "capture_gtk_zip_count",
+                        "capture_gtk_txt_count", "capture_gtk_zip_permissions",
+                        "capture_gtk_txt_permissions", "capture_gtk_zip_invalid",
+                        "capture_gtk_txt_invalid",
+                    })
+                    if (type(failure_code) is str
+                            and failure_code in allowed_capture_failures):
+                        print(f"::error::E2E_DIAG scenario={name} failure_code={failure_code}", flush=True)
                 # #3176: the isolated Organizer fixture contains synthetic
                 # paths only. Publish the bounded source-line coordinate of a
                 # failing probe, never its exception, labels or private report.
@@ -1353,6 +1369,10 @@ def main() -> int:
                 "trace": str(trace_path),
             })
             if returncode:
+                # Temporary #8766 diagnostic: fixed scenario and bounded code.
+                if (name in SCENARIOS and type(returncode) is int
+                        and -255 <= returncode <= 255):
+                    print(f"::error::E2E_DIAG scenario={name} returncode={returncode}", flush=True)
                 (args.out / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
                 return returncode
 
