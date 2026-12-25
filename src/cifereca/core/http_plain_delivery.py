@@ -22,6 +22,7 @@ from ..plugin_api import AttentionRequired, Conflict
 from ..providers import ProviderConfigurationError
 from .source_context import source_context_epoch
 from .attested_https_delivery import validate_exact_https_route
+from .derived_variant_pdf_reader import pdf_reader_observed
 
 _LIMIT = 256 * 1024 * 1024
 _CAPS = frozenset({"transport.http", "transport.streaming", "transport.atomic"})
@@ -375,11 +376,16 @@ def _deliver(library, request, source, manager, admission=None, capabilities=_CA
         _require(inspected.valid and inspected.media_format in {"pdf", "epub"}, "http_artifact_invalid")
         if inspected.protected is True:
             raise AttentionRequired("Artefact HTTP protégé.", code="http_artifact_protected")
-        if attested and inspected.protected is not False:
+        if (attested and inspected.protected is not False
+                and inspected.media_format != "pdf"):
             raise AttentionRequired("Protection de l’artefact HTTP non qualifiée.",
                                     code="http_artifact_protection_unknown")
         digest = (_attested_digest(payload, stamp, frozen, current)
                   if attested else _digest(payload))
+        if attested and inspected.media_format == "pdf" and not pdf_reader_observed(
+                payload.fileno(), stamp[2], still_current=current):
+            raise AttentionRequired("Protection de l’artefact HTTP non qualifiée.",
+                                    code="http_artifact_protection_unknown")
         if existing is not None:
             _require(_digest(existing) == digest, "http_destination_occupied")
         with _guard(library, manager, receipt):

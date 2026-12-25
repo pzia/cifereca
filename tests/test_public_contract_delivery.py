@@ -276,7 +276,10 @@ def test_retired_transport_during_request(core, tmp_path, provider):
         assert not core.storage.placements() and not core.storage.artifacts()
 
 
-@pytest.mark.parametrize("outcome", ["ok", "size", "sha1", "md5", "redirect", "revoke", "collision", "pdf_unknown"])
+@pytest.mark.parametrize("outcome", [
+    "ok", "size", "sha1", "md5", "redirect", "revoke", "collision", "pdf_unknown",
+    "pdf_clear", "pdf_encrypted", "pdf_unavailable", "pdf_revoked",
+])
 def test_attested_public_broker_uses_selected_transport_and_verifies_before_publication(
     core, tmp_path, monkeypatch, outcome,
 ):
@@ -286,22 +289,29 @@ def test_attested_public_broker_uses_selected_transport_and_verifies_before_publ
 
     install(core, ORIGINAL, original=True)
     session = session_for(core, "gutenberg")
+    pdf_case = outcome.startswith("pdf_")
     content = epub()
     if outcome == "pdf_unknown":
         content = b"%PDF-1.4\n%%EOF"
-    first, final = "https://books.example/get", "https://cdn.example/book.epub"
+    elif pdf_case:
+        pymupdf = pytest.importorskip("pymupdf")
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((36, 36), "Readable fixture")
+            options = (dict(encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                            owner_pw="fixture-owner", user_pw="fixture-user")
+                       if outcome == "pdf_encrypted" else {})
+            content = pdf.tobytes(**options)
+    suffix = "pdf" if pdf_case else "epub"
+    first, final = "https://books.example/get", f"https://cdn.example/book.{suffix}"
     source = {
         "url": first, "redirect_policy": "attested_https",
         "allowed_urls": [first, final], "expected_size": len(content),
         "expected_sha1": sha1(content, usedforsecurity=False).hexdigest(),
         "expected_md5": md5(content, usedforsecurity=False).hexdigest(),
-        "max_bytes": len(content) + 1, "expected_format": "epub", "overwrite": False,
-        "headers": {"Accept": "application/epub+zip"},
+        "max_bytes": len(content) + 1, "expected_format": suffix, "overwrite": False,
+        "headers": {"Accept": "application/pdf" if pdf_case else "application/epub+zip"},
     }
-    destination = tmp_path / "selected.epub"
-    if outcome == "pdf_unknown":
-        source["expected_format"] = "pdf"
-        destination = tmp_path / "selected.pdf"
+    destination = tmp_path / f"selected.{suffix}"
     if outcome == "size":
         source["expected_size"] += 1
     elif outcome == "sha1":
@@ -311,6 +321,22 @@ def test_attested_public_broker_uses_selected_transport_and_verifies_before_publ
     elif outcome == "collision":
         destination.write_bytes(b"existing")
     seen = []
+    reader_calls = []
+    if outcome in ("pdf_unavailable", "pdf_revoked"):
+        from cifereca.core import derived_variant_pdf_reader as reader
+        from cifereca.core import http_plain_delivery as plain_delivery
+        if outcome == "pdf_unavailable":
+            monkeypatch.setattr(reader.sys, "executable", str(tmp_path / "missing-python"))
+        else:
+            real_reader = plain_delivery.pdf_reader_observed
+
+            def revoke_during_reader(fd, size, *, still_current, deadline=None):
+                def current():
+                    reader_calls.append(True)
+                    return still_current() and len(reader_calls) <= 2
+                return real_reader(fd, size, still_current=current, deadline=deadline)
+
+            monkeypatch.setattr(plain_delivery, "pdf_reader_observed", revoke_during_reader)
 
     def handler(request):
         seen.append(str(request.url))
@@ -321,13 +347,14 @@ def test_attested_public_broker_uses_selected_transport_and_verifies_before_publ
             return httpx.Response(302, headers={
                 "location": "https://cdn.example/other.epub" if outcome == "redirect" else final,
             })
-        return httpx.Response(200, content=content, headers={"content-type": "application/epub+zip"})
+        mime = "application/pdf" if pdf_case else "application/epub+zip"
+        return httpx.Response(200, content=content, headers={"content-type": mime})
 
     monkeypatch.setattr(HTTPX_TRANSPORT, "public_client", lambda **kw: httpx.Client(
         transport=httpx.MockTransport(handler), follow_redirects=False, trust_env=False))
     with closing(session):
         fetch = session.prepare_download(tmp_path)
-        if outcome == "ok":
+        if outcome in ("ok", "pdf_clear"):
             assert fetch(source, destination) == destination
             assert destination.read_bytes() == content
         else:
@@ -338,6 +365,8 @@ def test_attested_public_broker_uses_selected_transport_and_verifies_before_publ
                 assert destination.read_bytes() == b"existing"
             else:
                 assert not destination.exists()
+        if outcome == "pdf_revoked":
+            assert len(reader_calls) >= 3
         assert seen == ([first] if outcome in ("redirect", "revoke") else [first, final])
         assert not list(tmp_path.glob(".http-*"))
         assert not core.storage.entitlements() and not core.storage.artifacts()

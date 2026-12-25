@@ -59,8 +59,11 @@ déclarant, ni la sélection/consentement métier : le provider et
 l'orchestration B doivent encore attester la liaison d'offre. Les hashes
 SHA1/MD5 sont des contrôles d'intégrité déclarés, pas des signatures.
 L'inspection EPUB stricte est appliquée. En mode opt-in, une protection
-inconnue est refusée avant publication ; l'inspection PDF historique
-ne certifie pas l'absence de chiffrement, donc la publication PDF est
-délibérément refusée dans cette tranche jusqu'à une preuve qualifiée.
-Les consommateurs PDF historiques ne changent pas. Le mode opt-in
-ne doit être utilisé par un fournisseur qu'après réception complète.
+inconnue est refusée avant publication. Pour un PDF, le broker exige aussi
+une lecture réelle par `pdf_reader_observed` sur le descripteur épinglé :
+le worker PyMuPDF optionnel existant borné à 64 Mio, 3 secondes et 128 pages
+doit rendre chaque page sans chiffrement, réparation ou signature. Son
+absence, un délai, une révocation ou tout refus du lecteur conserve le code
+`http_artifact_protection_unknown` et empêche la publication. Les
+consommateurs PDF historiques ne changent pas. Le mode opt-in ne doit être
+utilisé par un fournisseur qu'après réception complète.
