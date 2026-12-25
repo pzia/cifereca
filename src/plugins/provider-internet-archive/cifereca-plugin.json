@@ -2,7 +2,7 @@
   "manifest": 1,
   "package": {
     "id": "org.cifereca.provider.internet-archive",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "name": "Internet Archive / Open Library",
     "publisher": "cifereca",
     "plugin_api": ">=1.4.1,<2"
@@ -13,11 +13,11 @@
       "type": "provider.library",
       "entrypoint": "cifereca_internet_archive:PLUGIN",
       "display_name": "Internet Archive / Open Library",
-      "description": "Catalogue public documentaire, sans acquisition ni emprunt.",
+      "description": "Catalogue public Internet Archive / Open Library et livraison opt-in attestée.",
       "priority": 46,
       "instantiation": "singleton_public",
-      "version": "0.1.0",
-      "help_text": "Recherche littérale dans internetarchivebooks, anglais par défaut (désactivable), 20 notices/page, max 100 pages, sans préchargement. Contact User-Agent requis. Détail MDAPI et enrichissement Open Library si édition et ocaid exacts. La présence de fichiers et les droits déclarés ne sont pas une autorisation de téléchargement. Aucun téléchargement, compte, prêt ou DRM dans cette tranche.",
+      "version": "0.2.0",
+      "help_text": "Recherche littérale dans internetarchivebooks, anglais par défaut (désactivable), 20 notices/page, max 100 pages, sans préchargement. Contact User-Agent requis. Détail MDAPI et enrichissement Open Library si édition et ocaid exacts. Les offres EPUB/PDF CC0 sont distinctes et exigent une sélection explicite puis une réobservation MDAPI fraîche liée à evidence_id. Livraison HTTPS par http.public_download en attested_https, routes d1/d2/dir exactes, taille et SHA1/MD5 vérifiés avant publication. Session provider sans compte ; une configuration anonyme Core liée à une identité réelle est requise pour la matérialisation. Aucun prêt, DRM, accès restreint ou fallback de format/hôte.",
       "config_schema": {
         "type": "object",
         "x-cifereca-scope": "plugin",
@@ -47,15 +47,30 @@
       },
       "capabilities": [
         "catalog.search",
-        "catalog.detail"
+        "catalog.detail",
+        "acquisition.download"
       ],
       "requires": [],
       "recommends": [],
       "system_requires": [],
       "requires_brokers": [
-        "httpx"
+        "httpx",
+        "http.public_download"
       ],
-      "requires_contracts": []
+      "requires_contracts": [
+        {
+          "category": "transport",
+          "contract": "cifereca.transport",
+          "version": ">=1,<2",
+          "capabilities": [
+            "transport.http",
+            "transport.streaming",
+            "transport.atomic",
+            "transport.http.attested_https"
+          ],
+          "mode": "required"
+        }
+      ]
     }
   ]
 }

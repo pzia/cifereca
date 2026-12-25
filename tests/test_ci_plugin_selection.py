@@ -1088,14 +1088,15 @@ class PluginSelectionTests(unittest.TestCase):
 
     def test_audited_transport_http_includes_every_declared_consumer(self):
         # A shared HTTP transport is NEVER an isolated one-suite change.
-        # Manifest requires: Baen, Gutenberg, Gallica, EbooksGratuits.
+        # Manifest requires: Baen, Gutenberg, Gallica, EbooksGratuits, Internet Archive.
         # EbooksGratuits/Gallica/Gutenberg propagate to Home through
         # home-page's provider.library contract and the explicit graph.
         graph, audited = selector.dependency_graph(ROOT)
         self.assertIn("transport-http", audited)
         expected = [
             "baen", "ebooksgratuits", "home-page",
-            "provider-gallica", "provider-gutenberg", "transport-http",
+            "provider-gallica", "provider-gutenberg", "provider-internet-archive",
+            "transport-http",
         ]
         self.assertEqual(
             selector.affected_packages({"transport-http"}, graph),
@@ -1132,8 +1133,8 @@ class PluginSelectionTests(unittest.TestCase):
         # An accidental removal of a declared required edge must not
         # silently reduce the coverage of this shared security boundary.
         graph, _ = selector.dependency_graph(ROOT)
-        consumers = {"baen", "ebooksgratuits",
-                     "provider-gallica", "provider-gutenberg"}
+        consumers = {"baen", "ebooksgratuits", "provider-gallica",
+                     "provider-gutenberg", "provider-internet-archive"}
         for consumer in consumers:
             self.assertIn("transport-http", graph[consumer])
         self.assertTrue(

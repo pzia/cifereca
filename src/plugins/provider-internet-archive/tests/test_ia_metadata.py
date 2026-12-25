@@ -67,7 +67,14 @@ def _file(**changes):
 
 def _delivery(**changes):
     from ia_metadata import CC0
-    return {"metadata": book(licenseurl=CC0), "files": [_file(**changes)]}
+    return {
+        "metadata": book(licenseurl=CC0),
+        "files": [_file(**changes)],
+        "d1": "ia903205.us.archive.org",
+        "d2": "ia803205.us.archive.org",
+        "dir": "/16/items/sample-book",
+        "server": "ia903205.us.archive.org",
+    }
 
 
 def test_exact_candidates_remain_evidence_only():
@@ -77,12 +84,45 @@ def test_exact_candidates_remain_evidence_only():
     candidates = delivery_candidates(payload, "sample-book")
     assert len(candidates) == 2
     assert candidates[0]["url"] == "https://archive.org/download/sample-book/sample.pdf"
+    assert candidates[0]["allowed_urls"] == (
+        "https://archive.org/download/sample-book/sample.pdf",
+        "https://ia903205.us.archive.org/16/items/sample-book/sample.pdf",
+        "https://ia803205.us.archive.org/16/items/sample-book/sample.pdf",
+    )
     assert candidates[1]["url"].endswith("/sample%20book.epub")
     assert {x["format"] for x in candidates} == {"epub", "pdf"}
     assert candidates[0]["evidence_id"] != candidates[1]["evidence_id"]
     assert delivery_candidates(payload, "sample-book") == candidates
     payload["files"][0]["sha1"] = "c" * 40
     assert delivery_candidates(payload, "sample-book")[0]["evidence_id"] != candidates[0]["evidence_id"]
+
+
+def test_storage_route_change_changes_evidence():
+    from ia_metadata import delivery_candidates
+    original = delivery_candidates(_delivery(), "sample-book")[0]
+    changed = _delivery()
+    changed["d1"] = "ia999999.us.archive.org"
+    changed["server"] = "ia999999.us.archive.org"
+    candidate = delivery_candidates(changed, "sample-book")[0]
+    assert candidate["evidence_id"] != original["evidence_id"]
+    assert candidate["allowed_urls"][1] == (
+        "https://ia999999.us.archive.org/16/items/sample-book/sample.pdf"
+    )
+
+
+@pytest.mark.parametrize("changes", [
+    {"d1": None}, {"d1": "example.com"}, {"d1": "https://ia903205.us.archive.org"},
+    {"d1": "ia903205.us.archive.org:443"}, {"d2": "ia903205.us.archive.org"},
+    {"d2": "127.0.0.1"}, {"dir": None}, {"dir": "/16/items/other"},
+    {"dir": "/16/items/sample-book/extra"}, {"dir": "/16/items/../sample-book"},
+    {"dir": "https://ia903205.us.archive.org/16/items/sample-book"},
+    {"server": "example.com"}, {"server": "ia803206.us.archive.org"},
+])
+def test_storage_route_refusals(changes):
+    from ia_metadata import delivery_candidates
+    payload = _delivery()
+    payload.update(changes)
+    assert delivery_candidates(payload, "sample-book") == ()
 
 
 @pytest.mark.parametrize("changes", [

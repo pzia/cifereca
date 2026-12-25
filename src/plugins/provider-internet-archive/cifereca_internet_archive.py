@@ -5,6 +5,7 @@ from collections import OrderedDict, Counter
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 import logging
+from pathlib import Path
 import re
 from threading import Lock
 import time
@@ -12,19 +13,19 @@ from urllib.parse import urlsplit
 
 import httpx
 from cifereca.plugin_api import (
-    HTTPX_TRANSPORT, CatalogueJSONError, parse_bounded_catalogue_json,
-    ItemDetail, ProviderCapabilities, ProviderCapabilityError,
-    ProviderConfigurationError, ProviderDescriptor, ProviderError,
-    ProviderPlugin, ProviderSession, ProviderSearchCapabilities,
+    AcquisitionOffer, HTTPX_TRANSPORT, CatalogueJSONError, PluginApiError,
+    parse_bounded_catalogue_json, ItemDetail, ProviderCapabilities,
+    ProviderCapabilityError, ProviderConfigurationError, ProviderDescriptor,
+    ProviderError, ProviderPlugin, ProviderSession, ProviderSearchCapabilities,
     ProviderSearchResponse, PublicSearchNotice, SearchResult,
-    normalize_language_tag,
+    normalize_language_tag, sanitize_filename_component,
 )
 from ia_metadata import (
     COLLECTION, MAX_PAGES, PAGE_SIZE, SEARCH_FIELDS,
     bibliography, delivery_candidates, edition_evidence, inventory, search_params, valid_id,
 )
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 IA = "https://archive.org"
 OL = "https://openlibrary.org"
 MAX_BYTES = 2 * 1024 * 1024
@@ -35,14 +36,14 @@ _NEXT = {"archive.org": 0.0, "openlibrary.org": 0.0}
 DESCRIPTOR = ProviderDescriptor(
     id="internet-archive",
     display_name="Internet Archive / Open Library",
-    description="Notices publiques Internet Archive et édition Open Library attestée.",
+    description="Notices publiques Internet Archive et livraison opt-in attestée.",
     state="ready",
-    capabilities=ProviderCapabilities(search=True, holdings=True),
+    capabilities=ProviderCapabilities(search=True, holdings=True, direct_download=True),
     search_capabilities=ProviderSearchCapabilities(
         fields=tuple(SEARCH_FIELDS), scopes=("all", "digital"),
         pagination="page", page_size=PAGE_SIZE, max_pages=MAX_PAGES,
         notes=("Recherche littérale dans internetarchivebooks ; anglais par défaut.",
-               "Notice et inventaire documentaire, aucune offre de téléchargement."),
+               "Offres EPUB/PDF distinctes, sélection explicite et preuve MDAPI fraîche requises."),
     ),
     homepage=IA,
 )
@@ -88,9 +89,12 @@ def _failure(status):
 
 
 class InternetArchiveSession(ProviderSession):
-    def __init__(self, *, config, diagnostics, **kwargs):
+    exact_catalogue_download_offer_required = True
+
+    def __init__(self, *, config, diagnostics, prepare_download=None, **kwargs):
         super().__init__(descriptor=DESCRIPTOR, **kwargs)
         self.diagnostics = diagnostics
+        self.prepare_download = prepare_download
         contact = self.options.get("contact", "")
         if (type(contact) is not str or not re.fullmatch(
                 r"[A-Za-z0-9.!#$%&'*+/=?^_{}|~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}", contact)):
@@ -100,10 +104,11 @@ class InternetArchiveSession(ProviderSession):
         if type(english) is not bool or type(timeout) not in (int, float) or not 1 <= timeout <= 60:
             raise ProviderConfigurationError("Internet Archive : configuration invalide")
         self.english_only = english
+        self.user_agent = f"Cifereca-InternetArchive/{VERSION} ({contact})"
         self.client = HTTPX_TRANSPORT.client(
             producer="provider.internet-archive", timeout=timeout,
             follow_redirects=False, http2=False,
-            headers={"User-Agent": f"Cifereca-InternetArchive/{VERSION} ({contact})",
+            headers={"User-Agent": self.user_agent,
                      "Accept": "application/json", "Accept-Encoding": "identity"},
         )
         self._cache = OrderedDict()
@@ -244,8 +249,6 @@ class InternetArchiveSession(ProviderSession):
 
     def search_with_response_facets(self, query, scope="all", *, field="all", content_types=()):
         self._public()
-        if self.credential_id != "__public__":
-            return ProviderSearchResponse([], partial=True, catalogue_complete=False)
         if type(content_types) not in (tuple, list, set, frozenset) or any(
                 type(x) is not str for x in content_types):
             raise ProviderCapabilityError("Internet Archive : unsupported_content_type")
@@ -297,7 +300,7 @@ class InternetArchiveSession(ProviderSession):
         item.downloadable = False
         item.download_url = None
         label = ("Accès restreint déclaré" if restricted else
-                 f"{len(files)} fichier(s) EPUB/PDF recensé(s), acquisition non qualifiée")
+                 f"{len(files)} fichier(s) EPUB/PDF recensé(s), sélection et relecture fraîche requises")
         return ItemDetail(
             record_id=identifier, docbase=item.docbase, title=row["title"], author=row["author"],
             type=item.type, year=row["date"], thumbnail_url=None,
@@ -307,7 +310,6 @@ class InternetArchiveSession(ProviderSession):
         )
 
     def _delivery_evidence(self, item):
-        """Reobserve exact item without a cached grant; no delivery or offer."""
         identifier = self._item_id(item)
         payload = self._json(f"{IA}/metadata/{identifier}", (("extended_err", "1"),), fresh=True)
         try:
@@ -315,11 +317,150 @@ class InternetArchiveSession(ProviderSession):
         except ValueError as exc:
             raise ProviderError(f"Internet Archive : preuve fichier non attestée ({exc})") from exc
 
+    def _offer(self, candidate):
+        fmt = candidate["format"]
+        accept = "application/epub+zip" if fmt == "epub" else "application/pdf"
+        return AcquisitionOffer(
+            offer_id=f"internet-archive:{candidate['identifier']}:{candidate['evidence_id']}",
+            media_type="ebook",
+            format=fmt,
+            formats=(fmt,),
+            drm="none",
+            source_kind="http",
+            source={
+                "url": candidate["url"],
+                "allowed_urls": candidate["allowed_urls"],
+                "expected_size": candidate["size"],
+                "expected_sha1": candidate["sha1"],
+                "expected_md5": candidate["md5"],
+                "max_bytes": candidate["size"],
+                "expected_format": fmt,
+                "allowed_content_types": (accept, "application/octet-stream"),
+                "headers": {"Accept": accept, "User-Agent": self.user_agent},
+                "redirect_policy": "attested_https",
+                "overwrite": False,
+                "allow_protected": False,
+                "allow_downgrade": False,
+            },
+            metadata={
+                "evidence_id": candidate["evidence_id"],
+                "identifier": candidate["identifier"],
+                "name": candidate["name"],
+                "format": fmt,
+                "declared_license": candidate["declared_license"],
+                "d1": candidate["d1"],
+                "d2": candidate["d2"],
+                "dir": candidate["dir"],
+                "server": candidate["server"],
+            },
+        )
+
     def acquisition_offers(self, item):
-        self._item_id(item)
-        # The public broker cannot yet enforce expected source hashes and
-        # exact attested storage routes before publication. Fail closed.
-        return []
+        return [self._offer(candidate) for candidate in self._delivery_evidence(item)]
+
+    def select_acquisition_offer(self, item, offer_id, *, confirmed=False):
+        if confirmed is not True:
+            error = ProviderError("Internet Archive : confirmation explicite de l'offre requise")
+            error.code = "internet_archive_offer_confirmation_required"
+            raise error
+        matches = [offer for offer in self.acquisition_offers(item)
+                   if type(offer_id) is str and offer.offer_id == offer_id]
+        if len(matches) != 1:
+            error = ProviderError("Internet Archive : offre sélectionnée inconnue ou ambiguë")
+            error.code = "internet_archive_offer_selection_unknown"
+            raise error
+        offer = matches[0]
+        selection = {
+            "offer_id": offer.offer_id,
+            "evidence_id": offer.metadata["evidence_id"],
+            "format": offer.format,
+            "url": offer.source["url"],
+            "confirmed": True,
+        }
+        metadata = dict(item.metadata)
+        metadata["ia_acquisition_selection"] = selection
+        metadata["ia_acquisition"] = "selected"
+        item.metadata = metadata
+        item.downloadable = True
+        item.download_url = selection["url"]
+        item.format = offer.format.upper()
+        item.owned = False
+        return offer
+
+    def _selected_offer(self, item):
+        selection = item.metadata.get("ia_acquisition_selection")
+        if (type(selection) is not dict
+                or set(selection) != {"offer_id", "evidence_id", "format", "url", "confirmed"}):
+            error = ProviderError("Internet Archive : selection explicite de l'offre requise")
+            error.code = "internet_archive_offer_selection_required"
+            raise error
+        if selection["confirmed"] is not True:
+            error = ProviderError("Internet Archive : confirmation explicite de l'offre requise")
+            error.code = "internet_archive_offer_confirmation_required"
+            raise error
+        if any(type(selection[key]) is not str or not selection[key]
+               for key in ("offer_id", "evidence_id", "format", "url")):
+            error = ProviderError("Internet Archive : selection explicite de l'offre requise")
+            error.code = "internet_archive_offer_selection_required"
+            raise error
+        if (item.downloadable is not True or item.owned is not False
+                or item.download_url != selection["url"]
+                or str(item.format or "").strip().casefold() != selection["format"]):
+            error = ProviderError("Internet Archive : selection de l'offre incohérente")
+            error.code = "internet_archive_offer_selection_invalid"
+            raise error
+        matches = []
+        for candidate in self._delivery_evidence(item):
+            offer = self._offer(candidate)
+            if (offer.offer_id == selection["offer_id"]
+                    and offer.metadata["evidence_id"] == selection["evidence_id"]
+                    and offer.format == selection["format"]
+                    and offer.source["url"] == selection["url"]):
+                matches.append(offer)
+        if len(matches) != 1:
+            error = ProviderError("Internet Archive : offre modifiée ou indisponible lors de la relecture")
+            error.code = "internet_archive_offer_changed"
+            raise error
+        return matches[0]
+
+    def download_direct(self, item, target_dir: Path):
+        offer = self._selected_offer(item)
+        if not callable(self.prepare_download):
+            raise ProviderConfigurationError("Internet Archive : broker http.public_download requis")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        evidence_id = offer.metadata["evidence_id"]
+        title = sanitize_filename_component(str(item.title or "Internet Archive"), "internet-archive")
+        identifier = sanitize_filename_component(offer.metadata["identifier"], "item")
+        path = target_dir / f"{title[:100]}_{identifier[:40]}_{evidence_id[:12]}.{offer.format}"
+        started = time.perf_counter()
+        _LOG.info(
+            "TRACE internet-archive download begin record_id=%s evidence_id=%s url=%s",
+            item.record_id, evidence_id, offer.source["url"],
+        )
+        try:
+            fetch = self.prepare_download(target_dir)
+            if not callable(fetch):
+                raise ProviderConfigurationError("Internet Archive : transport HTTP indisponible")
+            path = Path(fetch(dict(offer.source), path))
+        except (ProviderError, PluginApiError) as exc:
+            _LOG.warning(
+                "TRACE internet-archive download failed record_id=%s evidence_id=%s error=%s",
+                item.record_id, evidence_id, exc,
+            )
+            raise
+        except Exception as exc:
+            _LOG.warning(
+                "TRACE internet-archive download failed record_id=%s evidence_id=%s error=%s",
+                item.record_id, evidence_id, exc,
+            )
+            raise ProviderError(f"Internet Archive : téléchargement indisponible ({exc})") from exc
+        size = path.stat().st_size
+        _LOG.info(
+            "TRACE internet-archive download end record_id=%s evidence_id=%s path=%s bytes=%s dt_ms=%s",
+            item.record_id, evidence_id, path.name, size,
+            int((time.perf_counter() - started) * 1000),
+        )
+        return path, offer.source["url"]
 
 
 class InternetArchivePlugin(ProviderPlugin):
@@ -327,6 +468,9 @@ class InternetArchivePlugin(ProviderPlugin):
 
     def activate(self, context):
         self._configuration = dict(context.config)
+        self._prepare_download = context.broker("http.public_download")
+        if not callable(self._prepare_download):
+            raise ProviderConfigurationError("Internet Archive : broker http.public_download requis")
         return self
 
     def create_session(self, *, credential_id, label, credentials, options, config, storage, diagnostics):
@@ -334,6 +478,7 @@ class InternetArchivePlugin(ProviderPlugin):
             credential_id=credential_id, label=label, credentials=credentials,
             options={**getattr(self, "_configuration", {}), **options},
             config=config, diagnostics=diagnostics,
+            prepare_download=getattr(self, "_prepare_download", None),
         )
 
 

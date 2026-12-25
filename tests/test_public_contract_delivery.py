@@ -9,7 +9,7 @@ from zipfile import ZipFile
 import httpx
 import pytest
 
-from cifereca.plugin_api import ProviderError
+from cifereca.plugin_api import PluginApiError, ProviderError
 from scripts.plugin_packaging import build_plugin_zip
 from tests.test_baen_contract_delivery import STREAM, epub, item
 from tests.test_http_plain_delivery import ALT, ORIGINAL, core, install
@@ -23,7 +23,7 @@ URLS = {
 ORIGIN = "transport.http.same_origin"
 
 
-def alternative(core, *, restricted=True, name=ALT):
+def alternative(core, *, restricted=True, name=ALT, attested=True):
     doc = json.loads((ROOT / "transport-http/cifereca-plugin.json").read_text())
     doc["package"].update(id="org.test." + name)
     descriptor = doc["plugins"][0]
@@ -34,6 +34,8 @@ def alternative(core, *, restricted=True, name=ALT):
         caps.remove(ORIGIN)
     if restricted:
         caps.append(ORIGIN)
+    if not attested and "transport.http.attested_https" in caps:
+        caps.remove("transport.http.attested_https")
     extra = f"""
 class PublicStream(Streaming):
     def matches(self, source):
@@ -53,7 +55,7 @@ def enable(core, provider):
     pid = "provider." + provider
     folder = ROOT / (provider if provider == "ebooksgratuits" else "provider-" + provider)
     core.plugins.install(build_plugin_zip(folder, core.config.path.parent))
-    if provider == "gutenberg":
+    if provider in {"gutenberg", "internet-archive"}:
         core.plugins.set_plugin_config(pid, {"contact": "test@example.invalid"})
     core.plugins.set_enabled(pid, True)
     core.plugins.activate()
@@ -188,6 +190,12 @@ def test_contact_remains_mandatory(core):
     core.plugins.activate()
     assert core.plugins.status("provider.gutenberg").state == "blocked"
     assert core.plugins.service("provider.gutenberg") is None
+
+
+def test_internet_archive_requires_attested_transport(core):
+    alternative(core, attested=False)
+    assert enable(core, "internet-archive").state == "blocked"
+    assert core.plugins.service("provider.internet-archive") is None
 
 
 @pytest.mark.parametrize("provider", URLS)
@@ -370,3 +378,224 @@ def test_attested_public_broker_uses_selected_transport_and_verifies_before_publ
         assert seen == ([first] if outcome in ("redirect", "revoke") else [first, final])
         assert not list(tmp_path.glob(".http-*"))
         assert not core.storage.entitlements() and not core.storage.artifacts()
+
+
+def _internet_archive_epub(title):
+    import io
+    out = io.BytesIO()
+    with ZipFile(out, "w") as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr("META-INF/container.xml",
+                         '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>')
+        archive.writestr("book.opf", f'<package><metadata><title>{title}</title></metadata></package>')
+    return out.getvalue()
+
+
+def _internet_archive_content(fmt, *, encrypted=False):
+    if fmt == "epub":
+        return epub()
+    pymupdf = pytest.importorskip("pymupdf")
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((36, 36), "Internet Archive synthetic fixture")
+        options = (dict(encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                        owner_pw="fixture-owner", user_pw="fixture-user")
+                   if encrypted else {})
+        return pdf.tobytes(**options)
+
+
+def _internet_archive_file(name, fmt, content):
+    from hashlib import md5, sha1
+    return {
+        "name": name,
+        "format": "EPUB" if fmt == "epub" else "Text PDF",
+        "source": "derivative",
+        "size": str(len(content)),
+        "sha1": sha1(content, usedforsecurity=False).hexdigest(),
+        "md5": md5(content, usedforsecurity=False).hexdigest(),
+    }
+
+
+def _internet_archive_payload(fmt, content):
+    other = "pdf" if fmt == "epub" else "epub"
+    other_content = _internet_archive_content(other)
+    return {
+        "metadata": {
+            "identifier": "sample-book",
+            "title": "Synthetic Internet Archive book",
+            "mediatype": "texts",
+            "collection": ["internetarchivebooks"],
+            "language": ["eng"],
+            "licenseurl": "https://creativecommons.org/publicdomain/zero/1.0/",
+        },
+        "files": [
+            _internet_archive_file(f"selected.{fmt}", fmt, content),
+            _internet_archive_file(f"alternative.{other}", other, other_content),
+        ],
+        "d1": "ia903205.us.archive.org",
+        "d2": "ia803205.us.archive.org",
+        "dir": "/16/items/sample-book",
+        "server": "ia903205.us.archive.org",
+    }
+
+
+def _internet_archive_json(payload):
+    raw = json.dumps(payload).encode()
+    return httpx.Response(200, headers={"content-type": "application/json"},
+                          stream=httpx.ByteStream(raw))
+
+
+@pytest.mark.parametrize("outcome,fmt", [
+    ("ok", "epub"), ("ok", "pdf"), ("ok_d2", "epub"),
+    ("unselected", "epub"), ("consent_revoked", "epub"), ("evidence_changed", "epub"),
+    ("route_changed", "epub"), ("restricted", "epub"), ("foreign_redirect", "epub"),
+    ("integrity", "epub"), ("malformed", "epub"), ("encrypted", "pdf"),
+    ("revoked", "epub"), ("no_fallback", "epub"), ("interrupted", "epub"),
+])
+def test_internet_archive_anonymous_configured_attested_delivery(
+    core, monkeypatch, outcome, fmt,
+):
+    from copy import deepcopy
+    import sys
+    from cifereca.plugin_api import HTTPX_TRANSPORT
+
+    install(core, ORIGINAL, original=True)
+    core.config.set("providers.accounts", [dict(
+        provider="internet-archive", id="legacy", identity_id="test",
+        anonymous=True, enabled=True, credentials={}, options={},
+    )])
+    core.config.save()
+    assert enable(core, "internet-archive").state == "ready"
+
+    content = (b"not an epub" if outcome == "malformed" else
+               _internet_archive_content(fmt, encrypted=outcome == "encrypted"))
+    payload = _internet_archive_payload(fmt, content)
+    fresh_payload = deepcopy(payload)
+    if outcome == "evidence_changed":
+        fresh_payload["files"][0]["sha1"] = "0" * 40
+    elif outcome == "route_changed":
+        fresh_payload["d1"] = "ia999999.us.archive.org"
+        fresh_payload["server"] = "ia999999.us.archive.org"
+    elif outcome == "restricted":
+        fresh_payload["metadata"]["access-restricted-item"] = "true"
+    metadata_calls = []
+    api_calls = []
+
+    def api_handler(request):
+        api_calls.append(str(request.url))
+        if request.url.path == "/advancedsearch.php":
+            return _internet_archive_json({"response": {
+                "docs": [{
+                    "identifier": "sample-book", "title": "Synthetic Internet Archive book",
+                    "mediatype": "texts", "collection": ["internetarchivebooks"],
+                    "language": ["eng"],
+                }],
+                "start": 0, "numFound": 1,
+            }})
+        assert request.url.path == "/metadata/sample-book"
+        metadata_calls.append(str(request.url))
+        return _internet_archive_json(payload if len(metadata_calls) <= 2 else fresh_payload)
+
+    api_client = httpx.Client(transport=httpx.MockTransport(api_handler), follow_redirects=False)
+    monkeypatch.setattr(HTTPX_TRANSPORT, "client", lambda **kw: api_client)
+    core.library.connect_configured()
+    session = core.library._session_for_source("internet-archive", "legacy")
+    assert session.connected and session.accounts == []
+    assert core.library.identity_for_connection("internet-archive", "legacy").identity_id == "test"
+    module = sys.modules[session.__class__.__module__]
+    monkeypatch.setattr(module, "_reserve", lambda host: None)
+
+    canonical = f"https://archive.org/download/sample-book/selected.{fmt}"
+    storage_host = "ia803205.us.archive.org" if outcome == "ok_d2" else "ia903205.us.archive.org"
+    storage = f"https://{storage_host}/16/items/sample-book/selected.{fmt}"
+    download_calls = []
+    served = _internet_archive_epub("SynthetiX") if outcome == "integrity" else content
+    if outcome == "integrity":
+        assert len(served) == len(content) and served != content
+
+    def download_handler(request):
+        download_calls.append(str(request.url))
+        if str(request.url) == canonical:
+            location = (f"https://example.com/selected.{fmt}"
+                        if outcome == "foreign_redirect" else storage)
+            return httpx.Response(302, headers={"location": location})
+        assert str(request.url) == storage
+        mime = "application/epub+zip" if fmt == "epub" else "application/pdf"
+        if outcome == "no_fallback":
+            return httpx.Response(503, headers={"content-type": mime})
+        if outcome == "interrupted":
+            class InterruptedStream(httpx.SyncByteStream):
+                def __iter__(self):
+                    yield served[:max(1, len(served) // 2)]
+                    raise httpx.ReadError("synthetic interruption")
+            return httpx.Response(200, headers={"content-type": mime},
+                                  stream=InterruptedStream())
+        return httpx.Response(200, content=served, headers={"content-type": mime})
+
+    download_client = httpx.Client(
+        transport=httpx.MockTransport(download_handler), follow_redirects=False, trust_env=False)
+    if outcome == "revoked":
+        def revoke(response):
+            if str(response.request.url) == storage:
+                core.plugins.set_enabled(ORIGINAL, False)
+        download_client.event_hooks["response"].append(revoke)
+    monkeypatch.setattr(HTTPX_TRANSPORT, "public_client", lambda **kw: download_client)
+
+    response = session.search_with_response_facets("sample", scope="catalog")
+    assert len(response.results) == len(response.public_notices) == 1
+    row = response.results[0]
+    offers = session.acquisition_offers(row)
+    assert {offer.format for offer in offers} == {"epub", "pdf"}
+    selected = next(offer for offer in offers if offer.format == fmt)
+    if outcome != "unselected":
+        session.select_acquisition_offer(row, selected.offer_id, confirmed=True)
+        assert row.downloadable is True and row.download_url == canonical
+    if outcome == "consent_revoked":
+        row.metadata["ia_acquisition_selection"]["confirmed"] = False
+    if outcome in {"ok", "ok_d2"}:
+        result = core.library.obtain_search_item(row)
+        assert result.path.read_bytes() == content
+        assert result.identity_id == "test" and result.artifact_id
+        placement = core.storage.placement_for_path(result.path)
+        assert placement["artifact_id"] == result.artifact_id
+        assert placement["provider_id"] == "internet-archive"
+        assert dict(action_type="acquisition", outcome="success", count=1) in (
+            core.storage.action_event_counts(identity_id="test", since=0))
+    else:
+        with pytest.raises((ProviderError, PluginApiError, ValueError)) as caught:
+            core.library.obtain_search_item(row)
+        message = str(caught.value)
+        code = str(getattr(caught.value, "code", ""))
+        expected = {
+            "unselected": ("selection explicite",),
+            "consent_revoked": ("confirmation explicite",),
+            "evidence_changed": ("offre modifiée ou indisponible",),
+            "route_changed": ("offre modifiée ou indisponible",),
+            "restricted": ("offre modifiée ou indisponible",),
+            "foreign_redirect": ("delivery_route_refused",),
+            "integrity": ("http_attested_hash_mismatch",),
+            "malformed": ("http_artifact_invalid",),
+            "encrypted": ("http_artifact_protected", "http_artifact_protection_unknown"),
+            "revoked": ("delivery_admission_changed", "http_provider_revoked",
+                        "http_delivery_changed", "http_attested_admission_changed"),
+            "no_fallback": ("delivery_http_status",),
+            "interrupted": ("delivery_transport_unavailable",),
+        }[outcome]
+        assert any(value in message or value in code for value in expected), (message, code)
+        assert not core.storage.artifacts() and not core.storage.placements()
+        assert not core.storage.entitlements()
+        books = core.config.path.parent / "books"
+        assert not list(books.rglob("*.epub")) and not list(books.rglob("*.pdf"))
+    expected_downloads = (
+        [] if outcome in {"unselected", "consent_revoked", "evidence_changed",
+                          "route_changed", "restricted"}
+        else [canonical] if outcome == "foreign_redirect"
+        else [canonical, storage]
+    )
+    assert download_calls == expected_downloads
+    expected_metadata = 1 if outcome == "unselected" else 2 if outcome == "consent_revoked" else 3
+    assert len(metadata_calls) == expected_metadata
+    assert len(api_calls) == expected_metadata + 1
+    assert all("extended_err=1" in value for value in metadata_calls)
+    assert not list(core.config.path.parent.rglob(".http-*"))
+    session.close()
+    download_client.close()

@@ -38,6 +38,27 @@ def search_response(*docs, start=0, total=None):
                                                    "numFound": len(docs) if total is None else total}})
 
 
+def delivery_payload(*files, **changes):
+    from ia_metadata import CC0
+    payload = {
+        "metadata": book(licenseurl=CC0),
+        "files": list(files) or [{
+            "name": "sample.pdf", "format": "Text PDF", "source": "derivative",
+            "size": "123", "sha1": "a" * 40, "md5": "b" * 32,
+        }],
+        "d1": "ia903205.us.archive.org",
+        "d2": "ia803205.us.archive.org",
+        "dir": "/16/items/sample-book",
+        "server": "ia903205.us.archive.org",
+    }
+    payload.update(changes)
+    return payload
+
+
+def delivery_response(payload):
+    return httpx.Response(200, json=payload)
+
+
 def test_search_one_page_and_no_ownership(session):
     s, calls, responses = session
     responses.append(search_response(book(language="eng")))
@@ -46,7 +67,6 @@ def test_search_one_page_and_no_ownership(session):
     assert len(result.public_notices) == 1 and not result.catalogue_complete
     assert row.record_id == "sample-book" and row.downloadable is False
     assert row.owned is False and row.download_url is None
-    assert s.acquisition_offers(row) == []
     assert len(calls) == 1 and calls[0].url.host == "archive.org"
     assert s.search("sample")[0].id == row.id
     assert len(calls) == 1
@@ -76,7 +96,7 @@ def test_detail_exact_edition_and_restricted_inventory(session):
     assert "restreint" in detail.availability_label
     assert item.metadata["ia_file_inventory"][0]["restricted"]
     assert item.metadata["openlibrary_edition_evidence"]["title"] == "Edition"
-    assert item.downloadable is False and s.acquisition_offers(item) == []
+    assert item.downloadable is False and item.download_url is None
     assert [r.url.host for r in calls] == ["archive.org", "archive.org", "openlibrary.org"]
 
 
@@ -120,21 +140,130 @@ def test_format_filter_is_not_authoritative_empty(session):
     assert not calls
 
 
-def test_delivery_evidence_reobserves_and_never_grants_offer(session):
+def test_delivery_evidence_reobserves_and_revokes_changed_rights(session):
     from ia_metadata import CC0
     s, calls, responses = session
-    payload = {"metadata": book(licenseurl=CC0), "files": [
-        {"name": "sample.pdf", "format": "Text PDF", "source": "derivative",
-         "size": "123", "sha1": "a" * 40, "md5": "b" * 32}]}
-    responses.extend([search_response(book()), httpx.Response(200, json=payload),
-                      httpx.Response(200, json=dict(payload, metadata=book(
-                          licenseurl=CC0, **{"access-restricted-item": "true"})))])
+    payload = delivery_payload()
+    responses.extend([
+        search_response(book()), delivery_response(payload),
+        delivery_response(dict(payload, metadata=book(
+            licenseurl=CC0, **{"access-restricted-item": "true"}))),
+    ])
     item = s.search("sample")[0]
     assert len(s._delivery_evidence(item)) == 1
     assert s._delivery_evidence(item) == ()
-    assert s.acquisition_offers(item) == []
     assert len(calls) == 3
     assert item.downloadable is False and item.download_url is None
+
+
+def test_distinct_offers_require_explicit_exact_selection(session, tmp_path):
+    s, calls, responses = session
+    pdf = {"name": "sample.pdf", "format": "Text PDF", "source": "derivative",
+           "size": "123", "sha1": "a" * 40, "md5": "b" * 32}
+    epub = {"name": "sample.epub", "format": "EPUB", "source": "derivative",
+            "size": "456", "sha1": "c" * 40, "md5": "d" * 32}
+    payload = delivery_payload(pdf, epub)
+    responses.extend([search_response(book()), delivery_response(payload),
+                      delivery_response(payload), delivery_response(payload)])
+    item = s.search("sample")[0]
+    offers = s.acquisition_offers(item)
+    assert {offer.format for offer in offers} == {"epub", "pdf"}
+    assert len({offer.offer_id for offer in offers}) == 2
+    assert all(offer.preferred_format == "" for offer in offers)
+    with pytest.raises(ProviderError, match="selection"):
+        s.download_direct(item, tmp_path)
+    assert len(calls) == 2
+
+    selected_id = next(offer.offer_id for offer in offers if offer.format == "pdf")
+    with pytest.raises(ProviderError, match="confirmation explicite"):
+        s.select_acquisition_offer(item, selected_id)
+    assert len(calls) == 2 and not item.downloadable
+    selected = s.select_acquisition_offer(item, selected_id, confirmed=True)
+    assert item.downloadable is True and item.owned is False
+    assert item.format == "PDF" and item.download_url == selected.source["url"]
+    assert item.metadata["ia_acquisition_selection"] == {
+        "offer_id": selected.offer_id,
+        "evidence_id": selected.metadata["evidence_id"],
+        "format": "pdf",
+        "url": selected.source["url"],
+        "confirmed": True,
+    }
+    fetched = []
+
+    def prepare(target_dir):
+        def fetch(source, path):
+            fetched.append((source, path))
+            path.write_bytes(b"x" * source["expected_size"])
+            return path
+        return fetch
+
+    s.prepare_download = prepare
+    path, url = s.download_direct(item, tmp_path)
+    assert path.suffix == ".pdf" and path.read_bytes() == b"x" * 123
+    assert url == selected.source["url"] and len(fetched) == 1
+    source = fetched[0][0]
+    assert source["url"].endswith("/sample.pdf")
+    assert source["expected_format"] == "pdf" and source["expected_size"] == 123
+    assert source["expected_sha1"] == "a" * 40 and source["expected_md5"] == "b" * 32
+    assert source["redirect_policy"] == "attested_https" and source["overwrite"] is False
+    assert source["allowed_urls"] == selected.source["allowed_urls"]
+    assert len(calls) == 4
+
+
+def test_download_refuses_fresh_evidence_change_without_fetch(session, tmp_path):
+    s, calls, responses = session
+    payload = delivery_payload()
+    changed = delivery_payload()
+    changed["files"][0]["sha1"] = "c" * 40
+    responses.extend([search_response(book()), delivery_response(payload),
+                      delivery_response(payload), delivery_response(changed)])
+    item = s.search("sample")[0]
+    offer = s.acquisition_offers(item)[0]
+    s.select_acquisition_offer(item, offer.offer_id, confirmed=True)
+    s.prepare_download = lambda target_dir: pytest.fail("broker must not be activated")
+    with pytest.raises(ProviderError, match="offre"):
+        s.download_direct(item, tmp_path)
+    assert len(calls) == 4
+    assert not list(tmp_path.iterdir())
+
+
+def test_unknown_or_ambiguous_selection_never_mutates_item(session):
+    s, calls, responses = session
+    payload = delivery_payload(
+        {"name": "one.epub", "format": "EPUB", "source": "original",
+         "size": "123", "sha1": "a" * 40, "md5": "b" * 32},
+        {"name": "two.epub", "format": "EPUB", "source": "derivative",
+         "size": "456", "sha1": "c" * 40, "md5": "d" * 32},
+    )
+    responses.extend([search_response(book()), delivery_response(payload),
+                      delivery_response(payload)])
+    item = s.search("sample")[0]
+    before = dict(item.metadata)
+    with pytest.raises(ProviderError, match="offre"):
+        s.select_acquisition_offer(item, "internet-archive:unknown", confirmed=True)
+    assert item.metadata == before and not item.downloadable and item.download_url is None
+    assert len(calls) == 2
+
+
+def test_configured_anonymous_credential_keeps_public_notices(monkeypatch):
+    monkeypatch.setattr(ia, "_reserve", lambda host: None)
+
+    def handler(request):
+        original = search_response(book())
+        return httpx.Response(original.status_code, headers=original.headers,
+                              stream=httpx.ByteStream(original.content))
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(ia.HTTPX_TRANSPORT, "client", lambda **kw: client)
+    session = ia.InternetArchiveSession(
+        credential_id="legacy", label="", credentials={},
+        options={"contact": "fixture@example.test"}, config={}, diagnostics=None,
+    )
+    assert session.connect() == [] and session.accounts == []
+    result = session.search_with_response_facets("sample", scope="catalog")
+    assert len(result.results) == len(result.public_notices) == 1
+    assert result.results[0].source_credential == "legacy"
+    session.close()
 
 
 @pytest.mark.parametrize("value,delay", [

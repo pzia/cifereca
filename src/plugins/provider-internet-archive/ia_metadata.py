@@ -180,14 +180,42 @@ def _cc0_only(record, *, required):
         "encrypted", "drm"))
 
 
-def delivery_candidates(payload, identifier):
-    """Pure evidence preparation, NOT an AcquisitionOffer or a delivery grant.
+def _storage_host(value):
+    host = single(value, 253)
+    if host is None or host != host.lower():
+        return None
+    labels = host.split(".")
+    if len(labels) < 3 or labels[-2:] != ["archive", "org"]:
+        return None
+    if any(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) is None
+           for label in labels):
+        return None
+    return host
 
-    No request, file write, inferred rights, or automatic fallback. Every
-    candidate is bound to the exact metadata item and one exact file. The
-    canonical /download URL is not a storage-server bypass. Until Core can
-    enforce the route and expected bytes, the candidates remain internal.
-    """
+
+def _delivery_routes(payload, identifier, name):
+    d1 = _storage_host(payload.get("d1"))
+    d2 = _storage_host(payload.get("d2"))
+    directory = single(payload.get("dir"), 1024)
+    server = _storage_host(payload.get("server")) if "server" in payload else None
+    if (d1 is None or d2 is None or d1 == d2 or directory is None
+            or re.fullmatch(r"/[0-9]{1,10}/items/" + re.escape(identifier), directory) is None
+            or ("server" in payload and server not in (d1, d2))):
+        return None
+    quoted = quote(name, safe="")
+    canonical = f"https://archive.org/download/{identifier}/{quoted}"
+    allowed = (
+        canonical,
+        f"https://{d1}{directory}/{quoted}",
+        f"https://{d2}{directory}/{quoted}",
+    )
+    if len(set(allowed)) != len(allowed):
+        return None
+    return canonical, allowed, {"d1": d1, "d2": d2, "dir": directory, "server": server}
+
+
+def delivery_candidates(payload, identifier):
+    """Bind one exact file and its finite HTTPS routes to fresh MDAPI evidence."""
     _, restricted, files = inventory(payload, identifier)
     metadata = payload["metadata"]
     if restricted or not _cc0_only(metadata, required=True) or not _cc0_only(payload, required=False):
@@ -204,12 +232,16 @@ def delivery_candidates(payload, identifier):
                 or row["source"] not in ("original", "derivative")
                 or not _cc0_only(entry, required=False)):
             continue
+        routes = _delivery_routes(payload, identifier, row["name"])
+        if routes is None:
+            continue
+        canonical, allowed, route_evidence = routes
         evidence = {
             "identifier": identifier, "name": row["name"],
             "format": fmt, "upstream_format": row["format"],
             "source": row["source"], "size": row["size"],
             "sha1": row["sha1"], "md5": row["md5"], "declared_license": CC0,
-            "url": "https://archive.org/download/" + identifier + "/" + quote(row["name"], safe=""),
+            "url": canonical, "allowed_urls": allowed, **route_evidence,
         }
         token = sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":"),
                                   ensure_ascii=True).encode()).hexdigest()
