@@ -285,6 +285,56 @@ class CaptureTextExportTests(unittest.TestCase):
         self.assertEqual(header["text_coverage"], "partial")
         self.assertEqual(header["omissions"][0]["reason"], "binary_content")
 
+    def test_unread_empty_request_without_declared_body_is_text_complete(self):
+        for index, headers in enumerate(([], [["content-length", "0"]])):
+            with self.subTest(headers=headers):
+                entry = _entry(
+                    "a" * 32, b'{"ok":true}',
+                    [["content-type", "application/json"]],
+                    request_headers=headers,
+                )
+                entry["request"]["method"] = "GET"
+                entry["request_body"]["state"] = "not_read"
+                result = text.export_capture_session_text(
+                    self.folder(f"unread-empty-{index}"), journal=_journal(),
+                    http_snapshot=_http([entry]), app_exit_code=0,
+                )
+                header, _sections = _read_text_independently(result)
+                self.assertEqual(header["capture_coverage"], "partial")
+                self.assertEqual(header["http_coverage"], "partial")
+                self.assertEqual(header["text_coverage"], "complete")
+                self.assertEqual(header["omissions"], [])
+                self.assertEqual(header["counts"]["empty_bodies"], 1)
+                self.assertEqual(text.validate_capture_text(result)["status"], "valid")
+
+    def test_unread_empty_body_remains_omitted_when_ambiguous(self):
+        cases = (
+            ("length", "request", [["content-length", "1"]]),
+            ("transfer", "request", [["transfer-encoding", "chunked"]]),
+            ("invalid-length", "request", [["content-length", "unknown"]]),
+            ("huge-length", "request", [["content-length", "9" * 5000]]),
+            ("response", "response", []),
+        )
+        for name, side, headers in cases:
+            with self.subTest(case=name):
+                entry = _entry(
+                    "a" * 32,
+                    b"" if side == "response" else b'{"ok":true}',
+                    [["content-type", "application/json"]],
+                    request_headers=headers,
+                )
+                entry[side + "_body"]["state"] = "not_read"
+                result = text.export_capture_session_text(
+                    self.folder("unread-ambiguous-" + name), journal=_journal(),
+                    http_snapshot=_http([entry]), app_exit_code=0,
+                )
+                header, _sections = _read_text_independently(result)
+                self.assertEqual(header["text_coverage"], "partial")
+                self.assertEqual(len(header["omissions"]), 1)
+                self.assertEqual(header["omissions"][0]["reason"], "body_incomplete")
+                self.assertEqual(header["omissions"][0]["side"], side)
+                self.assertEqual(text.validate_capture_text(result)["status"], "valid")
+
     def test_gzip_trailing_bytes_and_decoded_budget_are_closed_omissions(self):
         trailing_folder = self.folder("trailing")
         result = text.export_capture_session_text(

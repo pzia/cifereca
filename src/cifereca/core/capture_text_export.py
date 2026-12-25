@@ -255,6 +255,36 @@ def _omission(section_id: str, reason: str, *, ref: str, side: str | None = None
     return result
 
 
+def _empty_unobserved_request(entry: dict[str, object], body: dict[str, object],
+                              raw: bytes) -> bool:
+    """Whether an unread request has no declared or observed text payload.
+
+    This is only a TXT coverage projection: the source ZIP/Trace state remains
+    incomplete. Any declared, malformed or ambiguous request body stays an
+    omission rather than being presumed empty.
+    """
+    if raw or body.get("state") != "not_read":
+        return False
+    observed = body.get("observed_bytes")
+    if type(observed) is not int or observed != 0:
+        return False
+    meta = entry.get("request")
+    pairs = meta.get("headers") if type(meta) is dict else None
+    if type(pairs) is not list:
+        return False
+    for pair in pairs:
+        if (type(pair) not in (list, tuple) or len(pair) != 2
+                or not all(type(value) is str for value in pair)):
+            return False
+        name, value = pair[0].lower(), pair[1].strip()
+        if name == "transfer-encoding":
+            return False
+        if name == "content-length" and (
+                re.fullmatch(r"[0-9]+", value) is None or value.strip("0")):
+            return False
+    return True
+
+
 def _plan_body(entry: dict[str, object], side: str, members: dict[str, bytes]):
     ref = entry["exchange_ref"]
     body = entry.get(side + "_body")
@@ -275,11 +305,6 @@ def _plan_body(entry: dict[str, object], side: str, members: dict[str, bytes]):
     if (body.get("blob") != member or body.get("stored_bytes") != len(raw)
             or body.get("sha256") != _digest(raw)):
         raise ValueError("capture_text_source_invalid")
-    if state != "complete":
-        return None, _omission(
-            omission_id, "body_incomplete", ref=ref, side=side,
-            member=member, raw=raw, body=body,
-        ), False
     if not raw:
         observed = body.get("observed_bytes")
         if type(observed) is int and observed > 0:
@@ -287,9 +312,23 @@ def _plan_body(entry: dict[str, object], side: str, members: dict[str, bytes]):
                 omission_id, "body_incomplete", ref=ref, side=side,
                 member=member, raw=raw, body=body,
             ), False
+        empty_unobserved_request = (
+            side == "request" and _empty_unobserved_request(entry, body, raw)
+        )
+        if state != "complete" and not empty_unobserved_request:
+            return None, _omission(
+                omission_id, "body_incomplete", ref=ref, side=side,
+                member=member, raw=raw, body=body,
+            ), False
         # Empty bodies remain represented by http/index.json. They carry no
-        # omitted bytes and therefore do not degrade text_coverage.
+        # omitted bytes and therefore do not degrade text_coverage. An unread
+        # request is eligible only when no payload was declared or observed.
         return None, None, True
+    if state != "complete":
+        return None, _omission(
+            omission_id, "body_incomplete", ref=ref, side=side,
+            member=member, raw=raw, body=body,
+        ), False
 
     meta = entry.get(side)
     headers = _headers(meta)
