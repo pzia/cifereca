@@ -799,7 +799,8 @@ def apply_snapshot(
             result["retention_cleanup"] = {"status": "deferred_parent", "removed": 0}
         else:
             try:
-                result["retention_cleanup"] = updater._strict_postcommit_cleanup(updater.install_root())
+                result["retention_cleanup"] = updater._run_retention_attempt(
+                    updater.install_root(), trigger="postcommit")
             except Exception:
                 result["retention_cleanup"] = {"status": "deferred", "removed": None}
         if restart:

@@ -1948,50 +1948,130 @@ _STARTUP_RETENTION_FILE = ".cifereca-retention-attempt.json"
 _STARTUP_RETENTION_INTERVAL = 15 * 60
 
 
-def _startup_retention() -> dict[str, Any]:
-    """Bounded-frequency maintenance on a normal managed GUI launch.
+def _retention_result_summary(result: dict[str, Any], *, include_stores: bool = True) -> dict[str, Any]:
+    """Bound the public receipt to aggregate counts and reason codes."""
+    summary = {}
+    for key in ("removed", "deferred", "candidates", "retired_rollbacks"):
+        value = result.get(key)
+        if key in result and (value is None or type(value) is int and value >= 0):
+            summary[key] = value
+    if result.get("status") in ("complete", "deferred", "blocked"):
+        summary["status"] = result["status"]
+    if result.get("failure_phase") in ("plan", "apply"):
+        summary["failure_phase"] = result["failure_phase"]
+    reason = result.get("reason")
+    if type(reason) is str and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", reason):
+        summary["reason"] = reason
+    stores = result.get("other_stores")
+    if include_stores and type(stores) is dict:
+        summary["other_stores"] = {
+            name: _retention_result_summary(row, include_stores=False)
+            for name in ("rollback_dependencies", "releases", "transactions", "plugins",
+                         "dev_backups", "core_backups", "staging")
+            if type(row := stores.get(name)) is dict
+        }
+    return summary
 
-    No timer/service/configuration and no write from status or dry-run.
-    A busy reader/updater never prevents GUI startup; retry on a later launch.
+
+def _write_retention_attempt(root: Path, record: dict[str, Any]) -> None:
+    """Replace only the updater-owned diagnostic file, under updater lease."""
+    receipt = root / _STARTUP_RETENTION_FILE
+    try:
+        existing = receipt.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1
+                or existing.st_uid != os.getuid()):
+            raise ValueError("retention_attempt_receipt_unsafe")
+    fd, name = tempfile.mkstemp(prefix=".retention-attempt-", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(record, stream, sort_keys=True, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, receipt)
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _read_retention_attempt(root: Path) -> dict[str, Any]:
+    from .updater_retention_plugins import _read_json_nofollow
+    try:
+        record = _read_json_nofollow(root / _STARTUP_RETENTION_FILE)
+    except FileNotFoundError:
+        return {"receipt_status": "absent"}
+    except (OSError, ValueError, UnicodeError):
+        return {"receipt_status": "invalid"}
+    last = record.get("attempted_at")
+    trigger = record.get("trigger", "startup")
+    result = record.get("result")
+    if (type(record.get("schema")) is not int or record["schema"] != 1
+            or type(last) not in (int, float) or not 0 <= last <= 2**53
+            or trigger not in ("startup", "postcommit")
+            or type(result) is not dict or type(result.get("deferred")) is not int
+            or result["deferred"] < 0):
+        return {"receipt_status": "invalid"}
+    return {"receipt_status": "recorded", "attempted_at": last,
+            "trigger": trigger, "result": _retention_result_summary(result)}
+
+
+def _run_retention_attempt(root: Path, *, trigger: str) -> dict[str, Any]:
+    """One automatic sweep and one receipt, also when the sweep fails."""
+    with _exclusive_updater_lock(root):
+        now = time.time()
+        def record_attempt(result):
+            record = {"schema": 1, "attempted_at": now, "trigger": trigger,
+                      "result": _retention_result_summary(result)}
+            try:
+                _write_retention_attempt(root, record)
+            except (OSError, ValueError, UnicodeError):
+                return {**result, "receipt_status": "unavailable"}
+            return result
+
+        try:
+            result = _strict_postcommit_cleanup(root)
+        except Exception:
+            result = record_attempt({"removed": None, "deferred": 1,
+                                     "reason": "cleanup_failed"})
+            # The postcommit caller owns the progress/error boundary and
+            # already handles failure without undoing a committed update.
+            # Do not let persisting the receipt turn its ERROR into OK.
+            if trigger == "postcommit":
+                raise
+            return result
+        return record_attempt(result)
+
+
+def _startup_retention() -> dict[str, Any]:
+    """Bounded-frequency maintenance before acquiring the shared GUI lease.
+
+    A receipt is diagnostic, not deletion authority. A failed or invalid
+    receipt must not make every later startup skip otherwise safe cleanup.
     """
     from .updater_runtime_use import _SELF_PREFIX
     root = install_root()
     if not _SELF_PREFIX.is_relative_to(root / "releases") or not (root / "current").is_symlink():
         return {"status": "not_managed"}
-    receipt = root / _STARTUP_RETENTION_FILE
     try:
         with _exclusive_updater_lock(root):
+            saved = _read_retention_attempt(root)
             now = time.time()
-            from .updater_retention_plugins import _read_json_nofollow
-            try:
-                saved = _read_json_nofollow(receipt)
-            except FileNotFoundError:
-                saved = {}
-            except (OSError, ValueError, UnicodeError):
-                return {"status": "deferred", "reason": "retention_attempt_receipt_invalid"}
             last = saved.get("attempted_at")
-            if type(last) in (int, float) and 0 <= now - last < _STARTUP_RETENTION_INTERVAL:
+            # A postcommit report (e.g. old updater still executing) must
+            # never prevent the first normal launch from trying again.
+            if (saved.get("trigger") == "startup" and type(last) in (int, float)
+                    and 0 <= now - last < _STARTUP_RETENTION_INTERVAL):
                 return {"status": "not_due"}
-            result = _strict_postcommit_cleanup(root)
-            record = {"schema": 1, "attempted_at": now, "result": result}
-            # Private exclusive temp; do not follow a pre-existing temp link.
-            fd, name = tempfile.mkstemp(prefix=".retention-attempt-", dir=root)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    json.dump(record, stream, sort_keys=True, allow_nan=False)
-                    stream.write("\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(name, receipt)
-                directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-            finally:
-                Path(name).unlink(missing_ok=True)
-            return result
+            return _run_retention_attempt(root, trigger="startup")
     except Exception:
+        # A conflicting updater owns the receipt. Do not overwrite it.
         return {"status": "deferred", "reason": "startup_retention_unavailable"}
 
 
@@ -2128,7 +2208,7 @@ def install_source(
         cleanup_result = {"removed": 0, "deferred": 1, "reason": "parent_update_pending"}
     else:
         try:
-            cleanup_result = step("cleanup", _strict_postcommit_cleanup, root)
+            cleanup_result = step("cleanup", lambda path: _run_retention_attempt(path, trigger="postcommit"), root)
         except Exception:
             cleanup_result = {"removed": None, "deferred": 1, "reason": "cleanup_failed"}
     result.update({
@@ -2553,18 +2633,11 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
                     # Historical receipt is observational; current policy is zero.
         except (OSError, ValueError, UnicodeError):
             pass  # --status must never trigger a repair or full SHA traversal.
-    attempt = root / _STARTUP_RETENTION_FILE
-    try:
-        from .updater_retention_plugins import _read_json_nofollow
-        saved_attempt = _read_json_nofollow(attempt)
-        last = saved_attempt.get("attempted_at")
-        if saved_attempt.get("schema") == 1 and type(last) in (int, float):
-            retention["last_startup_attempt_at"] = last
-            result = saved_attempt.get("result")
-            if type(result) is dict and type(result.get("deferred")) is int:
-                retention["last_startup_deferred"] = result["deferred"]
-    except (OSError, ValueError, UnicodeError):
-        pass
+    attempt = _read_retention_attempt(root)
+    retention["last_automatic_attempt"] = attempt
+    if attempt.get("trigger") == "startup":
+        retention["last_startup_attempt_at"] = attempt["attempted_at"]
+        retention["last_startup_deferred"] = attempt["result"]["deferred"]
     integrity: dict[str, Any] = {"state": "not_requested", "core": "metadata_only"}
     if verify:
         count = current_transaction["package_count"] if current_transaction else 0

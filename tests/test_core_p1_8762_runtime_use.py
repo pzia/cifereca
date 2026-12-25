@@ -127,11 +127,7 @@ def test_legacy_reader_observation_keeps_positive_evidence(tmp_path, monkeypatch
 
     monkeypatch.setattr(Path, "iterdir", iterdir)
     monkeypatch.setattr(os, "readlink", readlink)
-    if reader is None:
-        with pytest.raises(ValueError, match="runtime_reader_observation_unqualified"):
-            use._legacy_reader_present(root, packages, proc=proc)
-    else:
-        assert use._legacy_reader_present(root, packages, proc=proc)
+    assert use._legacy_reader_present(root, packages, proc=proc) is (reader is not None)
 
 
 def test_missing_reader_lock_refuses_managed_launcher(tmp_path):
@@ -147,3 +143,100 @@ def test_missing_reader_lock_refuses_managed_launcher(tmp_path):
     assert result.returncode == 75
     assert result.stdout == ""
     assert not (root / use.LOCK_NAME).exists()
+
+
+def test_unreadable_legacy_argv_still_defers(tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    process = proc / str(os.getpid() + 100000)
+    process.mkdir(parents=True)
+    (process / "cmdline").write_bytes(b"unrelated\0")
+    original = Path.open
+
+    def open_path(path, *args, **kwargs):
+        if path == process / "cmdline":
+            raise PermissionError("inaccessible argv")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_path)
+    with pytest.raises(ValueError, match="runtime_reader_observation_unqualified"):
+        use._legacy_reader_present(tmp_path / "runtime", tmp_path / "packages", proc=proc)
+
+
+@pytest.mark.parametrize("bad_receipt", ["none", "invalid", "symlink"])
+def test_failed_startup_records_result_and_receipt_never_grants_deletion(
+    tmp_path, monkeypatch, bad_receipt,
+):
+    from cifereca import updater
+    root = tmp_path / "runtime"
+    release = root / "releases" / "current"
+    release.mkdir(parents=True)
+    (root / "current").symlink_to(release)
+    monkeypatch.setattr(updater, "install_root", lambda: root)
+    monkeypatch.setattr(use, "_SELF_PREFIX", release / ".venv")
+    monkeypatch.setattr(updater.time, "time", lambda: 2_000_000_000)
+    receipt = root / updater._STARTUP_RETENTION_FILE
+    outside = tmp_path / "user-file"
+    outside.write_bytes(b"unchanged")
+    if bad_receipt == "invalid":
+        receipt.write_bytes(b"not-json")
+    elif bad_receipt == "symlink":
+        receipt.symlink_to(outside)
+
+    def fail(_):
+        raise OSError("private arbitrary exception text")
+
+    monkeypatch.setattr(updater, "_strict_postcommit_cleanup", fail)
+    result = updater._startup_retention()
+    assert result["deferred"] == 1 and result["reason"] == "cleanup_failed"
+    assert outside.read_bytes() == b"unchanged"
+    if bad_receipt == "symlink":
+        assert receipt.is_symlink() and result["receipt_status"] == "unavailable"
+        assert updater._read_retention_attempt(root) == {"receipt_status": "invalid"}
+    else:
+        attempt = updater._read_retention_attempt(root)
+        assert attempt["receipt_status"] == "recorded"
+        assert attempt["result"] == {"removed": None, "deferred": 1, "reason": "cleanup_failed"}
+        assert updater._startup_retention() == {"status": "not_due"}
+
+
+def test_deferred_postcommit_does_not_throttle_first_launch(tmp_path, monkeypatch):
+    from cifereca import updater
+    root = tmp_path / "runtime"
+    release = root / "releases" / "current"
+    release.mkdir(parents=True)
+    (root / "current").symlink_to(release)
+    monkeypatch.setattr(updater, "install_root", lambda: root)
+    monkeypatch.setattr(use, "_SELF_PREFIX", release / ".venv")
+    monkeypatch.setattr(updater.time, "time", lambda: 2_000_000_000)
+    calls = []
+
+    def sweep(_):
+        calls.append(True)
+        return {"removed": None, "deferred": 1, "other_stores": {
+            "releases": {"status": "deferred", "removed": None, "candidates": 11,
+                         "reason": "runtime_reader_old_updater", "failure_phase": "apply"},
+        }}
+
+    monkeypatch.setattr(updater, "_strict_postcommit_cleanup", sweep)
+    updater._run_retention_attempt(root, trigger="postcommit")
+    first = updater._read_retention_attempt(root)
+    assert first["trigger"] == "postcommit"
+    assert first["result"]["other_stores"]["releases"]["candidates"] == 11
+    updater._startup_retention()
+    assert updater._read_retention_attempt(root)["trigger"] == "startup"
+    assert updater._startup_retention() == {"status": "not_due"}
+    assert calls == [True, True]
+
+
+@pytest.mark.parametrize("record", [
+    {"schema": 1, "attempted_at": 2_000_000_000, "result": {"deferred": -1}},
+    {"schema": 1, "attempted_at": float("inf"), "result": {"deferred": 0}},
+])
+def test_bad_attempt_values_report_invalid_without_mutation(tmp_path, record):
+    import json
+    from cifereca import updater
+    receipt = tmp_path / updater._STARTUP_RETENTION_FILE
+    receipt.write_text(json.dumps(record))
+    original = receipt.read_bytes()
+    assert updater._read_retention_attempt(tmp_path) == {"receipt_status": "invalid"}
+    assert receipt.read_bytes() == original

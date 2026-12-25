@@ -8,6 +8,7 @@ from cifereca.updater_transaction_maintenance import transaction_maintenance
 from cifereca.updater_plugin_maintenance import plugin_history_maintenance
 from cifereca.updater_maintenance_all import maintenance_all
 from tests.test_core_p1_8762_retention_inventory import DAY, NOW, release, transaction, plugin, write
+from cifereca.updater_runtime_use import _legacy_reader_present as _REAL_READER_PROBE
 
 
 @pytest.fixture
@@ -216,3 +217,43 @@ def test_dependency_maintenance_plan_is_readonly_and_binds_journal(stores):
                                              acknowledge=plan["acknowledgement_sha256"])
     assert result["retired_rollbacks"] == 1
     assert updater._release_rollback_expired(runtime, current)
+
+
+def test_automatic_sweep_with_unrelated_inaccessible_cwd_collects_owned_history(stores, tmp_path, monkeypatch):
+    """Use the actual collector + kernel lease, not a bypass of reader checks."""
+    import os
+    from pathlib import Path
+    from cifereca import updater_runtime_use as use
+    from cifereca.updater_postcommit_retention import postcommit_updater_retention
+
+    runtime, packages, dev, core = stores
+    current = release(runtime, "current-tree", 60)
+    old = release(runtime, "previous-tree", 3 * DAY)
+    (runtime / "current").symlink_to(current)
+    (runtime / "previous").symlink_to(old)
+    plugin(packages, "1.0", 3 * DAY)
+    plugin(packages, "2.0", 60)
+    package = packages / "org.example.test"
+    write(package / "current.json", {"active": "2.0", "previous": "1.0"})
+
+    # The fixture normally replaces the process probe. Reuse its real
+    # implementation saved before monkeypatching, against deterministic proc.
+    proc = tmp_path / "fake-proc"
+    process = proc / str(os.getpid() + 100000)
+    process.mkdir(parents=True)
+    (process / "cmdline").write_bytes(b"unrelated-desktop-service\0")
+    original_readlink = os.readlink
+
+    def readlink(path, *args, **kwargs):
+        if Path(path) == process / "cwd":
+            raise PermissionError("unrelated inaccessible cwd")
+        return original_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", readlink)
+    monkeypatch.setattr(use, "_legacy_reader_present",
+                        lambda root, packages: _REAL_READER_PROBE(root, packages, proc=proc))
+    result = postcommit_updater_retention(runtime, packages, dev, core, now=NOW, strict_24h=True)
+    assert result["releases"]["removed"] == 1
+    assert result["plugins"]["removed"] == 1
+    assert current.is_dir() and not old.exists()
+    assert (package / "2.0").is_dir() and not (package / "1.0").exists()
