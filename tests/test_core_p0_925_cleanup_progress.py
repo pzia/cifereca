@@ -44,6 +44,13 @@ def test_cleanup_phase_preserves_call_and_committed_transaction(tmp_path, monkey
     assert [e["status"] for e in cleanup] == ["RUNNING", "ERROR" if fails else "OK"]
     if fails:
         assert cleanup[-1]["reason_code"] == "internal_error"
+        receipt = updater._read_retention_attempt(root)
+        assert receipt["receipt_status"] == "recorded"
+        assert receipt["trigger"] == "postcommit"
+        assert receipt["result"] == {"removed": None, "deferred": 1, "reason": "cleanup_failed"}
+        assert "PRIVATE" not in repr(receipt)
+    else:
+        assert updater._read_retention_attempt(root)["trigger"] == "postcommit"
     assert events[-1]["outcome"] == "success"
     assert "PRIVATE" not in stream.getvalue() + repr(events)
     assert "percent" not in repr(events)

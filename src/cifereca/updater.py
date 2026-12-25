@@ -2026,17 +2026,27 @@ def _run_retention_attempt(root: Path, *, trigger: str) -> dict[str, Any]:
     """One automatic sweep and one receipt, also when the sweep fails."""
     with _exclusive_updater_lock(root):
         now = time.time()
+        def record_attempt(result):
+            record = {"schema": 1, "attempted_at": now, "trigger": trigger,
+                      "result": _retention_result_summary(result)}
+            try:
+                _write_retention_attempt(root, record)
+            except (OSError, ValueError, UnicodeError):
+                return {**result, "receipt_status": "unavailable"}
+            return result
+
         try:
             result = _strict_postcommit_cleanup(root)
         except Exception:
-            result = {"removed": None, "deferred": 1, "reason": "cleanup_failed"}
-        record = {"schema": 1, "attempted_at": now, "trigger": trigger,
-                  "result": _retention_result_summary(result)}
-        try:
-            _write_retention_attempt(root, record)
-        except (OSError, ValueError, UnicodeError):
-            return {**result, "receipt_status": "unavailable"}
-        return result
+            result = record_attempt({"removed": None, "deferred": 1,
+                                     "reason": "cleanup_failed"})
+            # The postcommit caller owns the progress/error boundary and
+            # already handles failure without undoing a committed update.
+            # Do not let persisting the receipt turn its ERROR into OK.
+            if trigger == "postcommit":
+                raise
+            return result
+        return record_attempt(result)
 
 
 def _startup_retention() -> dict[str, Any]:
