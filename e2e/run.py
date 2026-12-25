@@ -1198,3 +1198,167 @@ def main() -> int:
                         "tie_setup", "tie_first", "tie_second", "setup", "seed",
                         "cold_texture", "offline_texture", "cold_web", "offline_web",
                         "cold_web_choices", "offline_web_choices",
+                        "cold_private_web", "offline_private_web",
+                        "cold_search_list", "offline_search_list",
+                        "cold_search_detail", "offline_search_detail",
+                    })
+                    phase = report_data.get("notice_c_cover_stage")
+                    if type(phase) is str and phase in stages:
+                        print("NOTICE_C_CLOSED_FAILURE_STAGE=" + phase, flush=True)
+                    private_phase = report_data.get("notice_c_private_web_phase")
+                    if (phase in ("cold_private_web", "offline_private_web")
+                            and type(private_phase) is str and private_phase in {
+                                "construct", "panel", "zero", "one", "many", "foreign",
+                                "check_widget", "popover", "click", "launch_check",
+                                "revoke", "worker_failed",
+                            }):
+                        print("NOTICE_C_PRIVATE_WEB_FAILURE_PHASE=" + private_phase, flush=True)
+                if (scenario.get("runner") == "gtk-reader-target-refresh"
+                        and report_data.get("status") != "PASS"):
+                    # Only the fixture probe's fixed public phase may reach
+                    # CI logs; never its traceback, labels, paths or snapshots.
+                    closed_phases = frozenset({
+                        "preflight", "core", "fixture", "gtk", "reader",
+                        "selection", "reservation", "reservation_commit",
+                        "repaint", "intent_cancel", "intent_confirm",
+                        "intent_repaint", "execute_prepare", "execute_cancel",
+                        "execute_confirm", "execute_result",
+                        "profile_b", "profile_a", "finish",
+                        "native_fixture", "native_configuration",
+                        "native_send", "native_conflict", "native_confirmation", "native_cancellation",
+                        "native_copy", "native_copy_admission", "native_copy_progress",
+                        "native_copy_navigation", "native_copy_result", "native_copy_observation",
+                        "native_idempotence", "native_removal",
+                        "native_usb_a", "native_usb_b", "native_usb_isolation",
+                        "native_usb_b_source", "native_usb_b_profile", "native_usb_b_naming_dialog", "native_usb_b_naming_lease", "native_usb_b_naming_commit", "native_usb_b_naming_storage", "native_usb_b_menu", "native_usb_b_wish", "native_usb_b_reservation",
+                        "native_usb_discovery",
+                        "native_usb_preview", "native_usb_admission", "native_usb_copy_result", "native_usb_observation",
+                    })
+                    phase = report_data.get("closed_failure_phase")
+                    if type(phase) is str and phase in closed_phases:
+                        print("P1_4985_CLOSED_FAILURE_STAGE=" + phase, flush=True)
+                    closed_copy_verdicts = frozenset({
+                        "copy_not_reached",
+                        "copy_worker_timeout",
+                        "copy_result_unclassified",
+                        "copy_completed_physical_mismatch",
+                        "copy_delivery_timeout",
+                        "copy_result_count_mismatch",
+                        "copy_sync_receipt_mismatch",
+                        "usb_scan_unverified",
+                        "usb_scope_changed",
+                        "usb_observation_unavailable",
+                        "usb_complete_scan_observed_only",
+                        "observation_not_reached",
+                        "observation_result_unclassified",
+                        "usb_copy_source_unverified",
+                        "usb_copy_directory_unavailable",
+                        "usb_copy_request_invalid",
+                        "usb_copy_authorization_unverified",
+                        "usb_stage_transport_unavailable",
+                        "usb_copy_consent_already_used",
+                        "usb_copy_target_review_refused",
+                        "usb_copy_target_not_clear",
+                        "usb_copy_journal_conflict",
+                        "usb_stage_request_invalid",
+                        "usb_stage_unsupported",
+                        "usb_stage_source_mismatch",
+                        "usb_stage_directory_unverified",
+                        "usb_stage_pending_not_current",
+                        "usb_stage_already_exists",
+                        "usb_stage_incomplete",
+                        "usb_stage_scope_changed",
+                        "usb_stage_file_unverified",
+                        "usb_stage_io_failed",
+                        "usb_stage_transport_failed",
+                        "usb_recovery_pin_unverified",
+                        "usb_recovery_checkpoint_refused",
+                        "usb_recovery_checkpoint_failed",
+                        "usb_publish_request_invalid",
+                        "usb_publish_unsupported",
+                        "usb_publish_stage_unverified",
+                        "usb_publish_pending_not_current",
+                        "usb_publish_directory_unbounded",
+                        "usb_publish_target_occupied",
+                        "usb_publish_stage_changed",
+                        "usb_publish_postcheck_failed",
+                        "usb_publish_io_failed",
+                        "usb_publish_revalidation_failed",
+                        "usb_copy_receipt_uncommitted",
+                        "usb_copy_final_changed",
+                        "usb_copy_reader_busy",
+                        "usb_copy_operation_failed",
+                        "sync_blocked",
+                        "sync_unavailable",
+                        "sync_partial",
+                        "sync_pending",
+                        "sync_cancelled",
+                        "sync_completed",
+                    })
+                    verdict = report_data.get("closed_copy_result")
+                    if type(verdict) is str and verdict in closed_copy_verdicts:
+                        print("P1_4985_CLOSED_COPY_RESULT=" + verdict, flush=True)
+                visual_change_ratio = report_data.get("visual_change_ratio")
+                if scenario.get("runner") in {"gtk-probe", "gtk-diagnostics", "gtk-diagnostics-raw-export", "gtk-diagnostics-structured", "gtk-diagnostics-volume", "gtk-diagnostics-states", "gtk-diagnostics-navigation", "gtk-detail", "gtk-llm-settings", "gtk-maintenance", "gtk-constellations", "gtk-recommendations", "gtk-public-fault", "gtk-bnf-covers", "gtk-optimizer-handoff", "gtk-reader-inspection", "gtk-reader-target-refresh", "gtk-capture-session", "gtk-modern-light"} and report_data.get("status") != "PASS":
+                    assertion_error = report_data.get("error") or "Recette GTK P0 incomplète"
+                    returncode = 1
+            minimum_change = scenario.get("min_visual_change_ratio")
+            # Keep observed counters on every scenario. After product fix
+            # #2466 proved zero criticals in the four former reproductions,
+            # those scenarios additionally enforce zero as a regression gate.
+            # No log filtering and no raw GTK payloads in public verdicts.
+            layout_problem = gtk_layout_critical_failure(gtk_critical)
+            if layout_problem:
+                _event(trace_path, name, "gtk_layout_critical_observed",
+                       gtk_layout_critical=gtk_critical)
+            if returncode == 0 and minimum_change is not None:
+                if visual_change_ratio is None:
+                    assertion_error = "Le rapport de capture ne contient pas visual_change_ratio."
+                elif visual_change_ratio < minimum_change:
+                    assertion_error = (
+                        f"Navigation non observée: visual_change_ratio={visual_change_ratio:.4f} "
+                        f"< {minimum_change:.4f}."
+                    )
+                if assertion_error:
+                    returncode = 1
+                    with stderr_path.open("a", encoding="utf-8") as stderr:
+                        stderr.write(assertion_error + "\n")
+            if returncode == 0:
+                geometry_regression = gtk_layout_zero_gate(name, gtk_critical)
+                if geometry_regression is not None:
+                    assertion_error = geometry_regression
+                    returncode = 1
+            _event(
+                trace_path, name, "scenario_end",
+                returncode=returncode,
+                screenshot=png.exists(),
+                report=report.exists(),
+                visual_change_ratio=visual_change_ratio,
+                assertion_error=assertion_error,
+                gtk_layout_critical=gtk_critical,
+            )
+            results.append({
+                "scenario": name,
+                "plugin": scenario["plugin"],
+                "description": scenario["description"],
+                "returncode": returncode,
+                "visual_change_ratio": visual_change_ratio,
+                "assertion_error": assertion_error,
+                "gtk_layout_critical": gtk_critical,
+                "gtk_layout_phase": gtk_phases if name.startswith(("mainwindow-baseline-", "maintenance-tools-")) else {},
+                "report": str(report),
+                "screenshot": str(png) if png.exists() else None,
+                "stdout": str(stdout_path),
+                "stderr": str(stderr_path),
+                "trace": str(trace_path),
+            })
+            if returncode:
+                (args.out / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
+                return returncode
+
+    (args.out / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
