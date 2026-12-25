@@ -28,7 +28,7 @@ SYNC_PRODUCERS = frozenset((
     "src/cifereca/core/manual_acsm_import.py",
     "src/cifereca/core/sync_coordination.py",
 ))
-CAPTURE_GTK = ("capture-session-gtk-1366",)
+CAPTURE_GTK = ("capture-session-gtk-1366", "capture-session-text-gtk-1366")
 BUSY_GTK = ("task-busy-settings-1366",)
 # Required product widths. The 1700px field reproduction (#4682) is opt-in,
 # not a supported CI acceptance target. It remains runnable explicitly via

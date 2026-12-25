@@ -49,7 +49,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(set(mod.ALL) | set(mod.OPTIONAL_UX), set(runner.SCENARIOS))
         self.assertEqual(set(mod.ALL) & set(mod.OPTIONAL_UX), set())
         self.assertEqual(mod.OPTIONAL_UX, ("book-detail-1700",))
-        self.assertEqual(len(mod.ALL), 54)
+        self.assertEqual(len(mod.ALL), 55)
         self.assertEqual(mod.SEARCH_GTK, ("search-filter-p0", "search-filter-1024", "search-filter-1366", "search-filter-1600"))
         self.assertEqual(mod.PLUGIN_SCROLL, ("plugin-manager-scroll-1024", "plugin-manager-scroll-1366"))
         self.assertEqual(runner.SCENARIOS["search-filter-1024"]["width"], 1024)
@@ -141,12 +141,11 @@ class SelectionTests(unittest.TestCase):
             mod.CAPTURE_GTK,
         )
         self.assertEqual(
-            mod.CAPTURE_GTK, ("capture-session-gtk-1366",),
+            mod.CAPTURE_GTK,
+            ("capture-session-gtk-1366", "capture-session-text-gtk-1366"),
         )
-        self.assertIn(
-            "capture-session-gtk-1366",
-            mod.select(["src/cifereca/app.py"]),
-        )
+        for scenario in mod.CAPTURE_GTK:
+            self.assertIn(scenario, mod.select(["src/cifereca/app.py"]))
 
     def test_2800_optimizer_native_handoff_selected_for_real_plugin_changes(self):
         self.assertEqual(
@@ -562,7 +561,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_three_shards_cover_every_selected_scenario_exactly_once(self):
         # The fix reduces wall time, never acceptance coverage. Unknown Core
-        # dependencies must still execute all 54 scenarios, just partitioned.
+        # dependencies must still execute all 55 scenarios, just partitioned.
         cases = (
             ["src/cifereca/plugin_api/capability_projection.py"],
             ["src/plugins/home-page/cifereca_home.py"],

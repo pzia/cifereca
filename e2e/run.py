@@ -338,6 +338,15 @@ SCENARIOS = {
         "description": "P1 #4093: vraie GUI --capture, fermeture GTK normale et ZIP local 0600, sans compte.",
         "runner": "gtk-capture-session",
         "width": 1366,
+        "format": "zip",
+    },
+    "capture-session-text-gtk-1366": {
+        "plugin": "core",
+        "fixture": "startup",
+        "description": "P0 #8766: vraie GUI --capture-format txt, TXT local 0600 tramé et sans ZIP.",
+        "runner": "gtk-capture-session",
+        "width": 1366,
+        "format": "txt",
     },
     "startup": {
         "plugin": "core",
@@ -744,6 +753,7 @@ def main() -> int:
                     xvfb, "-a", "-s", "-screen 0 1366x900x24",
                     args.python, str(ROOT / "e2e/capture_session_gtk_probe.py"),
                     "--out", str(scenario_dir), "--width", "1366",
+                    "--format", scenario.get("format", "zip"),
                 ]
             elif scenario.get("runner") == "gtk-bnf-covers":
                 command = bnf_capture_command(

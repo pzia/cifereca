@@ -51,16 +51,23 @@ du budget d'événements) après arrêt/reprise. Aucun export automatique.
 
 Pour diagnostiquer un parcours **graphique** complet, lancer volontairement
 `cifereca --capture` ; à la fermeture, un ZIP brut privé de la session est
-créé dans Téléchargements XDG (option `--capture-dir DIR`). Avant de
-partager quoi que ce soit, vérifier **localement** sa cohérence, sans réseau
-ni ouverture de compte :
+créé dans Téléchargements XDG (option `--capture-dir DIR`). Pour réunir les
+contenus textuels dans **un seul TXT UTF-8**, utiliser
+`cifereca --capture --capture-format txt` : aucun ZIP intermédiaire n'est créé,
+les contenus binaires ou indécodables sont omis avec une raison explicite et le
+TXT ne remplace pas le ZIP pour leur conservation. Le format par défaut reste
+`zip`. Avant de partager quoi que ce soit, vérifier **localement** sa cohérence,
+sans réseau ni ouverture de compte :
 
 ```sh
 python3 -m cifereca.core.capture_session_export --validate '/chemin/cifereca-capture-....zip' --json
 ```
 
-Le verdict ne contient aucun journal/HTML/secret ; un ZIP valide ne prouve
-ni réussite d'emprunt ni synchronisation. Voir la
+Le validateur TXT `cifereca.core.capture_text_export.validate_capture_text(path)`
+est une bibliothèque hors réseau, sans nouvelle commande installée. Les verdicts
+ne contiennent aucun journal/HTML/secret ; un export valide ne prouve ni réussite
+d'emprunt ni synchronisation. Les deux formats restent bruts et sensibles, sans
+anonymisation ni envoi automatique. Voir la
 [procédure de capture](docs/CORE-P1-4093-GUI-CAPTURE.md).
 > Les sections de versions ci-dessous sont **historiques**, ne priment pas sur le contrat #3171 et n'attestent pas les fonctionnalités non fusionnées.
 

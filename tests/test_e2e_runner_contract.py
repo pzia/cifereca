@@ -27,9 +27,23 @@ def test_reference_scenario_is_targetable_by_name_and_domain():
         "llm-settings-1366", "llm-settings-1600",
         "maintenance-tools-920", "maintenance-tools-1024", "maintenance-tools-1280", "maintenance-tools-1366", "maintenance-tools-1600", "maintenance-tools-1728",
         "maintenance-organizer-1366", "maintenance-origin-1366", "maintenance-derived-1366",
-        "task-busy-settings-1366", "capture-session-gtk-1366", "startup", "core-navigation", "public-fault-search-1366", "kobo-fault-search-1366", "baen-fault-search-1366",
+        "task-busy-settings-1366", "capture-session-gtk-1366", "capture-session-text-gtk-1366", "startup", "core-navigation", "public-fault-search-1366", "kobo-fault-search-1366", "baen-fault-search-1366",
         "modern-light-1366", "modern-light-1600",
     ]
+
+
+def test_capture_text_scenario_routes_format_to_real_gtk_probe():
+    runner = _module()
+    scenario = runner.SCENARIOS["capture-session-text-gtk-1366"]
+    assert scenario["runner"] == "gtk-capture-session"
+    assert scenario["format"] == "txt"
+    assert runner.SCENARIOS["capture-session-gtk-1366"]["format"] == "zip"
+    source = RUNNER.read_text(encoding="utf-8")
+    assert '"--format", scenario.get("format", "zip")' in source
+    probe = (ROOT / "e2e/capture_session_gtk_probe.py").read_text(encoding="utf-8")
+    assert "validate_capture_text(export_path)" in probe
+    assert '"--capture-format", "txt"' in probe
+    assert "no_zip_created" in probe
 
 
 def test_plugin_scroll_contract_is_isolated_from_bibliographic_probe():
