@@ -173,14 +173,15 @@ def _run_application(*, capture_mode: bool = False) -> int:
         return 0
     if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
         print(
-            "Usage: cifereca [--perf] [--trace] [--capture [--capture-dir DIR]] [--no-plugins] [--force-plugin ID]\n"
+            "Usage: cifereca [--perf] [--trace] [--capture [--capture-dir DIR] [--capture-format zip|txt]] [--no-plugins] [--force-plugin ID]\n"
             "       cifereca [--help | --version]\n\n"
             "  --perf          Capture détaillée des performances dès le démarrage (session uniquement)\n"
             "  --trace         Activer le niveau Trace dans le Core et l'interface\n"
             "  --debug         Alias de --trace (compatibilité)\n"
             "  --verbose       Alias de --trace (compatibilité)\n"
-            "  --capture       Journal et HTTP/HTML de cette session (ZIP privé)\n"
-            "  --capture-dir   Dossier du ZIP (défaut : Téléchargements XDG)\n"
+            "  --capture       Journal et HTTP/HTML de cette session (export privé)\n"
+            "  --capture-dir   Dossier de l'export (défaut : Téléchargements XDG)\n"
+            "  --capture-format Format de sortie : zip ou txt (défaut : zip)\n"
             "  --no-plugins    Désactiver les plugins au lancement\n"
             "  --force-plugin  Activer le plugin indiqué (répétable)"
         )
@@ -356,18 +357,39 @@ def _run_application(*, capture_mode: bool = False) -> int:
 
 
 def main() -> int:
-    """GUI entry: --capture is a session-only opt-in to a private local ZIP."""
+    """GUI entry: --capture is a session-only opt-in to a private ZIP or TXT."""
     arguments = sys.argv[1:]
     if "--help" in arguments or "-h" in arguments or "--version" in arguments:
         return _run_application()
 
     capture = "--capture" in arguments
     directory_arg: str | None = None
+    format_arg: str | None = None
     cleaned = [sys.argv[0]]
     idx = 0
     while idx < len(arguments):
         arg = arguments[idx]
         if arg == "--capture":
+            idx += 1
+            continue
+        if arg == "--capture-format":
+            if format_arg is not None:
+                print("capture_format_duplicate", file=sys.stderr)
+                return 2
+            if idx + 1 == len(arguments) or not arguments[idx + 1].strip():
+                print("capture_format_required", file=sys.stderr)
+                return 2
+            format_arg = arguments[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("--capture-format="):
+            if format_arg is not None:
+                print("capture_format_duplicate", file=sys.stderr)
+                return 2
+            format_arg = arg.split("=", 1)[1]
+            if not format_arg:
+                print("capture_format_invalid", file=sys.stderr)
+                return 2
             idx += 1
             continue
         if arg == "--capture-dir":
@@ -389,8 +411,15 @@ def main() -> int:
             continue
         cleaned.append(arg)
         idx += 1
+    capture_format = format_arg or "zip"
+    if capture_format not in ("zip", "txt"):
+        print("capture_format_invalid", file=sys.stderr)
+        return 2
     if directory_arg is not None and not capture:
         print("capture_directory_requires_capture", file=sys.stderr)
+        return 2
+    if format_arg is not None and not capture:
+        print("capture_format_requires_capture", file=sys.stderr)
         return 2
     if not capture:
         return _run_application()
@@ -399,6 +428,7 @@ def main() -> int:
     from .core.capture_session_export import (
         preflight_capture_destination, export_capture_session,
     )
+    from .core.capture_text_export import export_capture_session_text
     from .core.capture_session_journal import CaptureSessionJournal
     from .core.capture_http_window import capture_http_window
     from .http_trace import HTTP_TRACE
@@ -473,7 +503,11 @@ def main() -> int:
     finally:
         try:
             journal.finish()
-            published = export_capture_session(
+            exporter = (
+                export_capture_session_text if capture_format == "txt"
+                else export_capture_session
+            )
+            published = exporter(
                 directory, journal=journal.snapshot(),
                 http_snapshot=capture_http_window(
                     HTTP_TRACE.snapshot(), trace_start,
@@ -484,10 +518,15 @@ def main() -> int:
                     trace_disable_generation() == trace_disable_at_start
                 ),
             )
-            print(f"capture_zip: {published}", file=sys.stderr)
-        except Exception:
+            print(f"capture_{capture_format}: {published}", file=sys.stderr)
+        except Exception as exc:
             export_failed = True
-            print(f"capture_export_failed: {directory}", file=sys.stderr)
+            closed_text_error = str(exc) if capture_format == "txt" else ""
+            if closed_text_error not in ("capture_text_size_limit", "capture_text_header_limit"):
+                closed_text_error = "capture_export_failed"
+            print(f"{closed_text_error}: {directory}", file=sys.stderr)
+            if closed_text_error != "capture_export_failed":
+                print("capture_text_zip_recommended", file=sys.stderr)
         finally:
             for handler in mirrors:
                 handler.removeFilter(mute)

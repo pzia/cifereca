@@ -6,6 +6,7 @@ the local opt-in evidence. No ZIP nesting, extraction, or network replays.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import codecs
@@ -64,7 +65,7 @@ def _safe_destination(directory: Path) -> Path:
 
 
 def preflight_capture_destination(directory: Path) -> Path:
-    """Verify that a private ZIP can actually be CREATED before opening GUI.
+    """Verify that a private capture file can be CREATED before opening GUI.
 
     A directory may exist and be symlink-free but deny file creation via
     permissions, ACLs or a full filesystem. Probe with an exclusive private
@@ -233,14 +234,24 @@ def _http_members(snapshot: dict[str, object]):
     return members, incomplete or omitted > 0, omitted, len(exchanges), len(html), len(html_unavailable)
 
 
-def export_capture_session(
+@dataclass(frozen=True)
+class PreparedCaptureSession:
+    """Common in-memory session members, before ZIP or text serialization."""
+
+    parent: Path
+    members: dict[str, bytes]
+    manifest: dict[str, object]
+    exported_at: datetime
+
+
+def prepare_capture_session(
     directory: Path, *, journal: dict[str, object],
     http_snapshot: dict[str, object], app_exit_code: int,
     build_identity: dict[str, object] | None = None,
     trace_active_at_finish: bool = True,
     trace_uninterrupted: bool = True,
-) -> Path:
-    """Publish one exclusively created 0600 ZIP in the chosen directory.
+) -> PreparedCaptureSession:
+    """Build the bounded common snapshot without publishing any artifact.
 
     The caller must call CaptureSessionJournal.finish() *after* GUI shutdown
     and snapshot HTTP_TRACE before the Core/Trace data can be destroyed.
@@ -295,16 +306,34 @@ def export_capture_session(
                     for name, content in members.items()},
     }
     members["manifest.json"] = _as_json(manifest)
+    return PreparedCaptureSession(parent, members, manifest, now)
+
+
+def export_capture_session(
+    directory: Path, *, journal: dict[str, object],
+    http_snapshot: dict[str, object], app_exit_code: int,
+    build_identity: dict[str, object] | None = None,
+    trace_active_at_finish: bool = True,
+    trace_uninterrupted: bool = True,
+) -> Path:
+    """Publish one exclusively created 0600 ZIP in the chosen directory."""
+    prepared = prepare_capture_session(
+        directory, journal=journal, http_snapshot=http_snapshot,
+        app_exit_code=app_exit_code, build_identity=build_identity,
+        trace_active_at_finish=trace_active_at_finish,
+        trace_uninterrupted=trace_uninterrupted,
+    )
+    now = prepared.exported_at
     filename = (
         f"cifereca-capture-{now:%Y%m%d-%H%M%S}-"
         f"{secrets.token_hex(6)}.zip"
     )
-    destination = parent / filename
+    destination = prepared.parent / filename
 
     def write_zip(file):
         with zipfile.ZipFile(file, mode="w", compression=zipfile.ZIP_DEFLATED,
                              allowZip64=False) as archive:
-            for member, body in members.items():
+            for member, body in prepared.members.items():
                 archive.writestr(member, body)
 
     try:

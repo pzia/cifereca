@@ -1,14 +1,17 @@
-# P1 #4093 — Capture privée d'une session GUI (première intégration)
+# P1 #4093 / P0 #8766 — Capture privée d'une session GUI
 
 ## Utilisation
 
 ```sh
 cifereca --capture
-cifereca --capture --capture-dir "$HOME/Downloads"
+cifereca --capture --capture-format zip --capture-dir "$HOME/Downloads"
+cifereca --capture --capture-format txt --capture-dir "$HOME/Downloads"
 ```
 
-`cifereca --help` expose les deux options. `--capture-dir` sans `--capture`
-est refusé. La commande sans option et `--trace` seul conservent leur
+`cifereca --capture-format zip|txt` choisit le format, avec **`zip` par
+défaut**. `--capture-dir` ou `--capture-format` sans `--capture`, une valeur
+inconnue ou une option dupliquée sont refusés avec un code fermé. La commande
+sans option et `--trace` seul conservent leur
 comportement : **aucun export automatique**. Lors de la fermeture de
 `--capture`, le niveau Python du logger `cifereca` est également restauré
 (`DEBUG` uniquement pendant cette invocation), y compris en cas d'échec GUI,
@@ -26,13 +29,18 @@ un disque plein **après** son exécution : l'export final conserve ses propres
 gardes atomiques et son erreur fermée. Aucun repli silencieux vers un autre
 dossier si elle est inutilisable ; erreur `capture_directory_unavailable`.
 
-Le ZIP `cifereca-capture-YYYYMMDD-HHMMSS-<aléa>.zip` est produit
+L'export `cifereca-capture-YYYYMMDD-HHMMSS-<aléa>.zip` ou `.txt` est produit
 automatiquement après `app.run()`, sur fermeture normale ou interruption
-`KeyboardInterrupt` traitée. Création locale atomique O_EXCL, fichier 0600,
-aucun remplacement. Un chemin `capture_zip: ...` est affiché sur stderr ;
-`capture_export_failed` si la publication échoue.
+`KeyboardInterrupt` traitée. Le mode TXT ne crée **aucun ZIP intermédiaire**.
+Création locale atomique O_EXCL, fichier 0600, aucun remplacement. Un chemin
+`capture_zip: ...` ou `capture_txt: ...` est affiché sur stderr ;
+`capture_export_failed` si la publication échoue. Un dépassement du budget TXT
+produit `capture_text_size_limit` et `capture_text_zip_recommended`, sans
+fichier partiel.
 
 ## Périmètre exact
+
+### Membres sources communs
 
 - `logs/journal.jsonl` : copie brute, **par handler de cette instance**,
   activée avant les premiers événements applicatifs et terminée après le
@@ -63,6 +71,52 @@ aucun remplacement. Un chemin `capture_zip: ...` est affiché sur stderr ;
 `validate_capture_session(path)` contrôle hors réseau le format, les membres
 et leurs empreintes, sans extraction des données.
 
+### Projection texte unique `cifereca-capture-text/1`
+
+Le mode `--capture-format txt` sérialise directement les mêmes membres préparés,
+sans archive intermédiaire. Le fichier UTF-8 strict comprend un en-tête versionné
+et son SHA-256, un manifeste JSON texte spécifique, puis les sections dans cet
+ordre : README, journal, index HTTP, corps textuels requête/réponse, projections
+HTML. Chaque section est lue par **longueur en octets et SHA-256** ; les lignes de
+marquage ne servent jamais à détecter une fin à l'intérieur d'un contenu. Les
+CRLF, l'Unicode et les faux marqueurs du journal ou du HTML sont préservés.
+L'en-tête est réservé dans le fichier temporaire puis réécrit après recalcul des
+tailles et SHA-256 pendant l'écriture ; aucune publication n'a lieu avant ce
+contrôle.
+
+- Les corps ne sont inclus que s'ils sont complets, textuels et strictement
+  décodables. Gzip/deflate est borné ; un contenu déjà décodé par HTTPX n'est
+  jamais décodé une seconde fois. Le charset déclaré, un BOM ou le repli UTF-8
+  strict explicite `utf8_default` est enregistré. Le texte n'est ni reformaté ni
+  normalisé. Une projection transcodée doit être lue avec les métadonnées de la
+  section, notamment `source_charset` et `exported_charset=utf-8`.
+- Un corps HTML et sa projection peuvent tous deux apparaître : aucune
+  déduplication silencieuse. Les métadonnées conservent `exchange_ref`, côté,
+  membre source, représentation transport, tailles et empreintes source,
+  décodée et exportée.
+- Les corps binaires, inconnus, partiels, indécodables ou hors budget sont omis
+  avec une raison fermée dans `omissions`. Aucun Base64 et aucun
+  `errors="replace"`. Les corps vides restent représentés par l'index sans
+  dégrader la couverture. Les projections HTML déjà indisponibles dans la source
+  restent dans `source_html_unavailable`.
+- `capture_coverage` hérite du journal/Trace ; `text_coverage` mesure seulement
+  les pertes de la projection texte. Une omission binaire rend donc le texte
+  `partial` même si la capture source est `instrumented_only`.
+- Journal, index, README ou manifeste source non UTF-8 strict : échec. Les
+  plafonds TXT sont **128 Mio** pour le fichier, **8 Mio** pour l'en-tête et
+  **8 Mio** par corps décodé/exporté, sans changer les limites Trace/ZIP. Un
+  dépassement échoue avant publication et invite à utiliser le ZIP.
+
+`validate_capture_text(path)` est une bibliothèque Core hors réseau, sans
+nouveau point d'entrée installé. Elle vérifie bornage, ordre structurel,
+identifiants uniques, longueurs, marqueurs exacts, UTF-8 strict des sections et
+SHA-256, puis retourne un
+verdict fermé (`status`, couvertures, compteurs, taille), jamais le contenu.
+Le TXT ne remplace pas le ZIP pour la fidélité binaire, l'authenticité ou la
+preuve d'une acquisition. La limite de taille réellement acceptée par Mistral
+Vibe n'est **pas supposée** : la recette synthétique obligatoire #8766 doit la
+qualifier avant toute promesse de profil de taille.
+
 ### Vérifier localement le ZIP sans relancer l'application
 
 ```sh
@@ -83,9 +137,9 @@ brut en réponse au seul verdict « valid ».
 
 **Limite de couverture :** le diagnostic documente les échanges HTTPX
 instrumentés seulement, jamais les navigateurs externes ou transports
-`requests`/`urllib`. Un ZIP ne prouve pas qu'une ressource a été empruntée,
+`requests`/`urllib`. Un ZIP ou TXT ne prouve pas qu'une ressource a été empruntée,
 téléchargée, publiée ni indexée. Une fermeture brutale (SIGKILL, panne disque)
-ne garantit pas d'archive.
+ne garantit pas d'export.
 
 ## Confidentialité
 
@@ -93,26 +147,35 @@ Le journal et les échanges sont **bruts**, susceptibles de contenir cookies,
 SAML, tokens, URLs signées, HTML de compte, titres et données personnelles.
 Aucune anonymisation implicite, aucun upload automatique. Le dossier
 Téléchargements peut être synchronisé par une application tierce. Garder
-l'archive locale et la vérifier soigneusement avant tout partage. Les tests CI
-ne manipulent que des données synthétiques.
+l'export local et le vérifier soigneusement avant tout partage. Sous forme TXT,
+la copie dans un outil d'IA augmente le risque de diffusion involontaire :
+aucun envoi automatique n'est effectué par Cifereca. Les tests CI ne manipulent
+que des données synthétiques.
 
 ## Contrôles / périmètre de réception
 
 - Unité : début/fin exacts du handler, isolation d'autres journaux/processus,
-  logs multi-lignes, quotas, ZIP et SHA, gzip/charset, HTML partiel, symlink,
-  lancement GUI simulé.
-- Scénario **GTK réel hors compte fournisseur** :
-  `capture-session-gtk-1366` via le harnais existant
-  `e2e/run.py --scenario capture-session-gtk-1366`. Sous Xvfb,
-  démarre `cifereca --capture --no-plugins`, attend une fenêtre GTK
-  mappée, demande sa fermeture normale avec `Gtk.Window.close()`,
-  valide hors réseau le ZIP 0600, son manifeste et le journal de
-  démarrage/arrêt. Le ZIP contenant des données brutes reste exclusivement
-  dans un répertoire temporaire **détruit avant la publication CI** ;
-  seuls des booléens et codes d'échec fermés sont exportés.
+  logs multi-lignes, quotas, ZIP/TXT et SHA, gzip/charset, HTML partiel, faux
+  marqueurs, CRLF, Unicode, omissions, budgets, symlink, écrasement, échec
+  d'écriture et lancement GUI simulé. Un lecteur de test indépendant relit les
+  sections par longueurs, sans rechercher les marqueurs dans les contenus.
+- Scénarios **GTK réels hors compte fournisseur** :
+  `capture-session-gtk-1366` et `capture-session-text-gtk-1366` via le harnais
+  existant `e2e/run.py --scenario ...`. Sous Xvfb, ils démarrent
+  `cifereca --capture --no-plugins` sans format ou avec `--capture-format txt`,
+  attendent une fenêtre GTK mappée, demandent sa fermeture normale avec
+  `Gtk.Window.close()` et valident hors réseau le ZIP ou TXT 0600, sa structure
+  et le journal de démarrage/arrêt. Le mode TXT vérifie aussi l'absence de ZIP.
+  Les exports contenant des données brutes restent exclusivement dans un
+  répertoire temporaire **détruit avant la publication CI** ; seuls des
+  booléens et codes d'échec fermés sont exportés.
 - **Reste une recette GTK + fournisseur HTTPX authentifié réel** :
   test d'une session d'interface avec recherche/emprunt/synchronisation
   puis fermeture, avec consentement et revue de confidentialité.
+- **Recette utilisateur obligatoire #8766, distincte des gates CI** : joindre
+  réellement un TXT synthétique à Mistral Vibe et confirmer son acceptation ainsi
+  que la lisibilité des sections. Tant que cette confirmation est absente, ne
+  pas la déclarer réussie. Aucune capture authentifiée sans revue préalable.
 - Aucun changement aux contrats `--trace`, Browser Recorder, diagnostics
   journaliers et `cifereca-cli sync run --trace-export`. Pas de release
   automatique.
