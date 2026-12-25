@@ -226,3 +226,17 @@ def test_deferred_postcommit_does_not_throttle_first_launch(tmp_path, monkeypatc
     assert updater._read_retention_attempt(root)["trigger"] == "startup"
     assert updater._startup_retention() == {"status": "not_due"}
     assert calls == [True, True]
+
+
+@pytest.mark.parametrize("record", [
+    {"schema": 1, "attempted_at": 2_000_000_000, "result": {"deferred": -1}},
+    {"schema": 1, "attempted_at": float("inf"), "result": {"deferred": 0}},
+])
+def test_bad_attempt_values_report_invalid_without_mutation(tmp_path, record):
+    import json
+    from cifereca import updater
+    receipt = tmp_path / updater._STARTUP_RETENTION_FILE
+    receipt.write_text(json.dumps(record))
+    original = receipt.read_bytes()
+    assert updater._read_retention_attempt(tmp_path) == {"receipt_status": "invalid"}
+    assert receipt.read_bytes() == original

@@ -1948,7 +1948,7 @@ _STARTUP_RETENTION_FILE = ".cifereca-retention-attempt.json"
 _STARTUP_RETENTION_INTERVAL = 15 * 60
 
 
-def _retention_result_summary(result: dict[str, Any]) -> dict[str, Any]:
+def _retention_result_summary(result: dict[str, Any], *, include_stores: bool = True) -> dict[str, Any]:
     """Bound the public receipt to aggregate counts and reason codes."""
     summary = {}
     for key in ("removed", "deferred", "candidates", "retired_rollbacks"):
@@ -1963,9 +1963,9 @@ def _retention_result_summary(result: dict[str, Any]) -> dict[str, Any]:
     if type(reason) is str and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", reason):
         summary["reason"] = reason
     stores = result.get("other_stores")
-    if type(stores) is dict:
+    if include_stores and type(stores) is dict:
         summary["other_stores"] = {
-            name: _retention_result_summary(row)
+            name: _retention_result_summary(row, include_stores=False)
             for name in ("rollback_dependencies", "releases", "transactions", "plugins",
                          "dev_backups", "core_backups", "staging")
             if type(row := stores.get(name)) is dict
@@ -2009,13 +2009,14 @@ def _read_retention_attempt(root: Path) -> dict[str, Any]:
         return {"receipt_status": "absent"}
     except (OSError, ValueError, UnicodeError):
         return {"receipt_status": "invalid"}
-    import math
     last = record.get("attempted_at")
     trigger = record.get("trigger", "startup")
     result = record.get("result")
-    if (record.get("schema") != 1 or type(last) not in (int, float)
-            or not math.isfinite(last) or trigger not in ("startup", "postcommit")
-            or type(result) is not dict or type(result.get("deferred")) is not int):
+    if (type(record.get("schema")) is not int or record["schema"] != 1
+            or type(last) not in (int, float) or not 0 <= last <= 2**53
+            or trigger not in ("startup", "postcommit")
+            or type(result) is not dict or type(result.get("deferred")) is not int
+            or result["deferred"] < 0):
         return {"receipt_status": "invalid"}
     return {"receipt_status": "recorded", "attempted_at": last,
             "trigger": trigger, "result": _retention_result_summary(result)}

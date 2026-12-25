@@ -83,7 +83,7 @@ def postcommit_updater_retention(
                 results[store]["reason"] = (code if re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code)
                                             else "store_unqualified")
         finally:
-            if strict_24h:
+            if strict_24h and store in results:
                 results[store]["candidates"] = count if type(count) is int and count >= 0 else None
                 if results[store]["status"] == "deferred":
                     results[store].setdefault("reason", "collection_deferred")
