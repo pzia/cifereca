@@ -88,3 +88,39 @@ def test_postcommit_does_not_allocate_missing_stores(tmp_path):
     )
     assert len(results) == 5
     assert all(item["removed"] in (0, None) for item in results.values())
+
+
+def test_strict_sweep_reports_candidates_and_stage_of_failure(tmp_path, monkeypatch):
+    from cifereca import updater_maintenance_all
+
+    instants = []
+
+    def blocked(*args, now, apply=False, **kwargs):
+        instants.append(now)
+        if apply:
+            raise ValueError("runtime_reader_busy")
+        return {"candidate_releases": 11, "acknowledgement_sha256": "a" * 64}
+
+    def unqualified(*args, now, **kwargs):
+        instants.append(now)
+        raise ValueError("plugin_gc_inventory_unqualified")
+
+    def empty(*args, now, **kwargs):
+        instants.append(now)
+        return {"candidate_backups": 0, "acknowledgement_sha256": "b" * 64}
+
+    monkeypatch.setattr(updater_maintenance_all, "_stores", lambda *a, **k: (
+        ("releases", blocked, (), {}, "candidate_releases"),
+        ("plugins", unqualified, (), {}, "candidate_versions"),
+        ("dev_backups", empty, (), {}, "candidate_backups"),
+    ))
+    report = postcommit.postcommit_updater_retention(
+        tmp_path / "runtime", tmp_path / "plugins", tmp_path / "dev", tmp_path / "core",
+        strict_24h=True,
+    )
+    assert len(set(instants)) == 1
+    assert report["releases"] == {"status": "deferred", "removed": None, "candidates": 11,
+                                  "reason": "runtime_reader_busy", "failure_phase": "apply"}
+    assert report["plugins"]["candidates"] is None
+    assert report["plugins"]["failure_phase"] == "plan"
+    assert report["dev_backups"] == {"status": "complete", "removed": 0, "candidates": 0}

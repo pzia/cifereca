@@ -39,6 +39,8 @@ def postcommit_updater_retention(
          (runtime_root, package_root, core_backup_root), "candidate_stages"),
     )
     if strict_24h:
+        import time
+        now = time.time() if now is None else now
         from .updater_maintenance_all import _stores
         engines = _stores(runtime_root, package_root, dev_backup_root,
                           core_backup_root, keep=0, strict_24h=True)
@@ -47,6 +49,8 @@ def postcommit_updater_retention(
                         for name, executor, args, key in stores)
     results: dict[str, dict[str, Any]] = {}
     for store, executor, args, options, candidate_key in engines:
+        count = None
+        phase = "plan"
         try:
             kwargs = {**options, **({} if now is None else {"now": now})}
             plan = executor(*args, **kwargs)
@@ -56,6 +60,7 @@ def postcommit_updater_retention(
             if not count and not (strict_24h and store in ("releases", "plugins")):
                 results[store] = {"status": "complete", "removed": 0}
                 continue
+            phase = "apply"
             completed = executor(
                 *args, apply=True,
                 acknowledge=plan["acknowledgement_sha256"], **kwargs,
@@ -77,6 +82,12 @@ def postcommit_updater_retention(
                 code = str(exc)
                 results[store]["reason"] = (code if re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code)
                                             else "store_unqualified")
+        finally:
+            if strict_24h:
+                results[store]["candidates"] = count if type(count) is int and count >= 0 else None
+                if results[store]["status"] == "deferred":
+                    results[store].setdefault("reason", "collection_deferred")
+                    results[store]["failure_phase"] = phase
     return results
 
 

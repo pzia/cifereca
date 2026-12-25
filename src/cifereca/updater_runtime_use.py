@@ -50,7 +50,9 @@ def ensure_reader_lock(root: Path) -> None:
 def _legacy_reader_present(root: Path, packages: Path, *, proc: Path = Path("/proc")) -> bool:
     # Pre-lease launchers carry the managed interpreter/entrypoint path in
     # argv. Inspect command line and cwd, never environment or user content.
-    # A same-user process whose observation fails ambiguously defers cleanup.
+    # A managed legacy launch has its absolute runtime path in argv.
+    # Unreadable argv is ambiguous; cwd is additional positive evidence,
+    # not a required observation for an unrelated readable command line.
     if not proc.is_dir() or not sys.platform.startswith("linux"):
         raise ValueError("runtime_reader_observation_unavailable")
     prefixes = tuple(os.fsencode(str(p.absolute()).rstrip("/") + "/")
@@ -71,7 +73,12 @@ def _legacy_reader_present(root: Path, packages: Path, *, proc: Path = Path("/pr
                 continue
             if any(prefix in arg for arg in raw.split(b"\0") for prefix in prefixes):
                 return True
-            cwd = os.fsencode(os.readlink(process / "cwd")).rstrip(b"/") + b"/"
+            try:
+                cwd = os.fsencode(os.readlink(process / "cwd")).rstrip(b"/") + b"/"
+            except PermissionError:
+                # No managed path in the readable argv. Arbitrary external
+                # programs using relative imports are outside this contract.
+                continue
             if any(cwd.startswith(prefix) for prefix in prefixes):
                 return True
         except (FileNotFoundError, ProcessLookupError):
