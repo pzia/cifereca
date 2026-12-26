@@ -2106,7 +2106,18 @@ def install_source(
     backup_persistent: bool = False,
     _reconstruction: tuple[str, ...] | None = None,
     _reconstruction_authority: object | None = None,
+    _autonomous_authority: object | None = None,
+    _autonomous_runtime: object | None = None,
 ) -> dict[str, Any]:
+    from . import updater_autonomous_installer as autonomous_installer
+    if autonomous_installer.requested(
+            install_root(), _autonomous_authority, _autonomous_runtime):
+        if _reconstruction is not None:
+            raise UpdateError("autonomous_reconstruction_unsupported")
+        return autonomous_installer.install_source(
+            source, python=python, keep=keep, dry_run=dry_run,
+            provenance=provenance, backup_persistent=backup_persistent,
+            authority=_autonomous_authority, runtime=_autonomous_runtime)
     if _reconstruction is not None:
         if (_reconstruction_authority is not _ARCHIVE_RECONSTRUCTION_AUTHORITY
                 or dry_run or not python or not provenance
@@ -2701,8 +2712,13 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
 
 
 @_serial_updater_operation
-def rollback(to: str | None = None) -> dict[str, Any]:
+def rollback(to: str | None = None, *, _autonomous_authority: object | None = None,
+             _autonomous_runtime: object | None = None) -> dict[str, Any]:
     root = install_root()
+    from . import updater_autonomous_installer as autonomous_installer
+    if autonomous_installer.requested(root, _autonomous_authority, _autonomous_runtime):
+        return autonomous_installer.rollback(
+            root, to, authority=_autonomous_authority, runtime=_autonomous_runtime)
     _preflight_incomplete_recovery(root)
     recovered = step("recover", _recover_incomplete_transactions, root)
     if recovered:
