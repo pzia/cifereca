@@ -242,8 +242,12 @@ def _install_plugin_replace(archive: Path, *, activate: bool) -> None:
     # timeout or Ctrl-C BEFORE restoring package directories. Never forward
     # arbitrary stdout/stderr/argv from the installer.
     try:
+        group_options = ({"share_supervisor_group": True}
+                         if getattr(updater._UPDATER_LOCK_DEPTH, "borrowed", False)
+                         else {})
         proc = run_plugin_child(
             command, timeout=PLUGIN_INSTALL_TIMEOUT_SECONDS, on_line=child_progress_receiver(),
+            **group_options,
         )
     except TimeoutError:
         raise TimeoutError("Délai installation plugin dépassé") from None
