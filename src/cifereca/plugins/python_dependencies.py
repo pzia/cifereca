@@ -17,6 +17,7 @@ from packaging.version import Version, InvalidVersion
 
 from cifereca.plugin_api import SystemRequirement
 from cifereca.update_progress import update_phase
+from cifereca.update_child import bounded_timeout, DEADLINE_MARGIN_SECONDS
 
 from .errors import PackageInstallError
 from .python_quarantine import QuarantineRejected, check_pip_report, quarantine_diagnostic
@@ -248,7 +249,7 @@ class PythonDependencyManager:
             ]
             with update_phase("pip_resolve"):
                 proc = subprocess.run(
-                    plan_cmd, text=True, capture_output=True, timeout=300, check=False,
+                    plan_cmd, text=True, capture_output=True, timeout=bounded_timeout(300, reserve=DEADLINE_MARGIN_SECONDS), check=False,
                 )
                 if proc.returncode != 0:
                     raise PythonDependencyError("dependency_not_eligible")
@@ -296,7 +297,7 @@ class PythonDependencyManager:
             ]
             with update_phase("pip_install"):
                 installed = subprocess.run(
-                    install, text=True, capture_output=True, timeout=300, check=False,
+                    install, text=True, capture_output=True, timeout=bounded_timeout(300, reserve=DEADLINE_MARGIN_SECONDS), check=False,
                 )
                 if installed.returncode != 0:
                     raise PythonDependencyError("dependency_not_eligible")
@@ -341,7 +342,7 @@ class PythonDependencyManager:
                     )
                     resolver += ["--constraint", str(constraint_path)]
                 with update_phase("pip_resolve"):
-                    proc = subprocess.run(resolver, text=True, capture_output=True, timeout=300, check=False)
+                    proc = subprocess.run(resolver, text=True, capture_output=True, timeout=bounded_timeout(300, reserve=DEADLINE_MARGIN_SECONDS), check=False)
                     if proc.returncode != 0:
                         raise PythonDependencyError("dependency_not_eligible")
                 try:
@@ -376,7 +377,7 @@ class PythonDependencyManager:
                 "--no-cache-dir", *verified,
             ]
             with update_phase("pip_install"):
-                proc = subprocess.run(install, text=True, capture_output=True, timeout=300, check=False)
+                proc = subprocess.run(install, text=True, capture_output=True, timeout=bounded_timeout(300, reserve=DEADLINE_MARGIN_SECONDS), check=False)
                 if proc.returncode != 0:
                     raise PythonDependencyError("dependency_not_eligible")
         finally:
@@ -401,7 +402,7 @@ class PythonDependencyManager:
         if added:
             proc = subprocess.run(
                 [sys.executable, "-m", "pip", "uninstall", "-y", *sorted(set(added))],
-                text=True, capture_output=True, timeout=300, check=False,
+                text=True, capture_output=True, timeout=bounded_timeout(300, reserve=DEADLINE_MARGIN_SECONDS), check=False,
             )
             if proc.returncode != 0:
                 # pip may echo private indexes, credentials or user paths.
