@@ -22,7 +22,7 @@ from .updater_snapshot_runtime import _smoke_result
 from . import updater_snapshot_core_restore as core_restore
 from . import updater_snapshot_restore as package_restore
 
-_SCHEMA = 1
+_SCHEMA = 2
 _MAX_JOURNAL_BYTES = 16 * 1024 ** 2
 _ID = re.compile(r"^[0-9a-f]{32}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
@@ -31,6 +31,7 @@ _AFTER_STATES = {
     "applied", "update_failed", "rolling_back", "core_restoring",
     "packages_restoring", "links_restoring", "smoke_pending",
     "rolled_back", "update_failed_restored", "restoration_incomplete",
+    "abandoned_before_activation",
 }
 _FINAL_STATES = {"rolled_back", "update_failed_restored"}
 _ACTIVE_STATES = {
@@ -174,6 +175,18 @@ def _require_after(record: dict, evidence: dict) -> None:
     _require_package_after(record, evidence)
 
 
+def _require_before(record: dict, evidence: dict) -> None:
+    required = {"packages_before", "unmanaged_before", "technical_before"}
+    if not required <= set(record):
+        raise ValueError("snapshot_transaction_update_recovery_required")
+    if (_compact_core(evidence["core"]) != record["core_before"]
+            or _compact_packages(evidence["packages"]) != record["packages_before"]
+            or _digest(evidence["unmanaged"]) != record["unmanaged_before"]
+            or evidence["technical"] != record["technical_before"]
+            or evidence["links"] != record["links_before"]):
+        raise ValueError("snapshot_transaction_state_changed")
+
+
 def _write(journal: Path, record: dict, *, exclude: bool = False) -> None:
     _write_journal(journal, record, exclude=exclude, limit=_MAX_JOURNAL_BYTES)
 
@@ -202,10 +215,13 @@ def _read(journal: Path) -> dict:
     }
     after = {"core_after", "core_mode", "packages_after", "unmanaged_after",
              "technical_after", "links_after"}
-    optional = after | {"runtime", "update_failed", "link_temporary", "operation_started_at"}
+    optional = after | {
+        "runtime", "update_failed", "link_temporary", "operation_started_at",
+        "packages_before", "unmanaged_before", "technical_before",
+    }
     if (type(value) is not dict or not base <= set(value)
             or not set(value) <= base | optional
-            or type(value["schema"]) is not int or value["schema"] != _SCHEMA
+            or type(value["schema"]) is not int or value["schema"] not in (1, _SCHEMA)
             or type(value["id"]) is not str or _ID.fullmatch(value["id"]) is None
             or type(value["photo_id"]) is not str
             or _ID.fullmatch(value["photo_id"]) is None
@@ -226,7 +242,18 @@ def _read(journal: Path) -> dict:
         raise ValueError("snapshot_transaction_journal_invalid") from None
     if managed != value["managed"]:
         raise ValueError("snapshot_transaction_journal_invalid")
-    if value["state"] in _PREPARED_STATES:
+    before_evidence = {"packages_before", "unmanaged_before", "technical_before"}
+    if value["schema"] == _SCHEMA and not before_evidence <= set(value):
+        raise ValueError("snapshot_transaction_journal_invalid")
+    if before_evidence & set(value):
+        if (not before_evidence <= set(value)
+                or type(value["packages_before"]) is not dict
+                or set(value["packages_before"]) != set(managed)
+                or any(not _valid_digest(row) for row in value["packages_before"].values())
+                or not _valid_digest(value["unmanaged_before"])
+                or not package_restore._valid_technical_identity(value["technical_before"])):
+            raise ValueError("snapshot_transaction_journal_invalid")
+    if value["state"] in _PREPARED_STATES | {"abandoned_before_activation"}:
         if after & set(value):
             raise ValueError("snapshot_transaction_journal_invalid")
     else:
@@ -299,7 +326,7 @@ def _state(journal: Path, record: dict, state: str) -> dict:
 
 
 def _receipt(record: dict) -> dict:
-    result = {"schema": _SCHEMA, "id": record["id"], "state": record["state"],
+    result = {"schema": record["schema"], "id": record["id"], "state": record["state"],
               "snapshot": record["photo_id"]}
     if "runtime" in record:
         result["runtime"] = dict(record["runtime"])
@@ -326,11 +353,15 @@ def prepare_autonomous_transaction(
     links_before = _capture_links(root)
     if not links_before["current"]["exists"] or links_before["current"]["target"] != str(target):
         raise ValueError("snapshot_transaction_state_changed")
+    package_root = _absolute(updater._plugin_packages_root())
+    packages_before = package_restore.capture_managed_identities(package_root, managed)
+    unmanaged_before = _capture_unmanaged(package_root, managed)
+    technical_before = package_restore.capture_technical_identity(technical_config)
     store = root / "snapshots"
     store.mkdir(mode=0o700, exist_ok=True)
     journal.parent.mkdir(parents=True, mode=0o700, exist_ok=False)
     photo = create_snapshot(
-        store, target, updater._plugin_packages_root(), now=now, python=python,
+        store, target, package_root, now=now, python=python,
         active_packages=True, enabled_plugins=enabled_plugins,
         managed_packages=managed, technical_config=technical_config)
     manifest = validate_snapshot(photo, python=python)
@@ -340,12 +371,20 @@ def prepare_autonomous_transaction(
         raise ValueError("snapshot_transaction_state_changed")
     if _capture_links(root) != links_before:
         raise ValueError("snapshot_transaction_state_changed")
+    if (_compact_packages(package_restore.capture_managed_identities(
+            package_root, managed)) != _compact_packages(packages_before)
+            or _digest(_capture_unmanaged(package_root, managed)) != _digest(unmanaged_before)
+            or package_restore.capture_technical_identity(technical_config) != technical_before):
+        raise ValueError("snapshot_transaction_state_changed")
     record = {
         "schema": _SCHEMA, "id": identifier, "state": "prepared", "root": str(root),
         "photo": str(photo), "photo_id": manifest["id"], "target": str(target),
-        "release": str(release), "package_root": str(_absolute(updater._plugin_packages_root())),
+        "release": str(release), "package_root": str(package_root),
         "technical_config": str(technical_config), "managed": managed,
         "core_before": _compact_core(core_before), "links_before": links_before,
+        "packages_before": _compact_packages(packages_before),
+        "unmanaged_before": _digest(unmanaged_before),
+        "technical_before": technical_before,
         "created_at": manifest["created_at"],
     }
     _validate_paths(journal, record)
@@ -363,7 +402,8 @@ def mark_autonomous_applying(journal: Path) -> dict:
 
 
 def complete_autonomous_transaction(journal: Path, *, python: Path | None = None,
-                                    update_failed: bool = False) -> dict:
+                                    update_failed: bool = False,
+                                    now: float | None = None) -> dict:
     journal = _absolute(journal)
     record = _read(journal)
     _validate_paths(journal, record)
@@ -389,8 +429,47 @@ def complete_autonomous_transaction(journal: Path, *, python: Path | None = None
         "links_after": evidence["links"],
     })
     if update_failed:
+        stamp = time.time() if now is None else now
+        if (type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp < 0):
+            raise ValueError("snapshot_transaction_invalid_timestamp")
         record["update_failed"] = True
+        record["operation_started_at"] = stamp
     return _state(journal, record, "update_failed" if update_failed else "applied")
+
+
+def recover_autonomous_update(
+        journal: Path, *, python: Path | None = None, now: float | None = None,
+        smoke: Callable[[Path, Path], Mapping],
+        write_launchers: Callable[[Path, Path | None, Path | None], None]) -> dict:
+    journal = _absolute(journal)
+    record = _read(journal)
+    _validate_paths(journal, record)
+    if record["state"] == "abandoned_before_activation":
+        return _receipt(record)
+    if record["state"] == "update_failed":
+        if "operation_started_at" not in record:
+            raise ValueError("snapshot_transaction_update_recovery_required")
+        return rollback_autonomous_transaction(
+            journal, python=python, now=record["operation_started_at"],
+            smoke=smoke, write_launchers=write_launchers)
+    if record["state"] not in _PREPARED_STATES:
+        raise ValueError("snapshot_transaction_state_changed")
+    evidence = _capture_after(record, python)
+    current = evidence["links"]["current"]
+    if not current["exists"] or current["target"] != record["release"]:
+        _require_before(record, evidence)
+        record.pop("operation_started_at", None)
+        record.pop("runtime", None)
+        _state(journal, record, "abandoned_before_activation")
+        return _receipt(record)
+    if record["state"] != "applying":
+        raise ValueError("snapshot_transaction_state_changed")
+    complete_autonomous_transaction(
+        journal, python=python, update_failed=True, now=now)
+    record = _read(journal)
+    return rollback_autonomous_transaction(
+        journal, python=python, now=record["operation_started_at"],
+        smoke=smoke, write_launchers=write_launchers)
 
 
 def _restore_core(journal: Path, record: dict, python: Path | None) -> None:
@@ -626,7 +705,10 @@ def rollback_autonomous_transaction(
     if record["state"] not in {"applied", "update_failed"}:
         raise ValueError("snapshot_transaction_state_changed")
     manifest = validate_snapshot(Path(record["photo"]), python=python)
-    stamp = time.time() if now is None else now
+    if record["state"] == "update_failed" and "operation_started_at" in record:
+        stamp = record["operation_started_at"]
+    else:
+        stamp = time.time() if now is None else now
     if (type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp < 0):
         raise ValueError("snapshot_transaction_invalid_timestamp")
     if stamp - manifest["created_at"] >= WINDOW_SECONDS:

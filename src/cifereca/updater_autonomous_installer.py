@@ -105,7 +105,12 @@ def _recover_interrupted(root: Path, runtime: object) -> list[str]:
                 journal, python=getattr(runtime, "python", None),
                 smoke=runtime.smoke, write_launchers=runtime.write_launchers)
             recovered.append(record["id"])
-        elif state in {"prepared", "applying", "restoration_incomplete"}:
+        elif state in {"prepared", "applying", "update_failed"}:
+            transaction.recover_autonomous_update(
+                journal, python=getattr(runtime, "python", None),
+                smoke=runtime.smoke, write_launchers=runtime.write_launchers)
+            recovered.append(record["id"])
+        elif state == "restoration_incomplete":
             raise _update_error("autonomous_update_recovery_required")
     return recovered
 
@@ -149,7 +154,7 @@ def install_source(
     if backup_persistent:
         raise _update_error("autonomous_persistent_backup_unsupported")
     _check_legacy_absent(root)
-    _recover_interrupted(root, runtime)
+    recovered = _recover_interrupted(root, runtime)
     source = source.resolve()
     _, version = updater.step("metadata", updater._metadata, source)
     selected = updater.step("python_selection", updater.select_python, python)
@@ -159,6 +164,8 @@ def install_source(
     }
     if provenance:
         result["provenance"] = dict(provenance)
+    if recovered:
+        result["recovered_transactions"] = recovered
     old_current = updater._symlink_target(root / "current")
     if old_current is None:
         raise _update_error("autonomous_initial_update_unsupported")

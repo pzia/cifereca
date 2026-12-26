@@ -2513,7 +2513,7 @@ def test_technical_config_absent_parent_symlink_is_refused(package_trees, tmp_pa
 
 
 def _autonomous_fixture(tmp_path, monkeypatch, *, delete_old=False, absent_technical=False,
-                        present_after=True):
+                        present_after=True, prepared=False):
     from cifereca import updater
     root = tmp_path / "runtime"
     old = root / "releases/1.0.0-old"
@@ -2548,6 +2548,12 @@ def _autonomous_fixture(tmp_path, monkeypatch, *, delete_old=False, absent_techn
     journal, _ = autonomous.prepare_autonomous_transaction(
         root, old, new, managed_packages=managed,
         enabled_plugins=["fixture.org.active"], technical_config=technical, now=100)
+    if prepared:
+        return {
+            "root": root, "old": old, "older": older, "new": new, "packages": packages,
+            "technical": technical, "original_technical": original_technical,
+            "journal": journal, "managed": managed,
+        }
     autonomous.mark_autonomous_applying(journal)
 
     updater._replace_symlink(root / "previous", old)
@@ -2767,7 +2773,7 @@ def test_autonomous_transaction_marks_failed_update_restoration(tmp_path, monkey
     record.pop("technical_after")
     record.pop("links_after")
     fixture["journal"].write_text(json.dumps(record), encoding="utf-8")
-    autonomous.complete_autonomous_transaction(fixture["journal"], update_failed=True)
+    autonomous.complete_autonomous_transaction(fixture["journal"], update_failed=True, now=101)
     calls = []
     receipt = autonomous.rollback_autonomous_transaction(
         fixture["journal"], now=101, smoke=_autonomous_smoke(fixture),
@@ -3099,3 +3105,147 @@ def test_autonomous_initial_update_is_refused_before_activation(tmp_path, monkey
             _autonomous_runtime=runtime)
     assert not (root / "current").exists()
     assert not (root / "releases").exists()
+
+
+
+def test_autonomous_prepared_recovery_abandons_only_proven_untouched_update(
+        tmp_path, monkeypatch):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch, prepared=True)
+    calls = []
+    receipt = autonomous.recover_autonomous_update(
+        fixture["journal"], now=101, smoke=_autonomous_smoke(fixture),
+        write_launchers=_autonomous_launchers(fixture, calls))
+
+    assert receipt["state"] == "abandoned_before_activation"
+    assert receipt["schema"] == 2
+    assert not calls
+    from cifereca import updater
+    assert updater._symlink_target(fixture["root"] / "current") == fixture["old"]
+    assert (fixture["packages"] / "org.active/1.0.0/payload.bin").read_bytes() == b"before"
+    assert fixture["new"].is_dir()
+    before = fixture["journal"].read_bytes()
+    assert autonomous.recover_autonomous_update(
+        fixture["journal"], now=101, smoke=_autonomous_smoke(fixture),
+        write_launchers=_autonomous_launchers(fixture, calls)) == receipt
+    assert fixture["journal"].read_bytes() == before
+
+
+def test_autonomous_applying_recovery_captures_partial_update_and_restores(
+        tmp_path, monkeypatch):
+    from cifereca import updater
+    fixture = _autonomous_fixture(tmp_path, monkeypatch, prepared=True)
+    autonomous.mark_autonomous_applying(fixture["journal"])
+    updater._replace_symlink(fixture["root"] / "previous", fixture["old"])
+    updater._replace_symlink(fixture["root"] / "current", fixture["new"])
+    _write_package(fixture["packages"], "org.active", {"2.0.0": b"after"},
+                   active="2.0.0", previous="1.0.0")
+    _write_package(fixture["packages"], "org.absent", {"3.0.0": b"after"}, active="3.0.0")
+    fixture["technical"].write_text(json.dumps({
+        "enabled": {"fixture.org.active": False}, "priority": {},
+        "active_packages": {}, "identity_enabled": {},
+    }), encoding="utf-8")
+    fixture["other"] = fixture["technical"].parent / "other.json"
+    fixture["other"].write_bytes(b"preserve")
+    calls = []
+
+    receipt = autonomous.recover_autonomous_update(
+        fixture["journal"], now=101, smoke=_autonomous_smoke(fixture),
+        write_launchers=_autonomous_launchers(fixture, calls))
+    assert receipt["state"] == "update_failed_restored"
+    _assert_autonomous_restored(fixture, calls)
+
+
+def test_autonomous_applying_recovery_refuses_unknown_partial_state_without_core_activation(
+        tmp_path, monkeypatch):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch, prepared=True)
+    autonomous.mark_autonomous_applying(fixture["journal"])
+    (fixture["packages"] / "org.active/1.0.0/payload.bin").write_bytes(b"unknown")
+
+    with pytest.raises(ValueError, match="snapshot_transaction_state_changed"):
+        autonomous.recover_autonomous_update(
+            fixture["journal"], now=101, smoke=_autonomous_smoke(fixture),
+            write_launchers=_autonomous_launchers(fixture, []))
+    assert json.loads(fixture["journal"].read_text(encoding="utf-8"))["state"] == "applying"
+    assert (fixture["packages"] / "org.active/1.0.0/payload.bin").read_bytes() == b"unknown"
+    assert not (fixture["journal"].parent / "packages.json").exists()
+
+
+def _rewind_autonomous_applying(fixture):
+    path = fixture["journal"]
+    record = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("core_after", "core_mode", "packages_after", "unmanaged_after",
+                "technical_after", "links_after", "runtime", "operation_started_at",
+                "update_failed", "link_temporary"):
+        record.pop(key, None)
+    record["state"] = "applying"
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize("point", ["complete", "packages"])
+def test_autonomous_update_recovery_survives_real_process_crash(
+        tmp_path, monkeypatch, point):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch)
+    _rewind_autonomous_applying(fixture)
+    script = """
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[2])
+import cifereca.updater_autonomous_transaction as autonomous
+point = sys.argv[3]
+if point == "complete":
+    original = autonomous.complete_autonomous_transaction
+    code = 80
+else:
+    original = autonomous._restore_packages
+    code = 81
+def crash(*args, **kwargs):
+    original(*args, **kwargs)
+    os._exit(code)
+if point == "complete":
+    autonomous.complete_autonomous_transaction = crash
+else:
+    autonomous._restore_packages = crash
+autonomous.recover_autonomous_update(
+    Path(sys.argv[1]), now=101,
+    smoke=lambda *_: {"core_ready": True, "plugins_ready": True},
+    write_launchers=lambda *_: None)
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(fixture["journal"]),
+         str(Path(__file__).resolve().parents[1] / "src"), point],
+        text=True, capture_output=True, check=False, timeout=45)
+    assert completed.returncode == (80 if point == "complete" else 81), completed.stderr
+    expected = "update_failed" if point == "complete" else "packages_restoring"
+    assert json.loads(fixture["journal"].read_text(encoding="utf-8"))["state"] == expected
+
+    calls = []
+    if point == "complete":
+        receipt = autonomous.recover_autonomous_update(
+            fixture["journal"], now=101, smoke=_autonomous_smoke(fixture),
+            write_launchers=_autonomous_launchers(fixture, calls))
+    else:
+        receipt = autonomous.recover_autonomous_transaction(
+            fixture["journal"], smoke=_autonomous_smoke(fixture),
+            write_launchers=_autonomous_launchers(fixture, calls))
+    assert receipt["state"] == "update_failed_restored"
+    _assert_autonomous_restored(fixture, calls)
+
+
+
+def test_autonomous_schema1_applied_journal_remains_rollback_compatible(tmp_path, monkeypatch):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch)
+    path = fixture["journal"]
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["schema"] = 1
+    for key in ("packages_before", "unmanaged_before", "technical_before"):
+        record.pop(key)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    calls = []
+
+    receipt = autonomous.rollback_autonomous_transaction(
+        path, now=101, smoke=_autonomous_smoke(fixture),
+        write_launchers=_autonomous_launchers(fixture, calls))
+    assert receipt["state"] == "rolled_back"
+    assert receipt["schema"] == 1
+    _assert_autonomous_restored(fixture, calls)
