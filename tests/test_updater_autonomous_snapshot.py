@@ -12,6 +12,7 @@ import pytest
 import cifereca.updater_snapshot as snapshot
 import cifereca.updater_snapshot_transaction as transaction
 import cifereca.updater_snapshot_restore as restore
+import cifereca.updater_snapshot_core_restore as core_restore
 from cifereca.updater_snapshot import (
     create_snapshot, materialize_snapshot, snapshot_expired, validate_snapshot,
 )
@@ -1814,3 +1815,428 @@ def test_active_restore_recreates_absent_technical_config(tmp_path, monkeypatch)
 
     assert receipt["state"] == "complete"
     assert config.read_bytes() == original
+
+
+
+def _core_restore_fixture(tmp_path):
+    store = tmp_path / "store"
+    packages = tmp_path / "packages"
+    releases = tmp_path / "releases"
+    target = releases / "old-release"
+    journal = tmp_path / "journal" / "restore.json"
+    for path in (store, packages, target, journal.parent):
+        path.mkdir(parents=True)
+    _write_core(target, "1.0.0")
+    runner = target / "runner"
+    runner.write_text("#!/bin/sh\nprintf 'before-core'\n", encoding="utf-8")
+    runner.chmod(0o755)
+    app = target / "app"
+    app.write_text(f"#!{runner}\n", encoding="utf-8")
+    app.chmod(0o755)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    photo = create_snapshot(
+        store, target, packages, active_packages=True,
+        enabled_plugins=["fixture.org.active"], managed_packages=["org.active"], now=100)
+    _write_core(target, "2.0.0")
+    runner.write_text("#!/bin/sh\nprintf 'after-core'\n", encoding="utf-8")
+    expected = core_restore.capture_core_identity(target)
+    preserved = releases / "unrelated"
+    preserved.write_bytes(b"preserve")
+    return photo, target, journal, expected, preserved
+
+
+def _core_smoke(target, expected_path):
+    assert target == expected_path
+    output = subprocess.check_output([str(target / "app")], text=True)
+    assert output == "before-core"
+    return {"core_ready": True, "desktop_ready": False}
+
+
+def test_core_restore_recovers_original_absolute_runtime_and_is_idempotent(tmp_path):
+    photo, target, journal, expected, preserved = _core_restore_fixture(tmp_path)
+    receipt = core_restore.begin_core_restore(
+        photo, target, journal, expected_after=expected, now=101,
+        smoke=lambda path: _core_smoke(path, target))
+
+    assert receipt["state"] == "complete"
+    assert receipt["runtime"] == {
+        "schema": 1, "snapshot": validate_snapshot(photo)["id"],
+        "core_ready": True, "desktop_ready": False,
+    }
+    assert subprocess.check_output([str(target / "app")], text=True) == "before-core"
+    assert (target / "VERSION").read_text() == "1.0.0\n"
+    assert preserved.read_bytes() == b"preserve"
+    assert not list(target.parent.glob(".core-restore-*"))
+    assert not list(target.parent.glob(".core-retired-*"))
+    assert not list(target.parent.glob(".restore-*"))
+    before = journal.read_bytes()
+    assert core_restore.recover_core_restore(journal) == receipt
+    assert journal.read_bytes() == before
+
+
+def test_core_restore_refuses_stale_after_and_identical_inode_substitution(tmp_path):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    original = target.with_name("original-after")
+    target.rename(original)
+    shutil.copytree(original, target)
+    assert core_restore.capture_core_identity(target)["rows"] == expected["rows"]
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_state_changed"):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101,
+            smoke=lambda path: {"core_ready": True})
+
+    assert (target / "VERSION").read_text() == "2.0.0\n"
+    assert (original / "VERSION").read_text() == "2.0.0\n"
+    assert not journal.exists()
+
+
+def test_core_restore_refuses_symlink_target_without_deletion(tmp_path):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    original = target.with_name("original-after")
+    target.rename(original)
+    target.symlink_to(original, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_state_changed"):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101,
+            smoke=lambda path: {"core_ready": True})
+
+    assert target.is_symlink()
+    assert (original / "VERSION").read_text() == "2.0.0\n"
+    assert not journal.exists()
+
+
+def test_core_restore_recovers_owned_partial_copy(tmp_path, monkeypatch):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    original = core_restore._copy_tree
+
+    def crash_copy(source, destination, rows, **kwargs):
+        callback = kwargs["_after_create"]
+        def after_create(created, info):
+            callback(created, info)
+            (created / "app").write_bytes(b"partial")
+            raise SimulatedCrash()
+        kwargs["_after_create"] = after_create
+        return original(source, destination, rows, **kwargs)
+
+    monkeypatch.setattr(core_restore, "_copy_tree", crash_copy)
+    with pytest.raises(SimulatedCrash):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101,
+            smoke=lambda path: _core_smoke(path, target))
+    record = json.loads(journal.read_text())
+    assert record["state"] == "publishing"
+    assert Path(record["work"]).is_dir()
+    assert (target / "VERSION").read_text() == "2.0.0\n"
+
+    monkeypatch.setattr(core_restore, "_copy_tree", original)
+    receipt = core_restore.recover_core_restore(
+        journal, smoke=lambda path: _core_smoke(path, target))
+    assert receipt["state"] == "complete"
+    assert subprocess.check_output([str(target / "app")], text=True) == "before-core"
+
+
+def test_core_restore_preserves_foreign_partial_stage(tmp_path, monkeypatch):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    original = core_restore._copy_tree
+
+    def crash_copy(source, destination, rows, **kwargs):
+        callback = kwargs["_after_create"]
+        def after_create(created, info):
+            callback(created, info)
+            (created / "foreign").write_bytes(b"preserve")
+            raise SimulatedCrash()
+        kwargs["_after_create"] = after_create
+        return original(source, destination, rows, **kwargs)
+
+    monkeypatch.setattr(core_restore, "_copy_tree", crash_copy)
+    with pytest.raises(SimulatedCrash):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101,
+            smoke=lambda path: {"core_ready": True})
+    record = json.loads(journal.read_text())
+    foreign = Path(record["work"]) / "foreign"
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_stage_foreign"):
+        core_restore.recover_core_restore(journal, smoke=lambda path: {"core_ready": True})
+    assert foreign.read_bytes() == b"preserve"
+    assert (target / "VERSION").read_text() == "2.0.0\n"
+
+
+@pytest.mark.parametrize("crash_call", [1, 2, 3])
+def test_core_restore_recovers_each_durable_rename_without_recopy(
+        tmp_path, monkeypatch, crash_call):
+    photo, target, journal, expected, preserved = _core_restore_fixture(tmp_path)
+    original = core_restore._rename_noreplace
+    calls = 0
+
+    def crash_rename(*args):
+        nonlocal calls
+        calls += 1
+        original(*args)
+        if calls == crash_call:
+            raise SimulatedCrash()
+
+    monkeypatch.setattr(core_restore, "_rename_noreplace", crash_rename)
+    with pytest.raises(SimulatedCrash):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101,
+            smoke=lambda path: _core_smoke(path, target))
+    record = json.loads(journal.read_text())
+    assert record["state"] == {1: "publishing", 2: "retiring", 3: "restoring"}[crash_call]
+
+    monkeypatch.setattr(core_restore, "_rename_noreplace", original)
+    def no_copy(*args, **kwargs):
+        raise AssertionError("durable stage must not be copied again")
+    monkeypatch.setattr(core_restore, "_copy_tree", no_copy)
+    receipt = core_restore.recover_core_restore(
+        journal, smoke=lambda path: _core_smoke(path, target))
+
+    assert receipt["state"] == "complete"
+    assert subprocess.check_output([str(target / "app")], text=True) == "before-core"
+    assert preserved.read_bytes() == b"preserve"
+    assert not Path(record["retired"]).exists()
+
+
+def test_core_restore_smoke_failure_preserves_retired_after_and_locks_recovery(tmp_path):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    def failed_smoke(path):
+        raise RuntimeError("untrusted output")
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_smoke_failed"):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101, smoke=failed_smoke)
+    record = json.loads(journal.read_text())
+    retired = Path(record["retired"])
+    assert record["state"] == "verification_failed"
+    assert subprocess.check_output([str(target / "app")], text=True) == "before-core"
+    assert (retired / "VERSION").read_text() == "2.0.0\n"
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_verification_failed"):
+        core_restore.recover_core_restore(journal, smoke=lambda path: {"core_ready": True})
+    assert (retired / "VERSION").read_text() == "2.0.0\n"
+
+
+def test_core_restore_detects_smoke_mutation_without_cleanup(tmp_path):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    def mutating_smoke(path):
+        (path / "VERSION").write_text("mutated\n", encoding="utf-8")
+        return {"core_ready": True}
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_smoke_failed"):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101, smoke=mutating_smoke)
+    record = json.loads(journal.read_text())
+    assert record["state"] == "verification_failed"
+    assert (target / "VERSION").read_text() == "mutated\n"
+    assert (Path(record["retired"]) / "VERSION").read_text() == "2.0.0\n"
+
+
+def test_core_restore_refuses_retired_substitution_after_crash(tmp_path, monkeypatch):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    original = core_restore._rename_noreplace
+    calls = 0
+    def crash_second(*args):
+        nonlocal calls
+        calls += 1
+        original(*args)
+        if calls == 2:
+            raise SimulatedCrash()
+    monkeypatch.setattr(core_restore, "_rename_noreplace", crash_second)
+    with pytest.raises(SimulatedCrash):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101,
+            smoke=lambda path: {"core_ready": True})
+    monkeypatch.setattr(core_restore, "_rename_noreplace", original)
+    record = json.loads(journal.read_text())
+    retired = Path(record["retired"])
+    foreign = tmp_path / "foreign-after"
+    retired.rename(foreign)
+    retired.symlink_to(foreign, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_state_changed"):
+        core_restore.recover_core_restore(journal, smoke=lambda path: {"core_ready": True})
+    assert retired.is_symlink()
+    assert (foreign / "VERSION").read_text() == "2.0.0\n"
+
+
+def test_core_restore_expiration_is_exact_but_active_recovery_is_protected(
+        tmp_path, monkeypatch):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    with pytest.raises(ValueError, match="snapshot_core_restore_expired"):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=86500,
+            smoke=lambda path: {"core_ready": True})
+    assert not journal.exists()
+
+    original = core_restore._rename_noreplace
+    calls = 0
+    def crash_second(*args):
+        nonlocal calls
+        calls += 1
+        original(*args)
+        if calls == 2:
+            raise SimulatedCrash()
+    monkeypatch.setattr(core_restore, "_rename_noreplace", crash_second)
+    with pytest.raises(SimulatedCrash):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101,
+            smoke=lambda path: _core_smoke(path, target))
+    monkeypatch.setattr(core_restore, "_rename_noreplace", original)
+    receipt = core_restore.recover_core_restore(
+        journal, smoke=lambda path: _core_smoke(path, target))
+    assert receipt["state"] == "complete"
+
+
+
+def _crash_core_restore_process(photo, target, journal, crash_call):
+    script = """
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[4])
+import cifereca.updater_snapshot_core_restore as core_restore
+photo, target, journal = map(Path, sys.argv[1:4])
+crash_call = int(sys.argv[5])
+expected = core_restore.capture_core_identity(target)
+original = core_restore._rename_noreplace
+calls = 0
+def crash_rename(*args):
+    global calls
+    calls += 1
+    original(*args)
+    if calls == crash_call:
+        os._exit(40 + crash_call)
+core_restore._rename_noreplace = crash_rename
+core_restore.begin_core_restore(
+    photo, target, journal, expected_after=expected, now=101,
+    smoke=lambda path: {"core_ready": True})
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(photo), str(target), str(journal),
+         str(Path(__file__).resolve().parents[1] / "src"), str(crash_call)],
+        text=True, capture_output=True, check=False, timeout=30)
+    assert completed.returncode == 40 + crash_call, completed.stderr
+    return json.loads(journal.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("crash_call", [1, 2, 3])
+def test_core_restore_recovers_real_process_crash_at_each_rename(
+        tmp_path, crash_call):
+    photo, target, journal, _, preserved = _core_restore_fixture(tmp_path)
+    record = _crash_core_restore_process(photo, target, journal, crash_call)
+    assert record["state"] == {1: "publishing", 2: "retiring", 3: "restoring"}[crash_call]
+
+    receipt = core_restore.recover_core_restore(
+        journal, smoke=lambda path: _core_smoke(path, target))
+    assert receipt["state"] == "complete"
+    assert subprocess.check_output([str(target / "app")], text=True) == "before-core"
+    assert preserved.read_bytes() == b"preserve"
+    assert not Path(record["retired"]).exists()
+
+
+def test_core_restore_recovers_real_process_crash_during_copy(tmp_path):
+    photo, target, journal, _, _ = _core_restore_fixture(tmp_path)
+    script = """
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[4])
+import cifereca.updater_snapshot as snapshot
+import cifereca.updater_snapshot_core_restore as core_restore
+photo, target, journal = map(Path, sys.argv[1:4])
+expected = core_restore.capture_core_identity(target)
+original = snapshot._copy_file
+def copy_and_exit(*args):
+    original(*args)
+    os._exit(49)
+snapshot._copy_file = copy_and_exit
+core_restore.begin_core_restore(
+    photo, target, journal, expected_after=expected, now=101,
+    smoke=lambda path: {"core_ready": True})
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(photo), str(target), str(journal),
+         str(Path(__file__).resolve().parents[1] / "src")],
+        text=True, capture_output=True, check=False, timeout=30)
+    assert completed.returncode == 49, completed.stderr
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    assert record["state"] == "publishing"
+    assert Path(record["work"]).is_dir()
+    assert (target / "VERSION").read_text() == "2.0.0\n"
+
+    receipt = core_restore.recover_core_restore(
+        journal, smoke=lambda path: _core_smoke(path, target))
+    assert receipt["state"] == "complete"
+    assert subprocess.check_output([str(target / "app")], text=True) == "before-core"
+
+
+
+def test_core_restore_invalid_journal_state_is_refused_without_mutation(tmp_path):
+    photo, target, journal, _, _ = _core_restore_fixture(tmp_path)
+    record = _crash_core_restore_process(photo, target, journal, 2)
+    record["state"] = []
+    journal.write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_journal_invalid"):
+        core_restore.recover_core_restore(journal, smoke=lambda path: {"core_ready": True})
+    assert not target.exists()
+    assert (Path(record["retired"]) / "VERSION").read_text() == "2.0.0\n"
+
+
+def test_core_restore_complete_recovery_refuses_modified_retired_tree(tmp_path, monkeypatch):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    original = core_restore._cleanup_retired
+    def crash_cleanup(record, python):
+        raise SimulatedCrash()
+    monkeypatch.setattr(core_restore, "_cleanup_retired", crash_cleanup)
+    with pytest.raises(SimulatedCrash):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=expected, now=101,
+            smoke=lambda path: _core_smoke(path, target))
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    assert record["state"] == "complete"
+    retired = Path(record["retired"])
+    foreign = retired / "foreign"
+    foreign.write_bytes(b"preserve")
+    monkeypatch.setattr(core_restore, "_cleanup_retired", original)
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_stage_changed"):
+        core_restore.recover_core_restore(journal)
+    assert foreign.read_bytes() == b"preserve"
+    assert subprocess.check_output([str(target / "app")], text=True) == "before-core"
+
+
+
+def test_core_restore_real_venv_runs_at_original_path(tmp_path):
+    store = tmp_path / "store"
+    core = tmp_path / "core"
+    packages = tmp_path / "packages"
+    for path in (store, core, packages):
+        path.mkdir()
+    _write_core(core)
+    python = Path(sys._base_executable)
+    environment = core / ".venv"
+    venv.EnvBuilder(with_pip=False, symlinks=True,
+                    system_site_packages=True).create(environment)
+    command = environment / "bin/check"
+    command.write_text(f"#!{environment / 'bin/python'}\nprint('before-venv')\n", encoding="utf-8")
+    command.chmod(0o755)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    photo = create_snapshot(
+        store, core, packages, python=python, active_packages=True,
+        enabled_plugins=["fixture.org.active"], managed_packages=["org.active"], now=100)
+    command.write_text(f"#!{environment / 'bin/python'}\nprint('after-venv')\n", encoding="utf-8")
+    expected = core_restore.capture_core_identity(core, python=python)
+    journal = tmp_path / "journal.json"
+
+    def smoke(restored):
+        assert restored == core
+        assert subprocess.check_output([str(command)], text=True).strip() == "before-venv"
+        return {"core_ready": True}
+
+    receipt = core_restore.begin_core_restore(
+        photo, core, journal, expected_after=expected, python=python, now=101, smoke=smoke)
+    assert receipt["state"] == "complete"
+    assert subprocess.check_output([str(command)], text=True).strip() == "before-venv"

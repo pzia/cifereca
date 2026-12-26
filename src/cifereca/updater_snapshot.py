@@ -9,8 +9,9 @@ managed_packages also preserves exact pointers for inactive managed packages
 and explicit absent markers, never their historical payloads. An optional
 technical root contains only an exact plugins-state.json; other user
 configuration, legacy layouts and production activation remain outside.
-Extraction targets a new, empty staging tree.
-Activation and restoration at the original path remain cutover requirements.
+Extraction targets a new, empty staging tree. Original-path Core restoration is
+isolated in updater_snapshot_core_restore.py; install_source/rollback cutover,
+legacy migration and retention writing remain outside this module.
 """
 from __future__ import annotations
 
@@ -329,7 +330,8 @@ def _copy_file(source: int, destination: int, name: str, row: dict,
 
 
 def _copy_tree(source: Path, destination: Path, rows: dict, *, core: bool,
-               python: Path | None, changed_error: str) -> None:
+               python: Path | None, changed_error: str,
+               _after_create: Callable[[Path, os.stat_result], None] | None = None) -> None:
     source = _absolute(source)
     destination = _absolute(destination)
     with ExitStack() as stack:
@@ -339,6 +341,8 @@ def _copy_tree(source: Path, destination: Path, rows: dict, *, core: bool,
         os.mkdir(destination.name, 0o700, dir_fd=destination_parent)
         destination_root = stack.enter_context(_closing(
             os.open(destination.name, _DIR_FLAGS, dir_fd=destination_parent)))
+        if _after_create is not None:
+            _after_create(destination, os.fstat(destination_root))
         ordered = sorted(rows, key=lambda name: (len(Path(name).parts), name))
         for relative in ordered:
             row = rows[relative]
