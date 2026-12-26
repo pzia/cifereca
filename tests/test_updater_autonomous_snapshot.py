@@ -1,5 +1,9 @@
 """Standalone snapshot envelope invariants (#8771)."""
 import shutil
+from pathlib import Path
+import subprocess
+import sys
+import venv
 
 import pytest
 
@@ -70,3 +74,57 @@ def test_manifest_cannot_reference_other_photo(trees):
     manifest = validate_snapshot(photo)
     assert set(manifest) == {"schema", "id", "created_at", "trees"}
     assert set(manifest["trees"]) == {"core", "plugins"}
+
+
+def test_real_venv_restored_at_original_path(trees, tmp_path):
+    store, core, plugins = trees
+    python = Path(sys._base_executable)
+    env = core / ".venv"
+    venv.EnvBuilder(with_pip=False, symlinks=True,
+                    system_site_packages=True).create(env)
+    command = env / "bin/check"
+    command.write_text(f"#!{env / 'bin/python'}\nprint('restored')\n", encoding="utf-8")
+    command.chmod(0o755)
+    assert subprocess.check_output([str(command)], text=True).strip() == "restored"
+    photo = create_snapshot(store, core, plugins, python=python, now=100)
+    assert snapshot_expired(photo, now=86500, protected=False, python=python)
+    shutil.rmtree(core)
+    shutil.rmtree(plugins)
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination, python=python)
+    (destination / "core").rename(core)
+    (destination / "plugins").rename(plugins)
+    assert subprocess.check_output([str(command)], text=True).strip() == "restored"
+    assert (plugins / "package/active").read_bytes() == b"working plugin"
+
+
+def test_external_venv_link_requires_independent_trust(trees):
+    store, core, plugins = trees
+    env = core / ".venv/bin"
+    env.mkdir(parents=True)
+    python = Path(sys._base_executable)
+    (env / "python").symlink_to(python)
+    with pytest.raises(ValueError, match="snapshot_untrusted_python"):
+        create_snapshot(store, core, plugins)
+    assert list(store.iterdir()) == []
+    photo = create_snapshot(store, core, plugins, python=python)
+    with pytest.raises(ValueError, match="snapshot_untrusted_python"):
+        validate_snapshot(photo)
+
+
+def test_venv_link_cannot_escape_to_arbitrary_file(trees):
+    store, core, plugins = trees
+    env = core / ".venv/bin"
+    env.mkdir(parents=True)
+    (env / "python").symlink_to("../../app")
+    with pytest.raises(ValueError, match="snapshot_unsupported_entry"):
+        create_snapshot(store, core, plugins, python=Path(sys._base_executable))
+    assert list(store.iterdir()) == []
+
+
+def test_plugin_symlink_still_refused(trees):
+    store, core, plugins = trees
+    (plugins / "link").symlink_to(core / "app")
+    with pytest.raises(ValueError, match="snapshot_unsupported_entry"):
+        create_snapshot(store, core, plugins, python=Path(sys._base_executable))
+    assert list(store.iterdir()) == []
