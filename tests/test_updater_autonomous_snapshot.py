@@ -2327,3 +2327,183 @@ def test_core_restore_absent_recovery_preserves_concurrent_target(tmp_path, monk
     with pytest.raises(ValueError, match="snapshot_core_restore_state_changed"):
         core_restore.recover_core_restore(journal, smoke=lambda path: {"core_ready": True})
     assert preserved.read_bytes() == b"preserve"
+
+
+
+def test_technical_config_absence_is_autonomous_and_exact(tmp_path, monkeypatch):
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    config = config_home / "cifereca/plugins-state.json"
+    photo, packages, journal, managed, expected, unmanaged, preserved = _active_restore_fixture(
+        tmp_path, monkeypatch, technical_config=config)
+    manifest = validate_snapshot(photo)
+    assert manifest["technical_config"] == {"exists": False}
+    assert set(manifest["trees"]) == {"core", "plugins"}
+
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"enabled": {"fixture.org.active": False}}), encoding="utf-8")
+    other = config.parent / "other.json"
+    other.write_bytes(b"preserve")
+    expected_technical = restore.capture_technical_identity(config)
+    receipt = restore.begin_active_functional_restore(
+        photo, packages, journal, managed_packages=managed, expected_after=expected,
+        technical_config=config, expected_technical_after=expected_technical)
+
+    assert receipt["state"] == "complete"
+    assert not config.exists()
+    assert other.read_bytes() == b"preserve"
+    assert not list(config.parent.glob(".plugins-state.json.*.tmp"))
+    _assert_active_restored(packages, unmanaged, preserved)
+    assert restore.recover_active_functional_restore(journal) == receipt
+
+
+def test_technical_config_absence_recovers_atomic_remove_after_crash(tmp_path, monkeypatch):
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    config = config_home / "cifereca/plugins-state.json"
+    photo, packages, journal, managed, expected, unmanaged, preserved = _active_restore_fixture(
+        tmp_path, monkeypatch, technical_config=config)
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"enabled": {}}), encoding="utf-8")
+    other = config.parent / "other.json"
+    other.write_bytes(b"preserve")
+    expected_technical = restore.capture_technical_identity(config)
+    original = restore._rename_noreplace
+
+    def crash_remove(directory, staged, target, code):
+        original(directory, staged, target, code)
+        if staged == "plugins-state.json":
+            raise SimulatedCrash()
+
+    monkeypatch.setattr(restore, "_rename_noreplace", crash_remove)
+    with pytest.raises(SimulatedCrash):
+        restore.begin_active_functional_restore(
+            photo, packages, journal, managed_packages=managed, expected_after=expected,
+            technical_config=config, expected_technical_after=expected_technical)
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    temporary = Path(record["technical_temporary"])
+    assert record["state"] == "restoring"
+    assert not config.exists()
+    assert temporary.is_file()
+
+    monkeypatch.setattr(restore, "_rename_noreplace", original)
+    receipt = restore.recover_active_functional_restore(journal)
+    assert receipt["state"] == "complete"
+    assert not config.exists()
+    assert not temporary.exists()
+    assert other.read_bytes() == b"preserve"
+    _assert_active_restored(packages, unmanaged, preserved)
+
+
+def test_technical_config_absent_source_mutation_is_refused(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    config = tmp_path / "config/cifereca/plugins-state.json"
+    original = snapshot._copy_tree
+
+    def appear_before_copy(source, destination, rows, **kwargs):
+        if Path(source) == core:
+            config.parent.mkdir(parents=True)
+            config.write_text("{}", encoding="utf-8")
+        return original(source, destination, rows, **kwargs)
+
+    monkeypatch.setattr(snapshot, "_copy_tree", appear_before_copy)
+    with pytest.raises(ValueError, match="snapshot_source_changed"):
+        create_snapshot(store, core, packages, technical_config=config)
+    assert list(store.iterdir()) == []
+
+
+def test_technical_config_absent_manifest_state_is_bound_to_tree(package_trees, tmp_path):
+    store, core, packages = package_trees
+    config = tmp_path / "config/cifereca/plugins-state.json"
+    photo = create_snapshot(store, core, packages, technical_config=config)
+    path = photo / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["technical_config"] = {"exists": True}
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="snapshot_manifest_invalid"):
+        validate_snapshot(photo)
+
+
+def test_runtime_smoke_reads_live_technical_file_without_inventorying_config_dir(
+        package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    config = _write_technical_config(tmp_path / "config")
+    other = config.parent / "other.json"
+    other.write_bytes(b"preserve")
+    photo = create_snapshot(
+        store, core, packages, active_packages=True,
+        enabled_plugins=["fixture.org.active"], managed_packages=["org.active"],
+        technical_config=config)
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+
+    def smoke(*_):
+        assert other.read_bytes() == b"preserve"
+        return {"core_ready": True, "plugins_ready": True}
+
+    evidence = smoke_restored_snapshot(
+        photo, destination / "core", destination / "plugins",
+        technical_file=config, smoke=smoke)
+    assert evidence["core_ready"] is True
+    assert other.read_bytes() == b"preserve"
+
+
+def test_core_restore_defers_retired_cleanup_until_explicit_finalization(tmp_path):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    receipt = core_restore.begin_core_restore(
+        photo, target, journal, expected_after=expected, now=101,
+        smoke=lambda path: _core_smoke(path, target), defer_cleanup=True)
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    retired = Path(record["retired"])
+    assert receipt["cleanup_deferred"] is True
+    assert (retired / "VERSION").read_text() == "2.0.0\n"
+    assert core_restore.recover_core_restore(journal) == receipt
+    assert retired.is_dir()
+
+    finalized = core_restore.finalize_core_restore_cleanup(journal)
+    assert "cleanup_deferred" not in finalized
+    assert not retired.exists()
+    assert core_restore.recover_core_restore(journal) == finalized
+
+
+def test_core_restore_deferred_cleanup_recovers_after_cleanup_crash(tmp_path, monkeypatch):
+    photo, target, journal, expected, _ = _core_restore_fixture(tmp_path)
+    receipt = core_restore.begin_core_restore(
+        photo, target, journal, expected_after=expected, now=101,
+        smoke=lambda path: _core_smoke(path, target), defer_cleanup=True)
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    retired = Path(record["retired"])
+    original = core_restore._cleanup_retired
+
+    def crash_after_cleanup(value, python):
+        original(value, python)
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(core_restore, "_cleanup_retired", crash_after_cleanup)
+    with pytest.raises(SimulatedCrash):
+        core_restore.finalize_core_restore_cleanup(journal)
+    assert not retired.exists()
+    assert json.loads(journal.read_text(encoding="utf-8"))["cleanup_deferred"] is True
+
+    monkeypatch.setattr(core_restore, "_cleanup_retired", original)
+    finalized = core_restore.finalize_core_restore_cleanup(journal)
+    assert finalized["state"] == "complete"
+    assert "cleanup_deferred" not in finalized
+
+
+
+def test_technical_config_absent_parent_symlink_is_refused(package_trees, tmp_path):
+    store, core, packages = package_trees
+    external = tmp_path / "external"
+    external.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(external, target_is_directory=True)
+    config = linked / "cifereca/plugins-state.json"
+
+    with pytest.raises(ValueError):
+        create_snapshot(store, core, packages, technical_config=config)
+    assert list(store.iterdir()) == []
+    assert list(external.iterdir()) == []

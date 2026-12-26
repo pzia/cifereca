@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from .updater_snapshot import (
     _absolute, _Budget, _inventory, _open_directory, _open_file, _read_json_entry,
-    _safe_component, _technical_config_row, _write_all,
+    _rename_noreplace, _safe_component, _technical_config_row, _write_all,
     materialize_snapshot, validate_snapshot,
 )
 from .updater_snapshot_runtime import _restored_rows
@@ -218,10 +218,14 @@ def _manifest(record: dict, python: Path | None) -> dict:
     return manifest
 
 
+def _has_technical(manifest: dict) -> bool:
+    return "technical" in manifest["trees"] or "technical_config" in manifest
+
+
 def _validate_technical(record: dict, manifest: dict) -> Path | None:
     fields = {"technical_config", "technical_after", "technical_temporary",
               "technical_temporary_identity"}
-    if "technical" not in manifest["trees"]:
+    if not _has_technical(manifest):
         if fields & set(record):
             raise ValueError("snapshot_restore_journal_invalid")
         return None
@@ -266,6 +270,9 @@ def _materialize(journal: Path, record: dict, manifest: dict, python: Path | Non
 
 
 def _before_technical(record: dict, manifest: dict) -> dict | None:
+    state = manifest.get("technical_config")
+    if state is not None and state["exists"] is False:
+        return {"exists": False, "row": None}
     if "technical" not in manifest["trees"]:
         return None
     return {"exists": True, "row": manifest["trees"]["technical"]["plugins-state.json"]}
@@ -334,12 +341,42 @@ def _restore_technical(journal: Path, record: dict, manifest: dict) -> None:
     _remove_technical_temporary(record, manifest)
     before = _before_technical(record, manifest)
     if _technical_identity(path) == before:
+        if "technical_temporary_identity" in record:
+            record.pop("technical_temporary_identity")
+            _write(journal, record)
         return
     if _technical_identity(path) != record["technical_after"]:
         raise ValueError("snapshot_restore_state_changed")
+    temporary = Path(record["technical_temporary"])
+    if before["exists"] is False:
+        if "technical_temporary_identity" not in record:
+            info = os.stat(path, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("snapshot_restore_technical_invalid")
+            record["technical_temporary_identity"] = {
+                "dev": info.st_dev, "ino": info.st_ino,
+            }
+            _write(journal, record)
+        parent = _open_directory(path.parent)
+        try:
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            identity = record["technical_temporary_identity"]
+            if ((current.st_dev, current.st_ino) != (identity["dev"], identity["ino"])
+                    or not stat.S_ISREG(current.st_mode)):
+                raise ValueError("snapshot_restore_state_changed")
+            _rename_noreplace(parent, path.name, temporary.name,
+                              "snapshot_restore_technical_temporary_invalid")
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        if _technical_identity(path) != before:
+            raise ValueError("snapshot_restore_verification_failed")
+        _remove_technical_temporary(record, manifest)
+        record.pop("technical_temporary_identity", None)
+        _write(journal, record)
+        return
     row = before["row"]
     payload = _read_exact_file(Path(record["stage"]) / "technical/plugins-state.json", row)
-    temporary = Path(record["technical_temporary"])
     parent = _open_directory(path.parent)
     fd = None
     created = False
@@ -438,7 +475,7 @@ def begin_active_functional_restore(before_photo: Path, package_root: Path, jour
     manifest = _manifest(record, python)
     if set(manifest["managed_packages"]) != set(managed):
         raise ValueError("snapshot_restore_scope_invalid")
-    if "technical" in manifest["trees"]:
+    if _has_technical(manifest):
         if technical_config is None:
             raise ValueError("snapshot_restore_technical_required")
         path = _absolute(technical_config)

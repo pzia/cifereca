@@ -7,7 +7,8 @@ files are refused. With active_packages=True, plugins is a PackageStore root:
 only non-null current.json active versions and their exact pointers are copied.
 managed_packages also preserves exact pointers for inactive managed packages
 and explicit absent markers, never their historical payloads. An optional
-technical root contains only an exact plugins-state.json; other user
+technical root contains only an exact plugins-state.json, while explicit
+technical_config evidence can instead prove its absence; other user
 configuration, legacy layouts and production activation remain outside.
 Extraction targets a new, empty staging tree. Original-path Core restoration is
 isolated in updater_snapshot_core_restore.py; install_source/rollback cutover,
@@ -534,6 +535,36 @@ def _technical_config_row(path: Path, budget: _Budget | None = None) -> dict:
     return row
 
 
+def _technical_config_state(path: Path, budget: _Budget | None = None) -> dict | None:
+    path = _absolute(path)
+    if path.name != "plugins-state.json":
+        raise ValueError("snapshot_technical_config_invalid")
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        parent = path.parent
+        while True:
+            try:
+                parent_info = os.stat(parent, follow_symlinks=False)
+            except FileNotFoundError:
+                if parent.parent == parent:
+                    raise ValueError("snapshot_technical_config_invalid") from None
+                parent = parent.parent
+                continue
+            except OSError:
+                raise ValueError("snapshot_technical_config_invalid") from None
+            if not stat.S_ISDIR(parent_info.st_mode):
+                raise ValueError("snapshot_technical_config_invalid")
+            descriptor = _open_directory(parent)
+            os.close(descriptor)
+            return None
+    except OSError:
+        raise ValueError("snapshot_technical_config_invalid") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("snapshot_technical_config_invalid")
+    return _technical_config_row(path, budget)
+
+
 def _safe_component(value, code: str, *, package: bool = False) -> str:
     if (type(value) is not str or not value or not value.isascii()
             or len(value.encode("utf-8")) > 255 or value.startswith(".")
@@ -895,10 +926,10 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
         managed_ids.sort()
     budget = _Budget()
     trees = {"core": _inventory(core, core=True, python=python, budget=budget)}
-    if technical_config is not None:
-        trees["technical"] = {
-            "plugins-state.json": _technical_config_row(technical_config, budget),
-        }
+    technical_row = (_technical_config_state(technical_config, budget)
+                     if technical_config is not None else None)
+    if technical_row is not None:
+        trees["technical"] = {"plugins-state.json": technical_row}
     projection_metadata = None
     managed_metadata = None
     copies = []
@@ -925,9 +956,8 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
         else:
             _copy_tree(plugins, stage / "plugins", trees["plugins"], core=False,
                        python=python, changed_error="snapshot_source_changed")
-        if technical_config is not None:
-            _copy_technical_config(technical_config, stage,
-                                   trees["technical"]["plugins-state.json"])
+        if technical_row is not None:
+            _copy_technical_config(technical_config, stage, technical_row)
         copied_budget = _Budget()
         source_budget = _Budget()
         if _inventory(stage / "core", core=True, python=python,
@@ -939,7 +969,7 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
         elif _inventory(stage / "plugins", python=python,
                         budget=copied_budget) != trees["plugins"]:
             raise ValueError("snapshot_integrity_failed")
-        if technical_config is not None and _inventory(
+        if technical_row is not None and _inventory(
                 stage / "technical", budget=copied_budget) != trees["technical"]:
             raise ValueError("snapshot_integrity_failed")
         qualification = None
@@ -968,11 +998,13 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
         elif _inventory(plugins, python=python,
                         budget=source_budget) != trees["plugins"]:
             raise ValueError("snapshot_source_changed")
-        if technical_config is not None and _technical_config_row(
-                technical_config, source_budget) != trees["technical"]["plugins-state.json"]:
+        if technical_config is not None and _technical_config_state(
+                technical_config, source_budget) != technical_row:
             raise ValueError("snapshot_source_changed")
         manifest = {"schema": SCHEMA, "id": identifier, "created_at": stamp,
                     "trees": trees}
+        if technical_config is not None:
+            manifest["technical_config"] = {"exists": technical_row is not None}
         if active_packages:
             manifest["active_packages"] = projection_metadata
         if managed_metadata is not None:
@@ -1009,21 +1041,12 @@ def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
     snapshot = _absolute(snapshot)
     manifest, names = _read_manifest(snapshot)
     base_keys = {"schema", "id", "created_at", "trees"}
-    key_sets = (
-        base_keys,
-        base_keys | {"active_packages"},
-        base_keys | {"qualification"},
-        base_keys | {"managed_packages"},
-        base_keys | {"active_packages", "qualification"},
-        base_keys | {"active_packages", "managed_packages"},
-        base_keys | {"qualification", "managed_packages"},
-        base_keys | {"active_packages", "qualification", "managed_packages"},
-    )
+    optional_keys = {"active_packages", "qualification", "managed_packages", "technical_config"}
     tree_names = set(manifest["trees"]) if type(manifest) is dict and type(manifest.get("trees")) is dict else set()
     expected_names = {"manifest.json", "core", "plugins"} | (
         {"technical"} if "technical" in tree_names else set())
     if (type(manifest) is not dict
-            or set(manifest) not in key_sets
+            or not base_keys <= set(manifest) or not set(manifest) <= base_keys | optional_keys
             or (("qualification" in manifest or "managed_packages" in manifest)
                 and "active_packages" not in manifest)
             or type(manifest["schema"]) is not int or manifest["schema"] != SCHEMA
@@ -1036,6 +1059,12 @@ def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
             or tree_names not in ({"core", "plugins"}, {"core", "plugins", "technical"})
             or names != expected_names):
         raise ValueError("snapshot_manifest_invalid")
+    if "technical_config" in manifest:
+        state = manifest["technical_config"]
+        if (type(state) is not dict or set(state) != {"exists"}
+                or type(state["exists"]) is not bool
+                or state["exists"] != ("technical" in tree_names)):
+            raise ValueError("snapshot_manifest_invalid")
     budget = _Budget()
     for name in ("core", "plugins", "technical"):
         if name not in manifest["trees"]:

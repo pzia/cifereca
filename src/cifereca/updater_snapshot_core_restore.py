@@ -75,7 +75,7 @@ def _read(journal: Path) -> dict:
         "schema", "id", "photo", "photo_id", "target", "stage", "work", "retired",
         "after", "state",
     }
-    optional = {"stage_identity", "before_identity", "runtime"}
+    optional = {"stage_identity", "before_identity", "runtime", "cleanup_deferred"}
     if (type(value) is not dict or not required <= set(value)
             or not set(value) <= required | optional
             or type(value["schema"]) is not int or value["schema"] not in (1, _SCHEMA)
@@ -94,6 +94,8 @@ def _read(journal: Path) -> dict:
     if "stage_identity" in value and not _valid_file_identity(value["stage_identity"]):
         raise ValueError("snapshot_core_restore_journal_invalid")
     if "before_identity" in value and not _valid_identity(value["before_identity"]):
+        raise ValueError("snapshot_core_restore_journal_invalid")
+    if "cleanup_deferred" in value and type(value["cleanup_deferred"]) is not bool:
         raise ValueError("snapshot_core_restore_journal_invalid")
     if (value["state"] == "preparing") != ("stage_identity" not in value):
         raise ValueError("snapshot_core_restore_journal_invalid")
@@ -459,7 +461,8 @@ def _complete_smoke(journal: Path, record: dict, manifest: dict, python: Path | 
     record["runtime"] = evidence
     record["state"] = "complete"
     _write(journal, record)
-    _cleanup_retired(record, python)
+    if not record.get("cleanup_deferred", False):
+        _cleanup_retired(record, python)
     return _receipt(record)
 
 
@@ -479,6 +482,8 @@ def _receipt(record: dict) -> dict:
               "snapshot": record["photo_id"]}
     if "runtime" in record:
         result["runtime"] = dict(record["runtime"])
+    if record.get("cleanup_deferred", False):
+        result["cleanup_deferred"] = True
     return result
 
 
@@ -496,7 +501,8 @@ def _recover(journal: Path, record: dict, manifest: dict, python: Path | None,
             path = Path(record[key])
             if path.exists() or path.is_symlink():
                 raise ValueError("snapshot_core_restore_staging_ambiguity")
-        _cleanup_retired(record, python)
+        if not record.get("cleanup_deferred", False):
+            _cleanup_retired(record, python)
         return _receipt(record)
     if not callable(smoke):
         raise ValueError("snapshot_core_restore_smoke_required")
@@ -514,8 +520,11 @@ def _recover(journal: Path, record: dict, manifest: dict, python: Path | None,
 
 def begin_core_restore(photo: Path, target: Path, journal: Path, *,
                        expected_after: Mapping | None, python: Path | None = None,
-                       smoke: Callable[[Path], Mapping], now: float | None = None) -> dict:
+                       smoke: Callable[[Path], Mapping], now: float | None = None,
+                       defer_cleanup: bool = False) -> dict:
     photo, target, journal = (_absolute(path) for path in (photo, target, journal))
+    if type(defer_cleanup) is not bool:
+        raise ValueError("snapshot_core_restore_cleanup_invalid")
     if not callable(smoke):
         raise ValueError("snapshot_core_restore_smoke_required")
     identifier = uuid4().hex
@@ -550,6 +559,8 @@ def begin_core_restore(photo: Path, target: Path, journal: Path, *,
         if expected != after:
             raise ValueError("snapshot_core_restore_state_changed")
     record = dict(provisional, after=after)
+    if defer_cleanup:
+        record["cleanup_deferred"] = True
     _validate_scope(journal, record)
     if journal.exists() or journal.is_symlink():
         raise ValueError("snapshot_core_restore_journal_exists")
@@ -574,3 +585,24 @@ def recover_core_restore(journal: Path, *, python: Path | None = None,
     record = _read(journal)
     manifest = _manifest(record, python)
     return _recover(journal, record, manifest, python, smoke)
+
+
+def finalize_core_restore_cleanup(journal: Path, *, python: Path | None = None) -> dict:
+    journal = _absolute(journal)
+    record = _read(journal)
+    manifest = _manifest(record, python)
+    _validate_scope(journal, record)
+    if record["state"] != "complete" or record.get("cleanup_deferred") is not True:
+        raise ValueError("snapshot_core_restore_cleanup_invalid")
+    _require_identity(
+        _identity_at(Path(record["target"]), python,
+                     "snapshot_core_restore_verification_failed"),
+        record["before_identity"], "snapshot_core_restore_verification_failed")
+    for key in ("stage", "work"):
+        path = Path(record[key])
+        if path.exists() or path.is_symlink():
+            raise ValueError("snapshot_core_restore_staging_ambiguity")
+    _cleanup_retired(record, python)
+    record.pop("cleanup_deferred")
+    _write(journal, record)
+    return _receipt(record)
