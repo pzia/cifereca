@@ -9,14 +9,14 @@
 
 ## Offres et consentement
 
-- `acquisition_offers` réobserve MDAPI sans cache et retourne des offres EPUB/PDF distinctes, sans format préféré implicite. Chaque offre lie l'identifiant item, le nom de fichier, le format, la source, la taille, SHA1/MD5, la licence et les routes dans un `evidence_id` SHA-256.
+- `acquisition_offers` réobserve MDAPI sans cache et retourne des offres EPUB/PDF distinctes, sans format préféré implicite. Chaque offre lie l'identifiant item, le nom de fichier, le format, la source, la taille, SHA1/MD5, la licence et les routes `d1`/`d2`/`dir` dans un `evidence_id` SHA-256.
 - `select_acquisition_offer(item, offer_id, confirmed=True)` exigé pour toute sélection. Un identifiant inconnu, ambigu ou non confirmé ne modifie pas la notice et ne déclenche pas de GET. La sélection conserve `offer_id`, `evidence_id`, `format`, `url` et `confirmed=True` ; seuls cet état explicite rend la notice `downloadable`.
-- `download_direct` exige cette sélection cohérente, puis effectue une nouvelle lecture MDAPI hors cache. Une modification de droits, de restriction, de fichier, de taille, de hash ou de route change l'`evidence_id` et refuse l'opération. Aucun fallback vers un autre EPUB/PDF, fichier ou hôte, et aucun retry automatique.
+- `download_direct` exige cette sélection cohérente, puis effectue une nouvelle lecture MDAPI hors cache. Une modification de droits, de restriction, de fichier, de taille, de hash ou de `d1`/`d2`/`dir` change l'`evidence_id` et refuse l'opération. Aucun fallback vers un autre EPUB/PDF, fichier ou hôte, et aucun retry automatique.
 - La révocation de `confirmed`, la suppression de la sélection ou une incohérence entre format/URL et sélection refusent le téléchargement avant l'activation du broker.
 
 ## Routes et intégrité
 
-- Les hôtes `d1`/`d2` sont limités à des noms DNS valide de `*.archive.org`, distincts, sans port, userinfo ni IP. `dir` doit être exactement `/<numéro>/items/<identifiant>`. Si `server` est présent, il doit être identique à `d1` ou `d2`.
+- Les hôtes `d1`/`d2` sont limités à des noms DNS valide de `*.archive.org`, distincts, sans port, userinfo ni IP. `dir` doit être exactement `/<numéro>/items/<identifiant>`. Si `server` est présent, il doit être identique à `d1` ou `d2`, sinon l'offre est refusée. Ce champ est projeté comme métadonnée de diagnostic mais exclu du hachage : son alternance entre ces deux alias ne change ni l'`evidence_id` ni `allowed_urls`.
 - L'URL initiale est canonique : `https://archive.org/download/<identifiant>/<fichier>`. Seules les deux URLs construites avec `d1`/`d2` et `dir` sont ajoutées à `allowed_urls`. Tout autre saut est refusé avant GET.
 - La source utilise `http.public_download` avec `redirect_policy="attested_https"`, `overwrite=False`, taille maximale égale à la taille attendue, SHA1 et MD5 exacts, format EPUB/PDF explicite et inspection de structure. Le Core vérifie les octets sur l'inode épinglé avant publication ; les PDF passent aussi par le lecteur borné existant. Un transport sans `transport.http.attested_https` bloque le package, sans repli legacy.
 - Les erreurs, annulations, collisions, redirections étrangères, contenus malformés ou chiffrés et révocations ne doivent laisser ni fichier final, ni staging, ni artefact/placement SQLite.

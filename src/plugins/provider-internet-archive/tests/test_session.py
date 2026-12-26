@@ -227,6 +227,32 @@ def test_download_refuses_fresh_evidence_change_without_fetch(session, tmp_path)
     assert not list(tmp_path.iterdir())
 
 
+def test_download_allows_fresh_server_alias_change_only(session, tmp_path):
+    s, calls, responses = session
+    payload = delivery_payload()
+    changed = delivery_payload(server=payload["d2"])
+    responses.extend([search_response(book()), delivery_response(payload),
+                      delivery_response(payload), delivery_response(changed)])
+    item = s.search("sample")[0]
+    offer = s.acquisition_offers(item)[0]
+    s.select_acquisition_offer(item, offer.offer_id, confirmed=True)
+    fetched = []
+
+    def prepare(target_dir):
+        def fetch(source, path):
+            fetched.append(source)
+            path.write_bytes(b"x" * source["expected_size"])
+            return path
+        return fetch
+
+    s.prepare_download = prepare
+    path, url = s.download_direct(item, tmp_path)
+    assert path.read_bytes() == b"x" * 123
+    assert url == offer.source["url"]
+    assert fetched[0]["allowed_urls"] == offer.source["allowed_urls"]
+    assert len(calls) == 4
+
+
 def test_unknown_or_ambiguous_selection_never_mutates_item(session):
     s, calls, responses = session
     payload = delivery_payload(

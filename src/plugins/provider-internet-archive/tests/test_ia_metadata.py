@@ -110,6 +110,31 @@ def test_storage_route_change_changes_evidence():
     )
 
 
+def test_server_alias_change_does_not_change_evidence():
+    from ia_metadata import delivery_candidates
+    original = delivery_candidates(_delivery(), "sample-book")[0]
+    changed = _delivery()
+    changed["server"] = changed["d2"]
+    candidate = delivery_candidates(changed, "sample-book")[0]
+    assert candidate["evidence_id"] == original["evidence_id"]
+    assert candidate["allowed_urls"] == original["allowed_urls"]
+    assert candidate["server"] == changed["d2"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"d2": "ia999999.us.archive.org"},
+    {"dir": "/17/items/sample-book"},
+])
+def test_other_storage_route_changes_change_evidence(changes):
+    from ia_metadata import delivery_candidates
+    original = delivery_candidates(_delivery(), "sample-book")[0]
+    changed = _delivery()
+    changed.update(changes)
+    candidate = delivery_candidates(changed, "sample-book")[0]
+    assert candidate["evidence_id"] != original["evidence_id"]
+    assert candidate["allowed_urls"] != original["allowed_urls"]
+
+
 @pytest.mark.parametrize("changes", [
     {"d1": None}, {"d1": "example.com"}, {"d1": "https://ia903205.us.archive.org"},
     {"d1": "ia903205.us.archive.org:443"}, {"d2": "ia903205.us.archive.org"},

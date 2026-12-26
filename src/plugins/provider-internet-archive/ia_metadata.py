@@ -211,7 +211,7 @@ def _delivery_routes(payload, identifier, name):
     )
     if len(set(allowed)) != len(allowed):
         return None
-    return canonical, allowed, {"d1": d1, "d2": d2, "dir": directory, "server": server}
+    return canonical, allowed, {"d1": d1, "d2": d2, "dir": directory}, server
 
 
 def delivery_candidates(payload, identifier):
@@ -235,7 +235,7 @@ def delivery_candidates(payload, identifier):
         routes = _delivery_routes(payload, identifier, row["name"])
         if routes is None:
             continue
-        canonical, allowed, route_evidence = routes
+        canonical, allowed, route_evidence, server = routes
         evidence = {
             "identifier": identifier, "name": row["name"],
             "format": fmt, "upstream_format": row["format"],
@@ -245,5 +245,5 @@ def delivery_candidates(payload, identifier):
         }
         token = sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":"),
                                   ensure_ascii=True).encode()).hexdigest()
-        candidates.append(dict(evidence, evidence_id=token))
+        candidates.append(dict(evidence, server=server, evidence_id=token))
     return tuple(candidates)
