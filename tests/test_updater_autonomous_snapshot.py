@@ -1365,7 +1365,7 @@ def test_managed_projection_input_is_strict(package_trees):
     assert list(store.iterdir()) == []
 
 
-def _active_restore_fixture(tmp_path, monkeypatch):
+def _active_restore_fixture(tmp_path, monkeypatch, *, technical_config=None):
     from cifereca import updater
     store, core, packages = (tmp_path / name for name in ("store", "core", "packages"))
     for path in (store, core, packages):
@@ -1380,7 +1380,7 @@ def _active_restore_fixture(tmp_path, monkeypatch):
     photo = create_snapshot(
         store, core, packages, active_packages=True,
         enabled_plugins=["fixture.org.active", "fixture.org.unmanaged"],
-        managed_packages=managed)
+        managed_packages=managed, technical_config=technical_config)
     unmanaged_before = updater._package_identity_at("org.unmanaged", packages / "org.unmanaged")
 
     (packages / "org.active/1.0.0/payload.bin").write_bytes(b"after-same-version")
@@ -1574,3 +1574,243 @@ def test_active_functional_recovery_preserves_symlink_substitution(tmp_path, mon
     assert preserved.read_bytes() == b"preserve"
     assert json.loads(journal.read_text())["state"] == "restoring"
     monkeypatch.setattr(updater, "_restore_transaction_packages", original)
+
+
+def _write_technical_config(root):
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "plugins-state.json"
+    value = {
+        "enabled": {"fixture.org.active": True},
+        "priority": {"fixture.org.active": 10},
+        "active_packages": {"org.active": "1.0.0"},
+        "identity_enabled": {"fixture.org.active": {"identity-a": True}},
+    }
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def test_technical_config_is_autonomous_and_exact(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    config = _write_technical_config(tmp_path / "config")
+    original = config.read_bytes()
+    photo = create_snapshot(
+        store, core, packages, active_packages=True,
+        enabled_plugins=["fixture.org.active"], managed_packages=["org.active"],
+        technical_config=config)
+    assert set(validate_snapshot(photo)["trees"]) == {"core", "plugins", "technical"}
+
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    config.unlink()
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+    restored = destination / "technical/plugins-state.json"
+    assert restored.read_bytes() == original
+    assert restored.stat().st_mode & 0o777 == 0o600
+    assert [path.name for path in (destination / "technical").iterdir()] == ["plugins-state.json"]
+    evidence = smoke_restored_snapshot(
+        photo, destination / "core", destination / "plugins",
+        technical=destination / "technical",
+        smoke=lambda *_: {"core_ready": True, "plugins_ready": True})
+    assert evidence["plugins_ready"] is True
+
+
+def test_technical_config_smoke_detects_mutation_without_healing(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    config = _write_technical_config(tmp_path / "config")
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.active"], technical_config=config)
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+    restored = destination / "technical/plugins-state.json"
+
+    def mutate(*_):
+        restored.write_bytes(b"{}\n")
+        return {"core_ready": True, "plugins_ready": True}
+
+    with pytest.raises(ValueError, match="snapshot_runtime_mutation"):
+        smoke_restored_snapshot(photo, destination / "core", destination / "plugins",
+                                technical=destination / "technical", smoke=mutate)
+    assert restored.read_bytes() == b"{}\n"
+    with pytest.raises(ValueError, match="snapshot_restored_technical_mismatch"):
+        smoke_restored_snapshot(photo, destination / "core", destination / "plugins",
+                                smoke=lambda *_: {"core_ready": True, "plugins_ready": True})
+
+
+def test_technical_config_input_is_strict(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    config = _write_technical_config(tmp_path / "config")
+    with pytest.raises(ValueError, match="snapshot_technical_config_invalid"):
+        create_snapshot(store, core, packages, technical_config=config.with_name("other.json"))
+    original = config.read_bytes()
+    for payload in (b'{"enabled": [], "priority": {}, "active_packages": {}, "identity_enabled": {}}\n',
+                    b'{"unknown": {}}\n'):
+        config.write_bytes(payload)
+        with pytest.raises(ValueError, match="snapshot_technical_config_invalid"):
+            create_snapshot(store, core, packages, technical_config=config)
+    config.write_bytes(original)
+    monkeypatch.setattr(snapshot, "MAX_TECHNICAL_CONFIG_BYTES", 1)
+    with pytest.raises(ValueError, match="snapshot_technical_config_invalid"):
+        create_snapshot(store, core, packages, technical_config=config)
+    assert list(store.iterdir()) == []
+
+
+def test_technical_config_default_empty_object_is_preserved(package_trees, tmp_path):
+    store, core, packages = package_trees
+    config = tmp_path / "config/plugins-state.json"
+    config.parent.mkdir()
+    config.write_bytes(b"{}\n")
+    photo = create_snapshot(store, core, packages, technical_config=config)
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+    assert (destination / "technical/plugins-state.json").read_bytes() == b"{}\n"
+
+
+def test_technical_config_source_mutation_is_refused(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    config = _write_technical_config(tmp_path / "config")
+    original = snapshot._copy_tree
+
+    def mutate(source, destination, rows, **kwargs):
+        if Path(source) == core:
+            config.write_bytes(b"{}\n")
+        return original(source, destination, rows, **kwargs)
+
+    monkeypatch.setattr(snapshot, "_copy_tree", mutate)
+    with pytest.raises(ValueError, match="snapshot_source_changed"):
+        create_snapshot(store, core, packages, technical_config=config)
+    assert list(store.iterdir()) == []
+
+
+def test_materialization_transaction_includes_technical_config(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    config = _write_technical_config(tmp_path / "config")
+    original = config.read_bytes()
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.active"], technical_config=config)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    receipt = transaction.begin_snapshot_materialization(
+        photo, destination, journal,
+        smoke=lambda *_: {"core_ready": True, "plugins_ready": True})
+
+    assert receipt["state"] == "complete"
+    assert (destination / "technical/plugins-state.json").read_bytes() == original
+    assert transaction.recover_snapshot_materialization(journal) == receipt
+
+
+def _technical_restore_fixture(tmp_path, monkeypatch):
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    config = _write_technical_config(config_home / "cifereca")
+    original = config.read_bytes()
+    photo, packages, journal, managed, expected, unmanaged, preserved = _active_restore_fixture(
+        tmp_path, monkeypatch, technical_config=config)
+    return config, original, photo, packages, journal, managed, expected, unmanaged, preserved
+
+
+def test_active_restore_restores_exact_technical_config(tmp_path, monkeypatch):
+    config, original, photo, packages, journal, managed, expected, unmanaged, preserved = \
+        _technical_restore_fixture(tmp_path, monkeypatch)
+    config.write_text(json.dumps({
+        "enabled": {"fixture.org.active": False},
+        "priority": {"fixture.org.active": 99},
+        "active_packages": {},
+        "identity_enabled": {"fixture.org.active": {"identity-a": False}},
+    }), encoding="utf-8")
+    config.chmod(0o644)
+    expected_technical = restore.capture_technical_identity(config)
+    other = config.parent / "other.json"
+    other.write_bytes(b"preserve")
+
+    receipt = restore.begin_active_functional_restore(
+        photo, packages, journal, managed_packages=managed, expected_after=expected,
+        technical_config=config, expected_technical_after=expected_technical)
+
+    assert receipt["state"] == "complete"
+    assert config.read_bytes() == original
+    assert config.stat().st_mode & 0o777 == 0o600
+    assert other.read_bytes() == b"preserve"
+    _assert_active_restored(packages, unmanaged, preserved)
+    assert not list(config.parent.glob(".plugins-state.json.*.tmp"))
+    assert restore.recover_active_functional_restore(journal) == receipt
+
+
+def test_active_restore_refuses_stale_technical_after(tmp_path, monkeypatch):
+    config, _, photo, packages, journal, managed, expected, _, _ = \
+        _technical_restore_fixture(tmp_path, monkeypatch)
+    expected_technical = restore.capture_technical_identity(config)
+    concurrent = json.dumps({
+        "enabled": {}, "priority": {}, "active_packages": {}, "identity_enabled": {},
+    }).encode("utf-8")
+    config.write_bytes(concurrent)
+    payload = packages / "org.active/2.0.0/payload.bin"
+
+    with pytest.raises(ValueError, match="snapshot_restore_state_changed"):
+        restore.begin_active_functional_restore(
+            photo, packages, journal, managed_packages=managed, expected_after=expected,
+            technical_config=config, expected_technical_after=expected_technical)
+
+    assert config.read_bytes() == concurrent
+    assert payload.read_bytes() == b"after-new-version"
+    assert not journal.exists()
+
+
+def test_active_restore_recovers_technical_temporary_after_crash(tmp_path, monkeypatch):
+    config, original, photo, packages, journal, managed, expected, unmanaged, preserved = \
+        _technical_restore_fixture(tmp_path, monkeypatch)
+    config.write_text(json.dumps({
+        "enabled": {}, "priority": {}, "active_packages": {}, "identity_enabled": {},
+    }), encoding="utf-8")
+    expected_technical = restore.capture_technical_identity(config)
+    real_replace = restore.os.replace
+    real_unlink = restore.os.unlink
+
+    def crash_replace(*args, **kwargs):
+        raise SimulatedCrash()
+
+    def keep_technical_temporary(path, *args, **kwargs):
+        if ".plugins-state.json." in Path(path).name:
+            return None
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(restore.os, "replace", crash_replace)
+    monkeypatch.setattr(restore.os, "unlink", keep_technical_temporary)
+    with pytest.raises(SimulatedCrash):
+        restore.begin_active_functional_restore(
+            photo, packages, journal, managed_packages=managed, expected_after=expected,
+            technical_config=config, expected_technical_after=expected_technical)
+    record = json.loads(journal.read_text())
+    temporary = Path(record["technical_temporary"])
+    assert temporary.is_file()
+    assert record["state"] == "restoring"
+
+    monkeypatch.setattr(restore.os, "replace", real_replace)
+    monkeypatch.setattr(restore.os, "unlink", real_unlink)
+    receipt = restore.recover_active_functional_restore(journal)
+    assert receipt["state"] == "complete"
+    assert not temporary.exists()
+    assert config.read_bytes() == original
+    _assert_active_restored(packages, unmanaged, preserved)
+
+
+def test_active_restore_recreates_absent_technical_config(tmp_path, monkeypatch):
+    config, original, photo, packages, journal, managed, expected, _, _ = \
+        _technical_restore_fixture(tmp_path, monkeypatch)
+    config.unlink()
+    expected_technical = restore.capture_technical_identity(config)
+    assert expected_technical == {"exists": False, "row": None}
+
+    receipt = restore.begin_active_functional_restore(
+        photo, packages, journal, managed_packages=managed, expected_after=expected,
+        technical_config=config, expected_technical_after=expected_technical)
+
+    assert receipt["state"] == "complete"
+    assert config.read_bytes() == original

@@ -7,12 +7,13 @@ import json
 from pathlib import Path
 
 from .updater_snapshot import (
-    _Budget, _absolute, _inventory, _validate_active_packages,
-    _validate_managed_packages, validate_snapshot,
+    _Budget, _absolute, _inventory, _technical_config_row,
+    _validate_active_packages, _validate_managed_packages, validate_snapshot,
 )
 
 
-def _restored_rows(core: Path, plugins: Path, manifest: dict, python: Path | None) -> None:
+def _restored_rows(core: Path, plugins: Path, manifest: dict, python: Path | None,
+                   technical: Path | None = None) -> None:
     budget = _Budget()
     if _inventory(core, core=True, python=python, budget=budget) != manifest["trees"]["core"]:
         raise ValueError("snapshot_restored_core_mismatch")
@@ -24,6 +25,12 @@ def _restored_rows(core: Path, plugins: Path, manifest: dict, python: Path | Non
     if "managed_packages" in manifest:
         _validate_managed_packages(manifest["managed_packages"],
                                    manifest["active_packages"], rows)
+    if "technical" in manifest["trees"]:
+        if technical is None or _inventory(technical, budget=budget) != manifest["trees"]["technical"]:
+            raise ValueError("snapshot_restored_technical_mismatch")
+        if _technical_config_row(technical / "plugins-state.json") != \
+                manifest["trees"]["technical"]["plugins-state.json"]:
+            raise ValueError("snapshot_restored_technical_mismatch")
 
 
 def _smoke_result(value) -> dict:
@@ -38,7 +45,7 @@ def _smoke_result(value) -> dict:
 
 
 def smoke_restored_snapshot(snapshot: Path, core: Path, plugins: Path, *,
-                            python: Path | None = None,
+                            python: Path | None = None, technical: Path | None = None,
                             smoke: Callable[[Path, Path], Mapping]) -> dict:
     """Smoke exact restored trees and return bounded evidence, never raw output.
 
@@ -47,13 +54,15 @@ def smoke_restored_snapshot(snapshot: Path, core: Path, plugins: Path, *,
     if not callable(smoke):
         raise ValueError("snapshot_runtime_smoke_required")
     snapshot, core, plugins = (_absolute(path) for path in (snapshot, core, plugins))
+    if technical is not None:
+        technical = _absolute(technical)
     manifest = validate_snapshot(snapshot, python=python)
     qualification = manifest.get("qualification")
     if (not isinstance(qualification, dict) or qualification.get("mode") != "static"
             or type(qualification.get("enabled")) is not list
             or "active_packages" not in manifest):
         raise ValueError("snapshot_qualification_required")
-    _restored_rows(core, plugins, manifest, python)
+    _restored_rows(core, plugins, manifest, python, technical)
     try:
         raw_result = smoke(core, plugins)
     except Exception:
@@ -62,7 +71,7 @@ def smoke_restored_snapshot(snapshot: Path, core: Path, plugins: Path, *,
     try:
         if validate_snapshot(snapshot, python=python) != manifest:
             raise ValueError("snapshot_runtime_mutation")
-        _restored_rows(core, plugins, manifest, python)
+        _restored_rows(core, plugins, manifest, python, technical)
     except ValueError:
         raise ValueError("snapshot_runtime_mutation") from None
     encoded = json.dumps(qualification, sort_keys=True, separators=(",", ":"),

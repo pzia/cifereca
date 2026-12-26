@@ -136,7 +136,8 @@ def _validate_overlap(journal: Path, record: dict) -> None:
 def _verify_destination(record: dict, manifest: dict, python: Path | None) -> None:
     destination = Path(record["destination"])
     try:
-        _restored_rows(destination / "core", destination / "plugins", manifest, python)
+        _restored_rows(destination / "core", destination / "plugins", manifest, python,
+                       destination / "technical")
     except ValueError:
         raise ValueError("snapshot_recovery_destination_mismatch") from None
 
@@ -163,7 +164,8 @@ def _cleanup_owned_stage(record: dict, manifest: dict, python: Path | None) -> b
             if (opened.st_dev, opened.st_ino) != stage_identity:
                 raise ValueError("snapshot_recovery_stage_changed")
             names = os.listdir(stage_fd)
-            if len(names) > 2 or not set(names) <= {"core", "plugins"}:
+            allowed = set(manifest["trees"])
+            if len(names) > len(allowed) or not set(names) <= allowed:
                 raise ValueError("snapshot_recovery_stage_foreign")
             budget = _Budget()
             for name in sorted(names):
@@ -171,7 +173,8 @@ def _cleanup_owned_stage(record: dict, manifest: dict, python: Path | None) -> b
                 if not stat.S_ISDIR(info.st_mode):
                     raise ValueError("snapshot_recovery_stage_foreign")
                 actual = _inventory(stage / name, core=name == "core",
-                                    python=python, budget=budget)
+                                    python=python if name != "technical" else None,
+                                    budget=budget)
                 expected_rows = manifest["trees"][name]
                 for relative, row in actual.items():
                     expected = expected_rows.get(relative)
@@ -271,7 +274,7 @@ def _complete_smoke(journal: Path, record: dict, manifest: dict, python: Path | 
     destination = Path(record["destination"])
     evidence = smoke_restored_snapshot(
         Path(record["snapshot"]), destination / "core", destination / "plugins",
-        python=python, smoke=smoke)
+        python=python, technical=destination / "technical", smoke=smoke)
     candidate = dict(record, state="complete", runtime=evidence)
     _validate_runtime(candidate, manifest)
     record = _write_state(journal, record, "complete", evidence)

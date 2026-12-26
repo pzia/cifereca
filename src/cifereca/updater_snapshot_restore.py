@@ -6,6 +6,7 @@ set is replaced, through the existing legacy package restoration authority.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -13,8 +14,9 @@ import stat
 from uuid import uuid4
 
 from .updater_snapshot import (
-    _absolute, _Budget, _inventory, _open_directory, _read_json_entry,
-    _safe_component, materialize_snapshot, validate_snapshot,
+    _absolute, _Budget, _inventory, _open_directory, _open_file, _read_json_entry,
+    _safe_component, _technical_config_row, _write_all,
+    materialize_snapshot, validate_snapshot,
 )
 from .updater_snapshot_runtime import _restored_rows
 from .updater_snapshot_transaction import _cleanup_owned_stage, _write_journal
@@ -72,6 +74,35 @@ def capture_managed_identities(package_root: Path, managed_packages: Iterable[st
     return _identities(package_root, _package_ids(managed_packages))
 
 
+def _technical_identity(path: Path) -> dict:
+    path = _absolute(path)
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return {"exists": False, "row": None}
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("snapshot_restore_technical_invalid")
+    return {"exists": True, "row": _technical_config_row(path)}
+
+
+def capture_technical_identity(path: Path) -> dict:
+    """Capture one bounded plugins-state.json identity, including absence."""
+    return _technical_identity(path)
+
+
+def _valid_technical_identity(value) -> bool:
+    if (type(value) is not dict or set(value) != {"exists", "row"}
+            or type(value["exists"]) is not bool):
+        return False
+    if not value["exists"]:
+        return value["row"] is None
+    row = value["row"]
+    return (type(row) is dict and set(row) == {"kind", "mode", "size", "sha256"}
+            and row["kind"] == "file" and type(row["mode"]) is int
+            and type(row["size"]) is int and row["size"] >= 0
+            and type(row["sha256"]) is str and len(row["sha256"]) == 64)
+
+
 def _valid_identity(value) -> bool:
     if (type(value) is not dict
             or set(value) != {"exists", "active", "versions", "sha256", "files"}
@@ -94,7 +125,8 @@ def _read(journal: Path) -> dict:
         code="snapshot_restore_journal_invalid")
     required = {"schema", "id", "before", "before_id", "root", "stage", "work_stage",
                 "managed", "after", "state"}
-    optional = {"stage_identity", "before_identities"}
+    optional = {"stage_identity", "before_identities", "technical_config",
+                "technical_after", "technical_temporary", "technical_temporary_identity"}
     if (type(value) is not dict or not required <= set(value)
             or not set(value) <= required | optional
             or value["schema"] != _SCHEMA or type(value["id"]) is not str
@@ -113,6 +145,19 @@ def _read(journal: Path) -> dict:
             or re.fullmatch(r"\.restore-[0-9a-f]{32}", Path(value["work_stage"]).name) is None
             or value["work_stage"] == value["stage"]):
         raise ValueError("snapshot_restore_journal_invalid")
+    for key in ("technical_config", "technical_temporary"):
+        if key in value and (type(value[key]) is not str
+                             or not Path(value[key]).is_absolute()
+                             or ".." in Path(value[key]).parts or "\x00" in value[key]):
+            raise ValueError("snapshot_restore_journal_invalid")
+    if "technical_after" in value and not _valid_technical_identity(value["technical_after"]):
+        raise ValueError("snapshot_restore_journal_invalid")
+    if "technical_temporary_identity" in value:
+        identity = value["technical_temporary_identity"]
+        if (type(identity) is not dict or set(identity) != {"dev", "ino"}
+                or any(type(identity[key]) is not int or identity[key] < 0
+                       for key in ("dev", "ino"))):
+            raise ValueError("snapshot_restore_journal_invalid")
     try:
         managed = _package_ids(value["managed"])
     except (TypeError, ValueError):
@@ -173,6 +218,29 @@ def _manifest(record: dict, python: Path | None) -> dict:
     return manifest
 
 
+def _validate_technical(record: dict, manifest: dict) -> Path | None:
+    fields = {"technical_config", "technical_after", "technical_temporary",
+              "technical_temporary_identity"}
+    if "technical" not in manifest["trees"]:
+        if fields & set(record):
+            raise ValueError("snapshot_restore_journal_invalid")
+        return None
+    if not {"technical_config", "technical_after", "technical_temporary"} <= set(record):
+        raise ValueError("snapshot_restore_technical_required")
+    from .paths import config_dir
+    path = _absolute(Path(record["technical_config"]))
+    temporary = _absolute(Path(record["technical_temporary"]))
+    if (path != _absolute(config_dir(create=False) / "plugins-state.json")
+            or temporary.parent != path.parent
+            or temporary.name != f".plugins-state.json.{record['id']}.tmp"):
+        raise ValueError("snapshot_restore_technical_invalid")
+    for other in (Path(record["before"]), Path(record["root"]), Path(record["stage"]),
+                  Path(record["work_stage"])):
+        if path.is_relative_to(other) or other.is_relative_to(path):
+            raise ValueError("snapshot_restore_overlap")
+    return path
+
+
 def _receipt(record: dict) -> dict:
     return {"schema": _SCHEMA, "id": record["id"], "state": "complete",
             "snapshot": record["before_id"], "managed_count": len(record["managed"])}
@@ -190,9 +258,118 @@ def _materialize(journal: Path, record: dict, manifest: dict, python: Path | Non
 
     materialize_snapshot(Path(record["before"]), stage, python=python,
                          _stage_name=work.name, _after_create=after_create)
-    _restored_rows(stage / "core", stage / "plugins", manifest, python)
+    _restored_rows(stage / "core", stage / "plugins", manifest, python,
+                   stage / "technical")
     record["before_identities"] = _identities(stage / "plugins", record["managed"])
     record["state"] = "restoring"
+    _write(journal, record)
+
+
+def _before_technical(record: dict, manifest: dict) -> dict | None:
+    if "technical" not in manifest["trees"]:
+        return None
+    return {"exists": True, "row": manifest["trees"]["technical"]["plugins-state.json"]}
+
+
+def _check_technical_current(record: dict, manifest: dict, *, allow_before: bool) -> None:
+    path = _validate_technical(record, manifest)
+    if path is None:
+        return
+    current = _technical_identity(path)
+    before = _before_technical(record, manifest)
+    if current != record["technical_after"] and not (allow_before and current == before):
+        raise ValueError("snapshot_restore_state_changed")
+
+
+def _remove_technical_temporary(record: dict, manifest: dict) -> None:
+    path = _validate_technical(record, manifest)
+    if path is None:
+        return
+    temporary = Path(record["technical_temporary"])
+    try:
+        info = os.stat(temporary, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    identity = record.get("technical_temporary_identity")
+    if (identity is None or not stat.S_ISREG(info.st_mode)
+            or (info.st_dev, info.st_ino) != (identity["dev"], identity["ino"])):
+        raise ValueError("snapshot_restore_technical_temporary_invalid")
+    parent = _open_directory(temporary.parent)
+    try:
+        os.unlink(temporary.name, dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def _read_exact_file(path: Path, row: dict) -> bytes:
+    fd = _open_file(path)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != row["size"]
+                or stat.S_IMODE(info.st_mode) != row["mode"]):
+            raise ValueError("snapshot_restore_technical_invalid")
+        chunks = []
+        remaining = info.st_size
+        while remaining:
+            data = os.read(fd, min(1024 * 1024, remaining))
+            if not data:
+                raise ValueError("snapshot_restore_technical_invalid")
+            chunks.append(data)
+            remaining -= len(data)
+        if os.read(fd, 1):
+            raise ValueError("snapshot_restore_technical_invalid")
+        payload = b"".join(chunks)
+        if hashlib.sha256(payload).hexdigest() != row["sha256"]:
+            raise ValueError("snapshot_restore_technical_invalid")
+        return payload
+    finally:
+        os.close(fd)
+
+
+def _restore_technical(journal: Path, record: dict, manifest: dict) -> None:
+    path = _validate_technical(record, manifest)
+    if path is None:
+        return
+    _remove_technical_temporary(record, manifest)
+    before = _before_technical(record, manifest)
+    if _technical_identity(path) == before:
+        return
+    if _technical_identity(path) != record["technical_after"]:
+        raise ValueError("snapshot_restore_state_changed")
+    row = before["row"]
+    payload = _read_exact_file(Path(record["stage"]) / "technical/plugins-state.json", row)
+    temporary = Path(record["technical_temporary"])
+    parent = _open_directory(path.parent)
+    fd = None
+    created = False
+    try:
+        fd = os.open(temporary.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=parent)
+        created = True
+        info = os.fstat(fd)
+        record["technical_temporary_identity"] = {"dev": info.st_dev, "ino": info.st_ino}
+        _write(journal, record)
+        _write_all(fd, payload)
+        os.fchmod(fd, row["mode"])
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(temporary.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+        created = False
+        os.fsync(parent)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if created:
+            try:
+                os.unlink(temporary.name, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+        os.close(parent)
+    if _technical_identity(path) != before:
+        raise ValueError("snapshot_restore_verification_failed")
+    record.pop("technical_temporary_identity", None)
     _write(journal, record)
 
 
@@ -213,6 +390,7 @@ def _check_destinations(record: dict) -> None:
 def _restore(journal: Path, record: dict, manifest: dict, python: Path | None) -> dict:
     from . import updater
     _check_destinations(record)
+    _check_technical_current(record, manifest, allow_before=True)
     stage = Path(record["stage"])
     packages = {package_id: {
         "before": record["before_identities"][package_id],
@@ -223,6 +401,7 @@ def _restore(journal: Path, record: dict, manifest: dict, python: Path | None) -
         current = _identities(Path(record["root"]), record["managed"])
         if current != record["before_identities"]:
             raise ValueError("snapshot_restore_verification_failed")
+        _restore_technical(journal, record, manifest)
     except ValueError:
         record["state"] = "verification_failed"
         _write(journal, record)
@@ -239,6 +418,8 @@ def _restore(journal: Path, record: dict, manifest: dict, python: Path | None) -
 
 def begin_active_functional_restore(before_photo: Path, package_root: Path, journal: Path, *,
                                     managed_packages: Iterable[str], expected_after: Mapping | None = None,
+                                    technical_config: Path | None = None,
+                                    expected_technical_after: Mapping | None = None,
                                     python: Path | None = None) -> dict:
     """Replace exactly the managed set from a qualified active-only photo."""
     before_photo, package_root, journal = (
@@ -257,12 +438,30 @@ def begin_active_functional_restore(before_photo: Path, package_root: Path, jour
     manifest = _manifest(record, python)
     if set(manifest["managed_packages"]) != set(managed):
         raise ValueError("snapshot_restore_scope_invalid")
+    if "technical" in manifest["trees"]:
+        if technical_config is None:
+            raise ValueError("snapshot_restore_technical_required")
+        path = _absolute(technical_config)
+        record["technical_config"] = str(path)
+        record["technical_after"] = _technical_identity(path)
+        record["technical_temporary"] = str(
+            path.parent / f".plugins-state.json.{identifier}.tmp")
+        _validate_technical(record, manifest)
+        if (expected_technical_after is not None
+                and dict(expected_technical_after) != record["technical_after"]):
+            raise ValueError("snapshot_restore_state_changed")
+    elif technical_config is not None or expected_technical_after is not None:
+        raise ValueError("snapshot_restore_technical_invalid")
     if journal.exists() or journal.is_symlink():
         raise ValueError("snapshot_restore_journal_exists")
     stage = Path(record["stage"])
     work = Path(record["work_stage"])
     if any(path.exists() or path.is_symlink() for path in (stage, work)):
         raise ValueError("snapshot_restore_staging_exists")
+    if ("technical_temporary" in record
+            and (Path(record["technical_temporary"]).exists()
+                 or Path(record["technical_temporary"]).is_symlink())):
+        raise ValueError("snapshot_restore_technical_temporary_invalid")
     current = _identities(package_root, managed)
     if expected_after is not None and (dict(expected_after) != current):
         raise ValueError("snapshot_restore_state_changed")
@@ -278,12 +477,17 @@ def recover_active_functional_restore(journal: Path, *, python: Path | None = No
     record = _read(journal)
     _validate_scope(journal, record)
     manifest = _manifest(record, python)
+    _validate_technical(record, manifest)
     if record["state"] == "verification_failed":
         raise ValueError("snapshot_restore_verification_failed")
     if record["state"] == "complete":
         current = _identities(Path(record["root"]), record["managed"])
         if current != record["before_identities"]:
             raise ValueError("snapshot_restore_verification_failed")
+        technical = _validate_technical(record, manifest)
+        if technical is not None and _technical_identity(technical) != _before_technical(record, manifest):
+            raise ValueError("snapshot_restore_verification_failed")
+        _remove_technical_temporary(record, manifest)
         stage = Path(record["stage"])
         if stage.exists() or stage.is_symlink():
             _cleanup_owned_stage(record, manifest, python)
@@ -292,6 +496,7 @@ def recover_active_functional_restore(journal: Path, *, python: Path | None = No
         current = _identities(Path(record["root"]), record["managed"])
         if current != record["after"]:
             raise ValueError("snapshot_restore_state_changed")
+        _check_technical_current(record, manifest, allow_before=False)
         for key in ("work_stage", "stage"):
             stage = Path(record[key])
             if stage.exists() or stage.is_symlink():
@@ -300,7 +505,8 @@ def recover_active_functional_restore(journal: Path, *, python: Path | None = No
         return _restore(journal, record, manifest, python)
     stage = Path(record["stage"])
     try:
-        _restored_rows(stage / "core", stage / "plugins", manifest, python)
+        _restored_rows(stage / "core", stage / "plugins", manifest, python,
+                       stage / "technical")
     except ValueError as error:
         raise ValueError("snapshot_restore_staging_invalid") from error
     if _identities(stage / "plugins", record["managed"]) != record["before_identities"]:
