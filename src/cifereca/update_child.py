@@ -5,6 +5,7 @@ and retain their ordinary human stderr; those lines are simply discarded.
 """
 from __future__ import annotations
 
+import math
 import os
 import queue
 import signal
@@ -14,9 +15,29 @@ import time
 from typing import Callable
 
 PROGRESS_ENV = "CIFERECA_UPDATE_PROGRESS_JSONL"
+DEADLINE_ENV = "CIFERECA_UPDATE_DEADLINE_MONOTONIC"
+# Leave time for the enclosing supervisor to receive failure and stop children.
+DEADLINE_MARGIN_SECONDS = 5.0
 MAX_LINE_BYTES = 2048
 MAX_STDOUT_BYTES = 1024 * 1024
 MAX_EVENTS = 16384
+
+
+def bounded_timeout(limit: float, *, reserve: float = 0.0) -> float:
+    """An inherited deadline can only shorten a local watchdog."""
+    raw = os.environ.get(DEADLINE_ENV)
+    if raw is None:
+        return limit
+    try:
+        deadline = float(raw)
+    except ValueError:
+        raise TimeoutError("update_child_deadline_invalid") from None
+    if not math.isfinite(deadline):
+        raise TimeoutError("update_child_deadline_invalid")
+    remaining = deadline - time.monotonic() - reserve
+    if remaining <= 0:
+        raise TimeoutError("update_child_timeout")
+    return min(limit, remaining)
 
 
 class ChildOutputError(RuntimeError):
@@ -32,9 +53,13 @@ def run_plugin_child(command: list[str], *, timeout: float,
     Callbacks run on the caller thread. Never return/rollback while the direct
     child is alive; on POSIX its subprocess group is also stopped on failure.
     """
+    timeout = bounded_timeout(timeout, reserve=DEADLINE_MARGIN_SECONDS)
+    deadline = time.monotonic() + timeout
     env = dict(os.environ, **{PROGRESS_ENV: "1"})
     if extra_env:
         env.update(extra_env)
+    # Never allow caller-provided environment overrides to extend the deadline.
+    env[DEADLINE_ENV] = str(deadline)
     child_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=env, start_new_session=(os.name == "posix"),
@@ -96,7 +121,6 @@ def run_plugin_child(command: list[str], *, timeout: float,
 
     readers = [threading.Thread(target=drain_stdout, daemon=True),
                threading.Thread(target=drain_stderr, daemon=True)]
-    deadline = time.monotonic() + timeout
     try:
         for reader in readers:
             reader.start()
