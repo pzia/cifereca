@@ -46,7 +46,9 @@ SMOKE_FAILURE_REASONS = frozenset({
 MAX_SMOKE_FAILURE_DETAILS = 8
 # Per-package watchdog. The release orchestrator has its own, longer deadline
 # for sequential packages; progress never resets either deadline.
-PLUGIN_INSTALL_TIMEOUT_SECONDS = 300
+# Allow both bounded pip resolve and install phases plus local verification.
+# The outer snapshot watchdog remains an independent hard upper bound.
+PLUGIN_INSTALL_TIMEOUT_SECONDS = 720
 
 
 class DevUpdateError(RuntimeError):
