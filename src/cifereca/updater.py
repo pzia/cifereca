@@ -1124,21 +1124,41 @@ def _create_update_transaction(
 def _restore_transaction_packages(path: Path, transaction: dict[str, Any]) -> None:
     root = _plugin_packages_root()
     root.mkdir(parents=True, exist_ok=True)
-    for package_id, row in sorted(transaction.get("packages", {}).items()):
+    # Qualify the entire snapshot before touching any installed package.
+    # A missing or corrupt later backup must not destroy an earlier package.
+    packages = transaction.get("packages")
+    if not isinstance(packages, dict):
+        raise UpdateError("Snapshot plugin de restauration invalide")
+    validated = []
+    absent = {"exists": False, "active": None, "versions": [], "sha256": None, "files": {}}
+    for package_id, row in sorted(packages.items()):
         package_id = _safe_package_id(package_id)
+        before = row.get("before") if isinstance(row, dict) else None
+        if not isinstance(before, dict) or type(before.get("exists")) is not bool:
+            raise UpdateError("Snapshot plugin de restauration invalide")
+        backup = path / "plugins" / package_id
+        if before["exists"]:
+            if not backup.is_dir() or backup.is_symlink() or backup.parent.is_symlink():
+                raise UpdateError("Backup plugin de restauration absent")
+            try:
+                identity = _package_identity_at(package_id, backup)
+            except (OSError, UpdateError):
+                raise UpdateError("Vérification de restauration plugin échouée") from None
+            if identity != before:
+                raise UpdateError("Vérification de restauration plugin échouée")
+        elif before != absent:
+            raise UpdateError("Snapshot plugin de restauration invalide")
+        validated.append((package_id, before, backup))
+    for package_id, before, backup in validated:
         destination = root / package_id
         if destination.is_symlink() or destination.is_file():
             destination.unlink()
         elif destination.is_dir():
             shutil.rmtree(destination)
-        before = row.get("before") if isinstance(row, dict) else None
-        if isinstance(before, dict) and before.get("exists"):
-            backup = path / "plugins" / package_id
-            if not backup.is_dir():
-                raise UpdateError("Backup plugin de restauration absent")
+        if before["exists"]:
             shutil.copytree(backup, destination)
-            if _package_identity(package_id) != before:
-                raise UpdateError("Vérification de restauration plugin échouée")
+        if _package_identity(package_id) != before:
+            raise UpdateError("Vérification de restauration plugin échouée")
 
 
 def _smoke_restored_plugins(release: Path, transaction: dict[str, Any]) -> dict[str, Any]:

@@ -46,7 +46,9 @@ SMOKE_FAILURE_REASONS = frozenset({
 MAX_SMOKE_FAILURE_DETAILS = 8
 # Per-package watchdog. The release orchestrator has its own, longer deadline
 # for sequential packages; progress never resets either deadline.
-PLUGIN_INSTALL_TIMEOUT_SECONDS = 300
+# Allow both bounded pip resolve and install phases plus local verification.
+# The outer snapshot watchdog remains an independent hard upper bound.
+PLUGIN_INSTALL_TIMEOUT_SECONDS = 720
 
 
 class DevUpdateError(RuntimeError):
@@ -240,8 +242,12 @@ def _install_plugin_replace(archive: Path, *, activate: bool) -> None:
     # timeout or Ctrl-C BEFORE restoring package directories. Never forward
     # arbitrary stdout/stderr/argv from the installer.
     try:
+        group_options = ({"share_supervisor_group": True}
+                         if getattr(updater._UPDATER_LOCK_DEPTH, "borrowed", False)
+                         else {})
         proc = run_plugin_child(
             command, timeout=PLUGIN_INSTALL_TIMEOUT_SECONDS, on_line=child_progress_receiver(),
+            **group_options,
         )
     except TimeoutError:
         raise TimeoutError("Délai installation plugin dépassé") from None
@@ -596,6 +602,30 @@ def _postcommit_dev_backup_retention() -> dict[str, Any]:
         return {"status": "deferred", "removed": None}
 
 
+def _parent_owns_rollback(package_ids: list[str], *, has_core: bool) -> bool:
+    """Only a qualified in-flight parent may own this snapshot's rollback."""
+    if not getattr(updater._UPDATER_LOCK_DEPTH, "borrowed", False):
+        return False
+    if has_core:
+        raise DevUpdateError("snapshot Core délégué interdit")
+    runtime = updater.install_root()
+    current = updater._symlink_target(runtime / "current")
+    try:
+        if current is None or current.parent != runtime / "releases":
+            raise ValueError("current")
+        record = updater._transaction_for_release(runtime, current)
+        if record is None:
+            raise ValueError("transaction")
+        _, transaction = record
+        if (transaction.get("state") != "applying"
+                or transaction.get("core", {}).get("after") != updater._core_identity(current)
+                or set(transaction.get("packages", {})) != set(package_ids)):
+            raise ValueError("binding")
+    except (OSError, ValueError, TypeError, AttributeError, updater.UpdateError):
+        raise DevUpdateError("transaction parent non qualifiée") from None
+    return True
+
+
 @updater._serial_updater_operation
 def apply_snapshot(
     archive: Path,
@@ -711,6 +741,8 @@ def apply_snapshot(
                 skip_update_phase(skipped_stage)
             return result
 
+        parent_owns_rollback = _parent_owns_rollback(package_ids, has_core=core_zip is not None)
+
         # Manifest ids are labels, never filesystem paths. Keep previous backups.
         backup_name = hashlib.sha256(snapshot_id.encode()).hexdigest()[:16] + '-' + str(time.time_ns())
         backup_base = state_dir() / "dev-updates" / backup_name
@@ -771,6 +803,10 @@ def apply_snapshot(
                     and updater._current_retires_dev_launcher(updater.install_root())):
                 result["legacy_launcher_retired"] = updater._retire_managed_dev_launcher(updater.install_root())
         except (Exception, KeyboardInterrupt) as exc:
+            if parent_owns_rollback:
+                # The parent has the exact pre-update package identities and
+                # owns the durable journal. Do not replay restoration here.
+                raise
             # A cooperative Ctrl-C must restore the pre-update plugin state,
             # even when the interrupted installation already changed Core.
             restoration_errors = []
