@@ -78,4 +78,6 @@ Tant que ces preuves ne sont pas disponibles sur fixtures, `install_source` et `
 
 L'ancien Core est conservé dans `retired` pendant le smoke exécuté au chemin absolu restauré. Il n'est supprimé qu'après validation structurelle avant/après le smoke et journal `complete`. Un smoke en échec ou une mutation pendant celui-ci passe en `verification_failed` et conserve les deux arbres. Le cleanup exige l'inode et l’inventaire exacts de l'ancien Core ; toute addition, substitution ou symlink est refusé sans suppression. Une opération non terminale reste protégée au-delà de 24 h, tandis qu'une nouvelle restauration refuse une photo expirée à la limite exacte.
 
+Le journal schéma 2 accepte aussi une identité après explicitement absente : la photo recrée alors une release supprimée à son chemin d’origine, sans arbre `retired`, et refuse toute apparition concurrente de la cible. Les journals schéma 1 restent lisibles pour leur reprise fixture.
+
 Cette preuve reste sans appel dans `install_source` ou `rollback`, sans restauration simultanée des liens Core/packages/configuration et sans migration legacy. Elle ne constitue pas encore le rollback fonctionnel complet.

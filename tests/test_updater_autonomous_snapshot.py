@@ -2240,3 +2240,90 @@ def test_core_restore_real_venv_runs_at_original_path(tmp_path):
         photo, core, journal, expected_after=expected, python=python, now=101, smoke=smoke)
     assert receipt["state"] == "complete"
     assert subprocess.check_output([str(command)], text=True).strip() == "before-venv"
+
+
+
+def test_core_restore_recreates_deleted_release_from_independent_photo(tmp_path):
+    photo, target, journal, _, preserved = _core_restore_fixture(tmp_path)
+    shutil.rmtree(target)
+
+    receipt = core_restore.begin_core_restore(
+        photo, target, journal, expected_after=None, now=101,
+        smoke=lambda path: _core_smoke(path, target))
+
+    assert receipt["state"] == "complete"
+    assert receipt["schema"] == 2
+    assert subprocess.check_output([str(target / "app")], text=True) == "before-core"
+    assert preserved.read_bytes() == b"preserve"
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    assert record["after"] is None
+    assert not Path(record["retired"]).exists()
+    assert core_restore.recover_core_restore(journal) == receipt
+
+
+def test_core_restore_absent_after_refuses_concurrent_target_creation(tmp_path):
+    photo, target, journal, _, _ = _core_restore_fixture(tmp_path)
+    shutil.rmtree(target)
+    target.mkdir()
+    preserved = target / "concurrent"
+    preserved.write_bytes(b"preserve")
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_state_changed"):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=None, now=101,
+            smoke=lambda path: {"core_ready": True})
+    assert preserved.read_bytes() == b"preserve"
+    assert not journal.exists()
+
+
+def test_core_restore_absent_after_recovers_publication_crash_without_recopy(
+        tmp_path, monkeypatch):
+    photo, target, journal, _, _ = _core_restore_fixture(tmp_path)
+    shutil.rmtree(target)
+    original = core_restore._rename_noreplace
+    calls = 0
+    def crash_second(*args):
+        nonlocal calls
+        calls += 1
+        original(*args)
+        if calls == 2:
+            raise SimulatedCrash()
+    monkeypatch.setattr(core_restore, "_rename_noreplace", crash_second)
+    with pytest.raises(SimulatedCrash):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=None, now=101,
+            smoke=lambda path: _core_smoke(path, target))
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    assert record["state"] == "restoring"
+    assert record["after"] is None
+    assert subprocess.check_output([str(target / "app")], text=True) == "before-core"
+
+    monkeypatch.setattr(core_restore, "_rename_noreplace", original)
+    def no_copy(*args, **kwargs):
+        raise AssertionError("durable publication must not be copied again")
+    monkeypatch.setattr(core_restore, "_copy_tree", no_copy)
+    receipt = core_restore.recover_core_restore(
+        journal, smoke=lambda path: _core_smoke(path, target))
+    assert receipt["state"] == "complete"
+
+
+def test_core_restore_absent_recovery_preserves_concurrent_target(tmp_path, monkeypatch):
+    photo, target, journal, _, _ = _core_restore_fixture(tmp_path)
+    shutil.rmtree(target)
+    original = core_restore._rename_noreplace
+    def crash_first(*args):
+        original(*args)
+        raise SimulatedCrash()
+    monkeypatch.setattr(core_restore, "_rename_noreplace", crash_first)
+    with pytest.raises(SimulatedCrash):
+        core_restore.begin_core_restore(
+            photo, target, journal, expected_after=None, now=101,
+            smoke=lambda path: {"core_ready": True})
+    monkeypatch.setattr(core_restore, "_rename_noreplace", original)
+    target.mkdir()
+    preserved = target / "concurrent"
+    preserved.write_bytes(b"preserve")
+
+    with pytest.raises(ValueError, match="snapshot_core_restore_state_changed"):
+        core_restore.recover_core_restore(journal, smoke=lambda path: {"core_ready": True})
+    assert preserved.read_bytes() == b"preserve"

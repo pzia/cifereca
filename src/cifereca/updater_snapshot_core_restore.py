@@ -17,7 +17,7 @@ from .updater_snapshot import (
 )
 from .updater_snapshot_transaction import _write_journal
 
-_SCHEMA = 1
+_SCHEMA = 2
 _MAX_JOURNAL_BYTES = 16 * 1024 ** 2
 _ID = re.compile(r"^[0-9a-f]{32}$")
 _STATES = {
@@ -78,12 +78,14 @@ def _read(journal: Path) -> dict:
     optional = {"stage_identity", "before_identity", "runtime"}
     if (type(value) is not dict or not required <= set(value)
             or not set(value) <= required | optional
-            or type(value["schema"]) is not int or value["schema"] != _SCHEMA
+            or type(value["schema"]) is not int or value["schema"] not in (1, _SCHEMA)
             or type(value["id"]) is not str or _ID.fullmatch(value["id"]) is None
             or type(value["photo_id"]) is not str
             or _ID.fullmatch(value["photo_id"]) is None
             or type(value["state"]) is not str or value["state"] not in _STATES
-            or not _valid_identity(value["after"])):
+            or (value["schema"] == 1 and not _valid_identity(value["after"]))
+            or (value["schema"] == 2 and value["after"] is not None
+                and not _valid_identity(value["after"]))):
         raise ValueError("snapshot_core_restore_journal_invalid")
     for key in ("photo", "target", "stage", "work", "retired"):
         if (type(value[key]) is not str or not Path(value[key]).is_absolute()
@@ -175,6 +177,26 @@ def _require_identity(actual: dict | None, expected: dict, code: str) -> dict:
     if actual != expected:
         raise ValueError(code)
     return actual
+
+
+def _require_target_after(record: dict, target: Path, python: Path | None) -> None:
+    actual = _identity_at(target, python, "snapshot_core_restore_state_changed")
+    expected = record["after"]
+    if expected is None:
+        if actual is not None:
+            raise ValueError("snapshot_core_restore_state_changed")
+    else:
+        _require_identity(actual, expected, "snapshot_core_restore_state_changed")
+
+
+def _require_retired(record: dict, retired: Path, python: Path | None) -> None:
+    actual = _identity_at(retired, python, "snapshot_core_restore_state_changed")
+    expected = record["after"]
+    if expected is None:
+        if actual is not None:
+            raise ValueError("snapshot_core_restore_state_changed")
+    else:
+        _require_identity(actual, expected, "snapshot_core_restore_state_changed")
 
 
 def _cleanup_core(path: Path, identity: dict, rows: dict, python: Path | None, *,
@@ -274,8 +296,7 @@ def _recover_staging(journal: Path, record: dict, manifest: dict,
     target = Path(record["target"])
     work = Path(record["work"])
     stage = Path(record["stage"])
-    _require_identity(_identity_at(target, python, "snapshot_core_restore_state_changed"),
-                      record["after"], "snapshot_core_restore_state_changed")
+    _require_target_after(record, target, python)
     work_exists = work.exists() or work.is_symlink()
     stage_exists = stage.exists() or stage.is_symlink()
     if work_exists and stage_exists:
@@ -330,8 +351,7 @@ def _publish_staged(journal: Path, record: dict, manifest: dict,
             raise ValueError("snapshot_core_restore_state_changed")
         _require_identity(_identity_at(stage, python, "snapshot_core_restore_staging_invalid"),
                           record["before_identity"], "snapshot_core_restore_staging_invalid")
-        _require_identity(_identity_at(retired, python, "snapshot_core_restore_state_changed"),
-                          record["after"], "snapshot_core_restore_state_changed")
+        _require_retired(record, retired, python)
         _rename_noreplace(parent, stage.name, target.name,
                           "snapshot_core_restore_target_exists")
         os.fsync(parent)
@@ -355,6 +375,20 @@ def _retire_and_publish(journal: Path, record: dict, manifest: dict,
     current = _identity_at(target, python, "snapshot_core_restore_state_changed")
     old = _identity_at(retired, python, "snapshot_core_restore_state_changed")
     staged = _identity_at(stage, python, "snapshot_core_restore_staging_invalid")
+    if record["after"] is None:
+        if current is None and old is None and staged == record["before_identity"]:
+            if record["state"] not in {"staged", "restoring"}:
+                raise ValueError("snapshot_core_restore_state_changed")
+            record["state"] = "restoring"
+            _write(journal, record)
+            return _publish_staged(journal, record, manifest, python)
+        if current == record["before_identity"] and old is None and staged is None:
+            if record["state"] not in {"restoring", "smoke_pending"}:
+                raise ValueError("snapshot_core_restore_state_changed")
+            record["state"] = "smoke_pending"
+            _write(journal, record)
+            return record
+        raise ValueError("snapshot_core_restore_state_changed")
     if current == record["after"] and old is None and staged == record["before_identity"]:
         if record["state"] != "retiring" and record["state"] != "staged":
             raise ValueError("snapshot_core_restore_state_changed")
@@ -404,8 +438,7 @@ def _complete_smoke(journal: Path, record: dict, manifest: dict, python: Path | 
             raise ValueError("snapshot_core_restore_staging_ambiguity")
     _require_identity(_identity_at(target, python, "snapshot_core_restore_state_changed"),
                       record["before_identity"], "snapshot_core_restore_state_changed")
-    _require_identity(_identity_at(retired, python, "snapshot_core_restore_state_changed"),
-                      record["after"], "snapshot_core_restore_state_changed")
+    _require_retired(record, retired, python)
     record["state"] = "smoke_pending"
     _write(journal, record)
     try:
@@ -432,13 +465,17 @@ def _complete_smoke(journal: Path, record: dict, manifest: dict, python: Path | 
 
 def _cleanup_retired(record: dict, python: Path | None) -> None:
     retired = Path(record["retired"])
+    if record["after"] is None:
+        if retired.exists() or retired.is_symlink():
+            raise ValueError("snapshot_core_restore_state_changed")
+        return
     if not retired.exists() and not retired.is_symlink():
         return
     _cleanup_core(retired, record["after"], record["after"]["rows"], python, exact=True)
 
 
 def _receipt(record: dict) -> dict:
-    result = {"schema": _SCHEMA, "id": record["id"], "state": record["state"],
+    result = {"schema": record["schema"], "id": record["id"], "state": record["state"],
               "snapshot": record["photo_id"]}
     if "runtime" in record:
         result["runtime"] = dict(record["runtime"])
@@ -466,7 +503,7 @@ def _recover(journal: Path, record: dict, manifest: dict, python: Path | None,
     if record["state"] in {"preparing", "publishing"}:
         record = _recover_staging(journal, record, manifest, python)
     if record["state"] == "staged":
-        record["state"] = "retiring"
+        record["state"] = "restoring" if record["after"] is None else "retiring"
         _write(journal, record)
     if record["state"] in {"retiring", "restoring"}:
         record = _retire_and_publish(journal, record, manifest, python)
@@ -476,7 +513,7 @@ def _recover(journal: Path, record: dict, manifest: dict, python: Path | None,
 
 
 def begin_core_restore(photo: Path, target: Path, journal: Path, *,
-                       expected_after: Mapping, python: Path | None = None,
+                       expected_after: Mapping | None, python: Path | None = None,
                        smoke: Callable[[Path], Mapping], now: float | None = None) -> dict:
     photo, target, journal = (_absolute(path) for path in (photo, target, journal))
     if not callable(smoke):
@@ -502,14 +539,16 @@ def begin_core_restore(photo: Path, target: Path, journal: Path, *,
     if stamp - manifest["created_at"] >= WINDOW_SECONDS:
         raise ValueError("snapshot_core_restore_expired")
     after = _identity_at(target, python, "snapshot_core_restore_state_changed")
-    if after is None:
-        raise ValueError("snapshot_core_restore_state_changed")
-    try:
-        expected = dict(expected_after)
-    except (TypeError, ValueError):
-        raise ValueError("snapshot_core_restore_state_changed") from None
-    if expected != after:
-        raise ValueError("snapshot_core_restore_state_changed")
+    if expected_after is None:
+        if after is not None:
+            raise ValueError("snapshot_core_restore_state_changed")
+    else:
+        try:
+            expected = dict(expected_after)
+        except (TypeError, ValueError):
+            raise ValueError("snapshot_core_restore_state_changed") from None
+        if expected != after:
+            raise ValueError("snapshot_core_restore_state_changed")
     record = dict(provisional, after=after)
     _validate_scope(journal, record)
     if journal.exists() or journal.is_symlink():
@@ -523,7 +562,7 @@ def begin_core_restore(photo: Path, target: Path, journal: Path, *,
     except FileExistsError:
         raise ValueError("snapshot_core_restore_journal_exists") from None
     record = _stage_core(journal, record, manifest, python)
-    record["state"] = "retiring"
+    record["state"] = "restoring" if after is None else "retiring"
     _write(journal, record)
     record = _retire_and_publish(journal, record, manifest, python)
     return _complete_smoke(journal, record, manifest, python, smoke)
