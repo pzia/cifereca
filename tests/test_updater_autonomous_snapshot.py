@@ -1,4 +1,5 @@
 """Standalone snapshot envelope invariants (#8771)."""
+import json
 import os
 import shutil
 from pathlib import Path
@@ -239,4 +240,246 @@ def test_regular_file_replaced_by_symlink_during_hash_is_refused(trees, tmp_path
     monkeypatch.setattr(snapshot, "_hash_file", swap_before_hash)
     with pytest.raises(ValueError, match="snapshot_source_changed"):
         create_snapshot(store, core, plugins)
+    assert list(store.iterdir()) == []
+
+
+@pytest.fixture
+def package_trees(tmp_path):
+    store, core, packages = (tmp_path / name for name in ("store", "core", "packages"))
+    for path in (store, core, packages):
+        path.mkdir()
+    (core / "app").write_bytes(b"working core")
+    return store, core, packages
+
+
+def _write_package(root, package_id, versions, *, active, previous=None):
+    package = root / package_id
+    for version, payload in versions.items():
+        target = package / version
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "payload.bin").write_bytes(payload)
+        manifest = {
+            "manifest": 1,
+            "package": {
+                "id": package_id,
+                "version": version,
+                "name": package_id,
+                "publisher": "tests",
+                "plugin_api": ">=1,<2",
+            },
+            "plugins": [{
+                "id": f"fixture.{package_id}",
+                "type": "transport",
+                "entrypoint": "fixture_plugin:PLUGIN",
+            }],
+        }
+        (target / "cifereca-plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (package / "current.json").write_text(
+        json.dumps({"active": active, "previous": previous}), encoding="utf-8")
+
+
+def test_active_package_projection_is_autonomous_and_excludes_history(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"old", "2.0.0": b"current"},
+                   active="2.0.0", previous="1.0.0")
+    _write_package(packages, "org.disabled", {"9.0.0": b"disabled"}, active=None)
+    photo = create_snapshot(store, core, packages, active_packages=True, now=100)
+    manifest = validate_snapshot(photo)
+    assert set(manifest["active_packages"]) == {"org.active"}
+    assert manifest["active_packages"]["org.active"]["version"] == "2.0.0"
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+    restored = destination / "plugins"
+    assert (restored / "org.active/2.0.0/payload.bin").read_bytes() == b"current"
+    assert not (restored / "org.active/1.0.0").exists()
+    assert not (restored / "org.disabled").exists()
+    pointer = json.loads((restored / "org.active/current.json").read_text(encoding="utf-8"))
+    assert pointer == {"active": "2.0.0", "previous": "1.0.0"}
+    from cifereca.plugins import PackageStore
+    active = PackageStore(restored).active_packages()
+    assert [(item.manifest.package.id, item.manifest.package.version) for item in active] == [
+        ("org.active", "2.0.0")]
+
+
+def test_active_projection_budget_excludes_inactive_bytes(package_trees, monkeypatch):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"old" * 1000, "2.0.0": b"current"},
+                   active="2.0.0", previous="1.0.0")
+    projected = [
+        core / "app",
+        packages / "org.active/current.json",
+        packages / "org.active/2.0.0/cifereca-plugin.json",
+        packages / "org.active/2.0.0/payload.bin",
+    ]
+    monkeypatch.setattr(snapshot, "MAX_SNAPSHOT_BYTES", sum(path.stat().st_size for path in projected))
+    photo = create_snapshot(store, core, packages, active_packages=True)
+    assert validate_snapshot(photo)["active_packages"]["org.active"]["version"] == "2.0.0"
+
+
+def test_inactive_inspection_is_entry_bounded_without_copying_its_bytes(package_trees, monkeypatch):
+    store, core, packages = package_trees
+    _write_package(packages, "org.disabled", {"9.0.0": b"disabled" * 1000}, active=None)
+    monkeypatch.setattr(snapshot, "MAX_SNAPSHOT_ENTRIES", 2)
+    monkeypatch.setattr(snapshot, "MAX_SNAPSHOT_BYTES", (core / "app").stat().st_size)
+    with pytest.raises(ValueError, match="snapshot_entry_limit"):
+        create_snapshot(store, core, packages, active_packages=True)
+    assert list(store.iterdir()) == []
+
+
+def test_active_pointer_change_during_copy_is_refused(package_trees, monkeypatch):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"old", "2.0.0": b"current"},
+                   active="2.0.0", previous="1.0.0")
+    original = snapshot._copy_tree
+
+    def switch_before_copy(source, destination, rows, **kwargs):
+        if Path(source) == packages / "org.active/2.0.0":
+            (packages / "org.active/current.json").write_text(
+                json.dumps({"active": "1.0.0", "previous": "2.0.0"}), encoding="utf-8")
+        return original(source, destination, rows, **kwargs)
+
+    monkeypatch.setattr(snapshot, "_copy_tree", switch_before_copy)
+    with pytest.raises(ValueError, match="snapshot_source_changed"):
+        create_snapshot(store, core, packages, active_packages=True)
+    assert list(store.iterdir()) == []
+
+
+def test_active_package_manifest_identity_mismatch_is_refused(package_trees):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    path = packages / "org.active/1.0.0/cifereca-plugin.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["package"]["version"] = "9.0.0"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_plugin_manifest_identity"):
+        create_snapshot(store, core, packages, active_packages=True)
+    assert list(store.iterdir()) == []
+
+
+def test_legacy_package_layout_is_refused_closed(package_trees):
+    store, core, packages = package_trees
+    target = packages / "org.active/versions/1.0.0"
+    target.mkdir(parents=True)
+    (target / "payload.bin").write_bytes(b"legacy")
+    (packages / "org.active/current.json").write_text(
+        json.dumps({"active": "1.0.0", "previous": None}), encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_legacy_packages_unsupported"):
+        create_snapshot(store, core, packages, active_packages=True)
+    assert list(store.iterdir()) == []
+
+
+def test_active_pointer_symlink_is_refused(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    external = tmp_path / "pointer.json"
+    external.write_text('{"active":"1.0.0"}', encoding="utf-8")
+    (packages / "org.active/current.json").unlink()
+    (packages / "org.active/current.json").symlink_to(external)
+    with pytest.raises(ValueError, match="snapshot_package_pointer_invalid"):
+        create_snapshot(store, core, packages, active_packages=True)
+    assert list(store.iterdir()) == []
+
+
+def test_malformed_inactive_pointer_is_not_silently_ignored(package_trees):
+    store, core, packages = package_trees
+    _write_package(packages, "org.disabled", {"1.0.0": b"disabled"}, active=None)
+    (packages / "org.disabled/current.json").write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_package_pointer_invalid"):
+        create_snapshot(store, core, packages, active_packages=True)
+    assert list(store.iterdir()) == []
+
+
+def test_active_projection_metadata_tampering_is_refused(package_trees):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"old", "2.0.0": b"current"},
+                   active="2.0.0", previous="1.0.0")
+    photo = create_snapshot(store, core, packages, active_packages=True)
+    path = photo / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["active_packages"]["org.active"]["version"] = "1.0.0"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_manifest_invalid"):
+        validate_snapshot(photo)
+
+
+def test_active_package_addition_during_copy_is_refused(package_trees, monkeypatch):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    original = snapshot._copy_tree
+
+    def add_before_copy(source, destination, rows, **kwargs):
+        if Path(source) == packages / "org.active/1.0.0":
+            _write_package(packages, "org.new", {"1.0.0": b"new"}, active="1.0.0")
+        return original(source, destination, rows, **kwargs)
+
+    monkeypatch.setattr(snapshot, "_copy_tree", add_before_copy)
+    with pytest.raises(ValueError, match="snapshot_source_changed"):
+        create_snapshot(store, core, packages, active_packages=True)
+    assert list(store.iterdir()) == []
+
+
+def test_inactive_history_change_does_not_block_active_projection(package_trees, monkeypatch):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"old", "2.0.0": b"current"},
+                   active="2.0.0", previous="1.0.0")
+    original = snapshot._copy_tree
+
+    def change_history_before_copy(source, destination, rows, **kwargs):
+        if Path(source) == packages / "org.active/2.0.0":
+            (packages / "org.active/1.0.0/payload.bin").write_bytes(b"changed history")
+        return original(source, destination, rows, **kwargs)
+
+    monkeypatch.setattr(snapshot, "_copy_tree", change_history_before_copy)
+    photo = create_snapshot(store, core, packages, active_packages=True)
+    assert validate_snapshot(photo)["active_packages"]["org.active"]["version"] == "2.0.0"
+    assert not (photo / "plugins/org.active/1.0.0").exists()
+
+
+def test_duplicate_snapshot_manifest_keys_are_refused(trees):
+    photo = create_snapshot(*trees)
+    path = photo / "manifest.json"
+    payload = path.read_text(encoding="utf-8")
+    path.write_text(payload.replace('"schema":1', '"schema":1,"schema":1', 1), encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_manifest_invalid"):
+        validate_snapshot(photo)
+
+
+def test_empty_active_package_store_is_valid(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = create_snapshot(store, core, packages, active_packages=True)
+    assert validate_snapshot(photo)["active_packages"] == {}
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+    assert (destination / "plugins").is_dir()
+    assert list((destination / "plugins").iterdir()) == []
+
+
+def test_rollback_expired_marker_preserves_only_the_active_package(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"old", "2.0.0": b"current"},
+                   active="2.0.0", previous=None)
+    (packages / "org.active/current.json").write_text(
+        json.dumps({"active": "2.0.0", "previous": None, "rollback_expired": True}),
+        encoding="utf-8")
+    photo = create_snapshot(store, core, packages, active_packages=True)
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+    restored = destination / "plugins"
+    assert json.loads((restored / "org.active/current.json").read_text(encoding="utf-8")) == {
+        "active": "2.0.0", "previous": None, "rollback_expired": True}
+    assert not (restored / "org.active/1.0.0").exists()
+    from cifereca.plugins import PackageStore
+    assert PackageStore(restored).active_version("org.active") == "2.0.0"
+
+
+def test_duplicate_active_pointer_keys_are_refused(package_trees):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"old", "2.0.0": b"current"},
+                   active="2.0.0", previous="1.0.0")
+    (packages / "org.active/current.json").write_text(
+        '{"active":"1.0.0","active":"2.0.0","previous":null}', encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_package_pointer_invalid"):
+        create_snapshot(store, core, packages, active_packages=True)
     assert list(store.iterdir()) == []

@@ -3,8 +3,11 @@
 The caller must hold the updater/package/runtime leases and supply a
 qualified, quiescent installation. Only standard Core venv aliases and an
 explicitly trusted host interpreter may be linked; other links and special
-files are refused. Extraction targets a new, empty staging tree. Activation
-and restoration at the original path remain cutover requirements.
+files are refused. With active_packages=True, plugins is a PackageStore root:
+only non-null current.json active versions and their exact pointers are copied.
+Descriptor enablement, user configuration, legacy layouts and production
+activation remain outside. Extraction targets a new, empty staging tree.
+Activation and restoration at the original path remain cutover requirements.
 """
 from __future__ import annotations
 
@@ -26,7 +29,10 @@ MAX_SNAPSHOT_ENTRIES = 30000
 MAX_SNAPSHOT_BYTES = 2 * 1024 ** 3
 MAX_SNAPSHOT_DEPTH = 64
 MAX_MANIFEST_BYTES = 16 * 1024 ** 2
+MAX_PACKAGE_POINTER_BYTES = 64 * 1024
+MAX_PLUGIN_MANIFEST_BYTES = 8 * 1024 ** 2
 _CHUNK_BYTES = 1024 * 1024
+_PACKAGE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{1,127}$")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 _FILE_FLAGS = (os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                | getattr(os, "O_CLOEXEC", 0))
@@ -167,14 +173,23 @@ class _Budget:
         self.entries = 0
         self.bytes = 0
 
-    def add(self, info: os.stat_result) -> None:
+    def add_entry(self) -> None:
         self.entries += 1
         if self.entries > MAX_SNAPSHOT_ENTRIES:
             raise ValueError("snapshot_entry_limit")
-        if stat.S_ISREG(info.st_mode):
-            if info.st_size < 0 or self.bytes + info.st_size > MAX_SNAPSHOT_BYTES:
-                raise ValueError("snapshot_byte_limit")
-            self.bytes += info.st_size
+
+    def add_bytes(self, size: int) -> None:
+        if type(size) is not int or size < 0 or self.bytes + size > MAX_SNAPSHOT_BYTES:
+            raise ValueError("snapshot_byte_limit")
+        self.bytes += size
+
+    def _consume(self, size: int | None) -> None:
+        self.add_entry()
+        if size is not None:
+            self.add_bytes(size)
+
+    def add(self, info: os.stat_result) -> None:
+        self._consume(info.st_size if stat.S_ISREG(info.st_mode) else None)
 
 
 def _hash_file(directory: int, name: str, expected: os.stat_result) -> str:
@@ -384,6 +399,21 @@ def _write_manifest(stage: Path, payload: bytes) -> None:
         os.close(directory)
 
 
+def _parse_json(payload: bytes, code: str):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(code)
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object)
+    except (ValueError, UnicodeError, RecursionError):
+        raise ValueError(code) from None
+
+
 def _read_manifest(snapshot: Path) -> tuple[dict, set[str]]:
     directory = _open_directory(snapshot)
     fd = None
@@ -415,10 +445,7 @@ def _read_manifest(snapshot: Path) -> tuple[dict, set[str]]:
         payload = b"".join(chunks)
         if len(payload) > MAX_MANIFEST_BYTES:
             raise ValueError("snapshot_manifest_limit")
-        try:
-            manifest = json.loads(payload.decode("utf-8"))
-        except (ValueError, RecursionError):
-            raise ValueError("snapshot_manifest_invalid") from None
+        manifest = _parse_json(payload, "snapshot_manifest_invalid")
         return manifest, names
     except ValueError:
         raise
@@ -430,8 +457,252 @@ def _read_manifest(snapshot: Path) -> tuple[dict, set[str]]:
         os.close(directory)
 
 
+def _read_json_entry(root: Path, relative: Path, *, limit: int, code: str):
+    root = _absolute(root)
+    relative = Path(relative)
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+        raise ValueError(code)
+    root_fd = None
+    parent = None
+    fd = None
+    try:
+        root_fd = _open_directory(root)
+        parent = _open_relative_directory(root_fd, relative.parent)
+        info = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or not 0 <= info.st_size <= limit:
+            raise ValueError(code)
+        fd = os.open(relative.name, _FILE_FLAGS, dir_fd=parent)
+        before = os.fstat(fd)
+        if _fingerprint(before) != _fingerprint(info):
+            raise ValueError(code)
+        digest = hashlib.sha256()
+        chunks = []
+        remaining = before.st_size
+        while remaining:
+            data = os.read(fd, min(_CHUNK_BYTES, remaining))
+            if not data:
+                raise ValueError(code)
+            chunks.append(data)
+            digest.update(data)
+            remaining -= len(data)
+        if os.read(fd, 1):
+            raise ValueError(code)
+        if (_fingerprint(os.fstat(fd)) != _fingerprint(before)
+                or _fingerprint(os.stat(relative.name, dir_fd=parent,
+                                       follow_symlinks=False)) != _fingerprint(before)):
+            raise ValueError(code)
+        value = _parse_json(b"".join(chunks), code)
+        row = {"kind": "file", "mode": stat.S_IMODE(before.st_mode),
+               "size": before.st_size, "sha256": digest.hexdigest()}
+        return value, row
+    except ValueError:
+        raise
+    except (OSError, RuntimeError):
+        raise ValueError(code) from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if parent is not None:
+            os.close(parent)
+        if root_fd is not None:
+            os.close(root_fd)
+
+
+def _safe_component(value, code: str, *, package: bool = False) -> str:
+    if (type(value) is not str or not value or not value.isascii()
+            or len(value.encode("utf-8")) > 255 or value.startswith(".")
+            or value in {".", ".."} or Path(value).name != value
+            or "/" in value or "\\" in value or "\x00" in value
+            or (package and _PACKAGE_ID.fullmatch(value) is None)):
+        raise ValueError(code)
+    return value
+
+
+def _active_package_projection(root: Path, budget: _Budget):
+    root = _absolute(root)
+    root_fd = _open_directory(root)
+    rows = {}
+    metadata = {}
+    copies = []
+    try:
+        with os.scandir(root_fd) as package_entries:
+            for package_entry in package_entries:
+                package_id = _safe_component(
+                    package_entry.name, "snapshot_package_projection_invalid", package=True)
+                budget.add_entry()
+                package = root / package_id
+                pointer, pointer_row = _read_json_entry(
+                    package, Path("current.json"), limit=MAX_PACKAGE_POINTER_BYTES,
+                    code="snapshot_package_pointer_invalid")
+                if (type(pointer) is not dict or "active" not in pointer
+                        or not set(pointer).issubset({"active", "previous", "rollback_expired"})):
+                    raise ValueError("snapshot_package_pointer_invalid")
+                active = pointer["active"]
+                previous = pointer.get("previous")
+                if active is not None:
+                    _safe_component(active, "snapshot_package_pointer_invalid")
+                if previous is not None:
+                    _safe_component(previous, "snapshot_package_pointer_invalid")
+                expired_invalid = (
+                    "rollback_expired" in pointer
+                    and type(pointer["rollback_expired"]) is not bool
+                )
+                if expired_invalid or (pointer.get("rollback_expired") is True
+                                       and previous is not None):
+                    raise ValueError("snapshot_package_pointer_invalid")
+                package_fd = _open_directory(package)
+                try:
+                    package_info = os.fstat(package_fd)
+                    version_info = None
+                    with os.scandir(package_fd) as entries:
+                        for entry in entries:
+                            name = _safe_component(
+                                entry.name, "snapshot_package_projection_invalid")
+                            budget.add_entry()
+                            info = entry.stat(follow_symlinks=False)
+                            if name == "versions":
+                                raise ValueError("snapshot_legacy_packages_unsupported")
+                            if name == "current.json":
+                                if not stat.S_ISREG(info.st_mode):
+                                    raise ValueError("snapshot_package_pointer_invalid")
+                                continue
+                            if not stat.S_ISDIR(info.st_mode):
+                                raise ValueError("snapshot_package_projection_invalid")
+                            if name == active:
+                                version_info = info
+                finally:
+                    os.close(package_fd)
+                if active is None:
+                    continue
+                budget.add_bytes(pointer_row["size"])
+                if version_info is None:
+                    raise ValueError("snapshot_package_projection_invalid")
+                version_root = package / active
+                version_rows = _inventory(version_root, budget=budget)
+                manifest_row = version_rows.get("cifereca-plugin.json")
+                if not isinstance(manifest_row, dict) or manifest_row.get("kind") != "file":
+                    raise ValueError("snapshot_plugin_manifest_invalid")
+                plugin_manifest, read_row = _read_json_entry(
+                    version_root, Path("cifereca-plugin.json"), limit=MAX_PLUGIN_MANIFEST_BYTES,
+                    code="snapshot_plugin_manifest_invalid")
+                if read_row != manifest_row:
+                    raise ValueError("snapshot_source_changed")
+                identity = (plugin_manifest.get("package")
+                            if isinstance(plugin_manifest, dict) else None)
+                if (not isinstance(identity, dict) or identity.get("id") != package_id
+                        or identity.get("version") != active):
+                    raise ValueError("snapshot_plugin_manifest_identity")
+                rows[package_id] = {
+                    "kind": "directory", "mode": stat.S_IMODE(package_info.st_mode)}
+                rows[f"{package_id}/current.json"] = pointer_row
+                rows[f"{package_id}/{active}"] = {
+                    "kind": "directory", "mode": stat.S_IMODE(version_info.st_mode)}
+                for relative, row in version_rows.items():
+                    rows[f"{package_id}/{active}/{relative}"] = row
+                metadata[package_id] = {
+                    "version": active,
+                    "pointer_sha256": pointer_row["sha256"],
+                    "manifest_sha256": manifest_row["sha256"],
+                }
+                copies.append({"package_id": package_id, "package": package,
+                               "package_info": package_info, "version": active,
+                               "source": version_root, "rows": version_rows,
+                               "pointer": pointer_row})
+    finally:
+        os.close(root_fd)
+    copies.sort(key=lambda item: item["package_id"])
+    return rows, metadata, copies
+
+
+def _copy_active_packages(root: Path, destination: Path, copies: list[dict]) -> None:
+    root = _absolute(root)
+    destination = _absolute(destination)
+    with ExitStack() as stack:
+        source_root = stack.enter_context(_closing(_open_directory(root)))
+        source_before = os.fstat(source_root)
+        parent = stack.enter_context(_closing(_open_directory(destination.parent)))
+        os.mkdir(destination.name, 0o700, dir_fd=parent)
+        destination_root = stack.enter_context(_closing(
+            os.open(destination.name, _DIR_FLAGS, dir_fd=parent)))
+        for item in copies:
+            os.mkdir(item["package_id"], 0o700, dir_fd=destination_root)
+            package_fd = os.open(item["package_id"], _DIR_FLAGS, dir_fd=destination_root)
+            try:
+                source_package = _open_directory(item["package"])
+                try:
+                    _copy_file(source_package, package_fd, "current.json", item["pointer"],
+                               "snapshot_source_changed")
+                finally:
+                    os.close(source_package)
+                _copy_tree(item["source"], destination / item["package_id"] / item["version"],
+                           item["rows"], core=False, python=None,
+                           changed_error="snapshot_source_changed")
+                info = item["package_info"]
+                os.fchmod(package_fd, stat.S_IMODE(info.st_mode))
+                os.utime(package_fd, ns=(info.st_atime_ns, info.st_mtime_ns))
+                os.fsync(package_fd)
+            finally:
+                os.close(package_fd)
+        os.fchmod(destination_root, stat.S_IMODE(source_before.st_mode))
+        os.utime(destination_root, ns=(source_before.st_atime_ns, source_before.st_mtime_ns))
+        os.fsync(destination_root)
+        if not _directory_unchanged(root, source_root, source_before):
+            raise ValueError("snapshot_source_changed")
+
+
+def _validate_active_packages(metadata, rows) -> None:
+    code = "snapshot_manifest_invalid"
+    if type(metadata) is not dict or type(rows) is not dict:
+        raise ValueError(code)
+    for package_id, row in metadata.items():
+        _safe_component(package_id, code, package=True)
+        if (not isinstance(row, dict)
+                or set(row) != {"version", "pointer_sha256", "manifest_sha256"}):
+            raise ValueError(code)
+        version = _safe_component(row["version"], code)
+        for key in ("pointer_sha256", "manifest_sha256"):
+            digest = row[key]
+            if (type(digest) is not str or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)):
+                raise ValueError(code)
+        required = {
+            package_id: "directory",
+            f"{package_id}/current.json": "file",
+            f"{package_id}/{version}": "directory",
+            f"{package_id}/{version}/cifereca-plugin.json": "file",
+        }
+        for relative, kind in required.items():
+            candidate = rows.get(relative)
+            if not isinstance(candidate, dict) or candidate.get("kind") != kind:
+                raise ValueError(code)
+        if (rows[f"{package_id}/current.json"].get("sha256") != row["pointer_sha256"]
+                or rows[f"{package_id}/{version}/cifereca-plugin.json"].get("sha256")
+                != row["manifest_sha256"]):
+            raise ValueError(code)
+    for relative, row in rows.items():
+        if type(relative) is not str or not isinstance(row, dict):
+            raise ValueError(code)
+        parts = relative.split("/")
+        if not parts or any(not part for part in parts) or parts[0] not in metadata:
+            raise ValueError(code)
+        version = metadata[parts[0]]["version"]
+        if len(parts) == 1:
+            if row.get("kind") != "directory":
+                raise ValueError(code)
+        elif parts[1] == "current.json":
+            if len(parts) != 2 or row.get("kind") != "file":
+                raise ValueError(code)
+        elif parts[1] == version:
+            if len(parts) == 2 and row.get("kind") != "directory":
+                raise ValueError(code)
+            if row.get("kind") not in {"directory", "file"}:
+                raise ValueError(code)
+        else:
+            raise ValueError(code)
+
+
 def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None = None,
-                    python: Path | None = None) -> Path:
+                    python: Path | None = None, active_packages: bool = False) -> Path:
     """Publish a verified standalone envelope under an existing private store."""
     store, core, plugins = (_absolute(p) for p in (store, core, plugins))
     for path in (store, core, plugins):
@@ -443,10 +714,16 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
     stamp = time.time() if now is None else now
     if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp < 0:
         raise ValueError("snapshot_invalid_timestamp")
+    if type(active_packages) is not bool:
+        raise ValueError("snapshot_invalid_projection")
     budget = _Budget()
-    trees = {}
-    for name, source in (("core", core), ("plugins", plugins)):
-        trees[name] = _inventory(source, core=name == "core", python=python, budget=budget)
+    trees = {"core": _inventory(core, core=True, python=python, budget=budget)}
+    projection_metadata = None
+    copies = []
+    if active_packages:
+        trees["plugins"], projection_metadata, copies = _active_package_projection(plugins, budget)
+    else:
+        trees["plugins"] = _inventory(plugins, python=python, budget=budget)
     identifier = uuid4().hex
     target = store / identifier
     stage_name = ".snapshot-" + uuid4().hex
@@ -456,19 +733,39 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
     try:
         os.mkdir(stage_name, 0o700, dir_fd=store_fd)
         stage_created = True
-        for name, source in (("core", core), ("plugins", plugins)):
-            _copy_tree(source, stage / name, trees[name], core=name == "core",
+        _copy_tree(core, stage / "core", trees["core"], core=True,
+                   python=python, changed_error="snapshot_source_changed")
+        if active_packages:
+            _copy_active_packages(plugins, stage / "plugins", copies)
+        else:
+            _copy_tree(plugins, stage / "plugins", trees["plugins"], core=False,
                        python=python, changed_error="snapshot_source_changed")
         copied_budget = _Budget()
         source_budget = _Budget()
-        for name, source in (("core", core), ("plugins", plugins)):
-            policy = {"core": name == "core", "python": python}
-            if _inventory(stage / name, budget=copied_budget, **policy) != trees[name]:
+        if _inventory(stage / "core", core=True, python=python,
+                      budget=copied_budget) != trees["core"]:
+            raise ValueError("snapshot_integrity_failed")
+        if _inventory(core, core=True, python=python,
+                      budget=source_budget) != trees["core"]:
+            raise ValueError("snapshot_source_changed")
+        if active_packages:
+            if _inventory(stage / "plugins", budget=copied_budget) != trees["plugins"]:
                 raise ValueError("snapshot_integrity_failed")
-            if _inventory(source, budget=source_budget, **policy) != trees[name]:
+            current_rows, current_metadata, _ = _active_package_projection(plugins, source_budget)
+            if current_rows != trees["plugins"] or current_metadata != projection_metadata:
+                raise ValueError("snapshot_source_changed")
+            _validate_active_packages(projection_metadata, trees["plugins"])
+        else:
+            if _inventory(stage / "plugins", python=python,
+                          budget=copied_budget) != trees["plugins"]:
+                raise ValueError("snapshot_integrity_failed")
+            if _inventory(plugins, python=python,
+                          budget=source_budget) != trees["plugins"]:
                 raise ValueError("snapshot_source_changed")
         manifest = {"schema": SCHEMA, "id": identifier, "created_at": stamp,
                     "trees": trees}
+        if active_packages:
+            manifest["active_packages"] = projection_metadata
         payload = json.dumps(manifest, sort_keys=True, separators=(",", ":"),
                              allow_nan=False).encode("utf-8")
         _write_manifest(stage, payload)
@@ -498,8 +795,9 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
 def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
     snapshot = _absolute(snapshot)
     manifest, names = _read_manifest(snapshot)
+    base_keys = {"schema", "id", "created_at", "trees"}
     if (type(manifest) is not dict
-            or set(manifest) != {"schema", "id", "created_at", "trees"}
+            or set(manifest) not in (base_keys, base_keys | {"active_packages"})
             or type(manifest["schema"]) is not int or manifest["schema"] != SCHEMA
             or manifest["id"] != snapshot.name
             or len(snapshot.name) != 32
@@ -515,6 +813,8 @@ def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
         if _inventory(snapshot / name, core=name == "core", python=python,
                       budget=budget) != manifest["trees"][name]:
             raise ValueError("snapshot_integrity_failed")
+    if "active_packages" in manifest:
+        _validate_active_packages(manifest["active_packages"], manifest["trees"]["plugins"])
     return manifest
 
 
