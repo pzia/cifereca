@@ -10,6 +10,7 @@ import venv
 import pytest
 
 import cifereca.updater_snapshot as snapshot
+import cifereca.updater_snapshot_transaction as transaction
 from cifereca.updater_snapshot import (
     create_snapshot, materialize_snapshot, snapshot_expired, validate_snapshot,
 )
@@ -303,6 +304,13 @@ def _restore_original(photo, core, plugins, tmp_path):
     materialize_snapshot(photo, staging)
     (staging / "core").rename(core)
     (staging / "plugins").rename(plugins)
+
+
+def _qualified_photo(store, core, packages):
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    return create_snapshot(store, core, packages, active_packages=True,
+                           enabled_plugins=["fixture.org.active"])
 
 
 def test_active_package_projection_is_autonomous_and_excludes_history(package_trees, tmp_path):
@@ -785,3 +793,217 @@ def test_runtime_smoke_requires_static_qualification(package_trees, tmp_path):
 
     with pytest.raises(ValueError, match="snapshot_qualification_required"):
         smoke_restored_snapshot(photo, core, packages, smoke=unexpected)
+
+
+class SimulatedCrash(Exception):
+    pass
+
+
+def test_transaction_recovers_applied_and_complete_idempotently(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    applied = transaction.begin_snapshot_materialization(photo, destination, journal)
+    assert applied["state"] == "applied"
+
+    def smoke(restored_core, restored_plugins):
+        assert restored_core == destination / "core"
+        assert restored_plugins == destination / "plugins"
+        return {"core_ready": True, "plugins_ready": True}
+
+    complete = transaction.recover_snapshot_materialization(journal, smoke=smoke)
+    assert complete["state"] == "complete"
+    assert complete["runtime"]["core_ready"] is True
+    assert complete["runtime"]["plugins_ready"] is True
+    before = journal.read_bytes()
+    assert transaction.recover_snapshot_materialization(journal) == complete
+    assert journal.read_bytes() == before
+
+
+def test_transaction_recovers_crash_before_copy(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    original = transaction.materialize_snapshot
+
+    def crash(*_, **__):
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(transaction, "materialize_snapshot", crash)
+    with pytest.raises(SimulatedCrash):
+        transaction.begin_snapshot_materialization(photo, destination, journal)
+    assert json.loads(journal.read_text(encoding="utf-8"))["state"] == "pending"
+    assert not destination.exists()
+    monkeypatch.setattr(transaction, "materialize_snapshot", original)
+    receipt = transaction.recover_snapshot_materialization(journal)
+    assert receipt["state"] == "applied"
+    assert (destination / "plugins/org.active/1.0.0/payload.bin").read_bytes() == b"current"
+
+
+def test_transaction_recovers_crash_after_publishing_journal(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    original = transaction.materialize_snapshot
+
+    def crash(*args, **kwargs):
+        callback = kwargs["_before_publish"]
+
+        def crash_callback(stage, manifest):
+            callback(stage, manifest)
+            raise SimulatedCrash()
+
+        kwargs["_before_publish"] = crash_callback
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(transaction, "materialize_snapshot", crash)
+    with pytest.raises(SimulatedCrash):
+        transaction.begin_snapshot_materialization(photo, destination, journal)
+    assert json.loads(journal.read_text(encoding="utf-8"))["state"] == "publishing"
+    assert not destination.exists()
+    monkeypatch.setattr(transaction, "materialize_snapshot", original)
+    assert transaction.recover_snapshot_materialization(journal)["state"] == "applied"
+
+
+def test_transaction_recovers_rename_without_copying_again(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    original = transaction.materialize_snapshot
+
+    def crash(*args, **kwargs):
+        original(*args, **kwargs)
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(transaction, "materialize_snapshot", crash)
+    with pytest.raises(SimulatedCrash):
+        transaction.begin_snapshot_materialization(photo, destination, journal)
+    assert json.loads(journal.read_text(encoding="utf-8"))["state"] == "publishing"
+    assert (destination / "plugins/org.active/1.0.0/payload.bin").read_bytes() == b"current"
+
+    def unexpected(*_, **__):
+        raise AssertionError("copy must not run after a durable rename")
+
+    monkeypatch.setattr(transaction, "materialize_snapshot", unexpected)
+    assert transaction.recover_snapshot_materialization(journal)["state"] == "applied"
+
+
+def test_transaction_recovers_smoke_pending(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+
+    def crash(*_):
+        raise SimulatedCrash()
+
+    with pytest.raises(ValueError, match="snapshot_runtime_smoke_failed"):
+        transaction.begin_snapshot_materialization(photo, destination, journal, smoke=crash)
+    assert json.loads(journal.read_text(encoding="utf-8"))["state"] == "smoke_pending"
+    with pytest.raises(ValueError, match="snapshot_runtime_smoke_required"):
+        transaction.recover_snapshot_materialization(journal)
+    receipt = transaction.recover_snapshot_materialization(
+        journal, smoke=lambda *_: {"core_ready": True, "plugins_ready": True})
+    assert receipt["state"] == "complete"
+    assert receipt["runtime"]["plugins_ready"] is True
+
+
+def test_transaction_preserves_foreign_destination_on_recovery(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+
+    def crash(*_, **__):
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(transaction, "materialize_snapshot", crash)
+    with pytest.raises(SimulatedCrash):
+        transaction.begin_snapshot_materialization(photo, destination, journal)
+    destination.mkdir()
+    foreign = destination / "user-data"
+    foreign.write_bytes(b"preserve")
+    with pytest.raises(ValueError, match="snapshot_recovery_destination_mismatch"):
+        transaction.recover_snapshot_materialization(journal)
+    assert foreign.read_bytes() == b"preserve"
+    assert json.loads(journal.read_text(encoding="utf-8"))["state"] == "pending"
+
+
+def test_transaction_rejects_runtime_journal_tampering(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    transaction.begin_snapshot_materialization(
+        photo, destination, journal,
+        smoke=lambda *_: {"core_ready": True, "plugins_ready": True})
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    record["runtime"]["qualification_sha256"] = "0" * 64
+    journal.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_transaction_journal_invalid"):
+        transaction.recover_snapshot_materialization(journal)
+    assert (destination / "plugins/org.active/1.0.0/payload.bin").read_bytes() == b"current"
+
+
+def test_transaction_refuses_existing_destination_and_journal(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    destination.mkdir()
+    foreign = destination / "user-data"
+    foreign.write_bytes(b"preserve")
+    journal = tmp_path / "transaction.json"
+    with pytest.raises(ValueError, match="snapshot_destination_exists"):
+        transaction.begin_snapshot_materialization(photo, destination, journal)
+    assert foreign.read_bytes() == b"preserve"
+    assert not journal.exists()
+    other = tmp_path / "other"
+    journal.write_bytes(b"foreign journal")
+    with pytest.raises(ValueError, match="snapshot_transaction_journal_exists"):
+        transaction.begin_snapshot_materialization(photo, other, journal)
+    assert journal.read_bytes() == b"foreign journal"
+    assert not other.exists()
+
+
+def test_materialize_late_destination_is_never_replaced(trees, tmp_path, monkeypatch):
+    photo = create_snapshot(*trees)
+    destination = tmp_path / "restored"
+    original = snapshot._rename_noreplace
+
+    def late(destination_fd, staged, target, code):
+        destination.mkdir()
+        (destination / "user-data").write_bytes(b"preserve")
+        return original(destination_fd, staged, target, code)
+
+    monkeypatch.setattr(snapshot, "_rename_noreplace", late)
+    with pytest.raises(ValueError, match="snapshot_destination_exists"):
+        materialize_snapshot(photo, destination)
+    assert (destination / "user-data").read_bytes() == b"preserve"
+    assert not list(tmp_path.glob(".restore-*"))
+
+
+def test_transaction_rejects_overlap_tampering(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+
+    def crash(*_, **__):
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(transaction, "materialize_snapshot", crash)
+    with pytest.raises(SimulatedCrash):
+        transaction.begin_snapshot_materialization(photo, destination, journal)
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    record["destination"] = str(photo)
+    journal.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_transaction_overlap"):
+        transaction.recover_snapshot_materialization(journal)
+    assert validate_snapshot(photo)["id"] == photo.name
+    with pytest.raises(ValueError, match="snapshot_transaction_overlap"):
+        transaction.begin_snapshot_materialization(photo, photo, tmp_path / "other.json")
+    assert not (tmp_path / "other.json").exists()

@@ -11,7 +11,7 @@ Activation and restoration at the original path remain cutover requirements.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager, ExitStack
 import hashlib
 import json
@@ -702,6 +702,14 @@ def _validate_active_packages(metadata, rows) -> None:
             raise ValueError(code)
 
 
+def _rename_noreplace(directory: int, staged: str, target: str, code: str) -> None:
+    from .core.device_usb_file_commit import _rename_exclusive
+    try:
+        _rename_exclusive(directory, staged, target)
+    except FileExistsError:
+        raise ValueError(code) from None
+
+
 def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None = None,
                     python: Path | None = None, active_packages: bool = False,
                     enabled_plugins: Iterable[str] | None = None) -> Path:
@@ -792,7 +800,7 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
             pass
         else:
             raise ValueError("snapshot_target_exists")
-        os.rename(stage_name, identifier, src_dir_fd=store_fd, dst_dir_fd=store_fd)
+        _rename_noreplace(store_fd, stage_name, identifier, "snapshot_target_exists")
         stage_created = False
         os.fsync(store_fd)
         return target
@@ -846,7 +854,8 @@ def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
     return manifest
 
 
-def materialize_snapshot(snapshot: Path, destination: Path, *, python: Path | None = None) -> None:
+def materialize_snapshot(snapshot: Path, destination: Path, *, python: Path | None = None,
+                         _before_publish: Callable[[Path, dict], None] | None = None) -> None:
     """Extract to a new staging directory; never replace a live installation."""
     snapshot, destination = _absolute(snapshot), _absolute(destination)
     manifest = validate_snapshot(snapshot, python=python)
@@ -883,13 +892,15 @@ def materialize_snapshot(snapshot: Path, destination: Path, *, python: Path | No
             os.fsync(stage_fd)
         finally:
             os.close(stage_fd)
+        if _before_publish is not None:
+            _before_publish(stage, manifest)
         try:
             os.stat(destination.name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             pass
         else:
             raise ValueError("snapshot_destination_exists")
-        os.rename(stage_name, destination.name, src_dir_fd=parent, dst_dir_fd=parent)
+        _rename_noreplace(parent, stage_name, destination.name, "snapshot_destination_exists")
         stage_created = False
         os.fsync(parent)
     finally:
