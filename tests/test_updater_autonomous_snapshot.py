@@ -15,6 +15,7 @@ import cifereca.updater_snapshot_restore as restore
 import cifereca.updater_snapshot_core_restore as core_restore
 import cifereca.updater_autonomous_transaction as autonomous
 import cifereca.updater_autonomous_installer as autonomous_installer
+import cifereca.updater_autonomous_retention as retention
 from cifereca.updater_snapshot import (
     create_snapshot, materialize_snapshot, snapshot_expired, validate_snapshot,
 )
@@ -3014,6 +3015,8 @@ def test_install_source_and_rollback_use_only_marked_autonomous_authority(tmp_pa
     from cifereca import updater
     fixture = _installer_fixture(tmp_path, monkeypatch)
     assert fixture["result"]["authority"] == "autonomous-snapshot/1"
+    assert fixture["result"]["cleanup"]["removed"] == 0
+    assert fixture["result"]["cleanup"]["deferred"] == 0
     assert updater._symlink_target(fixture["root"] / "current") == fixture["new"]
     assert json.loads(fixture["journal"].read_text(encoding="utf-8"))["state"] == "applied"
 
@@ -3249,3 +3252,376 @@ def test_autonomous_schema1_applied_journal_remains_rollback_compatible(tmp_path
     assert receipt["state"] == "rolled_back"
     assert receipt["schema"] == 1
     _assert_autonomous_restored(fixture, calls)
+
+
+
+def _migration_fixture(tmp_path, monkeypatch, state="applied"):
+    from cifereca import updater
+    root = tmp_path / "runtime"
+    old = root / "releases/1.0.0-old"
+    old.mkdir(parents=True)
+    monkeypatch.setenv("CIFERECA_INSTALL_ROOT", str(root))
+    monkeypatch.setenv("CIFERECA_BIN_DIR", str(tmp_path / "bin"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _write_core(old, "1.0.0")
+    manifest = old / "src/cifereca/plugin-release.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({
+        "schema": 1, "packages": {"org.active": {"version": "1.0.0"}},
+    }), encoding="utf-8")
+    packages = updater._plugin_packages_root()
+    packages.mkdir(parents=True)
+    _write_package(packages, "org.active", {"0.5.0": b"history", "1.0.0": b"before"},
+                   active="1.0.0", previous="0.5.0")
+    technical = updater.config_dir(create=False) / "plugins-state.json"
+    _write_technical_config(technical.parent)
+    updater._replace_symlink(root / "current", old)
+    legacy_release = root / "releases/2.0.0-legacy"
+    legacy_release.mkdir()
+    _write_core(legacy_release, "2.0.0")
+    legacy_path, legacy = updater._create_update_transaction(
+        root, legacy_release, old, None, ["org.active"])
+    updater._save_transaction(legacy_path, legacy, state)
+    runtime = _AutonomousRuntime(old, packages)
+    return {
+        "root": root, "old": old, "packages": packages, "technical": technical,
+        "runtime": runtime, "legacy_path": legacy_path,
+        "legacy_bytes": (legacy_path / "transaction.json").read_bytes(),
+        "legacy_payload": (legacy_path / "plugins/org.active/0.5.0/payload.bin").read_bytes(),
+    }
+
+
+def test_conservative_migration_verifies_photo_and_preserves_legacy_history(
+        tmp_path, monkeypatch):
+    from cifereca import updater
+    fixture = _migration_fixture(tmp_path, monkeypatch)
+    receipt = autonomous_installer.migrate_legacy_fixture(
+        fixture["root"], authority=autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+        runtime=fixture["runtime"], now=100)
+
+    assert receipt["ok"] is True
+    assert receipt["legacy_backup"] is False
+    assert receipt["legacy_history_preserved"] is True
+    assert receipt["legacy_transaction_count"] == 1
+    assert (fixture["legacy_path"] / "transaction.json").read_bytes() == fixture["legacy_bytes"]
+    assert (fixture["legacy_path"] / "plugins/org.active/0.5.0/payload.bin").read_bytes() == \
+        fixture["legacy_payload"]
+    photo = fixture["root"] / "snapshots" / receipt["snapshot"]
+    manifest = validate_snapshot(photo)
+    assert not (photo / "plugins/org.active/0.5.0").exists()
+    assert (photo / "plugins/org.active/1.0.0/payload.bin").read_bytes() == b"before"
+    migration = json.loads((fixture["root"] / "autonomous-migrations" /
+                            f"{receipt['snapshot']}.json").read_text(encoding="utf-8"))
+    assert migration["state"] == "photo_verified"
+    assert migration["legacy_backup"] is False
+    assert migration["coverage"] == "active_functional_only"
+    autonomous_installer._check_legacy_absent(fixture["root"])
+    assert autonomous_installer.requested(
+        fixture["root"], autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+        fixture["runtime"])
+    assert updater._symlink_target(fixture["root"] / "current") == fixture["old"]
+
+
+def test_conservative_migration_refuses_unfinished_legacy_before_photo(
+        tmp_path, monkeypatch):
+    from cifereca import updater
+    fixture = _migration_fixture(tmp_path, monkeypatch, state="applying")
+    with pytest.raises(updater.UpdateError, match="autonomous_legacy_authority_conflict"):
+        autonomous_installer.migrate_legacy_fixture(
+            fixture["root"], authority=autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+            runtime=fixture["runtime"], now=100)
+    assert not (fixture["root"] / "autonomous-snapshot.json").exists()
+    assert not (fixture["root"] / "snapshots").exists()
+    assert (fixture["legacy_path"] / "transaction.json").read_bytes() == fixture["legacy_bytes"]
+
+
+def test_conservative_migration_source_mutation_prevents_authority_switch(
+        tmp_path, monkeypatch):
+    from cifereca import updater
+    fixture = _migration_fixture(tmp_path, monkeypatch)
+    original = autonomous_installer.materialize_snapshot
+    def mutate_after_copy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        (fixture["packages"] / "org.active/1.0.0/payload.bin").write_bytes(b"changed")
+        return result
+    monkeypatch.setattr(autonomous_installer, "materialize_snapshot", mutate_after_copy)
+
+    with pytest.raises(updater.UpdateError, match="autonomous_migration_source_changed"):
+        autonomous_installer.migrate_legacy_fixture(
+            fixture["root"], authority=autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+            runtime=fixture["runtime"], now=100)
+    assert not (fixture["root"] / "autonomous-snapshot.json").exists()
+    assert not (fixture["root"] / "autonomous-migrations").exists()
+    assert (fixture["legacy_path"] / "transaction.json").read_bytes() == fixture["legacy_bytes"]
+    assert (fixture["packages"] / "org.active/1.0.0/payload.bin").read_bytes() == b"changed"
+
+
+
+def test_retention_exact_expiration_marks_and_collects_expired_photo(tmp_path, monkeypatch):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch)
+    photo = Path(json.loads(fixture["journal"].read_text(encoding="utf-8"))["photo"])
+    recent = retention.plan_photo_retention(fixture["root"], now=86499)
+    assert recent["recent"] == 1
+    assert recent["candidates"] == []
+    due = retention.plan_photo_retention(fixture["root"], now=86500)
+    assert [row["id"] for row in due["candidates"]] == [photo.name]
+
+    result = retention.collect_expired_photos(fixture["root"], now=86500, apply=True)
+    assert result["removed"] == 1
+    assert result["bytes_removed"] > 0
+    assert not photo.exists()
+    record = json.loads(fixture["journal"].read_text(encoding="utf-8"))
+    assert record["photo_expired"] is True
+    saved = json.loads((fixture["root"] / "autonomous-retention" /
+                        f"{photo.name}.json").read_text(encoding="utf-8"))
+    assert saved["state"] == "complete"
+    with pytest.raises(ValueError, match="snapshot_transaction_expired"):
+        autonomous.rollback_autonomous_transaction(
+            fixture["journal"], now=86500, smoke=_autonomous_smoke(fixture),
+            write_launchers=_autonomous_launchers(fixture, []))
+    assert (fixture["packages"] / "org.active/2.0.0/payload.bin").read_bytes() == b"after"
+    assert retention.plan_photo_retention(
+        fixture["root"], now=86500)["already_collected"] == 1
+
+
+def test_retention_protects_active_old_photo_and_preserves_unreferenced_trees(
+        tmp_path, monkeypatch):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch, prepared=True)
+    record = json.loads(fixture["journal"].read_text(encoding="utf-8"))
+    photo = Path(record["photo"])
+    orphan = create_snapshot(
+        fixture["root"] / "snapshots", fixture["old"], fixture["packages"],
+        active_packages=True, enabled_plugins=["fixture.org.active"],
+        managed_packages=fixture["managed"], technical_config=fixture["technical"], now=50)
+    foreign = fixture["root"] / "snapshots/foreign"
+    foreign.mkdir()
+    preserved = foreign / "user-data"
+    preserved.write_bytes(b"preserve")
+
+    plan = retention.plan_photo_retention(fixture["root"], now=86500)
+    assert plan["protected"] == 1
+    assert plan["candidates"] == []
+    result = retention.collect_expired_photos(fixture["root"], now=86500, apply=True)
+    assert result["removed"] == 0
+    assert photo.is_dir()
+    assert orphan.is_dir()
+    assert preserved.read_bytes() == b"preserve"
+    assert "photo_expired" not in json.loads(fixture["journal"].read_text(encoding="utf-8"))
+
+
+def test_retention_collected_final_receipt_needs_no_photo(tmp_path, monkeypatch):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch)
+    calls = []
+    receipt = autonomous.rollback_autonomous_transaction(
+        fixture["journal"], now=101, smoke=_autonomous_smoke(fixture),
+        write_launchers=_autonomous_launchers(fixture, calls))
+    photo = Path(json.loads(fixture["journal"].read_text(encoding="utf-8"))["photo"])
+    result = retention.collect_expired_photos(fixture["root"], now=86500, apply=True)
+    assert result["removed"] == 1
+    assert not photo.exists()
+    before = fixture["journal"].read_bytes()
+    assert autonomous.recover_autonomous_transaction(
+        fixture["journal"], smoke=_autonomous_smoke(fixture),
+        write_launchers=_autonomous_launchers(fixture, calls)) == receipt
+    assert fixture["journal"].read_bytes() == before
+
+
+def test_retention_has_no_generation_floor_and_exact_per_photo_expiration(
+        tmp_path, monkeypatch):
+    from cifereca import updater
+    fixture = _autonomous_fixture(tmp_path, monkeypatch)
+    first = json.loads(fixture["journal"].read_text(encoding="utf-8"))
+    newer = fixture["root"] / "releases/3.0.0-newer"
+    newer.mkdir()
+    _write_core(newer, "3.0.0")
+    second_journal, _ = autonomous.prepare_autonomous_transaction(
+        fixture["root"], fixture["new"], newer, managed_packages=fixture["managed"],
+        enabled_plugins=[], technical_config=fixture["technical"], now=200)
+    autonomous.mark_autonomous_applying(second_journal)
+    updater._replace_symlink(fixture["root"] / "previous", fixture["new"])
+    updater._replace_symlink(fixture["root"] / "current", newer)
+    autonomous.complete_autonomous_transaction(second_journal)
+    second = json.loads(second_journal.read_text(encoding="utf-8"))
+
+    first_result = retention.collect_expired_photos(fixture["root"], now=86500, apply=True)
+    assert first_result["removed"] == 1
+    assert not Path(first["photo"]).exists()
+    assert Path(second["photo"]).is_dir()
+    assert "photo_expired" not in json.loads(second_journal.read_text(encoding="utf-8"))
+    second_result = retention.collect_expired_photos(fixture["root"], now=86600, apply=True)
+    assert second_result["removed"] == 1
+    assert not Path(second["photo"]).exists()
+
+
+def test_retention_refuses_symlink_substitution_without_marking_or_deletion(
+        tmp_path, monkeypatch):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch)
+    record = json.loads(fixture["journal"].read_text(encoding="utf-8"))
+    photo = Path(record["photo"])
+    foreign = fixture["root"] / "foreign-photo"
+    photo.rename(foreign)
+    photo.symlink_to(foreign, target_is_directory=True)
+
+    assert retention.plan_photo_retention(fixture["root"], now=86500)["deferred"] == 1
+    with pytest.raises(ValueError):
+        retention.collect_expired_photos(fixture["root"], now=86500, apply=True)
+    assert photo.is_symlink()
+    assert (foreign / "manifest.json").is_file()
+    assert "photo_expired" not in json.loads(fixture["journal"].read_text(encoding="utf-8"))
+
+
+def test_retention_recovers_after_interruption_before_delete(tmp_path, monkeypatch):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch)
+    record = json.loads(fixture["journal"].read_text(encoding="utf-8"))
+    photo = Path(record["photo"])
+    original = retention.shutil.rmtree
+    def crash(*args, **kwargs):
+        raise SimulatedCrash()
+    crash.avoids_symlink_attacks = True
+    monkeypatch.setattr(retention.shutil, "rmtree", crash)
+    with pytest.raises(SimulatedCrash):
+        retention.collect_expired_photos(fixture["root"], now=86500, apply=True)
+    assert photo.is_dir()
+    assert json.loads(fixture["journal"].read_text(encoding="utf-8"))["photo_expired"] is True
+    saved_path = fixture["root"] / "autonomous-retention" / f"{photo.name}.json"
+    assert json.loads(saved_path.read_text(encoding="utf-8"))["state"] == "planned"
+
+    monkeypatch.setattr(retention.shutil, "rmtree", original)
+    result = retention.collect_expired_photos(fixture["root"], now=86500, apply=True)
+    assert result["removed"] == 1
+    assert not photo.exists()
+    assert json.loads(saved_path.read_text(encoding="utf-8"))["state"] == "complete"
+
+
+
+def test_autonomous_startup_retention_uses_bounded_receipt_and_photo_writer(
+        tmp_path, monkeypatch):
+    from cifereca import updater
+    from cifereca import updater_runtime_use
+    fixture = _autonomous_fixture(tmp_path, monkeypatch)
+    record = json.loads(fixture["journal"].read_text(encoding="utf-8"))
+    photo = Path(record["photo"])
+    autonomous_installer._write_marker(fixture["root"])
+    monkeypatch.setattr(updater_runtime_use, "_SELF_PREFIX", fixture["new"])
+    monkeypatch.setattr(updater_runtime_use, "_SELF_MODULE", fixture["new"] / "module.py")
+
+    result = updater._startup_retention()
+    assert result["removed"] == 1, result
+    assert not photo.exists()
+    receipt = updater._read_retention_attempt(fixture["root"])
+    assert receipt["receipt_status"] == "recorded"
+    assert receipt["trigger"] == "startup"
+    assert updater._startup_retention() == {"status": "not_due"}
+
+
+
+def test_retention_recovers_real_crash_after_delete_before_complete(tmp_path, monkeypatch):
+    fixture = _autonomous_fixture(tmp_path, monkeypatch)
+    record = json.loads(fixture["journal"].read_text(encoding="utf-8"))
+    photo = Path(record["photo"])
+    script = """
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[2])
+import cifereca.updater_autonomous_retention as retention
+original = retention._write_journal
+def crash(path, value, *args, **kwargs):
+    if Path(path).parent.name == "autonomous-retention" and value.get("state") == "complete":
+        os._exit(90)
+    return original(path, value, *args, **kwargs)
+retention._write_journal = crash
+retention.collect_expired_photos(Path(sys.argv[1]), now=86500, apply=True)
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(fixture["root"]),
+         str(Path(__file__).resolve().parents[1] / "src")],
+        text=True, capture_output=True, check=False, timeout=45)
+    assert completed.returncode == 90, completed.stderr
+    assert not photo.exists()
+    saved_path = fixture["root"] / "autonomous-retention" / f"{photo.name}.json"
+    assert json.loads(saved_path.read_text(encoding="utf-8"))["state"] == "planned"
+    assert json.loads(fixture["journal"].read_text(encoding="utf-8"))["photo_expired"] is True
+
+    result = retention.collect_expired_photos(fixture["root"], now=86500, apply=True)
+    assert result["removed"] == 0
+    assert json.loads(saved_path.read_text(encoding="utf-8"))["state"] == "complete"
+    assert retention.plan_photo_retention(
+        fixture["root"], now=86500)["already_collected"] == 1
+
+
+
+def test_autonomous_cli_status_details_verify_and_rollback(tmp_path, monkeypatch, capsys):
+    from cifereca import updater
+    fixture = _installer_fixture(tmp_path, monkeypatch)
+    assert updater.main(["--status", "--json"]) == 0
+    observed = json.loads(capsys.readouterr().out)
+    assert observed["status_schema"] == 3
+    assert observed["authority"] == "autonomous-snapshot/1"
+    assert observed["transaction"]["state"] == "applied"
+    assert observed["rollback_candidate_present"] is True
+    assert observed["release_retention"]["minimum_generations"] == 0
+
+    assert updater.main(["--status", "--details", "--json"]) == 0
+    details = json.loads(capsys.readouterr().out)
+    assert details["transaction"]["packages"]["org.active"]["active"] == "2.0.0"
+    assert len(details["transactions"]) == 1
+
+    assert updater.main([
+        "--status", "--verify", "--json"],
+        _autonomous_runtime=fixture["runtime"]) == 0
+    verified = json.loads(capsys.readouterr().out)
+    assert verified["ok"] is True
+    assert verified["integrity"]["state"] == "match"
+    assert verified["integrity"]["packages_compared"] == 2
+
+    assert updater.main(["--rollback", "--json"]) == 1
+    refused = json.loads(capsys.readouterr().out)
+    assert refused["error"]["message"] == "autonomous_fixture_authority_required"
+    assert updater._symlink_target(fixture["root"] / "current") == fixture["new"]
+
+    assert updater.main([
+        "--rollback", "--json"],
+        _autonomous_authority=autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+        _autonomous_runtime=fixture["runtime"]) == 0
+    rolled_back = json.loads(capsys.readouterr().out)
+    assert rolled_back["authority"] == "autonomous-snapshot/1"
+    assert rolled_back["rollback"]["state"] == "rolled_back"
+    _assert_installer_restored(fixture)
+
+
+def test_autonomous_cli_retention_plan_and_legacy_maintenance_refusal(
+        tmp_path, monkeypatch, capsys):
+    from cifereca import updater
+    fixture = _installer_fixture(tmp_path, monkeypatch)
+    assert updater.main(["--retention-plan", "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["unreferenced"] == "preserved"
+    assert "candidates" in plan and "deferred" in plan
+    assert "other_stores" not in plan
+
+    assert updater.main(["--maintenance-all", "--json"]) == 1
+    refused = json.loads(capsys.readouterr().out)
+    assert refused["error"]["message"] == "autonomous_legacy_maintenance_disabled"
+    assert updater._symlink_target(fixture["root"] / "current") == fixture["new"]
+    assert Path(fixture["result"]["transaction"]).is_file()
+
+
+def test_autonomous_cli_status_reports_collected_photo_without_hashing_payload(
+        tmp_path, monkeypatch, capsys):
+    from cifereca import updater
+    fixture = _installer_fixture(tmp_path, monkeypatch)
+    record = json.loads(fixture["journal"].read_text(encoding="utf-8"))
+    photo = Path(record["photo"])
+    result = retention.collect_expired_photos(
+        fixture["root"], now=record["created_at"] + 86400, apply=True)
+    assert result["removed"] == 1
+    assert not photo.exists()
+
+    assert updater.main(["--status", "--json"]) == 0
+    observed = json.loads(capsys.readouterr().out)
+    assert observed["rollback_expired"] is True
+    assert observed["rollback_candidate_present"] is False
+    assert observed["release_retention"]["already_collected"] == 1
+    assert observed["integrity"] == {"state": "not_requested", "core": "metadata_only"}

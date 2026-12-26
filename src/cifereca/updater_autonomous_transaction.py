@@ -217,7 +217,7 @@ def _read(journal: Path) -> dict:
              "technical_after", "links_after"}
     optional = after | {
         "runtime", "update_failed", "link_temporary", "operation_started_at",
-        "packages_before", "unmanaged_before", "technical_before",
+        "packages_before", "unmanaged_before", "technical_before", "photo_expired",
     }
     if (type(value) is not dict or not base <= set(value)
             or not set(value) <= base | optional
@@ -269,6 +269,8 @@ def _read(journal: Path) -> dict:
                 or not _valid_links(value["links_after"])):
             raise ValueError("snapshot_transaction_journal_invalid")
     if "update_failed" in value and type(value["update_failed"]) is not bool:
+        raise ValueError("snapshot_transaction_journal_invalid")
+    if "photo_expired" in value and type(value["photo_expired"]) is not bool:
         raise ValueError("snapshot_transaction_journal_invalid")
     if "operation_started_at" in value and (
             type(value["operation_started_at"]) not in (int, float)
@@ -665,8 +667,11 @@ def _advance(journal: Path, record: dict, python: Path | None,
              write_launchers: Callable[[Path, Path | None, Path | None], None]) -> dict:
     _validate_paths(journal, record)
     if record["state"] in _FINAL_STATES:
-        _verify_restored(journal, record, python)
+        if record.get("photo_expired") is not True:
+            _verify_restored(journal, record, python)
         return _receipt(record)
+    if record.get("photo_expired") is True:
+        raise ValueError("snapshot_transaction_expired")
     if record["state"] == "restoration_incomplete":
         raise ValueError("snapshot_transaction_restoration_incomplete")
     if record["state"] in _PREPARED_STATES:
@@ -704,6 +709,8 @@ def rollback_autonomous_transaction(
     _validate_paths(journal, record)
     if record["state"] not in {"applied", "update_failed"}:
         raise ValueError("snapshot_transaction_state_changed")
+    if record.get("photo_expired") is True:
+        raise ValueError("snapshot_transaction_expired")
     manifest = validate_snapshot(Path(record["photo"]), python=python)
     if record["state"] == "update_failed" and "operation_started_at" in record:
         stamp = record["operation_started_at"]

@@ -1,8 +1,9 @@
-"""Explicit fixture authority binding for #8771; legacy roots never enter here."""
+"""Explicit fixture authority binding and conservative migration for #8771."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -10,8 +11,12 @@ import tempfile
 from typing import Any
 
 from .paths import config_dir
-from .updater_snapshot import _absolute, _open_directory, _read_json_entry
+from .updater_snapshot import (
+    _absolute, _open_directory, _read_json_entry, create_snapshot,
+    materialize_snapshot, validate_snapshot,
+)
 from .updater_snapshot_transaction import _write_journal
+from .updater_snapshot_runtime import _restored_rows
 from . import updater_autonomous_transaction as transaction
 
 _MARKER = "autonomous-snapshot.json"
@@ -41,8 +46,15 @@ def _marker(root: Path) -> dict | None:
     return value
 
 
+def _write_marker(root: Path) -> None:
+    record = {"schema": 1, "authority": _AUTHORITY, "fixtures": True}
+    try:
+        _write_journal(root / _MARKER, record, exclude=True, limit=4096)
+    except (OSError, ValueError):
+        raise _update_error("autonomous_marker_write_failed") from None
+
+
 def enable_autonomous_fixture(root: Path) -> None:
-    from . import updater
     root = _absolute(root)
     descriptor = _open_directory(root)
     os.close(descriptor)
@@ -54,11 +66,7 @@ def enable_autonomous_fixture(root: Path) -> None:
     if (root / "autonomous-transactions").exists() or \
             (root / "autonomous-transactions").is_symlink():
         raise _update_error("autonomous_transaction_store_exists")
-    record = {"schema": 1, "authority": _AUTHORITY, "fixtures": True}
-    try:
-        _write_journal(root / _MARKER, record, exclude=True, limit=4096)
-    except (OSError, ValueError):
-        raise _update_error("autonomous_marker_write_failed") from None
+    _write_marker(root)
 
 
 def _valid_runtime(runtime: object) -> bool:
@@ -116,9 +124,230 @@ def _recover_interrupted(root: Path, runtime: object) -> list[str]:
 
 
 def _check_legacy_absent(root: Path) -> None:
+    from . import updater
     legacy = root / "transactions"
-    if legacy.exists() or legacy.is_symlink():
+    if not legacy.exists():
+        return
+    if not legacy.is_dir() or legacy.is_symlink():
         raise _update_error("autonomous_legacy_authority_conflict")
+    terminal = {
+        "applied", "rolled_back", "update_failed_restored",
+        "reconciled_degraded", "abandoned_unrecoverable_previous",
+    }
+    for path in legacy.iterdir():
+        try:
+            if not path.is_dir() or path.is_symlink():
+                raise ValueError("unsafe")
+            record = updater._read_transaction(path)
+            if record.get("id") != path.name or record.get("state") not in terminal:
+                raise ValueError("unfinished")
+        except Exception:
+            raise _update_error("autonomous_legacy_authority_conflict") from None
+
+
+def migrate_legacy_fixture(root: Path, *, authority: object | None,
+                           runtime: object | None, now: float | None = None) -> dict:
+    from . import updater
+    root = _absolute(root)
+    if authority is not AUTONOMOUS_FIXTURE_AUTHORITY or not _valid_runtime(runtime):
+        raise _update_error("autonomous_fixture_authority_required")
+    if _marker(root) is not None:
+        raise _update_error("autonomous_marker_exists")
+    descriptor = _open_directory(root)
+    os.close(descriptor)
+    _check_legacy_absent(root)
+    current = updater._symlink_target(root / "current")
+    if current is None or not current.is_dir() or current.is_symlink():
+        raise _update_error("autonomous_migration_requires_working_install")
+    legacy_base = root / "transactions"
+    inventory = []
+    if legacy_base.exists():
+        for path in sorted(legacy_base.iterdir()):
+            record = updater._read_transaction(path)
+            inventory.append({"id": path.name, "state": record["state"]})
+        if len(inventory) > 128:
+            raise _update_error("autonomous_legacy_inventory_limit")
+    managed = transaction.package_restore._package_ids(
+        sorted(updater._release_plugin_manifest(current)))
+    package_root = updater._plugin_packages_root()
+    technical = config_dir(create=False) / "plugins-state.json"
+    python = getattr(runtime, "python", None)
+    legacy_identities = {
+        package_id: updater._package_identity(package_id) for package_id in managed
+    }
+    core_before = transaction._capture_core(current, python)
+    links_before = transaction._capture_links(root)
+    unmanaged_before = transaction._capture_unmanaged(package_root, managed)
+    technical_before = transaction.package_restore.capture_technical_identity(technical)
+    store = root / "snapshots"
+    store.mkdir(mode=0o700, exist_ok=True)
+    photo = create_snapshot(
+        store, current, package_root, now=now, python=python, active_packages=True,
+        enabled_plugins=runtime.enabled_plugins(), managed_packages=managed,
+        technical_config=technical)
+    manifest = validate_snapshot(photo, python=python)
+    if (set(manifest.get("managed_packages", {})) != set(managed)
+            or "qualification" not in manifest):
+        raise _update_error("autonomous_migration_photo_invalid")
+    with tempfile.TemporaryDirectory(prefix="cifereca-autonomous-migration-") as temporary:
+        destination = Path(temporary) / "restored"
+        materialize_snapshot(photo, destination, python=python)
+        _restored_rows(destination / "core", destination / "plugins", manifest, python,
+                       destination / "technical")
+    if (legacy_identities != {
+            package_id: updater._package_identity(package_id) for package_id in managed}
+            or transaction._capture_core(current, python) != core_before
+            or transaction._capture_links(root) != links_before
+            or transaction._digest(transaction._capture_unmanaged(
+                package_root, managed)) != transaction._digest(unmanaged_before)
+            or transaction.package_restore.capture_technical_identity(technical) != technical_before):
+        raise _update_error("autonomous_migration_source_changed")
+    record = {
+        "schema": 1, "id": manifest["id"], "state": "photo_verified",
+        "photo": str(photo), "photo_id": manifest["id"],
+        "created_at": manifest["created_at"], "managed": managed,
+        "legacy_backup": False, "coverage": "active_functional_only",
+        "legacy_transactions": inventory,
+    }
+    journal = root / "autonomous-migrations" / f"{manifest['id']}.json"
+    journal.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if journal.exists() or journal.is_symlink():
+        raise _update_error("autonomous_migration_journal_exists")
+    try:
+        _write_journal(journal, record, exclude=True, limit=65536)
+    except (OSError, ValueError):
+        raise _update_error("autonomous_migration_journal_write_failed") from None
+    _write_marker(root)
+    return {
+        "ok": True, "state": "photo_verified", "snapshot": manifest["id"],
+        "legacy_backup": False, "legacy_history_preserved": True,
+        "legacy_transaction_count": len(inventory),
+    }
+
+
+def status(root: Path, *, details: bool = False, verify: bool = False,
+           python: Path | None = None, now: float | None = None) -> dict[str, Any]:
+    from . import updater
+    from . import updater_autonomous_retention as autonomous_retention
+    root = _absolute(root)
+    stamp = updater.time.time() if now is None else now
+    if (type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp < 0):
+        raise ValueError("autonomous_status_timestamp_invalid")
+    current = updater._symlink_target(root / "current")
+    previous = updater._symlink_target(root / "previous")
+    references = autonomous_retention._references(root)
+    records = [ref for ref in references if ref["kind"] == "transaction"]
+    migrations = [ref for ref in references if ref["kind"] == "migration"]
+    incomplete = [{"id": ref["record"]["id"], "state": ref["record"]["state"]}
+                  for ref in records if ref["active"]]
+    candidates = [ref for ref in records if ref["record"]["state"] == "applied"
+                  and ref["record"]["release"] == str(current)]
+    current_ref = max(candidates, key=lambda ref: (
+        ref["record"]["created_at"], ref["record"]["id"])) if candidates else None
+    current_record = current_ref["record"] if current_ref is not None else None
+    rollback_candidate = False
+    rollback_expired = False
+    packages: dict[str, Any] = {}
+    package_errors = 0
+    differences = 0
+    files_hashed = 0
+    integrity: dict[str, Any] = {"state": "not_requested", "core": "metadata_only"}
+    if current_record is not None:
+        photo = Path(current_record["photo"])
+        expired = (current_record.get("photo_expired") is True or not photo.is_dir()
+                   or stamp - current_record["created_at"] >= 86400)
+        rollback_expired = expired
+        rollback_candidate = not expired
+        if details or verify:
+            for package_id in current_record["managed"]:
+                try:
+                    packages[package_id] = updater._package_observation(
+                        package_id, details=details and not verify)
+                except (OSError, ValueError, updater.UpdateError) as exc:
+                    packages[package_id] = {"error": str(exc)}
+                    package_errors += 1
+        if verify:
+            compared = 0
+            if expired:
+                integrity = {"state": "unavailable", "core": "metadata_only"}
+            else:
+                try:
+                    evidence = transaction._capture_after(current_record, python)
+                    transaction._require_after(current_record, evidence)
+                    for package_id in current_record["managed"]:
+                        identity = evidence["packages"][package_id]
+                        files_hashed += len(identity["files"])
+                        matching = (transaction._digest(identity)
+                                    == current_record["packages_after"][package_id])
+                        compared += 1
+                        differences += int(not matching)
+                        packages[package_id] = dict(identity, comparison=(
+                            "match" if matching else "difference"))
+                    files_hashed += sum(
+                        row.get("kind") == "file"
+                        for row in evidence["core"]["rows"].values()) if evidence["core"] else 0
+                    files_hashed += sum(
+                        row.get("kind") == "file" for row in evidence["unmanaged"].values())
+                    integrity = {
+                        "state": "difference" if differences or package_errors else "match",
+                        "core": "sha256",
+                        "coverage": "current_autonomous_transaction",
+                        "reference": "recorded_after",
+                        "consistency": "unlocked_observation",
+                        "packages_compared": compared,
+                        "packages_different": differences,
+                        "packages_errors": package_errors,
+                        "files_hashed": files_hashed,
+                    }
+                except (OSError, ValueError, updater.UpdateError):
+                    integrity = {"state": "unavailable", "core": "metadata_only"}
+                    package_errors += 1
+    plan = autonomous_retention.plan_photo_retention(
+        root, now=stamp, validate_photos=verify)
+    plan.update({"max_age_hours": 24, "minimum_generations": 0})
+    plan["last_automatic_attempt"] = updater._read_retention_attempt(root)
+    current_summary = None
+    if current_record is not None:
+        current_summary = {
+            "id": current_record["id"], "state": current_record["state"],
+            "snapshot": current_record["photo_id"],
+            "photo_expired": current_record.get("photo_expired") is True,
+            "package_count": len(current_record["managed"]),
+        }
+        if details or verify:
+            current_summary["packages"] = packages
+    transaction_summaries = []
+    if details:
+        transaction_summaries = [{
+            "id": ref["record"]["id"], "state": ref["record"]["state"],
+            "snapshot": ref["record"]["photo_id"],
+            "photo_expired": ref["record"].get("photo_expired") is True,
+        } for ref in records]
+    return {
+        "ok": not package_errors and (not verify or integrity.get("state") == "match"),
+        "status_schema": 3,
+        "authority": "autonomous-snapshot/1",
+        "mode": "verify" if verify else "details" if details else "observed",
+        "integrity": integrity,
+        "install_root": str(root),
+        "current": str(current or "") or None,
+        "previous": str(previous or "") or None,
+        "core_current": updater._core_identity(current),
+        "core_previous": updater._core_identity(previous),
+        "rollback_candidate_present": rollback_candidate,
+        **({"rollback_expired": True} if rollback_expired else {}),
+        "releases": [str(path) for path in updater._releases(root)],
+        "release_retention": plan,
+        "launchers": {name: str(updater.bin_dir() / name)
+                      for name in (*updater.PUBLIC_COMMANDS, updater.PYTHON_COMMAND)},
+        "transaction": current_summary,
+        "transactions": transaction_summaries,
+        "incomplete_transactions": incomplete,
+        "migration_count": len(migrations),
+        "migrations": ([{"id": ref["record"]["id"], "state": ref["record"]["state"],
+                         "photo_expired": ref["record"].get("photo_expired") is True}
+                        for ref in migrations] if details else []),
+    }
 
 
 def _dry_run(source: Path, python: str | None, provenance: dict[str, str] | None) -> dict:
@@ -237,6 +466,17 @@ def install_source(
         if current is None or current.resolve() != release.resolve():
             shutil.rmtree(release, ignore_errors=True)
         raise update_exc
+    try:
+        from . import updater_autonomous_retention as autonomous_retention
+        cleanup_result = updater.step(
+            "cleanup",
+            lambda path: updater._run_retention_attempt(
+                path, trigger="postcommit",
+                operation=lambda: autonomous_retention.collect_expired_photos(
+                    path, apply=True)),
+            root)
+    except Exception:
+        cleanup_result = {"removed": None, "deferred": 1, "reason": "cleanup_failed"}
     result.update({
         "release": str(release),
         "current": str(updater._symlink_target(root / "current") or ""),
@@ -247,7 +487,7 @@ def install_source(
         "desktop_error": smoke.get("desktop_error", ""),
         "backup": None,
         "plugins": plugins_result,
-        "cleanup": {"removed": 0, "deferred": 1, "reason": "autonomous_retention_pending"},
+        "cleanup": cleanup_result,
         "transaction": str(journal),
         "snapshot": record["photo_id"],
     })
@@ -277,7 +517,8 @@ def rollback(root: Path, to: str | None, *, authority: object | None,
         for journal in sorted(base.glob("*/transaction.json")):
             record = transaction._read(journal)
             transaction._validate_paths(journal, record)
-            if record["state"] != "applied" or record["release"] != str(current):
+            if (record["state"] != "applied" or record["release"] != str(current)
+                    or record.get("photo_expired") is True):
                 continue
             target = Path(record["target"])
             if to and target.name != to and not target.name.startswith(f"{to}-"):

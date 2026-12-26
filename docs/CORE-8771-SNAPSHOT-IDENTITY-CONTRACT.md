@@ -71,6 +71,7 @@ Tant que ces preuves ne sont pas disponibles sur fixtures, `install_source` et `
 - Cette autorisation ne s'étend à aucun package non géré, bibliothèque, profil, credential, SQLite ou donnée utilisateur. Une substitution par symlink ou un fichier non répertoire est refusée sans suppression.
 - `_package_identity` reste inchangé. Les identités `before` projetées décrivent uniquement le contenu active-only de la photo ; elles ne sont jamais présentées comme les identités complètes legacy du store source. Les transactions legacy conservent leur autorité jusqu'à une migration explicite.
 - L'utilisateur a choisi un **instantané technique exact de `plugins-state.json`** : octets, mode et présence/absence sont capturés, avec identité après pour détecter toute concurrence. Seule la racine `technical/plugins-state.json` est admise (64 Kio maximum) ; sa restauration utilise un temporaire épinglé et un renommage atomique. Aucun autre fichier de configuration, profil, credential, SQLite ou donnée utilisateur n'est inclus ou restauré. Les clés absentes que `PluginStateStore` complète par défaut restent acceptées ; les clés inconnues et types invalides sont refusés.
+- **Choix PU « Refuser tant que absent »** pour l'installation initiale : tant qu'aucune installation fonctionnelle antérieure ne peut être photographiée, l'installation initiale reste legacy et exige une migration explicite après création d'un état fonctionnel. Aucun rollback vers un état absent n'est promis et aucune suppression initiale n'est autorisée par ce choix.
 
 ## Restauration Core isolée sur fixtures
 
@@ -90,10 +91,22 @@ Le timestamp `operation_started_at` protège toute la reprise active, y compris 
 
 ## Autorité explicite dans les appels Updater
 
-`updater_autonomous_installer.py` ne s'active que sur un root portant le marqueur `autonomous-snapshot.json` **et** sur présentation de l'objet interne `AUTONOMOUS_FIXTURE_AUTHORITY` avec un adaptateur runtime explicite. Un marqueur absent conserve le chemin legacy ; un marqueur présent sans cette autorité refuse l'opération au lieu de réintroduire une seconde autorité. Les reconstructions, backups persistants et updates initiaux sont refusés dans cette version fixture.
+`updater_autonomous_installer.py` ne s'active que sur un root portant le marqueur `autonomous-snapshot.json` **et** sur présentation de l'objet interne `AUTONOMOUS_FIXTURE_AUTHORITY` avec un adaptateur runtime explicite. Un marqueur absent conserve le chemin legacy ; un marqueur présent sans cette autorité refuse l'opération au lieu de réintroduire une seconde autorité. Les reconstructions et backups persistants sont refusés dans cette version fixture. L'update initial suit le choix PU « Refuser tant que absent ».
 
 Les fixtures prouvent `install_source` puis `rollback`, la recréation d'un Core supprimé pendant l'update et la restauration automatique après échec plugin. Le cleanup legacy n'est pas appelé sur un root marqué.
 
 Le journal parent schéma 2 ajoute les empreintes avant des packages, des lignes hors scope et de la configuration technique. Après interruption, `prepared` est terminé en `abandoned_before_activation` seulement si toutes les identités avant et les inodes de liens sont inchangés ; la release stagée reste pour la rétention. Un `applying` dont `current` pointe déjà sur la nouvelle release est capturé en `update_failed` puis restauré. Si `current` n'a pas été activé et que moindre preuve avant diffère, la reprise refuse l'état inconnu. `update_failed` conserve `operation_started_at` et reste protégeable au-delà de 24 h. Les journals schéma 1 appliqués restent utilisables pour un rollback, mais une reprise d'update sans preuves avant schéma 2 est refusée.
 
-La migration conservative, le writer de photos, le CLI/status, la stratégie d'update initial et l'activation productive ne sont pas encore prétendus terminés.
+## Migration conservative et rétention
+
+`migrate_legacy_fixture` refuse toute transaction legacy inachevée ou illisible avant de créer une photo. Il vérifie la photo par validation et matérialisation, compare les identités legacy complètes avant/après sans jamais les assimiler au contenu active-only, puis écrit le journal de migration avant le marqueur. Les historiques terminaux restent présents et leurs octets inchangés ; aucune purge legacy n'est effectuée. Les roots migrés refusent toute reprise legacy ultérieure.
+
+`updater_autonomous_retention.py` évalue uniquement les photos référencées par les journals autonomes ou de migration. Les opérations `prepared`, `applying`, `update_failed`, de rollback ou en échec priment sur l'expiration. La limite est exactement `now - created_at >= 86400`, sans plancher de générations. Le writer est borné à 128 références, 16 photos, 2 Gio et 30 000 entrées par passe ; les orphelins et arbres étrangers ne sont pas balayés. Les références terminales reçoivent `photo_expired` avant suppression, ce qui rend le rollback expiré explicite et préserve la lecture des receipts finaux après collecte.
+
+La suppression exige une photo valide, son inode épinglé et l'absence d'opération active revérifiée sous verrous updater/package/runtime. Un journal de rétention `planned → complete` rend reprise idempotente après interruption, y compris après suppression durable avant le receipt final. Postcommit et startup utilisent ce writer avec le reçu de maintenance borné existant ; ils n'appellent plus le GC legacy sur un root marqué.
+
+## CLI et status
+
+Le status autonome schéma 3 expose autorité, transaction courante, transactions incomplètes, candidat/expiration de rollback, migrations et plan de rétention. `observed` et `details` ne hachent pas les payloads ; `verify` compare explicitement les identités après enregistrées et labelise l'observation non verrouillée. `--retention-inspect` et `--retention-plan` utilisent le plan autonome read-only. Les maintenances et reconstructions legacy sont refusées sur un root marqué.
+
+Les tests CLI passent l'autorité et l'adaptateur runtime uniquement par paramètres internes à `main` sur fixtures. Sans eux, un rollback marqué est refusé. Les installations GitHub/archives avec backup persistant restent refusées ; aucune activation productive n'est ouverte par ce raccord.
