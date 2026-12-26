@@ -422,70 +422,77 @@ def _crosscheck_capture_index(archive: zipfile.ZipFile, names: set[str],
         raise ValueError("capture_archive_invalid")
 
 
+def validate_capture_session_archive(archive: zipfile.ZipFile) -> dict[str, object]:
+    """Validate the already opened ZIP; do not close, reopen or extract it."""
+    try:
+        infos = archive.infolist()
+        names = [item.filename for item in infos]
+        if (not 3 <= len(names) <= 2 * _MAX_EXCHANGES + _MAX_EXCHANGES + 4
+                or len(set(names)) != len(names)
+                or any(item.is_dir() or "\\" in item.filename
+                       or ".." in item.filename.split("/")
+                       or item.filename.startswith("/")
+                       or stat.S_IFMT(item.external_attr >> 16) == stat.S_IFLNK
+                       for item in infos)):
+            raise ValueError("capture_archive_invalid")
+        if not {"manifest.json", "logs/journal.jsonl", "http/index.json",
+                "README.txt"}.issubset(names):
+            raise ValueError("capture_archive_invalid")
+        manifest_info = archive.getinfo("manifest.json")
+        if manifest_info.file_size > 512 * 1024:
+            raise ValueError("capture_archive_invalid")
+        data = archive.read("manifest.json")
+        if len(data) > 512 * 1024:
+            raise ValueError("capture_archive_invalid")
+        manifest = json.loads(data)
+        if (type(manifest) is not dict
+                or manifest.get("format") != _FORMAT
+                or type(manifest.get("members")) is not dict
+                or set(manifest["members"]) != set(names) - {"manifest.json"}):
+            raise ValueError("capture_archive_invalid")
+        total_size = sum(info.file_size for info in infos)
+        if total_size > 128 * 1024 * 1024:
+            raise ValueError("capture_archive_invalid")
+        for info in infos:
+            if info.filename == "manifest.json":
+                continue
+            expected = manifest["members"][info.filename]
+            if (type(expected) is not dict or type(expected.get("bytes")) is not int
+                    or expected["bytes"] != info.file_size
+                    or info.file_size > _MAX_JOURNAL_BYTES
+                    or type(expected.get("sha256")) is not str):
+                raise ValueError("capture_archive_invalid")
+            digest = sha256()
+            with archive.open(info) as raw:
+                while chunk := raw.read(1024 * 1024):
+                    digest.update(chunk)
+            if digest.hexdigest() != expected["sha256"]:
+                raise ValueError("capture_archive_invalid")
+        _crosscheck_capture_index(archive, set(names), manifest)
+        # The CLI renders coverage in both JSON and plain text. A ZIP
+        # reconstructed with fresh SHA values is not a trusted source
+        # of text for terminal output; allow only the emitted enum.
+        coverage = manifest.get("coverage")
+        if type(coverage) is not str or coverage not in (
+            "partial", "instrumented_only",
+        ):
+            raise ValueError("capture_archive_invalid")
+        return {"format": _FORMAT, "status": "valid",
+                "coverage": coverage, "members": len(names)}
+    except (OSError, zipfile.BadZipFile, json.JSONDecodeError, EOFError,
+            RuntimeError, KeyError, TypeError) as exc:
+        raise ValueError("capture_archive_invalid") from exc
+
+
 def validate_capture_session(path: Path) -> dict[str, object]:
     """Bounded, read-only hash/structure check. Never extract or upload data."""
     try:
         if path.is_symlink() or not path.is_file():
             raise ValueError("capture_archive_invalid")
         with zipfile.ZipFile(path) as archive:
-            infos = archive.infolist()
-            names = [item.filename for item in infos]
-            if (not 3 <= len(names) <= 2 * _MAX_EXCHANGES + _MAX_EXCHANGES + 4
-                    or len(set(names)) != len(names)
-                    or any(item.is_dir() or "\\" in item.filename
-                           or ".." in item.filename.split("/")
-                           or item.filename.startswith("/")
-                           or stat.S_IFMT(item.external_attr >> 16) == stat.S_IFLNK
-                           for item in infos)):
-                raise ValueError("capture_archive_invalid")
-            if not {"manifest.json", "logs/journal.jsonl", "http/index.json",
-                    "README.txt"}.issubset(names):
-                raise ValueError("capture_archive_invalid")
-            manifest_info = archive.getinfo("manifest.json")
-            if manifest_info.file_size > 512 * 1024:
-                raise ValueError("capture_archive_invalid")
-            data = archive.read("manifest.json")
-            if len(data) > 512 * 1024:
-                raise ValueError("capture_archive_invalid")
-            manifest = json.loads(data)
-            if (type(manifest) is not dict
-                    or manifest.get("format") != _FORMAT
-                    or type(manifest.get("members")) is not dict
-                    or set(manifest["members"]) != set(names) - {"manifest.json"}):
-                raise ValueError("capture_archive_invalid")
-            total_size = sum(info.file_size for info in infos)
-            if total_size > 128 * 1024 * 1024:
-                raise ValueError("capture_archive_invalid")
-            for info in infos:
-                if info.filename == "manifest.json":
-                    continue
-                expected = manifest["members"][info.filename]
-                if (type(expected) is not dict or type(expected.get("bytes")) is not int
-                        or expected["bytes"] != info.file_size
-                        or info.file_size > _MAX_JOURNAL_BYTES
-                        or type(expected.get("sha256")) is not str):
-                    raise ValueError("capture_archive_invalid")
-                digest = sha256()
-                with archive.open(info) as raw:
-                    while chunk := raw.read(1024 * 1024):
-                        digest.update(chunk)
-                if digest.hexdigest() != expected["sha256"]:
-                    raise ValueError("capture_archive_invalid")
-            _crosscheck_capture_index(archive, set(names), manifest)
-            # The CLI renders coverage in both JSON and plain text. A ZIP
-            # reconstructed with fresh SHA values is not a trusted source
-            # of text for terminal output; allow only the emitted enum.
-            coverage = manifest.get("coverage")
-            if type(coverage) is not str or coverage not in (
-                "partial", "instrumented_only",
-            ):
-                raise ValueError("capture_archive_invalid")
-            return {"format": _FORMAT, "status": "valid",
-                    "coverage": coverage, "members": len(names)}
-    except (OSError, zipfile.BadZipFile, json.JSONDecodeError, EOFError,
-            RuntimeError, KeyError, TypeError) as exc:
+            return validate_capture_session_archive(archive)
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
         raise ValueError("capture_archive_invalid") from exc
-
 
 
 def main(argv: list[str] | None = None) -> int:

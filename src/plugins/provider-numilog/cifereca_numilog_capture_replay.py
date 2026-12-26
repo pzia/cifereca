@@ -114,6 +114,37 @@ def _bounded_decode(raw, coding):
     return None
 
 
+def _capture_root(archive):
+    """Keep legacy limits; larger GUI captures require canonical validation."""
+    infos = archive.infolist()
+    # Absolute ceiling before scanning member names. Only the canonical GUI
+    # format may contain three members per exchange and four fixed members.
+    if len(infos) > 3004:
+        raise ValueError("oversized_trace_member_inventory")
+    names = [info.filename for info in infos]
+    if len(names) != len(set(names)):
+        raise ValueError("ambiguous_trace_members")
+    roots = [root for root in ("http/", "") if root + "index.json" in names]
+    if len(roots) != 1:
+        raise ValueError("ambiguous_trace_index")
+    root = roots[0]
+    if root == "http/" and ("manifest.json" in names or "logs/journal.jsonl" in names):
+        try:
+            from cifereca.plugin_api.capture_session_zip import validate_capture_session_archive
+        except ModuleNotFoundError as exc:
+            if exc.name != "cifereca.plugin_api.capture_session_zip":
+                raise ValueError("capture_validator_unavailable") from exc
+            # An older installed Core retains the previous reader's ceiling.
+        except ImportError as exc:
+            raise ValueError("capture_validator_unavailable") from exc
+        else:
+            validate_capture_session_archive(archive)
+            return root
+    if len(infos) > 2001:
+        raise ValueError("oversized_trace_member_inventory")
+    return root
+
+
 def analyse_capture(path):
     """Return only closed counts. Never return capture coordinates or text."""
     counts = Counter()
@@ -122,23 +153,7 @@ def analyse_capture(path):
     observed_intervals = defaultdict(list)
     try:
         with ZipFile(path) as archive:
-            # ZIP permits duplicate member names, while getinfo() silently
-            # selects only the final one. A replay must never certify counts
-            # from an ambiguous index or body chosen by archive ordering.
-            # A capture is bounded to 1000 exchanges; even with separate
-            # request and response bodies it needs at most 2001 members.
-            # Reject oversized ZIP directories before indexing their names.
-            if len(archive.infolist()) > 2001:
-                raise ValueError("oversized_trace_member_inventory")
-            names = archive.namelist()
-            if len(names) != len(set(names)):
-                raise ValueError("ambiguous_trace_members")
-            # Accept the historic recorder shape and the common vault's
-            # targeted HTTP archive, never both in the same container.
-            roots = [root for root in ("http/", "") if root + "index.json" in names]
-            if len(roots) != 1:
-                raise ValueError("ambiguous_trace_index")
-            root = roots[0]
+            root = _capture_root(archive)
             index = archive.getinfo(root + "index.json")
             if index.file_size > _MAX_INDEX:
                 raise ValueError("invalid_trace_index")

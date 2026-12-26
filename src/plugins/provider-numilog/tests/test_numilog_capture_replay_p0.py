@@ -307,3 +307,96 @@ def test_common_vault_targeted_archive_uses_existing_parser(tmp_path, monkeypatc
     snapshot["session_ref"] = "wrong-operation"
     path.write_bytes(http_trace.build_http_trace_zip(snapshot))
     assert analyse_capture(path) == {"status": "invalid_capture"}
+
+
+def _combined_capture(tmp_path, count):
+    from cifereca.core.capture_session_export import export_capture_session
+    entries = []
+    for index in range(count):
+        raw = HTML if index == 0 else b"<html>synthetic</html>"
+        row = _entry("a", raw, producer="provider.numilog.public" if index == 0 else "synthetic")
+        row["exchange_ref"] = f"{index:032x}"
+        row.pop("_raw")
+        row["request_body"] = {"state": "complete", "representation": "transport_bytes",
+                               "observed_bytes": 0, "data": b""}
+        row["response_body"] = {"state": "complete", "representation": "transport_bytes",
+                                "observed_bytes": len(raw), "data": raw}
+        row["outcome"] = "complete"
+        entries.append(row)
+    journal = {
+        "format": "cifereca-capture-session-journal", "raw": b"synthetic\n",
+        "coverage": "complete", "session_ref": "c" * 32, "process_id": 1,
+        "started_at_utc": "2026-11-20T21:34:00+00:00",
+        "finished_at_utc": "2026-11-20T21:35:00+00:00",
+        "record_count": 1, "omitted_records": 0,
+    }
+    snapshot = {
+        "schema": "cifereca.http-trace/1", "session_ref": "d" * 32,
+        "omitted_exchanges": 0, "exchanges": entries,
+    }
+    return export_capture_session(tmp_path, journal=journal,
+                                  http_snapshot=snapshot, app_exit_code=0)
+
+
+@pytest.mark.parametrize("count", [0, 1, 666, 1000])
+def test_gui_producer_archive_replays_with_canonical_member_budget(tmp_path, count):
+    from cifereca.core.capture_session_export import validate_capture_session
+    path = _combined_capture(tmp_path, count)
+    verdict = validate_capture_session(path)
+    assert verdict["status"] == "valid"
+    assert verdict["members"] == 3 * count + 4
+    report = analyse_capture(path)
+    assert report["status"] == "reviewed"
+    assert report["counts"].get("exchanges", 0) == count
+    assert report["counts"].get("parser_qualified", 0) == int(count > 0)
+
+
+@pytest.mark.parametrize("damage", ["body", "orphan", "traversal", "manifest", "oversize", "ambiguous"])
+def test_gui_archive_invalid_does_not_fall_back_to_legacy(tmp_path, damage):
+    path = _combined_capture(tmp_path, 1)
+    with ZipFile(path) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    if damage == "body":
+        members["http/bodies/" + "0" * 32 + "-response.bin"] = b"changed"
+    elif damage == "orphan":
+        members["html/" + "b" * 32 + ".html"] = b"orphan"
+    elif damage == "traversal":
+        members["../private"] = b""
+    elif damage == "manifest":
+        del members["manifest.json"]
+    elif damage == "oversize":
+        for index in range(3000):
+            members[f"extra/{index}"] = b""
+    else:
+        members["index.json"] = members["http/index.json"]
+    with ZipFile(path, "w") as archive:
+        for name, body in members.items():
+            archive.writestr(name, body)
+    assert analyse_capture(path) == {"status": "invalid_capture"}
+
+
+def test_older_core_preserves_legacy_member_limit(tmp_path, monkeypatch):
+    import builtins
+    small = _combined_capture(tmp_path, 1)
+    large = _combined_capture(tmp_path, 666)
+    original_import = builtins.__import__
+
+    def old_core(name, *args, **kwargs):
+        if name == "cifereca.plugin_api.capture_session_zip":
+            raise ModuleNotFoundError("optional API absent", name=name)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", old_core)
+    assert analyse_capture(small)["counts"]["parser_qualified"] == 1
+    assert analyse_capture(large) == {"status": "invalid_capture"}
+
+
+def test_missing_brotli_decoder_is_a_closed_refusal(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "brotli", None)
+    report = analyse_capture(_archive(tmp_path / "br-unavailable.zip", [
+        _entry("a", b"synthetic", coding="br"),
+    ]))
+    assert report["status"] == "reviewed"
+    assert report["reasons"] == {"encoding_unavailable_or_invalid": 1}
+    assert report["counts"].get("parser_qualified", 0) == 0
