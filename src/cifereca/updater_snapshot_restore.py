@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from .updater_snapshot import (
     _absolute, _Budget, _inventory, _open_directory, _open_file, _read_json_entry,
-    _rename_noreplace, _safe_component, _technical_config_row, _write_all,
+    _rename_noreplace, _safe_component, _technical_config_state, _write_all,
     materialize_snapshot, validate_snapshot,
 )
 from .updater_snapshot_runtime import _restored_rows
@@ -76,13 +76,10 @@ def capture_managed_identities(package_root: Path, managed_packages: Iterable[st
 
 def _technical_identity(path: Path) -> dict:
     path = _absolute(path)
-    try:
-        info = os.stat(path, follow_symlinks=False)
-    except FileNotFoundError:
+    row = _technical_config_state(path)
+    if row is None:
         return {"exists": False, "row": None}
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("snapshot_restore_technical_invalid")
-    return {"exists": True, "row": _technical_config_row(path)}
+    return {"exists": True, "row": row}
 
 
 def capture_technical_identity(path: Path) -> dict:

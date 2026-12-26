@@ -82,4 +82,10 @@ Le journal schéma 2 accepte aussi une identité après explicitement absente : 
 
 La preuve technique `technical_config: {"exists": false}` représente l’absence initiale sans créer de répertoire. Si le fichier est apparu après la mise à jour, sa suppression est publiée par renommage vers le temporaire épinglé du journal, puis le temporaire est supprimé après vérification. Le smoke peut contrôler le fichier live `plugins-state.json` directement, sans inventorier ni modifier les autres fichiers du répertoire de configuration.
 
-Cette preuve reste sans appel dans `install_source` ou `rollback`, sans restauration simultanée des liens Core/packages/configuration et sans migration legacy. Elle ne constitue pas encore le rollback fonctionnel complet.
+## Transaction parente sur fixtures
+
+`updater_autonomous_transaction.py` coordonne une photo préparée avant activation, les identités compactes après mise à jour et les états `rolling_back → core_restoring → packages_restoring → links_restoring → smoke_pending`. Il délègue les mutations Core et packages/configuration à leurs moteurs existants, sans créer une seconde autorité de copie. Les empreintes couvrent le Core, chaque package géré, les lignes hors scope et les liens ; toute dérive est refusée avant mutation puis revérifiée entre les étapes et après le smoke.
+
+Le timestamp `operation_started_at` protège toute la reprise active, y compris si le journal Core enfant n'existe pas encore. Les packages non gérés sont comparés par empreinte et conservés dans leur état après mise à jour, pas restaurés dans leur état avant. Le writer de launchers est rejoué de façon idempotente après interruption. Les états finaux vérifient à nouveau toutes les preuves sans réécrire le journal.
+
+Cette transaction n'est encore appelée ni par `install_source` ni par `rollback` : le marqueur d'autorité, la récupération des updates interrompus, la migration legacy, la rétention et l'activation productive restent à faire.
