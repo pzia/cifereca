@@ -278,6 +278,24 @@ def _write_package(root, package_id, versions, *, active, previous=None):
         json.dumps({"active": active, "previous": previous}), encoding="utf-8")
 
 
+def _write_core(core, version="1.0.0"):
+    (core / "pyproject.toml").write_text(
+        '[project]\nname = "cifereca"\nversion = "' + version + '"\n'
+        'requires-python = ">=3.11"\n\n[project.scripts]\n'
+        'cifereca = "cifereca.__main__:main"\n'
+        'cifereca-cli = "cifereca.cli:main"\n'
+        'cifereca-update = "cifereca.updater:main"\n',
+        encoding="utf-8")
+    (core / "VERSION").write_text(version + "\n", encoding="utf-8")
+
+
+def _set_requires(packages, package_id, version, *requires):
+    path = packages / package_id / version / "cifereca-plugin.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["plugins"][0]["requires"] = list(requires)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
 def test_active_package_projection_is_autonomous_and_excludes_history(package_trees, tmp_path):
     store, core, packages = package_trees
     _write_package(packages, "org.active", {"1.0.0": b"old", "2.0.0": b"current"},
@@ -483,3 +501,154 @@ def test_duplicate_active_pointer_keys_are_refused(package_trees):
     with pytest.raises(ValueError, match="snapshot_package_pointer_invalid"):
         create_snapshot(store, core, packages, active_packages=True)
     assert list(store.iterdir()) == []
+
+
+def test_static_qualification_binds_core_graph_and_survives_source_loss(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core, "1.2.3")
+    _write_package(packages, "org.dep", {"1.0.0": b"dependency"}, active="1.0.0")
+    _write_package(packages, "org.active", {"1.0.0": b"old", "2.0.0": b"current"},
+                   active="2.0.0", previous="1.0.0")
+    _set_requires(packages, "org.active", "2.0.0", "fixture.org.dep")
+    (packages / "org.active/2.0.0/fixture_plugin.py").write_text(
+        'raise RuntimeError("entrypoint must not be imported")\n', encoding="utf-8")
+    enabled = ["fixture.org.active", "fixture.org.dep"]
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=enabled, now=100)
+    evidence = validate_snapshot(photo)["qualification"]
+    assert evidence["core"] == {"name": "cifereca", "version": "1.2.3"}
+    assert evidence["runtime"] == "unverified"
+    assert evidence["order"] == ["fixture.org.dep", "fixture.org.active"]
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+    assert (destination / "plugins/org.active/2.0.0/payload.bin").read_bytes() == b"current"
+
+
+def test_static_qualification_refuses_disabled_dependency(package_trees):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.dep", {"1.0.0": b"dependency"}, active="1.0.0")
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    _set_requires(packages, "org.active", "1.0.0", "fixture.org.dep")
+    with pytest.raises(ValueError, match="snapshot_dependency_disabled"):
+        create_snapshot(store, core, packages, active_packages=True,
+                        enabled_plugins=["fixture.org.active"])
+    assert list(store.iterdir()) == []
+
+
+def test_static_qualification_refuses_incompatible_plugin_api(package_trees):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    path = packages / "org.active/1.0.0/cifereca-plugin.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["package"]["plugin_api"] = ">=99,<100"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_plugin_qualification_failed"):
+        create_snapshot(store, core, packages, active_packages=True,
+                        enabled_plugins=["fixture.org.active"])
+    assert list(store.iterdir()) == []
+
+
+def test_static_qualification_namespaces_only_enabled_packages(package_trees):
+    store, core, packages = package_trees
+    _write_core(core)
+    for package_id in ("org.a", "org.b"):
+        _write_package(packages, package_id, {"1.0.0": b"current"}, active="1.0.0")
+        (packages / package_id / "1.0.0/shared.py").write_text("VALUE = 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_namespace_conflict"):
+        create_snapshot(store, core, packages, active_packages=True,
+                        enabled_plugins=["fixture.org.a", "fixture.org.b"])
+    assert list(store.iterdir()) == []
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.a"])
+    assert validate_snapshot(photo)["qualification"]["enabled"] == ["fixture.org.a"]
+
+
+def test_static_qualification_refuses_invalid_core_metadata(package_trees):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    with pytest.raises(ValueError, match="snapshot_core_qualification_failed"):
+        create_snapshot(store, core, packages, active_packages=True,
+                        enabled_plugins=["fixture.org.active"])
+    assert list(store.iterdir()) == []
+
+
+def test_static_qualification_evidence_tampering_is_refused(package_trees):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.active"])
+    path = photo / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["qualification"]["core"]["version"] = "9.0.0"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_qualification_mismatch"):
+        validate_snapshot(photo)
+
+
+def test_static_qualification_requires_active_projection(trees):
+    store, core, plugins = trees
+    with pytest.raises(ValueError, match="snapshot_qualification_requires_active_packages"):
+        create_snapshot(store, core, plugins, enabled_plugins=[])
+    assert list(store.iterdir()) == []
+
+
+def test_static_qualification_allows_empty_enabled_core_only(package_trees):
+    store, core, packages = package_trees
+    _write_core(core)
+    photo = create_snapshot(store, core, packages, active_packages=True, enabled_plugins=[])
+    evidence = validate_snapshot(photo)["qualification"]
+    assert evidence["enabled"] == []
+    assert evidence["packages"] == {}
+    assert evidence["order"] == []
+    assert evidence["runtime"] == "unverified"
+
+
+def test_static_qualification_refuses_dependency_cycle(package_trees):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.a", {"1.0.0": b"a"}, active="1.0.0")
+    _write_package(packages, "org.b", {"1.0.0": b"b"}, active="1.0.0")
+    _set_requires(packages, "org.a", "1.0.0", "fixture.org.b")
+    _set_requires(packages, "org.b", "1.0.0", "fixture.org.a")
+    with pytest.raises(ValueError, match="snapshot_dependency_cycle"):
+        create_snapshot(store, core, packages, active_packages=True,
+                        enabled_plugins=["fixture.org.a", "fixture.org.b"])
+    assert list(store.iterdir()) == []
+
+
+def test_static_qualification_refuses_only_enabled_conflicts(package_trees):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.a", {"1.0.0": b"a"}, active="1.0.0")
+    _write_package(packages, "org.b", {"1.0.0": b"b"}, active="1.0.0")
+    path = packages / "org.a/1.0.0/cifereca-plugin.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["plugins"][0]["conflicts"] = ["fixture.org.b"]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="snapshot_plugin_conflict"):
+        create_snapshot(store, core, packages, active_packages=True,
+                        enabled_plugins=["fixture.org.a", "fixture.org.b"])
+    assert list(store.iterdir()) == []
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.a"])
+    assert validate_snapshot(photo)["qualification"]["enabled"] == ["fixture.org.a"]
+
+
+def test_static_qualification_does_not_mutate_source_files(package_trees):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+
+    def contents(root):
+        return {path.relative_to(root).as_posix(): path.read_bytes()
+                for path in root.rglob("*") if path.is_file()}
+
+    before = (contents(core), contents(packages))
+    create_snapshot(store, core, packages, active_packages=True,
+                    enabled_plugins=["fixture.org.active"])
+    assert (contents(core), contents(packages)) == before

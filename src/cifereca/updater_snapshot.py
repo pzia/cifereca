@@ -11,6 +11,7 @@ Activation and restoration at the original path remain cutover requirements.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import contextmanager, ExitStack
 import hashlib
 import json
@@ -702,7 +703,8 @@ def _validate_active_packages(metadata, rows) -> None:
 
 
 def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None = None,
-                    python: Path | None = None, active_packages: bool = False) -> Path:
+                    python: Path | None = None, active_packages: bool = False,
+                    enabled_plugins: Iterable[str] | None = None) -> Path:
     """Publish a verified standalone envelope under an existing private store."""
     store, core, plugins = (_absolute(p) for p in (store, core, plugins))
     for path in (store, core, plugins):
@@ -716,6 +718,8 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
         raise ValueError("snapshot_invalid_timestamp")
     if type(active_packages) is not bool:
         raise ValueError("snapshot_invalid_projection")
+    if enabled_plugins is not None and not active_packages:
+        raise ValueError("snapshot_qualification_requires_active_packages")
     budget = _Budget()
     trees = {"core": _inventory(core, core=True, python=python, budget=budget)}
     projection_metadata = None
@@ -745,27 +749,35 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
         if _inventory(stage / "core", core=True, python=python,
                       budget=copied_budget) != trees["core"]:
             raise ValueError("snapshot_integrity_failed")
+        if active_packages:
+            if _inventory(stage / "plugins", budget=copied_budget) != trees["plugins"]:
+                raise ValueError("snapshot_integrity_failed")
+        elif _inventory(stage / "plugins", python=python,
+                        budget=copied_budget) != trees["plugins"]:
+            raise ValueError("snapshot_integrity_failed")
+        qualification = None
+        if enabled_plugins is not None:
+            from .updater_snapshot_qualification import _qualify_with_plan
+            qualification = _qualify_with_plan(
+                core, plugins, enabled_plugins,
+                (trees["plugins"], projection_metadata, copies))
         if _inventory(core, core=True, python=python,
                       budget=source_budget) != trees["core"]:
             raise ValueError("snapshot_source_changed")
         if active_packages:
-            if _inventory(stage / "plugins", budget=copied_budget) != trees["plugins"]:
-                raise ValueError("snapshot_integrity_failed")
             current_rows, current_metadata, _ = _active_package_projection(plugins, source_budget)
             if current_rows != trees["plugins"] or current_metadata != projection_metadata:
                 raise ValueError("snapshot_source_changed")
             _validate_active_packages(projection_metadata, trees["plugins"])
-        else:
-            if _inventory(stage / "plugins", python=python,
-                          budget=copied_budget) != trees["plugins"]:
-                raise ValueError("snapshot_integrity_failed")
-            if _inventory(plugins, python=python,
-                          budget=source_budget) != trees["plugins"]:
-                raise ValueError("snapshot_source_changed")
+        elif _inventory(plugins, python=python,
+                        budget=source_budget) != trees["plugins"]:
+            raise ValueError("snapshot_source_changed")
         manifest = {"schema": SCHEMA, "id": identifier, "created_at": stamp,
                     "trees": trees}
         if active_packages:
             manifest["active_packages"] = projection_metadata
+        if qualification is not None:
+            manifest["qualification"] = qualification
         payload = json.dumps(manifest, sort_keys=True, separators=(",", ":"),
                              allow_nan=False).encode("utf-8")
         _write_manifest(stage, payload)
@@ -796,8 +808,15 @@ def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
     snapshot = _absolute(snapshot)
     manifest, names = _read_manifest(snapshot)
     base_keys = {"schema", "id", "created_at", "trees"}
+    key_sets = (
+        base_keys,
+        base_keys | {"active_packages"},
+        base_keys | {"qualification"},
+        base_keys | {"active_packages", "qualification"},
+    )
     if (type(manifest) is not dict
-            or set(manifest) not in (base_keys, base_keys | {"active_packages"})
+            or set(manifest) not in key_sets
+            or ("qualification" in manifest and "active_packages" not in manifest)
             or type(manifest["schema"]) is not int or manifest["schema"] != SCHEMA
             or manifest["id"] != snapshot.name
             or len(snapshot.name) != 32
@@ -815,6 +834,15 @@ def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
             raise ValueError("snapshot_integrity_failed")
     if "active_packages" in manifest:
         _validate_active_packages(manifest["active_packages"], manifest["trees"]["plugins"])
+    if "qualification" in manifest:
+        evidence = manifest["qualification"]
+        if not isinstance(evidence, dict) or type(evidence.get("enabled")) is not list:
+            raise ValueError("snapshot_qualification_mismatch")
+        from .updater_snapshot_qualification import qualify_active_installation
+        fresh = qualify_active_installation(
+            snapshot / "core", snapshot / "plugins", enabled=evidence["enabled"])
+        if fresh != evidence:
+            raise ValueError("snapshot_qualification_mismatch")
     return manifest
 
 
