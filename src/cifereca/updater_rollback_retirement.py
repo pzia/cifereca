@@ -268,7 +268,13 @@ def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: fl
         with (package_mutation_lease(packages) if apply else nullcontext()):
             core = inspect_core_transaction_history(root, now=now, strict_24h=True)
             plan = core.get("plan")
-            if type(plan) is not dict or set(core["blockers"]) - _ALLOWED:
+            # A receipt can break a circular historical-reference blockage.
+            # Only known missing edges are tolerated here, never structural
+            # inventory failures. Physical GC still requires its full gate.
+            edge_blockers = {"incomplete_reference_graph",
+                             "unresolved_transaction_reference",
+                             "missing_transaction_snapshot"}
+            if type(plan) is not dict or set(core["blockers"]) - (_ALLOWED | edge_blockers):
                 raise ValueError("rollback_dependency_expiry_core_unqualified")
             protected = updater._symlink_target(root / "current")
             releases = root / "releases"
@@ -284,30 +290,33 @@ def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: fl
                         continue
                     if owned and stamp is not None and now - stamp >= WINDOW_SECONDS:
                         old_core[release] = stamp
-            plugin = inspect_plugin_version_history(packages, now=now, strict_24h=True)
-            if set(plugin["blockers"]) - {
-                "cross_store_references_unqualified", "inventory_only_no_gc_implementation",
-                "plugin_version_ownership_unqualified",
-            }:
-                raise ValueError("rollback_dependency_expiry_plugin_unqualified")
-            cross = inspect_transaction_plugin_references(
-                root, plugin["plan"], core_transaction_plan=plan, strict_24h=True)
-            if cross.get("retention_edges_qualified") is not True:
-                raise ValueError("rollback_dependency_expiry_references_unqualified")
-            candidates = {row["object_id"] for row in plugin["plan"]["objects"]
-                          if row["decision"] == "candidate" and not row["reasons"]}
             old_plugins = {}
-            if packages.is_dir():
-                for package in packages.iterdir():
-                    for version in package.iterdir():
-                        identity = plugin_identity("plugin_version", package.name + "\0" + version.name)
-                        if identity not in candidates:
-                            continue
-                        stamp = _installed_at(_read_json_nofollow(
-                            version / ".cifereca-install.json").get("installed_at"))
-                        if stamp is None or now - stamp < WINDOW_SECONDS:
-                            raise ValueError("rollback_dependency_expiry_evidence_changed")
-                        old_plugins[identity] = stamp
+            # With unresolved Core edges, use only independently attested
+            # inactive Core dependencies; do not infer plugin eligibility.
+            if not (set(core["blockers"]) & edge_blockers):
+                plugin = inspect_plugin_version_history(packages, now=now, strict_24h=True)
+                if set(plugin["blockers"]) - {
+                    "cross_store_references_unqualified", "inventory_only_no_gc_implementation",
+                    "plugin_version_ownership_unqualified",
+                }:
+                    raise ValueError("rollback_dependency_expiry_plugin_unqualified")
+                cross = inspect_transaction_plugin_references(
+                    root, plugin["plan"], core_transaction_plan=plan, strict_24h=True)
+                if cross.get("retention_edges_qualified") is not True:
+                    raise ValueError("rollback_dependency_expiry_references_unqualified")
+                candidates = {row["object_id"] for row in plugin["plan"]["objects"]
+                              if row["decision"] == "candidate" and not row["reasons"]}
+                if packages.is_dir():
+                    for package in packages.iterdir():
+                        for version in package.iterdir():
+                            identity = plugin_identity("plugin_version", package.name + "\0" + version.name)
+                            if identity not in candidates:
+                                continue
+                            stamp = _installed_at(_read_json_nofollow(
+                                version / ".cifereca-install.json").get("installed_at"))
+                            if stamp is None or now - stamp < WINDOW_SECONDS:
+                                raise ValueError("rollback_dependency_expiry_evidence_changed")
+                            old_plugins[identity] = stamp
             # Validate the complete set of ordinary terminal journals before
             # writing any receipt. Incomplete operations remain untouched.
             pending = []
@@ -332,6 +341,7 @@ def expire_terminal_rollback_dependencies(root: Path, packages: Path, *, now: fl
                 if (not owned or installed is None or pointer is None
                         or pointer["schema"] != 1 or pointer["id"] != folder.name):
                     continue
+                _version_refs(tx)  # validate witness shape even on Core-only bootstrap
                 dates = [old_core[path] for key in ("before_current", "before_previous", "after")
                          if (path := updater._path_from_identity(tx["core"].get(key))) in old_core]
                 dates.extend(old_plugins[identity] for identity in _version_refs(tx) & old_plugins.keys())
