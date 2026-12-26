@@ -1246,3 +1246,119 @@ def test_recovery_preserves_stage_ambiguity_after_durable_rename(
 
     assert preserved.read_bytes() == b"preserve"
     assert (destination / "plugins/org.active/1.0.0/payload.bin").read_bytes() == b"current"
+
+
+def test_managed_projection_preserves_pointers_without_inactive_payloads(
+        package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"old", "2.0.0": b"current"},
+                   active="2.0.0", previous="1.0.0")
+    _write_package(packages, "org.inactive", {"9.0.0": b"inactive"},
+                   active=None, previous="9.0.0")
+    _write_package(packages, "org.unmanaged", {"8.0.0": b"unmanaged"}, active=None)
+    photo = create_snapshot(
+        store, core, packages, active_packages=True,
+        enabled_plugins=["fixture.org.active"],
+        managed_packages=["org.active", "org.inactive", "org.absent"])
+
+    manifest = validate_snapshot(photo)
+    assert manifest["managed_packages"] == {
+        "org.active": {
+            "present": True,
+            "pointer_sha256": manifest["active_packages"]["org.active"]["pointer_sha256"],
+            "active": "2.0.0",
+        },
+        "org.inactive": {
+            "present": True,
+            "pointer_sha256": manifest["trees"]["plugins"]["org.inactive/current.json"]["sha256"],
+            "active": None,
+        },
+        "org.absent": {"present": False, "pointer_sha256": None, "active": None},
+    }
+    assert (photo / "plugins/org.inactive/current.json").is_file()
+    assert not (photo / "plugins/org.inactive/9.0.0").exists()
+    assert not (photo / "plugins/org.active/1.0.0").exists()
+    assert not (photo / "plugins/org.unmanaged").exists()
+    assert not (photo / "plugins/org.absent").exists()
+
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    assert validate_snapshot(photo)["qualification"]["runtime"] == "unverified"
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+    assert json.loads((destination / "plugins/org.inactive/current.json").read_text()) == {
+        "active": None, "previous": "9.0.0",
+    }
+    assert not (destination / "plugins/org.inactive/9.0.0").exists()
+    assert (destination / "plugins/org.active/2.0.0/payload.bin").read_bytes() == b"current"
+
+
+def test_managed_projection_metadata_tampering_is_refused(package_trees):
+    store, core, packages = package_trees
+    _write_package(packages, "org.inactive", {"9.0.0": b"inactive"}, active=None)
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            managed_packages=["org.inactive", "org.absent"])
+    path = photo / "manifest.json"
+    original = path.read_bytes()
+    mutations = (
+        ("org.inactive", "active", "9.0.0"),
+        ("org.inactive", "pointer_sha256", "0" * 64),
+        ("org.absent", "present", True),
+    )
+    for package_id, key, value in mutations:
+        manifest = json.loads(original)
+        manifest["managed_packages"][package_id][key] = value
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(ValueError, match="snapshot_manifest_invalid"):
+            validate_snapshot(photo)
+        path.write_bytes(original)
+
+
+def test_managed_inactive_pointer_change_during_copy_is_refused(
+        package_trees, monkeypatch):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    _write_package(packages, "org.inactive", {"9.0.0": b"inactive"},
+                   active=None, previous=None)
+    original = snapshot._copy_tree
+
+    def change_pointer(source, destination, rows, **kwargs):
+        if Path(source) == packages / "org.active/1.0.0":
+            (packages / "org.inactive/current.json").write_text(
+                json.dumps({"active": None, "previous": "9.0.0"}), encoding="utf-8")
+        return original(source, destination, rows, **kwargs)
+
+    monkeypatch.setattr(snapshot, "_copy_tree", change_pointer)
+    with pytest.raises(ValueError, match="snapshot_source_changed"):
+        create_snapshot(store, core, packages, active_packages=True,
+                        managed_packages=["org.active", "org.inactive"])
+    assert list(store.iterdir()) == []
+
+
+def test_managed_absent_package_appearance_during_copy_is_refused(
+        package_trees, monkeypatch):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    original = snapshot._copy_tree
+
+    def add_package(source, destination, rows, **kwargs):
+        if Path(source) == packages / "org.active/1.0.0":
+            _write_package(packages, "org.late", {"1.0.0": b"late"}, active=None)
+        return original(source, destination, rows, **kwargs)
+
+    monkeypatch.setattr(snapshot, "_copy_tree", add_package)
+    with pytest.raises(ValueError, match="snapshot_source_changed"):
+        create_snapshot(store, core, packages, active_packages=True,
+                        managed_packages=["org.active", "org.late"])
+    assert list(store.iterdir()) == []
+
+
+def test_managed_projection_input_is_strict(package_trees):
+    store, core, packages = package_trees
+    with pytest.raises(ValueError, match="snapshot_managed_requires_active_packages"):
+        create_snapshot(store, core, packages, managed_packages=[])
+    for value in ("org.active", ["org.active", "org.active"], ["../invalid"]):
+        with pytest.raises(ValueError, match="snapshot_managed_packages_invalid"):
+            create_snapshot(store, core, packages, active_packages=True, managed_packages=value)
+    assert list(store.iterdir()) == []

@@ -5,8 +5,10 @@ qualified, quiescent installation. Only standard Core venv aliases and an
 explicitly trusted host interpreter may be linked; other links and special
 files are refused. With active_packages=True, plugins is a PackageStore root:
 only non-null current.json active versions and their exact pointers are copied.
-Descriptor enablement, user configuration, legacy layouts and production
-activation remain outside. Extraction targets a new, empty staging tree.
+managed_packages also preserves exact pointers for inactive managed packages
+and explicit absent markers, never their historical payloads. Descriptor
+enablement, user configuration, legacy layouts and production activation
+remain outside. Extraction targets a new, empty staging tree.
 Activation and restoration at the original path remain cutover requirements.
 """
 from __future__ import annotations
@@ -615,6 +617,55 @@ def _active_package_projection(root: Path, budget: _Budget):
     return rows, metadata, copies
 
 
+def _managed_package_projection(root: Path, rows: dict, metadata: dict, copies: list[dict],
+                                package_ids: list[str], budget: _Budget) -> dict:
+    root = _absolute(root)
+    managed = {}
+    root_fd = _open_directory(root)
+    try:
+        for package_id in package_ids:
+            package = root / package_id
+            try:
+                package_info = os.stat(package_id, dir_fd=root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if package_id in metadata or any(
+                        key == package_id or key.startswith(package_id + "/") for key in rows):
+                    raise ValueError("snapshot_source_changed")
+                managed[package_id] = {
+                    "present": False, "pointer_sha256": None, "active": None,
+                }
+                continue
+            if not stat.S_ISDIR(package_info.st_mode):
+                raise ValueError("snapshot_package_projection_invalid")
+            budget.add_entry()
+            if package_id in metadata:
+                active = metadata[package_id]["version"]
+                pointer_sha256 = metadata[package_id]["pointer_sha256"]
+            else:
+                active = None
+                pointer, pointer_row = _read_json_entry(
+                    package, Path("current.json"), limit=MAX_PACKAGE_POINTER_BYTES,
+                    code="snapshot_package_pointer_invalid")
+                if type(pointer) is not dict or pointer.get("active") is not None:
+                    raise ValueError("snapshot_package_pointer_invalid")
+                pointer_sha256 = pointer_row["sha256"]
+                budget.add_bytes(pointer_row["size"])
+                rows[package_id] = {
+                    "kind": "directory", "mode": stat.S_IMODE(package_info.st_mode),
+                }
+                rows[f"{package_id}/current.json"] = pointer_row
+                copies.append({"package_id": package_id, "package": package,
+                               "package_info": package_info, "version": None,
+                               "source": None, "rows": {}, "pointer": pointer_row})
+            managed[package_id] = {
+                "present": True, "pointer_sha256": pointer_sha256, "active": active,
+            }
+    finally:
+        os.close(root_fd)
+    copies.sort(key=lambda item: item["package_id"])
+    return managed
+
+
 def _copy_active_packages(root: Path, destination: Path, copies: list[dict]) -> None:
     root = _absolute(root)
     destination = _absolute(destination)
@@ -635,9 +686,10 @@ def _copy_active_packages(root: Path, destination: Path, copies: list[dict]) -> 
                                "snapshot_source_changed")
                 finally:
                     os.close(source_package)
-                _copy_tree(item["source"], destination / item["package_id"] / item["version"],
-                           item["rows"], core=False, python=None,
-                           changed_error="snapshot_source_changed")
+                if item["version"] is not None:
+                    _copy_tree(item["source"], destination / item["package_id"] / item["version"],
+                               item["rows"], core=False, python=None,
+                               changed_error="snapshot_source_changed")
                 info = item["package_info"]
                 os.fchmod(package_fd, stat.S_IMODE(info.st_mode))
                 os.utime(package_fd, ns=(info.st_atime_ns, info.st_mtime_ns))
@@ -651,9 +703,10 @@ def _copy_active_packages(root: Path, destination: Path, copies: list[dict]) -> 
             raise ValueError("snapshot_source_changed")
 
 
-def _validate_active_packages(metadata, rows) -> None:
+def _validate_active_packages(metadata, rows, managed=None) -> None:
     code = "snapshot_manifest_invalid"
-    if type(metadata) is not dict or type(rows) is not dict:
+    managed = {} if managed is None else managed
+    if type(metadata) is not dict or type(rows) is not dict or type(managed) is not dict:
         raise ValueError(code)
     for package_id, row in metadata.items():
         _safe_component(package_id, code, package=True)
@@ -684,9 +737,21 @@ def _validate_active_packages(metadata, rows) -> None:
         if type(relative) is not str or not isinstance(row, dict):
             raise ValueError(code)
         parts = relative.split("/")
-        if not parts or any(not part for part in parts) or parts[0] not in metadata:
+        if not parts or any(not part for part in parts):
             raise ValueError(code)
-        version = metadata[parts[0]]["version"]
+        package_id = parts[0]
+        if package_id not in metadata:
+            managed_row = managed.get(package_id)
+            if (not isinstance(managed_row, dict) or managed_row.get("present") is not True
+                    or managed_row.get("active") is not None):
+                raise ValueError(code)
+            if len(parts) == 1:
+                if row.get("kind") != "directory":
+                    raise ValueError(code)
+            elif len(parts) != 2 or parts[1] != "current.json" or row.get("kind") != "file":
+                raise ValueError(code)
+            continue
+        version = metadata[package_id]["version"]
         if len(parts) == 1:
             if row.get("kind") != "directory":
                 raise ValueError(code)
@@ -702,6 +767,49 @@ def _validate_active_packages(metadata, rows) -> None:
             raise ValueError(code)
 
 
+def _validate_managed_packages(managed, metadata, rows) -> None:
+    code = "snapshot_manifest_invalid"
+    if type(managed) is not dict:
+        raise ValueError(code)
+    for package_id, row in managed.items():
+        _safe_component(package_id, code, package=True)
+        if (not isinstance(row, dict)
+                or set(row) != {"present", "pointer_sha256", "active"}
+                or type(row["present"]) is not bool):
+            raise ValueError(code)
+        active = row["active"]
+        if active is not None:
+            _safe_component(active, code)
+        digest = row["pointer_sha256"]
+        if digest is not None and (type(digest) is not str or len(digest) != 64
+                                   or any(c not in "0123456789abcdef" for c in digest)):
+            raise ValueError(code)
+        package_row = rows.get(package_id)
+        pointer_row = rows.get(f"{package_id}/current.json")
+        if not row["present"]:
+            if (active is not None or digest is not None or package_id in metadata
+                    or package_row is not None or pointer_row is not None
+                    or any(key.startswith(package_id + "/") for key in rows)):
+                raise ValueError(code)
+            continue
+        if not isinstance(package_row, dict) or package_row.get("kind") != "directory":
+            raise ValueError(code)
+        if active is not None:
+            active_row = metadata.get(package_id)
+            if (not isinstance(active_row, dict) or active_row.get("version") != active
+                    or active_row.get("pointer_sha256") != digest):
+                raise ValueError(code)
+        else:
+            if package_id in metadata:
+                raise ValueError(code)
+            if digest is None:
+                if pointer_row is not None:
+                    raise ValueError(code)
+            elif (not isinstance(pointer_row, dict) or pointer_row.get("kind") != "file"
+                  or pointer_row.get("sha256") != digest):
+                raise ValueError(code)
+
+
 def _rename_noreplace(directory: int, staged: str, target: str, code: str) -> None:
     from .core.device_usb_file_commit import _rename_exclusive
     try:
@@ -712,7 +820,8 @@ def _rename_noreplace(directory: int, staged: str, target: str, code: str) -> No
 
 def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None = None,
                     python: Path | None = None, active_packages: bool = False,
-                    enabled_plugins: Iterable[str] | None = None) -> Path:
+                    enabled_plugins: Iterable[str] | None = None,
+                    managed_packages: Iterable[str] | None = None) -> Path:
     """Publish a verified standalone envelope under an existing private store."""
     store, core, plugins = (_absolute(p) for p in (store, core, plugins))
     for path in (store, core, plugins):
@@ -728,12 +837,29 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
         raise ValueError("snapshot_invalid_projection")
     if enabled_plugins is not None and not active_packages:
         raise ValueError("snapshot_qualification_requires_active_packages")
+    managed_ids = None
+    if managed_packages is not None:
+        if not active_packages:
+            raise ValueError("snapshot_managed_requires_active_packages")
+        if isinstance(managed_packages, (str, bytes)) or not isinstance(managed_packages, Iterable):
+            raise ValueError("snapshot_managed_packages_invalid")
+        managed_ids = list(managed_packages)
+        if (any(type(package_id) is not str for package_id in managed_ids)
+                or len(set(managed_ids)) != len(managed_ids)):
+            raise ValueError("snapshot_managed_packages_invalid")
+        for package_id in managed_ids:
+            _safe_component(package_id, "snapshot_managed_packages_invalid", package=True)
+        managed_ids.sort()
     budget = _Budget()
     trees = {"core": _inventory(core, core=True, python=python, budget=budget)}
     projection_metadata = None
+    managed_metadata = None
     copies = []
     if active_packages:
         trees["plugins"], projection_metadata, copies = _active_package_projection(plugins, budget)
+        if managed_ids is not None:
+            managed_metadata = _managed_package_projection(
+                plugins, trees["plugins"], projection_metadata, copies, managed_ids, budget)
     else:
         trees["plugins"] = _inventory(plugins, python=python, budget=budget)
     identifier = uuid4().hex
@@ -773,10 +899,19 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
                       budget=source_budget) != trees["core"]:
             raise ValueError("snapshot_source_changed")
         if active_packages:
-            current_rows, current_metadata, _ = _active_package_projection(plugins, source_budget)
-            if current_rows != trees["plugins"] or current_metadata != projection_metadata:
+            current_rows, current_metadata, current_copies = _active_package_projection(
+                plugins, source_budget)
+            current_managed = None
+            if managed_ids is not None:
+                current_managed = _managed_package_projection(
+                    plugins, current_rows, current_metadata, current_copies,
+                    managed_ids, source_budget)
+            if (current_rows != trees["plugins"] or current_metadata != projection_metadata
+                    or current_managed != managed_metadata):
                 raise ValueError("snapshot_source_changed")
-            _validate_active_packages(projection_metadata, trees["plugins"])
+            _validate_active_packages(projection_metadata, trees["plugins"], managed_metadata)
+            if managed_metadata is not None:
+                _validate_managed_packages(managed_metadata, projection_metadata, trees["plugins"])
         elif _inventory(plugins, python=python,
                         budget=source_budget) != trees["plugins"]:
             raise ValueError("snapshot_source_changed")
@@ -784,6 +919,8 @@ def create_snapshot(store: Path, core: Path, plugins: Path, *, now: float | None
                     "trees": trees}
         if active_packages:
             manifest["active_packages"] = projection_metadata
+        if managed_metadata is not None:
+            manifest["managed_packages"] = managed_metadata
         if qualification is not None:
             manifest["qualification"] = qualification
         payload = json.dumps(manifest, sort_keys=True, separators=(",", ":"),
@@ -820,11 +957,16 @@ def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
         base_keys,
         base_keys | {"active_packages"},
         base_keys | {"qualification"},
+        base_keys | {"managed_packages"},
         base_keys | {"active_packages", "qualification"},
+        base_keys | {"active_packages", "managed_packages"},
+        base_keys | {"qualification", "managed_packages"},
+        base_keys | {"active_packages", "qualification", "managed_packages"},
     )
     if (type(manifest) is not dict
             or set(manifest) not in key_sets
-            or ("qualification" in manifest and "active_packages" not in manifest)
+            or (("qualification" in manifest or "managed_packages" in manifest)
+                and "active_packages" not in manifest)
             or type(manifest["schema"]) is not int or manifest["schema"] != SCHEMA
             or manifest["id"] != snapshot.name
             or len(snapshot.name) != 32
@@ -841,7 +983,11 @@ def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
                       budget=budget) != manifest["trees"][name]:
             raise ValueError("snapshot_integrity_failed")
     if "active_packages" in manifest:
-        _validate_active_packages(manifest["active_packages"], manifest["trees"]["plugins"])
+        _validate_active_packages(manifest["active_packages"], manifest["trees"]["plugins"],
+                                  manifest.get("managed_packages"))
+    if "managed_packages" in manifest:
+        _validate_managed_packages(manifest["managed_packages"], manifest["active_packages"],
+                                   manifest["trees"]["plugins"])
     if "qualification" in manifest:
         evidence = manifest["qualification"]
         if not isinstance(evidence, dict) or type(evidence.get("enabled")) is not list:
