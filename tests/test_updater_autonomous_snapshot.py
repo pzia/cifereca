@@ -14,6 +14,7 @@ import cifereca.updater_snapshot_transaction as transaction
 import cifereca.updater_snapshot_restore as restore
 import cifereca.updater_snapshot_core_restore as core_restore
 import cifereca.updater_autonomous_transaction as autonomous
+import cifereca.updater_autonomous_installer as autonomous_installer
 from cifereca.updater_snapshot import (
     create_snapshot, materialize_snapshot, snapshot_expired, validate_snapshot,
 )
@@ -2881,3 +2882,220 @@ autonomous.rollback_autonomous_transaction(
         write_launchers=_autonomous_launchers(fixture, calls))
     assert receipt["state"] == "rolled_back"
     _assert_autonomous_restored(fixture, calls)
+
+
+
+class _AutonomousRuntime:
+    python = None
+
+    def __init__(self, old, packages):
+        self.old = old
+        self.packages = packages
+        self.launcher_calls = []
+
+    def enabled_plugins(self):
+        return ["fixture.org.active"]
+
+    def smoke(self, core, packages):
+        from cifereca import updater
+        assert core == self.old
+        assert packages == self.packages
+        assert subprocess.check_output([str(core / "app")], text=True) == "before-core"
+        assert (packages / "org.active/1.0.0/payload.bin").read_bytes() == b"before"
+        return {"core_ready": True, "plugins_ready": True, "desktop_ready": False}
+
+    def write_launchers(self, root, current, previous):
+        from cifereca import updater
+        self.launcher_calls.append((root, current, previous))
+        return updater._write_launchers(root)
+
+
+def _installer_fixture(tmp_path, monkeypatch, *, delete_old=False, fail_plugins=False):
+    from cifereca import updater
+    root = tmp_path / "runtime"
+    old = root / "releases/1.0.0-old"
+    older = root / "releases/0.9.0-older"
+    old.mkdir(parents=True)
+    older.mkdir(parents=True)
+    monkeypatch.setenv("CIFERECA_INSTALL_ROOT", str(root))
+    monkeypatch.setenv("CIFERECA_BIN_DIR", str(tmp_path / "bin"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _write_core(old, "1.0.0")
+    runner = old / "runner"
+    runner.write_text("#!/bin/sh\nprintf 'before-core'\n", encoding="utf-8")
+    runner.chmod(0o755)
+    app = old / "app"
+    app.write_text(f"#!{runner}\n", encoding="utf-8")
+    app.chmod(0o755)
+
+    def fake_venv(release, python):
+        bindir = release / ".venv/bin"
+        bindir.mkdir(parents=True, exist_ok=True)
+        for name in (*updater.PUBLIC_COMMANDS, updater.DEV_COMMAND):
+            path = bindir / name
+            path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            path.chmod(0o755)
+        (bindir / "python").write_text("", encoding="utf-8")
+        return release / ".venv"
+
+    fake_venv(old, sys.executable)
+    monkeypatch.setattr(updater, "select_python", lambda explicit=None: sys.executable)
+    monkeypatch.setattr(updater, "_create_venv", fake_venv)
+    monkeypatch.setattr(updater, "_smoke", lambda release: {"core_ready": True})
+    monkeypatch.setattr(updater, "_build_release_plugin_snapshot",
+                        lambda release, destination: destination / "snapshot.zip")
+    monkeypatch.setattr(updater, "_snapshot_package_ids",
+                        lambda snapshot: ["org.active", "org.absent"])
+    packages = updater._plugin_packages_root()
+    packages.mkdir(parents=True)
+    _write_package(packages, "org.active", {"1.0.0": b"before"}, active="1.0.0")
+    _write_package(packages, "org.unmanaged", {"9.0.0": b"unmanaged"},
+                   active=None, previous="9.0.0")
+    technical = updater.config_dir(create=False) / "plugins-state.json"
+    _write_technical_config(technical.parent)
+    original_technical = technical.read_bytes()
+    other = technical.parent / "other.json"
+    other.write_bytes(b"preserve")
+    updater._replace_symlink(root / "current", old)
+    updater._replace_symlink(root / "previous", older)
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_core(source, "2.0.0")
+
+    def apply_plugins(release, snapshot):
+        _write_package(packages, "org.active", {"2.0.0": b"after"},
+                       active="2.0.0", previous="1.0.0")
+        _write_package(packages, "org.absent", {"3.0.0": b"after-absent"}, active="3.0.0")
+        technical.write_text(json.dumps({
+            "enabled": {"fixture.org.active": False}, "priority": {},
+            "active_packages": {}, "identity_enabled": {},
+        }), encoding="utf-8")
+        if delete_old:
+            shutil.rmtree(old)
+        if fail_plugins:
+            raise updater.UpdateError("fixture plugin failure")
+        return {"ok": True}
+
+    monkeypatch.setattr(updater, "_apply_release_plugin_snapshot", apply_plugins)
+    autonomous_installer.enable_autonomous_fixture(root)
+    runtime = _AutonomousRuntime(old, packages)
+    result = updater.install_source(
+        source, _autonomous_authority=autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+        _autonomous_runtime=runtime)
+    return {
+        "root": root, "old": old, "older": older, "new": Path(result["current"]),
+        "packages": packages, "technical": technical, "original_technical": original_technical,
+        "other": other, "source": source, "runtime": runtime, "result": result,
+        "journal": Path(result["transaction"]),
+    }
+
+
+def _assert_installer_restored(fixture):
+    from cifereca import updater
+    assert updater._symlink_target(fixture["root"] / "current") == fixture["old"]
+    assert updater._symlink_target(fixture["root"] / "previous") == fixture["older"]
+    assert subprocess.check_output([str(fixture["old"] / "app")], text=True) == "before-core"
+    assert (fixture["packages"] / "org.active/1.0.0/payload.bin").read_bytes() == b"before"
+    assert not (fixture["packages"] / "org.active/2.0.0").exists()
+    assert not (fixture["packages"] / "org.absent").exists()
+    assert (fixture["packages"] / "org.unmanaged/9.0.0/payload.bin").read_bytes() == b"unmanaged"
+    assert fixture["technical"].read_bytes() == fixture["original_technical"]
+    assert fixture["other"].read_bytes() == b"preserve"
+
+
+def test_install_source_and_rollback_use_only_marked_autonomous_authority(tmp_path, monkeypatch):
+    from cifereca import updater
+    fixture = _installer_fixture(tmp_path, monkeypatch)
+    assert fixture["result"]["authority"] == "autonomous-snapshot/1"
+    assert updater._symlink_target(fixture["root"] / "current") == fixture["new"]
+    assert json.loads(fixture["journal"].read_text(encoding="utf-8"))["state"] == "applied"
+
+    result = updater.rollback(
+        _autonomous_authority=autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+        _autonomous_runtime=fixture["runtime"])
+    assert result["ok"] is True
+    assert result["rollback"]["state"] == "rolled_back"
+    assert result["snapshot"] == fixture["result"]["snapshot"]
+    _assert_installer_restored(fixture)
+
+
+def test_install_source_rollback_recreates_core_deleted_during_update(tmp_path, monkeypatch):
+    from cifereca import updater
+    fixture = _installer_fixture(tmp_path, monkeypatch, delete_old=True)
+    record = json.loads(fixture["journal"].read_text(encoding="utf-8"))
+    assert record["core_mode"] == "restore_absent"
+    assert not fixture["old"].exists()
+
+    result = updater.rollback(
+        _autonomous_authority=autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+        _autonomous_runtime=fixture["runtime"])
+    assert result["rollback"]["state"] == "rolled_back"
+    _assert_installer_restored(fixture)
+
+
+def test_install_source_plugin_failure_automatically_restores_autonomous_photo(
+        tmp_path, monkeypatch):
+    from cifereca import updater
+    with pytest.raises(updater.UpdateError, match="fixture plugin failure"):
+        _installer_fixture(tmp_path, monkeypatch, fail_plugins=True)
+    root = tmp_path / "runtime"
+    old = root / "releases/1.0.0-old"
+    journals = list((root / "autonomous-transactions").glob("*/transaction.json"))
+    assert len(journals) == 1
+    record = json.loads(journals[0].read_text(encoding="utf-8"))
+    assert record["state"] == "update_failed_restored"
+    assert updater._symlink_target(root / "current") == old
+    packages = updater._plugin_packages_root()
+    assert (packages / "org.active/1.0.0/payload.bin").read_bytes() == b"before"
+    assert not (packages / "org.active/2.0.0").exists()
+    assert not (packages / "org.absent").exists()
+    technical = updater.config_dir(create=False) / "plugins-state.json"
+    assert json.loads(technical.read_text(encoding="utf-8"))["enabled"]["fixture.org.active"] is True
+
+
+def test_autonomous_authority_requires_marker_and_explicit_runtime(tmp_path, monkeypatch):
+    from cifereca import updater
+    root = tmp_path / "runtime"
+    old = root / "releases/1.0.0-old"
+    old.mkdir(parents=True)
+    _write_core(old, "1.0.0")
+    updater._replace_symlink(root / "current", old)
+    monkeypatch.setenv("CIFERECA_INSTALL_ROOT", str(root))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_core(source, "2.0.0")
+    runtime = _AutonomousRuntime(old, updater._plugin_packages_root())
+
+    with pytest.raises(updater.UpdateError, match="autonomous_marker_required"):
+        updater.install_source(
+            source, _autonomous_authority=autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+            _autonomous_runtime=runtime)
+    autonomous_installer.enable_autonomous_fixture(root)
+    with pytest.raises(updater.UpdateError, match="autonomous_fixture_authority_required"):
+        updater.install_source(source)
+    assert updater._symlink_target(root / "current") == old
+    assert not (root / "snapshots").exists()
+
+
+def test_autonomous_initial_update_is_refused_before_activation(tmp_path, monkeypatch):
+    from cifereca import updater
+    root = tmp_path / "runtime"
+    root.mkdir()
+    monkeypatch.setenv("CIFERECA_INSTALL_ROOT", str(root))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    autonomous_installer.enable_autonomous_fixture(root)
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_core(source, "1.0.0")
+    runtime = _AutonomousRuntime(root / "missing", updater._plugin_packages_root())
+
+    with pytest.raises(updater.UpdateError, match="autonomous_initial_update_unsupported"):
+        updater.install_source(
+            source, _autonomous_authority=autonomous_installer.AUTONOMOUS_FIXTURE_AUTHORITY,
+            _autonomous_runtime=runtime)
+    assert not (root / "current").exists()
+    assert not (root / "releases").exists()

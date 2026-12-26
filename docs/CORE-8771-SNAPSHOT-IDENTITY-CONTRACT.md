@@ -88,4 +88,8 @@ La preuve technique `technical_config: {"exists": false}` représente l’absenc
 
 Le timestamp `operation_started_at` protège toute la reprise active, y compris si le journal Core enfant n'existe pas encore. Les packages non gérés sont comparés par empreinte et conservés dans leur état après mise à jour, pas restaurés dans leur état avant. Le writer de launchers est rejoué de façon idempotente après interruption. Les états finaux vérifient à nouveau toutes les preuves sans réécrire le journal.
 
-Cette transaction n'est encore appelée ni par `install_source` ni par `rollback` : le marqueur d'autorité, la récupération des updates interrompus, la migration legacy, la rétention et l'activation productive restent à faire.
+## Autorité explicite dans les appels Updater
+
+`updater_autonomous_installer.py` ne s'active que sur un root portant le marqueur `autonomous-snapshot.json` **et** sur présentation de l'objet interne `AUTONOMOUS_FIXTURE_AUTHORITY` avec un adaptateur runtime explicite. Un marqueur absent conserve le chemin legacy ; un marqueur présent sans cette autorité refuse l'opération au lieu de réintroduire une seconde autorité. Les reconstructions, backups persistants et updates initiaux sont refusés dans cette version fixture.
+
+Les fixtures prouvent `install_source` puis `rollback`, la recréation d'un Core supprimé pendant l'update et la restauration automatique après échec plugin. Le cleanup legacy n'est pas appelé sur un root marqué. La récupération des journals `prepared`/`applying` après interruption, la migration conservative, le writer de photos, le CLI/status et l'activation productive ne sont pas encore prétendus terminés.
