@@ -13,6 +13,7 @@ import cifereca.updater_snapshot as snapshot
 from cifereca.updater_snapshot import (
     create_snapshot, materialize_snapshot, snapshot_expired, validate_snapshot,
 )
+from cifereca.updater_snapshot_runtime import smoke_restored_snapshot
 
 
 @pytest.fixture
@@ -294,6 +295,14 @@ def _set_requires(packages, package_id, version, *requires):
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest["plugins"][0]["requires"] = list(requires)
     path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _restore_original(photo, core, plugins, tmp_path):
+    assert not core.exists() and not plugins.exists()
+    staging = tmp_path / "staging"
+    materialize_snapshot(photo, staging)
+    (staging / "core").rename(core)
+    (staging / "plugins").rename(plugins)
 
 
 def test_active_package_projection_is_autonomous_and_excludes_history(package_trees, tmp_path):
@@ -652,3 +661,127 @@ def test_static_qualification_does_not_mutate_source_files(package_trees):
     create_snapshot(store, core, packages, active_packages=True,
                     enabled_plugins=["fixture.org.active"])
     assert (contents(core), contents(packages)) == before
+
+
+def test_runtime_smoke_executes_at_original_restored_paths(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    command = core / "runtime-check"
+    command.write_text(
+        f"#!{sys.executable}\n"
+        "import json,sys\n"
+        "from pathlib import Path\n"
+        "payload=(Path(sys.argv[1])/\"org.active/1.0.0/payload.bin\").read_bytes()\n"
+        "print(json.dumps({\"core_ready\":True,\"plugins_ready\":payload==b\"current\"}))\n",
+        encoding="utf-8")
+    command.chmod(0o755)
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.active"])
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    _restore_original(photo, core, packages, tmp_path)
+
+    def smoke(restored_core, restored_plugins):
+        assert restored_core == core
+        assert restored_plugins == packages
+        output = subprocess.check_output(
+            [str(restored_core / "runtime-check"), str(restored_plugins)], text=True)
+        return json.loads(output)
+
+    evidence = smoke_restored_snapshot(photo, core, packages, smoke=smoke)
+    assert evidence["snapshot"] == photo.name
+    assert evidence["enabled"] == ["fixture.org.active"]
+    assert evidence["core_ready"] is True
+    assert evidence["plugins_ready"] is True
+    assert len(evidence["qualification_sha256"]) == 64
+    assert "desktop_ready" not in evidence
+
+
+def test_runtime_smoke_refuses_restored_drift_before_callback(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.active"])
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    _restore_original(photo, core, packages, tmp_path)
+    (packages / "org.active/1.0.0/payload.bin").write_bytes(b"drift")
+
+    def unexpected(*_):
+        raise AssertionError("smoke must not run")
+
+    with pytest.raises(ValueError, match="snapshot_restored_plugins_mismatch"):
+        smoke_restored_snapshot(photo, core, packages, smoke=unexpected)
+
+
+def test_runtime_smoke_sanitizes_callback_failure(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.active"])
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    _restore_original(photo, core, packages, tmp_path)
+
+    def fail(*_):
+        raise ValueError("raw sensitive error")
+
+    with pytest.raises(ValueError, match="^snapshot_runtime_smoke_failed$"):
+        smoke_restored_snapshot(photo, core, packages, smoke=fail)
+    assert (packages / "org.active/1.0.0/payload.bin").read_bytes() == b"current"
+
+
+def test_runtime_smoke_detects_mutation_without_healing(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.active"])
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    _restore_original(photo, core, packages, tmp_path)
+
+    def mutate(restored_core, restored_plugins):
+        (restored_plugins / "org.active/1.0.0/payload.bin").write_bytes(b"mutated")
+        return {"core_ready": True, "plugins_ready": True}
+
+    with pytest.raises(ValueError, match="snapshot_runtime_mutation"):
+        smoke_restored_snapshot(photo, core, packages, smoke=mutate)
+    assert (packages / "org.active/1.0.0/payload.bin").read_bytes() == b"mutated"
+
+
+def test_runtime_smoke_rejects_unbounded_and_negative_results(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    photo = create_snapshot(store, core, packages, active_packages=True,
+                            enabled_plugins=["fixture.org.active"])
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    _restore_original(photo, core, packages, tmp_path)
+    with pytest.raises(ValueError, match="snapshot_runtime_smoke_result_invalid"):
+        smoke_restored_snapshot(
+            photo, core, packages,
+            smoke=lambda *_: {"core_ready": True, "plugins_ready": True, "raw": "secret"})
+    with pytest.raises(ValueError, match="snapshot_runtime_smoke_failed"):
+        smoke_restored_snapshot(
+            photo, core, packages,
+            smoke=lambda *_: {"core_ready": True, "plugins_ready": False})
+
+
+def test_runtime_smoke_requires_static_qualification(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    photo = create_snapshot(store, core, packages, active_packages=True)
+    shutil.rmtree(core)
+    shutil.rmtree(packages)
+    _restore_original(photo, core, packages, tmp_path)
+
+    def unexpected(*_):
+        raise AssertionError("smoke must not run")
+
+    with pytest.raises(ValueError, match="snapshot_qualification_required"):
+        smoke_restored_snapshot(photo, core, packages, smoke=unexpected)
