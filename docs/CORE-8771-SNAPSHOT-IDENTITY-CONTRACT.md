@@ -1,0 +1,64 @@
+# Core #8771 — contrat d'identité des photographies autonomes
+
+## Objet
+
+Ce document délimite l'admission des photographies autonomes dans l'Updater. Il n'active aucun appel productif et ne modifie ni `install_source`, ni `rollback`, ni les transactions legacy.
+
+## Deux preuves non interchangeables
+
+### Identité legacy complète
+
+`_package_identity` et `_package_identity_at` décrivent tout le répertoire d'un package : chaque fichier, le pointeur `current.json`, toutes les versions présentes, y compris le layout legacy `versions/`.
+
+Les transactions legacy existantes ont un contrat d'égalité exacte avant/après et de restauration complète. Une photographie `active_packages=True` ne satisfait pas ce contrat :
+
+- elle exclut les versions historiques et les packages inactifs ;
+- elle conserve un pointeur `previous` exact même lorsque les octets de cette ancienne version ne sont pas copiés ;
+- sa matérialisation dans un répertoire vide prouve l'autonomie de la photo, pas l'égalité avec le store source complet.
+
+Il est interdit d'affaiblir `_package_identity`, de tronquer ses `versions` ou ses `files`, ou de présenter une restauration active-only comme une restauration legacy réussie.
+
+### Projection autonome active
+
+La preuve autonome est portée par `active_packages`, `trees.plugins` et, lorsqu'elle est présente, `qualification`. Elle couvre exactement :
+
+- les packages dont la version active est non nulle au moment de la capture ;
+- les octets exacts de leur pointeur et de leur seule version active ;
+- l'ensemble enabled et le graphe statique qualifié, sans preuve runtime tant que le smoke explicite n'a pas réussi.
+
+Elle ne prouve ni la présence, ni l'absence, ni la conservation des packages inactifs et des historiques hors projection. `snapshot_legacy_packages_unsupported` reste un refus fail-closed tant que le layout `versions/` n'a pas de migration explicite.
+
+## Conditions d'intégration Updater
+
+Une future transaction autonome doit déclarer son propre schéma et sa portée de restauration. Elle ne doit pas réutiliser les champs legacy `before`/`after` comme s'ils était des identités complètes.
+
+Avant tout cutover, les preuves suivantes sont obligatoires :
+
+1. **Ensemble géré explicite.** La transaction énumère les packages qu'elle est autorisée à modifier. Toute restauration hors de cet ensemble est refusée.
+2. **Pointeurs avant/après.** Chaque package géré, y compris initialement inactif ou absent, possède une preuve de pointeur avant et après. La projection active seule ne suffit pas pour annuler l'activation d'un package initialement inactif.
+3. **Versions nécessaires.** Les octets de chaque version active à restaurer sont internes à la photo. Une référence `previous` sans octets ne doit jamais être présentée comme une version restaurable.
+4. **Graphe enabled.** L'ensemble enabled avant/après et sa qualification sont liés à la photo et revérifiés après restauration.
+5. **Préservation hors portée.** Les packages non gérés, historiques non déclarés, bibliothèques, profils, credentials, SQLite et données utilisateur ne sont ni supprimés ni implicitement restaurés.
+6. **Détection de concurrence.** Les identités legacy complètes peuvent encore servir au contrôle avant/après tant que l'autorité legacy est active. Elles ne deviennent pas une dépendance de la photo après disparition de l'historique source.
+7. **Refus conservateur.** Si le contrat exige une restauration complète du store et que les preuves ci-dessus sont absentes, la mise à jour est refusée avant mutation.
+
+## Autorité de restauration par état
+
+| État | Autorité unique | Interdiction |
+| --- | --- | --- |
+| Legacy `prepared`, `applying`, `restoring`, `rolling_back`, `restoration_incomplete` | Transaction legacy et copie complète existante | Ne pas router vers le moteur de photo autonome |
+| Photo `pending`, `publishing`, `applied`, `smoke_pending`, `complete` | Transaction de matérialisation de la photo | Ne pas prétendre que ces états sont une transaction Updater complète |
+| Migration | Aucune restauration implicite | Refuser toute opération legacy inachevée ; exiger un état terminal et une photo autonome qualifiée |
+
+Une migration ne peut pas faire coexister deux moteurs capables de restaurer le même état. Le basculement d'autorité doit être un événement journalisé, après qualification, et non une conséquence d'un échec de copie.
+
+## Recette minimale avant cutover
+
+- Une photo active-only issue d'un store avec historique est refusée comme backup legacy, sans modification du store.
+- L'activation d'un package initialement inactif est refusée si son pointeur avant n'a pas été capturé.
+- Un pointeur `previous` vers des octets absents ne reçoit aucune preuve de restaurabilité.
+- Une dérive du pointeur, de la version active, de l'ensemble géré ou enabled est refusée avant mutation.
+- Les fichiers étrangers et hors portée restent intacts après succès, échec et reprise.
+- Les crashs à chaque frontière sont rejoués avec une seule autorité de restauration par état.
+
+Tant que ces preuves ne sont pas disponibles sur fixtures, `install_source` et `rollback` restent sur leur autorité legacy et la photo autonome reste un prototype isolé.
