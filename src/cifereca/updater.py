@@ -2042,7 +2042,7 @@ def _read_retention_attempt(root: Path) -> dict[str, Any]:
             "trigger": trigger, "result": _retention_result_summary(result)}
 
 
-def _run_retention_attempt(root: Path, *, trigger: str) -> dict[str, Any]:
+def _run_retention_attempt(root: Path, *, trigger: str, operation: Any = None) -> dict[str, Any]:
     """One automatic sweep and one receipt, also when the sweep fails."""
     with _exclusive_updater_lock(root):
         now = time.time()
@@ -2056,7 +2056,7 @@ def _run_retention_attempt(root: Path, *, trigger: str) -> dict[str, Any]:
             return result
 
         try:
-            result = _strict_postcommit_cleanup(root)
+            result = operation() if operation is not None else _strict_postcommit_cleanup(root)
         except Exception:
             result = record_attempt({"removed": None, "deferred": 1,
                                      "reason": "cleanup_failed"})
@@ -2089,6 +2089,13 @@ def _startup_retention() -> dict[str, Any]:
             if (saved.get("trigger") == "startup" and type(last) in (int, float)
                     and 0 <= now - last < _STARTUP_RETENTION_INTERVAL):
                 return {"status": "not_due"}
+            from . import updater_autonomous_installer as autonomous_installer
+            if autonomous_installer._marker(root) is not None:
+                from . import updater_autonomous_retention as autonomous_retention
+                return _run_retention_attempt(
+                    root, trigger="startup",
+                    operation=lambda: autonomous_retention.collect_expired_photos(
+                        root, apply=True))
             return _run_retention_attempt(root, trigger="startup")
     except Exception:
         # A conflicting updater owns the receipt. Do not overwrite it.
@@ -2106,7 +2113,18 @@ def install_source(
     backup_persistent: bool = False,
     _reconstruction: tuple[str, ...] | None = None,
     _reconstruction_authority: object | None = None,
+    _autonomous_authority: object | None = None,
+    _autonomous_runtime: object | None = None,
 ) -> dict[str, Any]:
+    from . import updater_autonomous_installer as autonomous_installer
+    if autonomous_installer.requested(
+            install_root(), _autonomous_authority, _autonomous_runtime):
+        if _reconstruction is not None:
+            raise UpdateError("autonomous_reconstruction_unsupported")
+        return autonomous_installer.install_source(
+            source, python=python, keep=keep, dry_run=dry_run,
+            provenance=provenance, backup_persistent=backup_persistent,
+            authority=_autonomous_authority, runtime=_autonomous_runtime)
     if _reconstruction is not None:
         if (_reconstruction_authority is not _ARCHIVE_RECONSTRUCTION_AUTHORITY
                 or dry_run or not python or not provenance
@@ -2358,7 +2376,13 @@ def install_github(
     python: str | None = None,
     keep: int = MIN_RETAINED_RELEASES,
     dry_run: bool = False,
+    _autonomous_authority: object | None = None,
+    _autonomous_runtime: object | None = None,
 ) -> dict[str, Any]:
+    from . import updater_autonomous_installer as autonomous_installer
+    if autonomous_installer.requested(
+            install_root(), _autonomous_authority, _autonomous_runtime):
+        raise UpdateError("autonomous_persistent_backup_unsupported")
     if not dry_run:
         _preflight_incomplete_recovery(install_root())
     with tempfile.TemporaryDirectory(prefix="cifereca-github-") as tmp:
@@ -2475,7 +2499,16 @@ def install_archive(
     signature: Path | None = None,
     require_official: bool = False,
     reconstruction: tuple[str, ...] | None = None,
+    _autonomous_authority: object | None = None,
+    _autonomous_runtime: object | None = None,
 ) -> dict[str, Any]:
+    from . import updater_autonomous_installer as autonomous_installer
+    autonomous_requested = autonomous_installer.requested(
+        install_root(), _autonomous_authority, _autonomous_runtime)
+    if autonomous_requested and reconstruction is not None:
+        raise UpdateError("autonomous_reconstruction_unsupported")
+    if autonomous_requested and not dry_run:
+        raise UpdateError("autonomous_persistent_backup_unsupported")
     if reconstruction is not None:
         if (dry_run or not require_official or signature is None or not python
                 or type(reconstruction) is not tuple or len(reconstruction) not in {2, 4}
@@ -2525,11 +2558,17 @@ def install_archive(
                 return install_source(source, python=python, keep=keep,
                                       provenance=provenance, _reconstruction=reconstruction,
                                       _reconstruction_authority=_ARCHIVE_RECONSTRUCTION_AUTHORITY)
-            return install_source(source, python=python, keep=keep, dry_run=dry_run,
-                                  provenance=provenance, backup_persistent=True)
+            return install_source(
+                source, python=python, keep=keep, dry_run=dry_run,
+                provenance=provenance, backup_persistent=True,
+                _autonomous_authority=_autonomous_authority,
+                _autonomous_runtime=_autonomous_runtime)
         # Historical internal snapshot consumer. Never infer trust from a
         # self-declared manifest or adjacent checksum.
-        return install_source(source, python=python, keep=keep, dry_run=dry_run)
+        return install_source(
+            source, python=python, keep=keep, dry_run=dry_run,
+            _autonomous_authority=_autonomous_authority,
+            _autonomous_runtime=_autonomous_runtime)
 
 
 def _package_observation(package_id: str, *, details: bool) -> dict[str, Any]:
@@ -2572,12 +2611,18 @@ def _package_observation(package_id: str, *, details: bool) -> dict[str, Any]:
     return row
 
 
-def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
+def status(*, details: bool = False, verify: bool = False,
+           _autonomous_runtime: object | None = None) -> dict[str, Any]:
     if details and verify:
         raise ValueError("Choisir --details ou --verify, pas les deux")
     started = time.monotonic()
     started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     root = install_root()
+    from . import updater_autonomous_installer as autonomous_installer
+    if autonomous_installer._marker(root) is not None:
+        return autonomous_installer.status(
+            root, details=details, verify=verify,
+            python=getattr(_autonomous_runtime, "python", None))
     current = _symlink_target(root / "current")
     previous = _symlink_target(root / "previous")
     current_transaction: dict[str, Any] | None = None
@@ -2701,8 +2746,13 @@ def status(*, details: bool = False, verify: bool = False) -> dict[str, Any]:
 
 
 @_serial_updater_operation
-def rollback(to: str | None = None) -> dict[str, Any]:
+def rollback(to: str | None = None, *, _autonomous_authority: object | None = None,
+             _autonomous_runtime: object | None = None) -> dict[str, Any]:
     root = install_root()
+    from . import updater_autonomous_installer as autonomous_installer
+    if autonomous_installer.requested(root, _autonomous_authority, _autonomous_runtime):
+        return autonomous_installer.rollback(
+            root, to, authority=_autonomous_authority, runtime=_autonomous_runtime)
     _preflight_incomplete_recovery(root)
     recovered = step("recover", _recover_incomplete_transactions, root)
     if recovered:
@@ -2814,7 +2864,8 @@ def _print(value: dict[str, Any], as_json: bool) -> None:
                 print(f"{key}: {val}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, _autonomous_authority: object | None = None,
+         _autonomous_runtime: object | None = None) -> int:
     p = argparse.ArgumentParser(description="Updater atomique cifereca")
     p.add_argument("archive", nargs="?")
     p.add_argument("--expected-sha256", metavar="SHA256",
@@ -2919,6 +2970,15 @@ def main(argv: list[str] | None = None) -> int:
                      or a.maintenance_all or a.apply or a.acknowledge or a.to or a.python):
         p.error("--status incompatible avec installation, restauration ou maintenance")
     try:
+        from . import updater_autonomous_installer as autonomous_installer
+        autonomous_marked = autonomous_installer._marker(install_root()) is not None
+        if autonomous_marked and any((
+                a.recovery_resume is not None, a.recovery_plan is not None,
+                a.recovery_parent is not None, a.recovery_reconcile is not None,
+                a.maintenance_all, a.maintenance_core_releases, a.maintenance_staging,
+                a.maintenance_core_backups, a.maintenance_dev_backups,
+                a.maintenance_plugins, a.maintenance_transactions, a.apply)):
+            raise UpdateError("autonomous_legacy_maintenance_disabled")
         if a.recovery_resume is not None:
             result = resume_runtime_reconstruction(a.recovery_resume)
         elif a.recovery_plan is not None:
@@ -3029,33 +3089,45 @@ def main(argv: list[str] | None = None) -> int:
                     or a.acknowledge is not None or a.dry_run or a.to or a.python
                     or (a.retention_inspect and a.retention_plan)):
                 p.error("--retention-inspect/--retention-plan sont exclusifs et read-only")
-            from .updater_retention_plugins import inspect_updater_retention_readonly
-            result = inspect_updater_retention_readonly(
-                install_root(), _plugin_packages_root(), now=time.time(),
-                backups_root=state_dir(create=False) / "dev-updates",
-                core_backups_root=state_dir(create=False) / "update-backups", strict_24h=True,
-            )
-            if a.retention_plan:
-                from .updater_retention_maintenance import retention_maintenance_plan
-                result = retention_maintenance_plan(result)
+            if autonomous_marked:
+                from . import updater_autonomous_retention as autonomous_retention
+                result = autonomous_retention.plan_photo_retention(
+                    install_root(), now=time.time(), validate_photos=False)
+            else:
+                from .updater_retention_plugins import inspect_updater_retention_readonly
+                result = inspect_updater_retention_readonly(
+                    install_root(), _plugin_packages_root(), now=time.time(),
+                    backups_root=state_dir(create=False) / "dev-updates",
+                    core_backups_root=state_dir(create=False) / "update-backups", strict_24h=True,
+                )
+                if a.retention_plan:
+                    from .updater_retention_maintenance import retention_maintenance_plan
+                    result = retention_maintenance_plan(result)
         elif a.apply:
             p.error("--apply exige --maintenance-transactions")
         elif a.recovery_inspect:
-            result = recovery_inspect()
+            result = (status(details=True, _autonomous_runtime=_autonomous_runtime)
+                      if autonomous_marked else recovery_inspect())
         elif a.recovery_reconcile is not None:
             if a.archive or a.github is not None or a.rollback or a.status or a.dry_run:
                 p.error("--recovery-reconcile incompatible avec installation, status ou rollback")
             result = reconcile_lost_previous(a.recovery_reconcile, acknowledge=a.acknowledge)
         elif a.status:
-            result = status(details=a.details, verify=a.verify)
+            result = status(details=a.details, verify=a.verify,
+                            _autonomous_runtime=_autonomous_runtime)
         elif a.rollback:
             with update_operation("rollback", stream=sys.stderr):
-                result = rollback(a.to)
+                result = rollback(
+                    a.to, _autonomous_authority=_autonomous_authority,
+                    _autonomous_runtime=_autonomous_runtime)
         elif a.github is not None:
             if a.archive:
                 p.error("archive ZIP incompatible avec --github")
             with update_operation("github", stream=sys.stderr):
-                result = install_github(a.github, python=a.python, keep=a.keep, dry_run=a.dry_run)
+                result = install_github(
+                    a.github, python=a.python, keep=a.keep, dry_run=a.dry_run,
+                    _autonomous_authority=_autonomous_authority,
+                    _autonomous_runtime=_autonomous_runtime)
         else:
             if not a.archive:
                 p.error("archive ZIP requise (ou utiliser --github [branche|tag|commit])")
@@ -3063,9 +3135,12 @@ def main(argv: list[str] | None = None) -> int:
                 reconstruction = (a.recovery_parent, a.acknowledge) + (recovery_target if has_recovery_target else ())
                 kwargs = ({"reconstruction": reconstruction}
                           if a.recovery_parent is not None else {})
-                result = install_archive(a.archive, python=a.python, keep=a.keep, dry_run=a.dry_run,
-                                         expected_sha256=a.expected_sha256, signature=a.signature,
-                                         require_official=True, **kwargs)
+                result = install_archive(
+                    a.archive, python=a.python, keep=a.keep, dry_run=a.dry_run,
+                    expected_sha256=a.expected_sha256, signature=a.signature,
+                    require_official=True,
+                    _autonomous_authority=_autonomous_authority,
+                    _autonomous_runtime=_autonomous_runtime, **kwargs)
         _print(result, a.json)
         return 1 if a.status and not result["ok"] else 0
     except KeyboardInterrupt:
