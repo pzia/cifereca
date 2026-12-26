@@ -1007,3 +1007,242 @@ def test_transaction_rejects_overlap_tampering(package_trees, tmp_path, monkeypa
     with pytest.raises(ValueError, match="snapshot_transaction_overlap"):
         transaction.begin_snapshot_materialization(photo, photo, tmp_path / "other.json")
     assert not (tmp_path / "other.json").exists()
+
+
+def _crash_materialization_process(photo, destination, journal, *, during_copy=False):
+    script = """
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[4])
+import cifereca.updater_snapshot_transaction as transaction
+original = transaction.materialize_snapshot
+def crash(*args, **kwargs):
+    callback = kwargs["_before_publish"]
+    def exit_process(stage, manifest):
+        callback(stage, manifest)
+        os._exit(23)
+    kwargs["_before_publish"] = exit_process
+    return original(*args, **kwargs)
+if sys.argv[5] == "copy":
+    import cifereca.updater_snapshot as snapshot
+    original_copy_file = snapshot._copy_file
+    def copy_and_exit(*args):
+        original_copy_file(*args)
+        os._exit(24)
+    snapshot._copy_file = copy_and_exit
+else:
+    transaction.materialize_snapshot = crash
+transaction.begin_snapshot_materialization(
+    Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(photo), str(destination), str(journal),
+         str(Path(__file__).resolve().parents[1] / "src"),
+         "copy" if during_copy else "publish"],
+        text=True, capture_output=True, check=False, timeout=30)
+    assert completed.returncode == (24 if during_copy else 23), completed.stderr
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    assert record["state"] == "publishing"
+    assert Path(record["stage"]).is_dir()
+    assert not destination.exists()
+    return record
+
+
+def test_transaction_cleans_only_its_owned_stage_after_real_process_crash(
+        package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    record = _crash_materialization_process(photo, destination, journal)
+    owned = Path(record["stage"])
+    foreign = tmp_path / ".restore-foreign"
+    foreign.mkdir()
+    preserved = foreign / "user-data"
+    preserved.write_bytes(b"preserve")
+
+    receipt = transaction.recover_snapshot_materialization(journal)
+
+    assert receipt["state"] == "applied"
+    assert set(receipt) == {"schema", "id", "state", "snapshot"}
+    assert not owned.exists()
+    assert preserved.read_bytes() == b"preserve"
+    assert (destination / "plugins/org.active/1.0.0/payload.bin").read_bytes() == b"current"
+
+
+def test_transaction_cleans_partial_stage_after_copy_process_crash(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    record = _crash_materialization_process(photo, destination, journal, during_copy=True)
+    owned = Path(record["stage"])
+
+    receipt = transaction.recover_snapshot_materialization(journal)
+
+    assert receipt["state"] == "applied"
+    assert not owned.exists()
+    assert (destination / "plugins/org.active/1.0.0/payload.bin").read_bytes() == b"current"
+
+
+def test_transaction_refuses_foreign_content_in_owned_stage(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    record = _crash_materialization_process(photo, destination, journal)
+    stage = Path(record["stage"])
+    foreign = stage / "core/user-data"
+    foreign.write_bytes(b"preserve")
+
+    with pytest.raises(ValueError, match="snapshot_recovery_stage_foreign"):
+        transaction.recover_snapshot_materialization(journal)
+
+    assert foreign.read_bytes() == b"preserve"
+    assert stage.is_dir()
+    assert not destination.exists()
+
+
+def test_transaction_refuses_symlink_substitution_of_owned_stage(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    record = _crash_materialization_process(photo, destination, journal)
+    stage = Path(record["stage"])
+    shutil.rmtree(stage)
+    external = tmp_path / "external"
+    external.mkdir()
+    preserved = external / "user-data"
+    preserved.write_bytes(b"preserve")
+    stage.symlink_to(external, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="snapshot_recovery_stage_unowned"):
+        transaction.recover_snapshot_materialization(journal)
+
+    assert stage.is_symlink()
+    assert preserved.read_bytes() == b"preserve"
+    assert not destination.exists()
+
+
+def test_transaction_refuses_stage_identity_tampering(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    record = _crash_materialization_process(photo, destination, journal)
+    stage = Path(record["stage"])
+    record["stage_identity"]["ino"] += 1
+    journal.write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="snapshot_recovery_stage_unowned"):
+        transaction.recover_snapshot_materialization(journal)
+
+    assert stage.is_dir()
+    assert not destination.exists()
+
+
+def test_transaction_refuses_pre_stage_journal_schema(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    record = _crash_materialization_process(photo, destination, journal)
+    stage = Path(record["stage"])
+    record["schema"] = 1
+    journal.write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="snapshot_transaction_journal_invalid"):
+        transaction.recover_snapshot_materialization(journal)
+
+    assert stage.is_dir()
+    assert not destination.exists()
+
+
+def test_transaction_rejects_stage_parent_tampering_without_deletion(package_trees, tmp_path):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    record = _crash_materialization_process(photo, destination, journal)
+    foreign = photo.parent / Path(record["stage"]).name
+    foreign.mkdir()
+    preserved = foreign / "user-data"
+    preserved.write_bytes(b"preserve")
+    record["stage"] = str(foreign)
+    journal.write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="snapshot_transaction_journal_invalid"):
+        transaction.recover_snapshot_materialization(journal)
+
+    assert preserved.read_bytes() == b"preserve"
+    assert not destination.exists()
+
+
+def test_transaction_refuses_preexisting_deterministic_stage(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+
+    class FixedId:
+        hex = "a" * 32
+
+    monkeypatch.setattr(transaction, "uuid4", lambda: FixedId())
+    stage = tmp_path / f".restore-{FixedId.hex}"
+    stage.mkdir()
+    preserved = stage / "user-data"
+    preserved.write_bytes(b"preserve")
+
+    with pytest.raises(ValueError, match="snapshot_transaction_stage_exists"):
+        transaction.begin_snapshot_materialization(photo, destination, journal)
+
+    assert preserved.read_bytes() == b"preserve"
+    assert not journal.exists()
+    assert not destination.exists()
+
+
+def test_owned_stage_cleanup_is_entry_bounded(package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    record = _crash_materialization_process(photo, destination, journal)
+    stage = Path(record["stage"])
+    manifest = validate_snapshot(photo)
+    monkeypatch.setattr(snapshot, "MAX_SNAPSHOT_ENTRIES", 1)
+
+    with pytest.raises(ValueError, match="snapshot_entry_limit"):
+        transaction._cleanup_owned_stage(record, manifest, None)
+
+    assert stage.is_dir()
+    assert not destination.exists()
+
+
+def test_recovery_preserves_stage_ambiguity_after_durable_rename(
+        package_trees, tmp_path, monkeypatch):
+    store, core, packages = package_trees
+    photo = _qualified_photo(store, core, packages)
+    destination = tmp_path / "restored"
+    journal = tmp_path / "transaction.json"
+    original = transaction.materialize_snapshot
+
+    def crash(*args, **kwargs):
+        original(*args, **kwargs)
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(transaction, "materialize_snapshot", crash)
+    with pytest.raises(SimulatedCrash):
+        transaction.begin_snapshot_materialization(photo, destination, journal)
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    stage = Path(record["stage"])
+    stage.mkdir()
+    preserved = stage / "user-data"
+    preserved.write_bytes(b"preserve")
+
+    with pytest.raises(ValueError, match="snapshot_recovery_stage_overlap"):
+        transaction.recover_snapshot_materialization(journal)
+
+    assert preserved.read_bytes() == b"preserve"
+    assert (destination / "plugins/org.active/1.0.0/payload.bin").read_bytes() == b"current"

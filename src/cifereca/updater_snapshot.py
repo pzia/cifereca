@@ -855,12 +855,16 @@ def validate_snapshot(snapshot: Path, *, python: Path | None = None) -> dict:
 
 
 def materialize_snapshot(snapshot: Path, destination: Path, *, python: Path | None = None,
-                         _before_publish: Callable[[Path, dict], None] | None = None) -> None:
+                         _before_publish: Callable[[Path, dict], None] | None = None,
+                         _stage_name: str | None = None,
+                         _after_create: Callable[[Path, os.stat_result], None] | None = None) -> None:
     """Extract to a new staging directory; never replace a live installation."""
     snapshot, destination = _absolute(snapshot), _absolute(destination)
     manifest = validate_snapshot(snapshot, python=python)
+    stage_name = ".restore-" + uuid4().hex if _stage_name is None else _stage_name
+    if type(stage_name) is not str or re.fullmatch(r"\.restore-[0-9a-f]{32}", stage_name) is None:
+        raise ValueError("snapshot_stage_invalid")
     parent = _open_directory(destination.parent)
-    stage_name = ".restore-" + uuid4().hex
     stage = destination.parent / stage_name
     stage_created = False
     try:
@@ -876,6 +880,11 @@ def materialize_snapshot(snapshot: Path, destination: Path, *, python: Path | No
             raise ValueError("snapshot_destination_exists")
         os.mkdir(stage_name, 0o700, dir_fd=parent)
         stage_created = True
+        if _after_create is not None:
+            info = os.stat(stage_name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError("snapshot_stage_invalid")
+            _after_create(stage, info)
         for name in ("core", "plugins"):
             _copy_tree(snapshot / name, stage / name, manifest["trees"][name],
                        core=name == "core", python=python,
