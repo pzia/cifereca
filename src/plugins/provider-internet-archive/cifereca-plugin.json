@@ -1,0 +1,76 @@
+{
+  "manifest": 1,
+  "package": {
+    "id": "org.cifereca.provider.internet-archive",
+    "version": "0.2.0",
+    "name": "Internet Archive / Open Library",
+    "publisher": "cifereca",
+    "plugin_api": ">=1.4.1,<2"
+  },
+  "plugins": [
+    {
+      "id": "provider.internet-archive",
+      "type": "provider.library",
+      "entrypoint": "cifereca_internet_archive:PLUGIN",
+      "display_name": "Internet Archive / Open Library",
+      "description": "Catalogue public Internet Archive / Open Library et livraison opt-in attestée.",
+      "priority": 46,
+      "instantiation": "singleton_public",
+      "version": "0.2.0",
+      "help_text": "Recherche littérale dans internetarchivebooks, anglais par défaut (désactivable), 20 notices/page, max 100 pages, sans préchargement. Contact User-Agent requis. Détail MDAPI et enrichissement Open Library si édition et ocaid exacts. Les offres EPUB/PDF CC0 sont distinctes et exigent une sélection explicite puis une réobservation MDAPI fraîche liée à evidence_id. Livraison HTTPS par http.public_download en attested_https, routes d1/d2/dir exactes, taille et SHA1/MD5 vérifiés avant publication. Session provider sans compte ; une configuration anonyme Core liée à une identité réelle est requise pour la matérialisation. Aucun prêt, DRM, accès restreint ou fallback de format/hôte.",
+      "config_schema": {
+        "type": "object",
+        "x-cifereca-scope": "plugin",
+        "additionalProperties": false,
+        "properties": {
+          "contact": {
+            "type": "string",
+            "title": "Contact User-Agent",
+            "description": "Adresse e-mail de contact pour les API publiques."
+          },
+          "english_only": {
+            "type": "boolean",
+            "title": "Priorité aux livres anglais",
+            "default": true
+          },
+          "timeout_seconds": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 60,
+            "default": 20,
+            "title": "Délai réseau"
+          }
+        },
+        "required": [
+          "contact"
+        ]
+      },
+      "capabilities": [
+        "catalog.search",
+        "catalog.detail",
+        "acquisition.download"
+      ],
+      "requires": [],
+      "recommends": [],
+      "system_requires": [],
+      "requires_brokers": [
+        "httpx",
+        "http.public_download"
+      ],
+      "requires_contracts": [
+        {
+          "category": "transport",
+          "contract": "cifereca.transport",
+          "version": ">=1,<2",
+          "capabilities": [
+            "transport.http",
+            "transport.streaming",
+            "transport.atomic",
+            "transport.http.attested_https"
+          ],
+          "mode": "required"
+        }
+      ]
+    }
+  ]
+}

@@ -118,6 +118,27 @@ def _destination(
         refuse("parser_invalid")
 
 
+def validate_exact_https_route(url, allowed_urls):
+    """Finite exact public URL set; no wildcards, credentials or signed queries.
+
+    Compare the canonical HTTPX request spelling, not just hostname. The
+    provider attests these specific file locators; this is not a right.
+    """
+    if (type(allowed_urls) not in (tuple, list) or not 1 <= len(allowed_urls) <= 8
+            or type(url) is not str):
+        raise ValueError("delivery_route_invalid")
+    for value in allowed_urls:
+        _destination(value)
+        parsed = urlsplit(value)
+        if (parsed.port not in (None, 443) or "?" in value or not parsed.path
+                or str(httpx.URL(value)) != value
+                or any(part in (".", "..") for part in parsed.path.split("/"))):
+            raise ValueError("delivery_route_invalid")
+    if len(set(allowed_urls)) != len(allowed_urls) or url not in allowed_urls:
+        raise ValueError("delivery_route_invalid")
+    return frozenset(allowed_urls)
+
+
 def _headers(headers: Mapping[str, str] | None) -> dict[str, str]:
     if headers is None:
         return {"Accept": "application/octet-stream, application/epub+zip, */*"}
@@ -205,10 +226,12 @@ def download_attested_https(
     max_duration: float = 900,
     on_url_refusal: Callable[[str, str], None] | None = None,
     on_trace_url: Callable[[str, str], None] | None = None,
+    allowed_urls: tuple[str, ...] | None = None,
 ) -> PublicDelivery:
     """Stream an attested GET into a new staging file, with no URL in results.
 
-    No domain allowlist. Every HTTPS hop is revalidated, every TCP peer is
+    Optional exact URL allowlist; legacy callers retain their previous policy.
+    Every HTTPS hop is revalidated, every TCP peer is
     pinned publicly by HTTPX_TRANSPORT.public_client, and no cookie jar or
     bearer header is transferred to another origin. A failed download never
     appears under the target name. Consumers still must validate EPUB/ACSM
@@ -228,6 +251,7 @@ def download_attested_https(
     origin = _destination(
         url, on_url_refusal=on_url_refusal, on_trace_url=on_trace_url,
     )
+    routes = None if allowed_urls is None else validate_exact_https_route(url, allowed_urls)
     deadline = _monotonic() + max_duration
 
     def check_current():
@@ -238,6 +262,11 @@ def download_attested_https(
     check_current()
     initial = origin
     request_headers = _headers(headers)
+    if routes is not None:
+        if any(k.lower() not in {"accept", "accept-language", "user-agent"}
+               for k in request_headers):
+            raise ValueError("delivery_route_headers_invalid")
+        request_headers["Accept-Encoding"] = "identity"
     physical = Path(os.path.abspath(target.expanduser()))
     if physical.exists() or physical.is_symlink():
         raise ValueError("delivery_target_exists")
@@ -259,6 +288,8 @@ def download_attested_https(
                 current, phase="redirect" if redirects else "initial",
                 on_url_refusal=on_url_refusal,
             )
+            if routes is not None and current not in routes:
+                raise ValueError("delivery_route_refused")
             if current in visited:
                 raise ValueError("delivery_redirect_loop")
             visited.add(current)
@@ -277,6 +308,8 @@ def download_attested_https(
                     )
                 }
             )
+            if routes is not None:
+                per_hop_headers = dict(per_hop_headers, **{"Accept-Encoding": "identity"})
             # The transport refuses private/non-global DNS answers at the
             # actual TCP connection, not only at a preliminary DNS lookup.
             with client.stream("GET", current, headers=per_hop_headers,
@@ -294,6 +327,8 @@ def download_attested_https(
                         on_url_refusal=on_url_refusal,
                         on_trace_url=on_trace_url,
                     )  # Validate BEFORE next GET.
+                    if routes is not None and next_url not in routes:
+                        raise ValueError("delivery_route_refused")
                     current = next_url
                     redirects += 1
                     continue
@@ -304,6 +339,8 @@ def download_attested_https(
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].lower().strip()
                 if content_type in ("text/html", "application/xhtml+xml"):
                     raise ValueError("delivery_html_instead_of_file")
+                if routes is not None and response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ValueError("delivery_route_encoding_refused")
                 raw_length = response.headers.get("content-length")
                 if raw_length is not None:
                     try:

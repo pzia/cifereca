@@ -274,6 +274,37 @@ class HttpTransport:
         finally:
             temporary.unlink(missing_ok=True)
 
+    def fetch_attested(self, source: Mapping[str, Any], destination: Path, *, admission_current) -> Path:
+        """Optional transport.http.attested_https capability, private stage only.
+
+        Core owns the current admission callback and verifies the expected
+        bytes on the pinned inode before publication. No alternative GET.
+        """
+        if (not isinstance(source, Mapping) or source.get("redirect_policy") != "attested_https"
+                or not callable(admission_current)
+                or source.get("overwrite") is not False):
+            raise UnsupportedOperation("transport.http: livraison attestée invalide")
+        _validate_core_protection(source)
+        timeout, maximum, redirects = self._limits(source)
+        size = source.get("expected_size")
+        if type(size) is not int or not 0 < size <= maximum:
+            raise UnsupportedOperation("transport.http: taille attestée invalide")
+        allowed = source.get("allowed_urls")
+        if type(allowed) not in (tuple, list) or not allowed:
+            raise UnsupportedOperation("transport.http: route attestée invalide")
+        receipt = HTTPX_TRANSPORT.attested_https_download(
+            producer="transport.http", url=source.get("url"), target=destination,
+            admission_current=admission_current, headers=source.get("headers"),
+            timeout=timeout, max_bytes=size, max_redirects=min(redirects, 8),
+            allowed_urls=tuple(allowed),
+        )
+        allowed_types = source.get("allowed_content_types")
+        if allowed_types and receipt.content_type not in allowed_types:
+            # The target is a private broker stage, not a final placement;
+            # its owner cleans it on refusal. Never retry another URL.
+            raise UnsupportedOperation("transport.http: content-type attesté refusé")
+        return receipt.path
+
     def close(self) -> None:
         self.client.close()
 

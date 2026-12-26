@@ -19,6 +19,7 @@
     "provider-bnf-pret",
     "provider-gallica",
     "provider-gutenberg",
+    "provider-internet-archive",
     "provider-kobo",
     "provider-numilog",
     "provider-paris",
