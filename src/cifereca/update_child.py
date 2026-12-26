@@ -47,12 +47,19 @@ class ChildOutputError(RuntimeError):
 def run_plugin_child(command: list[str], *, timeout: float,
                      on_line: Callable[[bytes], None],
                      pass_fds: tuple[int, ...] = (),
-                     extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+                     extra_env: dict[str, str] | None = None,
+                     share_supervisor_group: bool = False) -> subprocess.CompletedProcess:
     """Drain both pipes concurrently, with bounded memory and a single deadline.
 
     Callbacks run on the caller thread. Never return/rollback while the direct
     child is alive; on POSIX its subprocess group is also stopped on failure.
     """
+    # A delegated DevUpdater is itself the isolated session leader. Its
+    # installer must stay in that group so even an older outer watchdog
+    # can stop both levels. Never share an interactive caller's group.
+    if share_supervisor_group and (os.name != "posix"
+            or os.getsid(0) != os.getpid() or os.getpgrp() != os.getpid()):
+        raise ChildOutputError("update_child_group_unqualified")
     timeout = bounded_timeout(timeout, reserve=DEADLINE_MARGIN_SECONDS)
     deadline = time.monotonic() + timeout
     env = dict(os.environ, **{PROGRESS_ENV: "1"})
@@ -62,7 +69,7 @@ def run_plugin_child(command: list[str], *, timeout: float,
     env[DEADLINE_ENV] = str(deadline)
     child_kwargs = {"pass_fds": pass_fds} if pass_fds else {}
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            env=env, start_new_session=(os.name == "posix"),
+                            env=env, start_new_session=(os.name == "posix" and not share_supervisor_group),
                             **child_kwargs)
     events: queue.Queue[bytes] = queue.Queue(maxsize=128)
     stopped = threading.Event()
@@ -146,7 +153,10 @@ def run_plugin_child(command: list[str], *, timeout: float,
         if proc.poll() is None or not all(flag.is_set() for flag in done):
             if os.name == "posix":
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    # In delegated mode this deliberately also terminates
+                    # this supervisor; the outer transaction owns rollback.
+                    os.killpg(os.getpgrp() if share_supervisor_group else proc.pid,
+                              signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             elif proc.poll() is None:
