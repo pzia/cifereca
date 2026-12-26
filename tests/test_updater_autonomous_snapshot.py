@@ -11,6 +11,7 @@ import pytest
 
 import cifereca.updater_snapshot as snapshot
 import cifereca.updater_snapshot_transaction as transaction
+import cifereca.updater_snapshot_restore as restore
 from cifereca.updater_snapshot import (
     create_snapshot, materialize_snapshot, snapshot_expired, validate_snapshot,
 )
@@ -1362,3 +1363,214 @@ def test_managed_projection_input_is_strict(package_trees):
         with pytest.raises(ValueError, match="snapshot_managed_packages_invalid"):
             create_snapshot(store, core, packages, active_packages=True, managed_packages=value)
     assert list(store.iterdir()) == []
+
+
+def _active_restore_fixture(tmp_path, monkeypatch):
+    from cifereca import updater
+    store, core, packages = (tmp_path / name for name in ("store", "core", "packages"))
+    for path in (store, core, packages):
+        path.mkdir()
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"before"},
+                   active="1.0.0", previous=None)
+    _write_package(packages, "org.inactive", {"9.0.0": b"old-inactive"},
+                   active=None, previous="9.0.0")
+    _write_package(packages, "org.unmanaged", {"7.0.0": b"unmanaged"}, active="7.0.0")
+    managed = ["org.active", "org.inactive", "org.absent"]
+    photo = create_snapshot(
+        store, core, packages, active_packages=True,
+        enabled_plugins=["fixture.org.active", "fixture.org.unmanaged"],
+        managed_packages=managed)
+    unmanaged_before = updater._package_identity_at("org.unmanaged", packages / "org.unmanaged")
+
+    (packages / "org.active/1.0.0/payload.bin").write_bytes(b"after-same-version")
+    _write_package(packages, "org.active", {"2.0.0": b"after-new-version"},
+                   active="2.0.0", previous="1.0.0")
+    _write_package(packages, "org.inactive", {"10.0.0": b"after-inactive"},
+                   active="10.0.0", previous="9.0.0")
+    _write_package(packages, "org.absent", {"3.0.0": b"after-absent"}, active="3.0.0")
+    preserved = packages / "user-data"
+    preserved.write_bytes(b"preserve")
+    monkeypatch.setattr(updater, "_plugin_packages_root", lambda: packages)
+    expected_after = restore.capture_managed_identities(packages, managed)
+    journal = tmp_path / "restore.json"
+    return photo, packages, journal, managed, expected_after, unmanaged_before, preserved
+
+
+def _assert_active_restored(packages, unmanaged_before, preserved):
+    from cifereca import updater
+    assert (packages / "org.active/1.0.0/payload.bin").read_bytes() == b"before"
+    assert not (packages / "org.active/2.0.0").exists()
+    assert json.loads((packages / "org.active/current.json").read_text()) == {
+        "active": "1.0.0", "previous": None,
+    }
+    assert json.loads((packages / "org.inactive/current.json").read_text()) == {
+        "active": None, "previous": "9.0.0",
+    }
+    assert [path.name for path in (packages / "org.inactive").iterdir()] == ["current.json"]
+    assert not (packages / "org.absent").exists()
+    assert updater._package_identity_at("org.unmanaged", packages / "org.unmanaged") == unmanaged_before
+    assert preserved.read_bytes() == b"preserve"
+
+
+def test_active_functional_restore_replaces_only_managed_packages(tmp_path, monkeypatch):
+    photo, packages, journal, managed, expected, unmanaged, preserved = _active_restore_fixture(
+        tmp_path, monkeypatch)
+    receipt = restore.begin_active_functional_restore(
+        photo, packages, journal, managed_packages=managed, expected_after=expected)
+
+    assert receipt["state"] == "complete"
+    assert receipt["managed_count"] == 3
+    assert set(receipt) == {"schema", "id", "state", "snapshot", "managed_count"}
+    _assert_active_restored(packages, unmanaged, preserved)
+    assert not list(tmp_path.glob(".restore-*"))
+    assert json.loads(journal.read_text())["state"] == "complete"
+    before = journal.read_bytes()
+    assert restore.recover_active_functional_restore(journal) == receipt
+    assert journal.read_bytes() == before
+
+
+def test_active_functional_restore_refuses_stale_after_without_mutation(tmp_path, monkeypatch):
+    photo, packages, journal, managed, expected, _, _ = _active_restore_fixture(tmp_path, monkeypatch)
+    payload = packages / "org.active/1.0.0/payload.bin"
+    payload.write_bytes(b"concurrent-change")
+
+    with pytest.raises(ValueError, match="snapshot_restore_state_changed"):
+        restore.begin_active_functional_restore(
+            photo, packages, journal, managed_packages=managed, expected_after=expected)
+
+    assert payload.read_bytes() == b"concurrent-change"
+    assert not journal.exists()
+    assert not list(tmp_path.glob(".restore-*"))
+
+
+def test_active_functional_restore_recovers_partial_package_mutation(tmp_path, monkeypatch):
+    from cifereca import updater
+    photo, packages, journal, managed, expected, unmanaged, preserved = _active_restore_fixture(
+        tmp_path, monkeypatch)
+    original = updater._restore_transaction_packages
+
+    def partial(path, transaction):
+        package_id = sorted(transaction["packages"])[0]
+        original(path, {"packages": {package_id: transaction["packages"][package_id]}})
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(updater, "_restore_transaction_packages", partial)
+    with pytest.raises(SimulatedCrash):
+        restore.begin_active_functional_restore(
+            photo, packages, journal, managed_packages=managed, expected_after=expected)
+    assert json.loads(journal.read_text())["state"] == "restoring"
+
+    monkeypatch.setattr(updater, "_restore_transaction_packages", original)
+    receipt = restore.recover_active_functional_restore(journal)
+    assert receipt["state"] == "complete"
+    _assert_active_restored(packages, unmanaged, preserved)
+
+
+def test_active_functional_restore_recovers_preparing_crash(tmp_path, monkeypatch):
+    photo, packages, journal, managed, expected, unmanaged, preserved = _active_restore_fixture(
+        tmp_path, monkeypatch)
+    original = restore.materialize_snapshot
+
+    def crash(*args, **kwargs):
+        original(*args, **kwargs)
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(restore, "materialize_snapshot", crash)
+    with pytest.raises(SimulatedCrash):
+        restore.begin_active_functional_restore(
+            photo, packages, journal, managed_packages=managed, expected_after=expected)
+    record = json.loads(journal.read_text())
+    assert record["state"] == "preparing"
+    assert Path(record["stage"]).is_dir()
+
+    monkeypatch.setattr(restore, "materialize_snapshot", original)
+    receipt = restore.recover_active_functional_restore(journal)
+    assert receipt["state"] == "complete"
+    _assert_active_restored(packages, unmanaged, preserved)
+
+
+def test_active_functional_restore_verification_failure_blocks_recovery(tmp_path, monkeypatch):
+    from cifereca import updater
+    photo, packages, journal, managed, expected, _, _ = _active_restore_fixture(tmp_path, monkeypatch)
+    original = updater._restore_transaction_packages
+
+    def corrupt(path, transaction):
+        original(path, transaction)
+        (packages / "org.active/current.json").write_text(
+            json.dumps({"active": None, "previous": None}), encoding="utf-8")
+
+    monkeypatch.setattr(updater, "_restore_transaction_packages", corrupt)
+    with pytest.raises(ValueError, match="snapshot_restore_verification_failed"):
+        restore.begin_active_functional_restore(
+            photo, packages, journal, managed_packages=managed, expected_after=expected)
+    record = json.loads(journal.read_text())
+    assert record["state"] == "verification_failed"
+    assert Path(record["stage"]).is_dir()
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("verification failure must not authorize another deletion")
+
+    monkeypatch.setattr(updater, "_restore_transaction_packages", unexpected)
+    with pytest.raises(ValueError, match="snapshot_restore_verification_failed"):
+        restore.recover_active_functional_restore(journal)
+    assert json.loads((packages / "org.active/current.json").read_text()) == {
+        "active": None, "previous": None,
+    }
+
+
+def test_active_functional_restore_requires_exact_managed_scope(tmp_path, monkeypatch):
+    photo, packages, journal, _, expected, _, _ = _active_restore_fixture(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="snapshot_restore_scope_invalid"):
+        restore.begin_active_functional_restore(
+            photo, packages, journal, managed_packages=["org.active"], expected_after=expected)
+    assert not journal.exists()
+    assert not list(tmp_path.glob(".restore-*"))
+
+
+def test_runtime_smoke_accepts_managed_inactive_pointer_projection(package_trees, tmp_path):
+    store, core, packages = package_trees
+    _write_core(core)
+    _write_package(packages, "org.active", {"1.0.0": b"current"}, active="1.0.0")
+    _write_package(packages, "org.inactive", {"9.0.0": b"inactive"}, active=None)
+    photo = create_snapshot(
+        store, core, packages, active_packages=True,
+        enabled_plugins=["fixture.org.active"],
+        managed_packages=["org.active", "org.inactive"])
+    destination = tmp_path / "restored"
+    materialize_snapshot(photo, destination)
+
+    evidence = smoke_restored_snapshot(
+        photo, destination / "core", destination / "plugins",
+        smoke=lambda *_: {"core_ready": True, "plugins_ready": True})
+
+    assert evidence["core_ready"] is True
+    assert evidence["plugins_ready"] is True
+
+
+def test_active_functional_recovery_preserves_symlink_substitution(tmp_path, monkeypatch):
+    from cifereca import updater
+    photo, packages, journal, managed, expected, _, _ = _active_restore_fixture(tmp_path, monkeypatch)
+    original = updater._restore_transaction_packages
+
+    def crash(*args, **kwargs):
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(updater, "_restore_transaction_packages", crash)
+    with pytest.raises(SimulatedCrash):
+        restore.begin_active_functional_restore(
+            photo, packages, journal, managed_packages=managed, expected_after=expected)
+    shutil.rmtree(packages / "org.inactive")
+    external = tmp_path / "external"
+    external.mkdir()
+    preserved = external / "user-data"
+    preserved.write_bytes(b"preserve")
+    (packages / "org.inactive").symlink_to(external, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="snapshot_restore_state_changed"):
+        restore.recover_active_functional_restore(journal)
+
+    assert (packages / "org.inactive").is_symlink()
+    assert preserved.read_bytes() == b"preserve"
+    assert json.loads(journal.read_text())["state"] == "restoring"
+    monkeypatch.setattr(updater, "_restore_transaction_packages", original)

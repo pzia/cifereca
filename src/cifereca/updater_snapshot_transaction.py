@@ -26,10 +26,11 @@ _STATES = {"pending", "publishing", "applied", "smoke_pending", "complete"}
 _ID = re.compile(r"^[0-9a-f]{32}$")
 
 
-def _write_journal(journal: Path, value: dict, *, exclude: bool = False) -> None:
+def _write_journal(journal: Path, value: dict, *, exclude: bool = False,
+                   limit: int = _MAX_JOURNAL_BYTES) -> None:
     payload = json.dumps(value, sort_keys=True, separators=(",", ":"),
                          allow_nan=False).encode("utf-8")
-    if len(payload) > _MAX_JOURNAL_BYTES:
+    if len(payload) > limit:
         raise ValueError("snapshot_transaction_journal_invalid")
     journal = _absolute(journal)
     parent = _open_directory(journal.parent)

@@ -62,3 +62,11 @@ Une migration ne peut pas faire coexister deux moteurs capables de restaurer le 
 - Les crashs à chaque frontière sont rejoués avec une seule autorité de restauration par état.
 
 Tant que ces preuves ne sont pas disponibles sur fixtures, `install_source` et `rollback` restent sur leur autorité legacy et la photo autonome reste un prototype isolé.
+
+## Arbitrages utilisateur PU intégrés
+
+- **PU signifie priorité utilisateur.** Les choix ci-dessous sont des inputs utilisateur explicites, pas une autorisation de déploiement ou de purge productive.
+- Le contrat retenu est un **rollback actif fonctionnel** : la photo conserve les versions actives et les pointeurs nécessaires, sans promettre la restauration de l'historique.
+- Pour chaque package explicitement géré, l'utilisateur a autorisé le **remplacement complet du répertoire de package** pendant le rollback sur fixtures. Les versions présentes dans la destination mais absentes de la photo sont donc supprimées, y compris pour un package actif avant et après la mise à jour. Un package redevenu inactif conserve seulement son pointeur projeté ; un package redevenu absent est supprimé.
+- Cette autorisation ne s'étend à aucun package non géré, bibliothèque, profil, credential, SQLite ou donnée utilisateur. Une substitution par symlink ou un fichier non répertoire est refusée sans suppression.
+- `_package_identity` reste inchangé. Les identités `before` projetées décrivent uniquement le contenu active-only de la photo ; elles ne sont jamais présentées comme les identités complètes legacy du store source. Les transactions legacy conservent leur autorité jusqu'à une migration explicite.

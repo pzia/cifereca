@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 
 from .updater_snapshot import (
-    _Budget, _absolute, _inventory, _validate_active_packages, validate_snapshot,
+    _Budget, _absolute, _inventory, _validate_active_packages,
+    _validate_managed_packages, validate_snapshot,
 )
 
 
@@ -18,7 +19,11 @@ def _restored_rows(core: Path, plugins: Path, manifest: dict, python: Path | Non
     rows = _inventory(plugins, budget=budget)
     if rows != manifest["trees"]["plugins"]:
         raise ValueError("snapshot_restored_plugins_mismatch")
-    _validate_active_packages(manifest["active_packages"], rows)
+    _validate_active_packages(manifest["active_packages"], rows,
+                              manifest.get("managed_packages"))
+    if "managed_packages" in manifest:
+        _validate_managed_packages(manifest["managed_packages"],
+                                   manifest["active_packages"], rows)
 
 
 def _smoke_result(value) -> dict:
