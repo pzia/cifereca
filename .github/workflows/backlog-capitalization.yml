@@ -1,0 +1,213 @@
+on:
+  issues:
+    types: [closed]
+  schedule:
+    - cron: '17 * * * *'
+    - cron: '37 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [preview, pilot, existing-purge, auto, docs]
+        default: preview
+      issue:
+        description: Issue number, required except for a scheduled auto scan
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  preview:
+    if: >-
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && github.event_name == 'workflow_dispatch' &&
+      inputs.mode == 'preview' && github.actor == 'pzia' && github.triggering_actor == 'pzia'
+    permissions:
+      contents: read
+      issues: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Preview exact issue without mutation
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue }}
+          GITHUB_TOKEN: ${{ github.token }}
+          BACKLOG_NIGHTLY_ENABLED: ${{ vars.BACKLOG_NIGHTLY_ENABLED }}
+          BACKLOG_NIGHTLY_PROBE_ENABLED: ${{ vars.BACKLOG_NIGHTLY_PROBE_ENABLED }}
+          BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
+          BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
+          BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
+          BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
+          BACKLOG_FLOW_COMPACTION_ENABLED: ${{ vars.BACKLOG_FLOW_COMPACTION_ENABLED }}
+          BACKLOG_FLOW_PURGE_ENABLED: ${{ vars.BACKLOG_FLOW_PURGE_ENABLED }}
+          BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
+        run: |
+          set -euo pipefail
+          : "${ISSUE_NUMBER:?issue required}"
+          python3 -m scripts.backlog_capitalization preview --issue "$ISSUE_NUMBER"
+
+  pilot:
+    if: >-
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && github.event_name == 'workflow_dispatch' &&
+      github.actor == 'pzia' && github.triggering_actor == 'pzia' &&
+      contains(fromJSON('["pilot","existing-purge"]'), inputs.mode) &&
+      vars.BACKLOG_CAPITALIZATION_PILOT_ENABLED == 'true' &&
+      vars.BACKLOG_CAPITALIZATION_ENABLED != 'true' &&
+      vars.BACKLOG_NIGHTLY_ENABLED != 'true' && vars.BACKLOG_NIGHTLY_PROBE_ENABLED != 'true' &&
+      vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
+      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
+      vars.BACKLOG_FLOW_CURSOR_ENABLED != 'true' && vars.BACKLOG_FLOW_COMPACTION_ENABLED != 'true' &&
+      vars.BACKLOG_FLOW_PURGE_ENABLED != 'true' && vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true'
+    concurrency:
+      group: backlog-compaction
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Run explicitly approved capitalization pilot
+        env:
+          MODE: ${{ inputs.mode }}
+          ISSUE_NUMBER: ${{ inputs.issue }}
+          GITHUB_TOKEN: ${{ github.token }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          BACKLOG_CAPITALIZATION_ENABLED: ${{ vars.BACKLOG_CAPITALIZATION_ENABLED }}
+          BACKLOG_CAPITALIZATION_PILOT_ENABLED: ${{ vars.BACKLOG_CAPITALIZATION_PILOT_ENABLED }}
+          BACKLOG_NIGHTLY_ENABLED: ${{ vars.BACKLOG_NIGHTLY_ENABLED }}
+          BACKLOG_NIGHTLY_PROBE_ENABLED: ${{ vars.BACKLOG_NIGHTLY_PROBE_ENABLED }}
+          BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
+          BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
+          BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
+          BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
+          BACKLOG_FLOW_COMPACTION_ENABLED: ${{ vars.BACKLOG_FLOW_COMPACTION_ENABLED }}
+          BACKLOG_FLOW_PURGE_ENABLED: ${{ vars.BACKLOG_FLOW_PURGE_ENABLED }}
+          BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
+        run: |
+          set -euo pipefail
+          : "${ISSUE_NUMBER:?issue required}"
+          python3 -m scripts.backlog_capitalization "$MODE" --issue "$ISSUE_NUMBER"
+
+  auto:
+    if: >-
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && vars.BACKLOG_CAPITALIZATION_ENABLED == 'true' &&
+      vars.BACKLOG_CAPITALIZATION_PILOT_ENABLED != 'true' &&
+      vars.BACKLOG_NIGHTLY_ENABLED != 'true' && vars.BACKLOG_NIGHTLY_PROBE_ENABLED != 'true' &&
+      vars.BACKLOG_STOCK_ENABLED != 'true' && vars.BACKLOG_STOCK_PURGE_ENABLED != 'true' &&
+      vars.BACKLOG_UNIT_ENABLED != 'true' && vars.BACKLOG_LEGACY_3205_ENABLED != 'true' &&
+      vars.BACKLOG_FLOW_CURSOR_ENABLED != 'true' && vars.BACKLOG_FLOW_COMPACTION_ENABLED != 'true' &&
+      vars.BACKLOG_FLOW_PURGE_ENABLED != 'true' && vars.BACKLOG_FLOW_V1_8542_ENABLED != 'true' &&
+      (github.event_name == 'issues' ||
+       (github.event_name == 'schedule' && github.event.schedule != '37 3 * * 1') ||
+       (github.event_name == 'workflow_dispatch' && inputs.mode == 'auto' &&
+        github.actor == 'pzia' && github.triggering_actor == 'pzia'))
+    concurrency:
+      group: backlog-compaction
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Run recent autonomous capitalization
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue }}
+          GITHUB_TOKEN: ${{ github.token }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          BACKLOG_CAPITALIZATION_ENABLED: ${{ vars.BACKLOG_CAPITALIZATION_ENABLED }}
+          BACKLOG_CAPITALIZATION_PILOT_ENABLED: ${{ vars.BACKLOG_CAPITALIZATION_PILOT_ENABLED }}
+          BACKLOG_CAPITALIZATION_SINCE: ${{ vars.BACKLOG_CAPITALIZATION_SINCE }}
+          BACKLOG_NIGHTLY_ENABLED: ${{ vars.BACKLOG_NIGHTLY_ENABLED }}
+          BACKLOG_NIGHTLY_PROBE_ENABLED: ${{ vars.BACKLOG_NIGHTLY_PROBE_ENABLED }}
+          BACKLOG_STOCK_ENABLED: ${{ vars.BACKLOG_STOCK_ENABLED }}
+          BACKLOG_STOCK_PURGE_ENABLED: ${{ vars.BACKLOG_STOCK_PURGE_ENABLED }}
+          BACKLOG_UNIT_ENABLED: ${{ vars.BACKLOG_UNIT_ENABLED }}
+          BACKLOG_LEGACY_3205_ENABLED: ${{ vars.BACKLOG_LEGACY_3205_ENABLED }}
+          BACKLOG_FLOW_CURSOR_ENABLED: ${{ vars.BACKLOG_FLOW_CURSOR_ENABLED }}
+          BACKLOG_FLOW_COMPACTION_ENABLED: ${{ vars.BACKLOG_FLOW_COMPACTION_ENABLED }}
+          BACKLOG_FLOW_PURGE_ENABLED: ${{ vars.BACKLOG_FLOW_PURGE_ENABLED }}
+          BACKLOG_FLOW_V1_8542_ENABLED: ${{ vars.BACKLOG_FLOW_V1_8542_ENABLED }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$ISSUE_NUMBER" ]]; then
+            args=(--issue "$ISSUE_NUMBER")
+          fi
+          python3 -m scripts.backlog_capitalization auto "${args[@]}"
+
+  docs:
+    if: >-
+      github.repository == 'pzia/cifereca' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && vars.BACKLOG_CAPITALIZATION_ENABLED == 'true' &&
+      vars.BACKLOG_CAPITALIZATION_DOCS_ENABLED == 'true' &&
+      ((github.event_name == 'schedule' && github.event.schedule == '37 3 * * 1') ||
+       (github.event_name == 'workflow_dispatch' && inputs.mode == 'docs' &&
+        github.actor == 'pzia' && github.triggering_actor == 'pzia'))
+    concurrency:
+      group: backlog-capitalization-docs
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Aggregate marked syntheses and open a draft documentation PR
+        env:
+          ISSUE_NUMBERS: ${{ inputs.issue }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$ISSUE_NUMBERS" ]]; then
+            args=(--issues "$ISSUE_NUMBERS")
+          fi
+          python3 -m scripts.backlog_capitalization_docs "${args[@]}" > /tmp/capitalization-docs-result.json
+          cat /tmp/capitalization-docs-result.json
+          if [[ $(jq -r '.changed' /tmp/capitalization-docs-result.json) == 'false' ]]; then
+            exit 0
+          fi
+          branch="vibe/backlog-capitalization-docs-${GITHUB_RUN_ID}"
+          git checkout -b "$branch"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- docs/backlog
+          git commit -m 'Capitalisation hebdomadaire du backlog'
+          git push -u origin "$branch"
+          printf '%s\n' "Capitalisation backlog — ${GITHUB_RUN_ID}" > /tmp/pr-title.txt
+          cat > /tmp/pr-body.md <<'EOF'
+          ## Summary
+          - Agrège les synthèses marquées dans les documents de domaine et l'index.
+          - Aucun ticket n'est modifié par ce workflow documentaire.
+
+          ## Verification
+          - Marqueurs et auteurs vérifiés, mise à jour idempotente.
+          - Budget de 4K tokens par domaine et 2K tokens pour l'index.
+          EOF
+          gh pr create --repo pzia/cifereca --draft --head "$branch" --title "$(cat /tmp/pr-title.txt)" --body-file /tmp/pr-body.md
