@@ -61,7 +61,6 @@ def request_reader_pairing(window, *, Gtk, Adw=None) -> None:
     from ..core.device_usb_discovery import (
         MountedUsbVolume, discover_linux_usb_volumes,
     )
-    from ..core.device_usb_binding_proposal import propose_usb_reader_binding
 
     nonce = object()
     window._reader_pairing_nonce = nonce
@@ -202,18 +201,10 @@ def request_reader_pairing(window, *, Gtk, Adw=None) -> None:
                 uuid = chosen.usb_fingerprint
             if not current():
                 return
-            proposal = propose_usb_reader_binding(
-                identity_id=identity, label=name.get_text(),
-                usb_fingerprint=uuid, existing=storage.device_bindings(),
-            )
-            if not current():
-                return
-            # Storage still enforces uniqueness/owner in its IMMEDIATE
-            # transaction; association never activates a newly added reader.
-            storage.device_usb_binding_declare(
-                identity_id=proposal.identity_id, device_id=proposal.device_id,
-                label=proposal.label, usb_fingerprint=proposal.usb_fingerprint,
-                enabled=proposal.enabled,
+            from ..core.device_usb_declarations import declare_usb_reader
+            proposal = declare_usb_reader(
+                window.service, identity_id=identity, label=name.get_text(),
+                usb_fingerprint=uuid, current=current,
             )
             if current():
                 window._reader_selected_device_id = proposal.device_id
@@ -255,58 +246,26 @@ def toggle_reader_examination(window) -> None:
     scope = _identity_scope(window)
     if scope is None:
         return
-    identity, storage = scope[:2]
+    identity = scope[0]
     device_id = getattr(window, "_reader_selected_device_id", None)
     if type(device_id) is not str or not device_id:
         return
     try:
-        from ..core.device_usb_binding_proposal import (
-            propose_usb_reader_binding,
+        from ..core.device_usb_declarations import set_usb_reader_examination
+        enabled = set_usb_reader_examination(
+            window.service, identity_id=identity, device_id=device_id,
+            current=lambda: (
+                _still_current(window, scope)
+                and getattr(window, "_reader_selected_device_id", None) == device_id
+            ),
         )
-        binding = storage.device_binding_get(device_id)
-        if (type(binding) is not dict
-                or binding.get("identity_id") != identity
-                or binding.get("device_id") != device_id
-                or type(binding.get("metadata")) is not dict
-                or type(binding["metadata"].get("usb_fingerprint")) is not str
-                or type(binding.get("label")) is not str
-                or type(binding.get("enabled")) is not bool):
-            raise ValueError("invalid reader binding")
-        fingerprint = binding["metadata"]["usb_fingerprint"]
-        old_enabled = binding["enabled"]
-        if binding["metadata"].get("reader_transport") == "local":
-            if not _still_current(window, scope):
-                return
-            # Toggle an existing scoped binding without requiring the folder
-            # to be connected. The immutable metadata is preserved by Storage.
-            storage.device_usb_binding_declare(
-                identity_id=identity, device_id=device_id, label=binding["label"],
-                usb_fingerprint=fingerprint, enabled=not old_enabled,
-            )
-            if _still_current(window, scope):
-                window._render_readers()
+        if enabled is None:
             return
-
-        proposal = propose_usb_reader_binding(
-            identity_id=identity,
-            label=binding["label"], usb_fingerprint=fingerprint,
-            existing=storage.device_bindings(),
-        )
-        if (not proposal.already_bound
-                or proposal.device_id != device_id
-                or proposal.enabled is not old_enabled
-                or not _still_current(window, scope)
-                or getattr(window, "_reader_selected_device_id", None) != device_id):
-            return
-        storage.device_usb_binding_declare(
-            identity_id=identity, device_id=device_id, label=proposal.label,
-            usb_fingerprint=proposal.usb_fingerprint, enabled=not old_enabled,
-        )
         if _still_current(window, scope):
             window._render_readers()
             window._reader_status_label.set_label(
                 ("Examens USB activés · présence physique toujours inconnue."
-                 if not old_enabled else
+                 if enabled else
                  "Examens USB désactivés · aucune opération effectuée.")
             )
     except Exception:

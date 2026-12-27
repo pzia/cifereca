@@ -97,6 +97,8 @@ LOCAL_GUI = {
     "maintenance_tools.py": MAINT,
     "reader_usb_preview_actions.py": READER_INSPECTION_GTK,
     "reader_page_controller.py": READER_INSPECTION_GTK + READER_TARGET_GTK,
+    "reader_pairing_actions.py": READER_INSPECTION_GTK + READER_TARGET_GTK,
+    "reader_format_actions.py": READER_INSPECTION_GTK + READER_TARGET_GTK,
     "reader_intent_actions.py": READER_TARGET_GTK,
     "reader_sync_actions.py": READER_TARGET_GTK,
     "reader_local_actions.py": READER_TARGET_GTK,
@@ -157,7 +159,10 @@ def select(paths: list[str], *, full: bool = False) -> tuple[str, ...]:
     for path in changed:
         # Explicit standalone synthetic load tool: no application/GTK imports,
         # provider calls or runtime configuration. Its tests run in Core CI.
-        if path == "scripts/benchmark_task_admission.py":
+        if path in {
+            "scripts/benchmark_task_admission.py",
+            "scripts/ci_coreui_storage_boundary.py",
+        }:
             continue
         # Only explicit release packaging reads this version snapshot. A
         # routine plugin bump must not expand GTK validation to unrelated pages.
@@ -191,6 +196,8 @@ def select(paths: list[str], *, full: bool = False) -> tuple[str, ...]:
             selected.update(OPTIMIZER_GTK)
         elif path == "src/cifereca/core/provider_loan_renewal.py":
             selected.update(BOOK_DETAIL)
+        elif path == "src/cifereca/core/device_usb_declarations.py":
+            selected.update(READER_INSPECTION_GTK + READER_TARGET_GTK)
         elif path in SYNC_PRODUCERS:
             selected.update(SYNC_CORE)
         elif path.startswith("src/cifereca/builtin_ui/"):

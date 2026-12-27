@@ -70,6 +70,7 @@ jobs:
               echo "dataset=true"
               echo "python=true"
               echo "httpx_boundary=true"
+              echo "coreui_storage_boundary=true"
               echo "bnf_reader=$(python3 scripts/ci_bnf_reader_gate.py select --full)"
               echo "lending_conformance=$(python3 scripts/ci_lending_conformance_gate.py select --full)"
               echo "branch_cleanup=$(test -f scripts/nettoyer_branches_git_stream.py && echo true || echo false)"
@@ -286,6 +287,11 @@ jobs:
             fi
           fi
 
+          coreui_storage_boundary=false
+          if matches '^(src/cifereca/(gui/|builtin_ui/)|src/cifereca/storage\.py$|scripts/ci_coreui_storage_boundary\.py$|tests/test_ci_coreui_storage_boundary\.py$|\.github/workflows/pr-ci\.yml$)'; then
+            coreui_storage_boundary=true
+          fi
+
           python=false
           if [[ "$core" == true || "$plugins" == true || "$packaging" == true || "$install" == true || "$dataset" == true || "$bnf_reader" == true || "$lending_conformance" == true ]]; then
             python=true
@@ -317,6 +323,7 @@ jobs:
             echo "dataset=$dataset"
             echo "python=$python"
             echo "httpx_boundary=$httpx_boundary"
+            echo "coreui_storage_boundary=$coreui_storage_boundary"
             echo "bnf_reader=$bnf_reader"
             echo "lending_conformance=$lending_conformance"
             echo "branch_cleanup=$branch_cleanup"
@@ -326,6 +333,10 @@ jobs:
       - name: Check production plugins use Core HTTPX service
         if: steps.scope.outputs.httpx_boundary == 'true'
         run: python3 scripts/ci_plugin_httpx_boundary.py
+
+      - name: Check CoreUI Storage mutation boundary
+        if: steps.scope.outputs.coreui_storage_boundary == 'true'
+        run: python3 scripts/ci_coreui_storage_boundary.py
 
       - name: Stream branch cleanup safety tests (local bare Git)
         if: steps.scope.outputs.branch_cleanup == 'true'

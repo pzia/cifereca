@@ -533,6 +533,21 @@ class SelectionTests(unittest.TestCase):
         ):
             self.assertIn(invariant, source)
 
+    def test_p2_8774_usb_declaration_changes_select_real_reader_probes(self):
+        expected = mod.READER_INSPECTION_GTK + mod.READER_TARGET_GTK
+        for path in (
+            "src/cifereca/core/device_usb_declarations.py",
+            "src/cifereca/gui/reader_pairing_actions.py",
+            "src/cifereca/gui/reader_format_actions.py",
+        ):
+            self.assertEqual(mod.select([path]), expected)
+        self.assertEqual(mod.select([
+            "scripts/ci_coreui_storage_boundary.py",
+        ]), ())
+        self.assertEqual(mod.select([
+            "src/cifereca/gui/unknown_future_usb_action.py",
+        ]), mod.ALL)
+
     def test_p1_6077_real_gtk_reader_inspection_is_a_scoped_and_honest_probe(self):
         self.assertEqual(mod.READER_INSPECTION_GTK, (
             "reader-usb-inspection-1024", "reader-usb-inspection-1366",

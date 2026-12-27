@@ -121,12 +121,6 @@ def request_reader_formats(window, *, Gtk, Adw=None) -> None:
         try:
             if response != "confirm" or not current():
                 return
-            # A second dialog, a rebind, or an external metadata update may
-            # not overwrite a newer declaration. Storage independently checks
-            # the exact owner and UUID inside its SQLite transaction.
-            live = storage.device_binding_get(device_id)
-            if live != binding:
-                raise ValueError("reader_binding_changed")
             formats = tuple(
                 fmt for fmt, _title in _FORMATS if controls[fmt].get_active()
             )
@@ -144,10 +138,12 @@ def request_reader_formats(window, *, Gtk, Adw=None) -> None:
                 if not 0 <= index < len(values):
                     raise ValueError("reader_transfer_profile_invalid")
                 options["transfer_profile"] = values[index] if "epub" in formats else ""
-            storage.device_usb_reader_formats_set(
-                identity_id=identity_id, device_id=device_id,
+            from ..core.device_usb_declarations import set_usb_reader_formats
+            set_usb_reader_formats(
+                window.service, identity_id=identity_id, device_id=device_id,
                 usb_fingerprint=fingerprint, supported_formats=formats,
-                preferred_format=preferred_format, **options,
+                preferred_format=preferred_format, expected_binding=binding,
+                options=options, current=current,
             )
             if current():
                 window._render_readers()

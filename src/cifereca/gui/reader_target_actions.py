@@ -108,35 +108,14 @@ def append_reader_target_action(window, detail, book: ReaderLibraryBook, *, Gtk)
         if not current():
             return
         try:
-            live_binding = storage.device_binding_get(device_id)
-            live_intent = storage.device_placement_get(device_id, book.artifact_id)
-            live_artifact = storage.artifact_get(book.artifact_id)
-            placement = storage.placement_get(book.placement_id)
-            if (type(placement) is not dict
-                    or placement.get("identity_id") != identity_id
-                    or placement.get("artifact_id") != book.artifact_id
-                    or placement.get("state") != "present"
-                    or type(live_intent) is not dict
-                    or live_intent.get("target_relative_path") is not None):
-                raise ValueError("reader_source_or_intent_changed")
-            live = propose_usb_target(
-                identity_id=identity_id, binding=live_binding,
-                intention=live_intent, artifact=live_artifact,
-                selected_format=proposal.selected_format,
-                other_intentions=storage.device_placements(device_id=device_id),
-                source_path=placement.get("path"),
+            from ..core.device_usb_declarations import reserve_usb_reader_target
+            reserved = reserve_usb_reader_target(
+                service, identity_id=identity_id, device_id=device_id,
+                placement_id=book.placement_id, artifact_id=book.artifact_id,
+                expected_proposal=proposal, current=current,
             )
-            if live != proposal or not current():
+            if reserved is None:
                 return
-            # This SQLite transaction is the authority for the immutable
-            # reservation and collision guard. It has no USB file side effect.
-            storage.device_usb_target_set(
-                identity_id=identity_id, device_id=device_id,
-                artifact_id=book.artifact_id,
-                target_relative_path=proposal.target_relative_path,
-                expected_target_naming=(live_binding.get("metadata") or {}).get(
-                    "reader_target_naming", "sha256"),
-            )
         except (ValueError, OSError, TypeError, KeyError, AttributeError):
             if current():
                 window.show_error(
