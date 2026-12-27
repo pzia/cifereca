@@ -568,6 +568,13 @@ class DocumentationTests(unittest.TestCase):
             self.assertIn(f"<!-- backlog-capitalization-source:{n}:{spec['manifest_sha256']} -->", body)
             self.assertIn(f"https://github.com/{core.REPO}/issues/{n}", body)
 
+    def test_direct_scripts_are_classified_in_diagnostic_inventory(self):
+        body = self.read("docs/CORE-P1-3913-DIAGNOSTIC-TOOLS.md")
+        self.assertIn("scripts/backlog_capitalization.py", body)
+        self.assertIn("scripts/backlog_capitalization_docs.py", body)
+        self.assertIn("T/N : preview ; N+M : pilote et auto", body)
+        self.assertIn("T/N+M", body)
+
     def test_active_routing_uses_operations_and_domain_index(self):
         for path in ("AGENTS.md", ".agents/roles/backlog.md"):
             body = self.read(path)
