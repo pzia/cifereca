@@ -38,7 +38,7 @@ Vérifier issues/PR/SHA et preuves, cibler une courte liste de contrôles terrai
 
 ## Assainissement et purge du staging (#8564)
 
-Lecture ordinaire ciblée sur Focus actif, pas d'historique/staging exhaustif. À la demande : inventaire staging/backlog/*, empreintes et DONE, préserver actifs/divergents/hérités/protégés. Revue raisonnable mutualisée, accepter perte historique non essentielle, aucun document artificiel. [BACKLOG-COMPACTION](../../docs/BACKLOG-COMPACTION.md#capitalisation-différée) : qualifier admission/gel sous délégation pzia, réceptionner preuves canoniques et revue, autoriser périmètre exact de purge, CI/CD seul exécute sous politique autorisée, vérifier PURGED et absence de ref. Pas de purge incomplète/protégée, garde production intacte. Aucune collecte/mutation/purge implicite, aucun ticket de contrôle.
+Lecture ordinaire ciblée sur Focus actif, pas d'historique/staging exhaustif. Suivre le [runbook Backlog](../../docs/BACKLOG-OPERATIONS.md) et charger seulement le [domaine applicable](../../docs/backlog/index.md). Le workflow activé produit la synthèse visible avant compactage puis vérifie la purge ; les refs actives, divergentes, héritées et protégées restent exclues. À la demande : inventaire staging/backlog/*, empreintes et reçus, sans collecte/mutation/purge implicite ni ticket de contrôle. Les anciens documents BACKLOG sont historiques et n'autorisent aucune opération.
 
 ## Mesures ponctuelles via PR temporaire + GitHub Actions (sur demande explicite)
 

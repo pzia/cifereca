@@ -83,6 +83,7 @@ class ReadOnlyAPI:
         self.token = token
         self.remaining = MAX_API_REQUESTS
         self.rate_remaining = None  # Reported by GitHub; separate from the local safety budget.
+        self.rate_limit = None
         self.rate_reset_at = None
         self.opener = urllib.request.build_opener(NoRedirect())
 
@@ -100,7 +101,8 @@ class ReadOnlyAPI:
     def _request(self, method, path, status, payload=None):
         require(self.remaining > 0, "API request budget exhausted")
         self.remaining -= 1
-        req = urllib.request.Request(API + path, method=method,
+        url = path if path.startswith("https://api.github.com/") else API + path
+        req = urllib.request.Request(url, method=method,
             data=None if payload is None else encode(payload), headers={
             "Authorization": "Bearer " + self.token,
             "Accept": "application/vnd.github+json",
@@ -114,6 +116,9 @@ class ReadOnlyAPI:
                 available = headers.get("X-RateLimit-Remaining")
                 self.rate_remaining = int(available) if (
                     isinstance(available, str) and re.fullmatch(r"[0-9]{1,9}", available)) else None
+                limit = headers.get("X-RateLimit-Limit")
+                self.rate_limit = int(limit) if (
+                    isinstance(limit, str) and re.fullmatch(r"[0-9]{1,9}", limit)) else None
                 reset = headers.get("X-RateLimit-Reset")
                 self.rate_reset_at = int(reset) if (
                     isinstance(reset, str) and re.fullmatch(r"[0-9]{1,12}", reset)) else None
@@ -456,7 +461,7 @@ def public_projection(snap):
 STAGE_PREFIX = "refs/heads/staging/backlog/p0-"
 def stage_ref(n):
     if type(n) is str:
-        require(n in ("cursor-v2", "flow-cursor-v1", "nightly-cursor-v1", "nightly-flux-admission-v1") or bool(re.fullmatch(r"issue-[1-9]\d*-[0-9a-f]{64}", n)), "invalid unit staging key")
+        require(n in ("cursor-v2", "flow-cursor-v1", "nightly-cursor-v1", "nightly-flux-admission-v1", "capitalization-cursor-v1") or bool(re.fullmatch(r"issue-[1-9]\d*-[0-9a-f]{64}", n)), "invalid unit staging key")
         return "refs/heads/staging/backlog/" + n
     return STAGE_PREFIX + str(number(n))
 
@@ -536,7 +541,7 @@ class GitStage:
         return commit
 
     def _replace_cursor(self, key, previous, raw):
-        require(key in ("cursor-v2", "flow-cursor-v1", "nightly-cursor-v1", "nightly-flux-admission-v1"), "invalid cursor key")
+        require(key in ("cursor-v2", "flow-cursor-v1", "nightly-cursor-v1", "nightly-flux-admission-v1", "capitalization-cursor-v1"), "invalid cursor key")
         if previous is not None:
             checked_sha(previous)
         require(self.remote_head(key) == previous, "cursor ref drift")

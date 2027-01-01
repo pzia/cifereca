@@ -173,15 +173,15 @@ livrée ouverte pour une recette exploratoire différée.
 
 ## Consolidation des tickets clos
 
-La [consolidation unitaire #8564](BACKLOG-COMPACTION.md) remplace la collecte
-par maître P0 : évaluation à la fermeture indépendamment de la priorité,
-rattrapage borné, staging vérifié avant tout compactage. Aucune issue de
-contrôle, aucun transfert des corpus actifs ou protégés. Distinguer clôture
-fonctionnelle, compactage, revue et purge. La capitalisation mutualisée est
-opportuniste ; perte historique non essentielle acceptée après revue Backlog.
-La purge exige l'état compacté exact, les empreintes et l'autorisation
-Backlog ; pas de document nouveau sans valeur. Garde de production fermée
-avant réception synthétique et autorisation distincte du pilote réel.
+La [consolidation autonome #8564](BACKLOG-OPERATIONS.md) remplace la collecte
+par maître P0 et l'ancienne délégation manuelle : évaluation à la fermeture,
+rattrapage borné, staging vérifié, synthèse visible et sourcée avant compactage,
+puis purge transitoire après contrôle intégral. Aucune issue de contrôle ni
+transfert des corpus actifs ou protégés. Distinguer clôture fonctionnelle,
+capitalisation, compactage et purge. La perte historique non essentielle est
+acceptée après synthèse ; toute sortie invalide ou couverture incomplète diffère
+le ticket sans compactage. Les anciens documents BACKLOG sont des reçus
+historiques et n'autorisent aucune opération.
 
 ## Revue de clôture : retour utilisateur et `PU`
 
