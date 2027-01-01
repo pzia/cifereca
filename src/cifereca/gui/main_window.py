@@ -785,6 +785,7 @@ class MainWindow(Adw.ApplicationWindow):
                 "library.integrity.audit": "Vérification d’intégrité",
                 "library.naming.audit": "Audit des noms",
                 "library.naming.repair": "Renormalisation des noms",
+                "library.legacy.adoption": "Adoption legacy",
                 "library.duplicates.cleanup": "Nettoyage des doublons",
             }
             # A future maintenance.tool can opt into plan_with_progress
@@ -868,6 +869,7 @@ class MainWindow(Adw.ApplicationWindow):
                     "library.integrity.audit": "Préparation de l’intégrité impossible.",
                     "library.naming.audit": "Analyse des noms impossible.",
                     "library.naming.repair": "Analyse des renommages impossible.",
+                    "library.legacy.adoption": "Analyse des adoptions impossible.",
                     "library.duplicates.cleanup": "Analyse des doublons impossible.",
                 }.get(getattr(meta, "id", None), "Analyse des caches impossible.")
                 execution_error = {
@@ -876,6 +878,7 @@ class MainWindow(Adw.ApplicationWindow):
                     "library.integrity.audit": "Audit d’intégrité impossible.",
                     "library.naming.audit": "Audit des noms impossible.",
                     "library.naming.repair": "Renormalisation des noms impossible.",
+                    "library.legacy.adoption": "Adoption legacy impossible.",
                     "library.duplicates.cleanup": "Nettoyage des doublons impossible.",
                 }.get(getattr(meta, "id", None), "Opération de maintenance indisponible.")
                 context_generation = getattr(self, "_identity_context_generation", None)

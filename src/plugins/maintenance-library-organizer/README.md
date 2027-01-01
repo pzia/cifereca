@@ -72,8 +72,10 @@ vérifier » avec le motif `legacy_adoption_required`. Cela corrige le faux
 blocages SQL.
 
 Ce comptage ne présélectionne aucun keeper et n’autorise aucun retrait. Il faut
-d’abord confirmer l’adoption legacy, puis exécuter le canonical dedup avec son
-propre preview, verrou et confirmation. Les reçus absents ou non concordants et
-les backups terminés non revalidables sont conservés comme historiques non
+d’abord confirmer **Adopter les placements legacy** dans **Maintenance →
+Organisation** (#8778), puis exécuter séparément **Nettoyer les doublons
+physiques** avec son propre preview, verrou et confirmation. Organizer reste
+read-only et n’enchaîne jamais ces deux mutations. Les reçus absents ou non
+concordants et les backups terminés non revalidables sont conservés comme historiques non
 bloquants ; les checkpoints actifs et références opérationnelles non résolues
 restent bloquants. Contrat : `docs/CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md`.

@@ -113,9 +113,19 @@ Cette classification est seulement une invitation à revoir la paire :
 - les groupes ambigus, multi-copies legacy ou sans paire canonique unique
   restent bloqués.
 
-La contribution `maintenance.cleanup.duplicates` est activée par défaut et ne
-figure plus dans `_MAINTENANCE_SAFETY_HOLDS`. Son texte et la matrice Maintenance
-renvoient à #8776. Les autres holds du manager sont inchangés.
+La contribution `maintenance.repair.legacy-adoption` (#8778) expose dans
+Maintenance → Organisation la commande « Adopter les placements legacy ». Elle
+filtre l’inventaire borné par le preview Core `legacy_adopt`, puis demande une
+confirmation explicite. L’hôte revalide le plan sous le verrou partagé et le
+plugin obtient un jeton Core frais pour chaque commit ; les jetons ne sont pas
+stockés dans les facts Maintenance. Seuls les résultats `migrated`,
+`changed == 1` et `removed_file is False` comptent comme adoptés.
+
+La contribution `maintenance.cleanup.duplicates` reste une commande séparée,
+activée par défaut et absente de `_MAINTENANCE_SAFETY_HOLDS`. L’adoption ne
+l’appelle jamais automatiquement : après adoption, l’utilisateur relance son
+propre preview et sa propre confirmation. Les autres holds du manager sont
+inchangés et Organizer demeure read-only.
 
 ## 6. Preuves et limites
 
@@ -126,8 +136,11 @@ terminal : comptage Organizer, adoption, relink du catalogue, retrait confirmé,
 conservation du backup et du journal, absence de nouvel OriginLink. Un second
 cas vérifie qu’un checkpoint actif bloque toujours.
 
-Les suites existantes couvrent séparément les profils différents, SHA/inode
-modifiés, symlinks, références opaques, confirmation/verrou, courses de
-configuration, tombstone, postcheck et reprise. Les résultats exacts et le SHA
-sont consignés dans la PR de livraison ; une CI verte ne constitue pas une
-autorisation de campagne réelle.
+Les tests `test_legacy_adoption_tool.py` et
+`test_legacy_adoption_maintenance_e2e.py` du plugin Audit couvrent le filtrage
+des previews, les plans forgés ou ambigus, la conservation des historiques et le
+parcours réel hôte/verrou/broker sur fixtures synthétiques. Les suites existantes
+couvrent séparément les profils différents, SHA/inode modifiés, symlinks,
+références opaques, confirmation/verrou, courses de configuration, tombstone,
+postcheck et reprise. Les résultats exacts et le SHA sont consignés dans la PR de
+livraison ; une CI verte ne constitue pas une autorisation de campagne réelle.

@@ -49,6 +49,16 @@ def test_identity_scope_names_active_identity_when_available():
     assert "scope += f' · {identity.label}'" in source
 
 
+def test_legacy_adoption_has_specific_progress_and_error_labels():
+    source = _method("_refresh_tools_page")
+    for label in (
+        "Adoption legacy",
+        "Analyse des adoptions impossible.",
+        "Adoption legacy impossible.",
+    ):
+        assert f"'library.legacy.adoption': '{label}'" in source
+
+
 def test_plan_runs_in_task_runner_not_in_gtk_callback():
     source = _method("_refresh_tools_page")
     assert "self.runner.submit(" in source
