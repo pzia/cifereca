@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from uuid import uuid4
 
 from ..task_queue import TaskPriority
 from .reader_pairing_actions import _identity_scope, _still_current
@@ -30,20 +29,11 @@ def request_local_reader(window, *, Gtk):
             if not path:
                 return
             root = Path(path)
-            owner, storage = scope[:2]
-            # Reject overlap with all configured profile roots, including
-            # empty libraries. Storage separately verifies physical identity.
-            from ..core.library_audit_roots import configured_identity_roots
-            config = window.service.config
-            for profile in config.identities():
-                for protected in configured_identity_roots(config, profile["id"])[profile["id"]]:
-                    if root.is_relative_to(protected) or protected.is_relative_to(root):
-                        raise ValueError("local reader overlaps library")
-            if not _still_current(window, scope):
-                return
-            device = storage.device_local_reader_declare(
-                identity_id=owner, device_id="local-" + uuid4().hex,
-                label=root.name[:90], root=root, enabled=False,
+            owner = scope[0]
+            from ..core.device_usb_declarations import declare_local_reader
+            device = declare_local_reader(
+                window.service, identity_id=owner, root=root,
+                current=lambda: _still_current(window, scope),
             )
             if _still_current(window, scope):
                 window._reader_selected_device_id = device
@@ -138,8 +128,11 @@ def request_reader_forget(window, *, Adw=None):
                 or getattr(window, "_reader_sync_active", False)):
             return
         try:
-            scope[1].device_usb_binding_forget(identity_id=scope[0], device_id=device,
-                                               fingerprint=fingerprint)
+            from ..core.device_usb_declarations import forget_usb_reader
+            forget_usb_reader(
+                window.service, identity_id=scope[0], device_id=device,
+                fingerprint=fingerprint, current=lambda: _current(window, selected),
+            )
             window._render_readers()
         except Exception:
             window.show_error("Dissociation refusée.", "Liseuses")
@@ -186,9 +179,13 @@ def request_reader_directory(window, *, Gtk, Adw=None):
             index = naming.get_selected()
             if type(index) is not int or not 0 <= index < len(NAMING_MODES):
                 raise ValueError("invalid reader naming mode")
-            scope[1].device_usb_directory_set(identity_id=scope[0], device_id=device,
+            from ..core.device_usb_declarations import set_usb_reader_directory
+            set_usb_reader_directory(
+                window.service, identity_id=scope[0], device_id=device,
                 fingerprint=fingerprint, target_directory=entry.get_text(),
-                target_naming=NAMING_MODES[index])
+                target_naming=NAMING_MODES[index],
+                current=lambda: _current(window, selected),
+            )
             window._render_readers()
         except Exception:
             window.show_error("Chemin invalide ou destinations déjà réservées.", "Liseuses")

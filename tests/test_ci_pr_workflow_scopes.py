@@ -35,9 +35,9 @@ def _shell_policy() -> str:
         + BEGIN
         + body
         + "\n"
-        + 'printf "core=%s\nmode=%s\ntargets=%s\nplugins=%s\nplugin_scope_all=%s\npackaging=%s\ninstall=%s\ndataset=%s\n" '
+        + 'printf "core=%s\nmode=%s\ntargets=%s\nplugins=%s\nplugin_scope_all=%s\npackaging=%s\ninstall=%s\ndataset=%s\ncoreui_storage_boundary=%s\n" '
         + '"$core" "$core_mode" "$core_targets" "$plugins" "$plugin_scope_all" '
-        + '"$packaging" "$install" "$dataset"\n'
+        + '"$packaging" "$install" "$dataset" "$coreui_storage_boundary"\n'
     )
 
 
@@ -124,6 +124,22 @@ def test_mixed_changes_keep_exhaustive_validation(tmp_path, extra):
     assert selected["targets"] == "tests"
     for flag in ("core", "plugins", "packaging", "install", "dataset"):
         assert selected[flag] == "true", extra
+
+
+@pytest.mark.parametrize("path", [
+    "src/cifereca/gui/reader_local_actions.py",
+    "src/cifereca/builtin_ui/action_row.py",
+    "src/cifereca/storage.py",
+    "scripts/ci_coreui_storage_boundary.py",
+    "tests/test_ci_coreui_storage_boundary.py",
+    ".github/workflows/pr-ci.yml",
+])
+def test_coreui_storage_boundary_scope_covers_runtime_gate_and_contract(tmp_path, path):
+    assert _scope(tmp_path, path)["coreui_storage_boundary"] == "true"
+
+
+def test_coreui_storage_boundary_scope_stays_off_for_unrelated_docs(tmp_path):
+    assert _scope(tmp_path, "docs/changelog.md")["coreui_storage_boundary"] == "false"
 
 
 def test_pr_readme_skip_detects_deletions_and_renames():
