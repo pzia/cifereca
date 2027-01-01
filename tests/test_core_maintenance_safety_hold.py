@@ -27,10 +27,13 @@ SUSPENDED = {
 }
 RECOVERY = "maintenance.cleanup.duplicates.recover"
 RELEASED = "maintenance.cleanup.duplicates"
+ADOPTION = "maintenance.repair.legacy-adoption"
 
 
 def _package_archive(path: Path) -> Path:
-    ids = sorted(SUSPENDED - {"core.maintenance.cache"}) + [RECOVERY, RELEASED, "test.maintenance.checked"]
+    ids = sorted(SUSPENDED - {"core.maintenance.cache"}) + [
+        RECOVERY, RELEASED, ADOPTION, "test.maintenance.checked",
+    ]
     manifest = {
         "manifest": 1,
         "package": {
@@ -72,8 +75,11 @@ def test_hold_covers_exact_shipped_unsafe_tools_and_not_recovery():
         for descriptor in json.loads(path.read_text(encoding="utf-8"))["plugins"]
         if descriptor["type"] == "maintenance.tool"
     }
-    assert shipped == SUSPENDED | {RECOVERY, RELEASED, "maintenance.audit.metadata"}
+    assert shipped == SUSPENDED | {
+        RECOVERY, RELEASED, ADOPTION, "maintenance.audit.metadata",
+    }
     assert RELEASED not in _MAINTENANCE_SAFETY_HOLDS
+    assert ADOPTION not in _MAINTENANCE_SAFETY_HOLDS
     # New aggregate-only tool does not release or replace any historical hold.
     metadata, = (d for d in json.loads(AUDIT_MANIFEST.read_text())["plugins"]
                  if d["id"] == "maintenance.audit.metadata")
@@ -128,9 +134,10 @@ def test_stale_preferences_and_force_cannot_activate_held_installed_tools(tmp_pa
                 manager.set_enabled(identifier, True)
 
         active = {row.plugin_id for row in manager.services("maintenance.tool")}
-        assert active == {RECOVERY, RELEASED, "test.maintenance.checked"}
+        assert active == {RECOVERY, RELEASED, ADOPTION, "test.maintenance.checked"}
         assert manager.status(RECOVERY).enabled
         assert manager.status(RELEASED).enabled
+        assert manager.status(ADOPTION).enabled
         assert manager.status("test.maintenance.checked").enabled
 
         # Refresh and saved-state replay must not re-expose a suspended tool.
