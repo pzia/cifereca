@@ -9,6 +9,13 @@ le plugin ne modifie pas directement SQLite et ne télécharge pas de livres.
 La suppression de doublons ne doit jamais confondre les profils ni effacer
 les références de provenance.
 
+Depuis #8776, `maintenance.cleanup.duplicates` est activé par défaut pour le
+seul pipeline canonical : preview read-only, confirmation explicite, verrou
+partagé, revérification physique/références, tombstone et reprise. Les
+historiques d’acquisition sont conservés sans veto autonome ; les checkpoints
+actifs et références opérationnelles non résolues bloquent toujours. L’ancien
+moteur `delete_duplicate` et les autres outils suspendus ne sont pas réactivés.
+
 ## Retrait de l’ancien outil « Réconciliation de bibliothèque »
 
 Depuis 0.2.10, `maintenance.audit.reconciliation` n’est plus déclaré.

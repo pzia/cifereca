@@ -1,29 +1,9 @@
-"""P0 #3185: a source row without provider proof cannot authorize
-relinking a legacy physical path, even when the OriginLink is typed provider.
-
-Two equal-SHA, same-profile B files and a backup_items compatibility pointer
-are synthetic. Keep byte integrity, OriginLinks and every source coordinate.
-"""
+"""#8776: unattested provider history is preserved without fabricating proof."""
 import pytest
-@pytest.fixture(autouse=True)
-def _enable_legacy_dedup_test_path(monkeypatch):
-    """Retain synthetic tests of the OLD Core retirement engine only.
 
-    Production is suspended by #4496. This file exercises pre-existing
-    SQLite/FS crash-recovery invariants under an explicit test-only monkeypatch.
-    New acceptance tests of the default safety hold never use this fixture.
-    """
-    from cifereca.core import canonical_dedup_supervisor
-    monkeypatch.setattr(canonical_dedup_supervisor, "_ordinary_cleanup_enabled",
-                        lambda: True)
-
-
-
-from cifereca.core.canonical_dedup_supervisor import supervise_canonical_duplicate
 from cifereca.core.canonical_dedup_reference_plan import (
     plan_verified_canonical_reference_migration,
 )
-from cifereca.locking import InterProcessLock
 from tests.test_core_p0_3171_atomic_publication_v14 import BYTES, rows, store
 from tests.test_core_p0_3185_canonical_backup_relink import (
     rig, backup, relink, saved,
@@ -31,10 +11,8 @@ from tests.test_core_p0_3185_canonical_backup_relink import (
 
 
 @pytest.mark.parametrize("unattested_kind", ["unverified", "imported_legacy"])
-def test_backup_relink_refuses_provider_link_with_unattested_source_reference(
-    rig, unattested_kind,
-):
-    storage, root, paths, pubs, lock_path = rig
+def test_backup_relink_preserves_unattested_source_as_history(rig, unattested_kind):
+    storage, root, paths, pubs, _lock_path = rig
     backup(rig)
     before = saved(rig)
     with storage._lock, storage._connect() as db:
@@ -55,26 +33,12 @@ def test_backup_relink_refuses_provider_link_with_unattested_source_reference(
         candidate_placement_id=pubs[1].placement_id,
         keeper_placement_id=pubs[0].placement_id,
     )
-    assert preview.status == "blocked"
-    assert preview.reason == "unverified_references"
+    assert preview.status == "review_required"
     assert preview.backup_candidates == 0
-    assert preview.unverified_references >= 1
+    assert preview.unverified_references == 0
 
-    with pytest.raises(ValueError, match="canonical_backup_relink_origin_missing"):
-        relink(rig)
+    assert relink(rig) == 0
     assert saved(rig) == before
-
-    # The real confirmed maintenance Core must not remove B or fabricate
-    # supplier proof merely because the two bytes and the SHA still agree.
-    with InterProcessLock(lock_path) as lock:
-        completed = supervise_canonical_duplicate(
-            storage, library_root=root,
-            candidate_placement_id=pubs[1].placement_id,
-            keeper_placement_id=pubs[0].placement_id,
-            action="commit", confirmed=True, shared_lock=lock,
-        )
-    assert completed.status == "blocked"
-    assert completed.reason == "relink_refused"
     assert storage.placement_get(pubs[1].placement_id)["state"] == "present"
     assert rows(storage) == initial
     assert all(path.read_bytes() == BYTES for path in paths)

@@ -48,7 +48,7 @@ _RETIRED_YOUTH_SOURCE_PACKAGES = frozenset({
 # default, this cannot be overridden by saved plugin state or --force-plugin.
 # Keep recovery of already-pending canonical dedup tombstones available:
 # its separate Core supervisor requires explicit confirmation and revalidation.
-# The hold applies only to these seven audited plugin IDs. Repaired documentary
+# The hold applies only to these six audited plugin IDs. Repaired documentary
 # package versions may qualify through _maintenance_safety_issue; all other
 # services and future independent maintenance tools are unaffected.
 _MAINTENANCE_SAFETY_HOLDS = {
@@ -57,7 +57,6 @@ _MAINTENANCE_SAFETY_HOLDS = {
     "maintenance.audit.naming": "#3995",
     "maintenance.audit.integrity": "#3185",
     "maintenance.repair.naming": "#3185",
-    "maintenance.cleanup.duplicates": "#3185",
     "core.maintenance.cache": "#3996",
 }
 # Versioned compatibility policy, evaluated by the generic admission below.

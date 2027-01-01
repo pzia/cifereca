@@ -27,7 +27,7 @@ Action = Literal["preview", "commit", "recover"]
 
 
 def _ordinary_cleanup_enabled(config=None) -> bool:
-    """Current Core preference. A missing config never authorizes deletion."""
+    """Legacy delete_duplicate preference; canonical dedup is governed by #8776."""
     from .destructive_cleanup_policy import destructive_cleanup_enabled
     return destructive_cleanup_enabled(config)
 
@@ -169,16 +169,11 @@ def supervise_canonical_duplicate(
 
     if confirmed is not True or not _lock_ok(shared_lock):
         raise ValueError("canonical_supervisor_confirmation_and_lock_required")
-    # Preview and recovery of a pre-existing tombstone retain separate guards.
-    # No config/plan value is snapshotted as lasting authorization.
-    def cleanup_current():
-        if config_current is not None and config_current() is not True:
-            return False
-        return (_ordinary_cleanup_enabled() if config is None
-                else _ordinary_cleanup_enabled(config))
+    def plan_current():
+        return config_current is None or config_current() is True
 
-    if action == "commit" and not cleanup_current():
-        return report("blocked", "ordinary_cleanup_suspended")
+    if action == "commit" and not plan_current():
+        return report("blocked", "ordinary_cleanup_plan_stale")
     kwargs = {
         "library_root": library_root,
         "candidate_placement_id": candidate_placement_id,
@@ -213,18 +208,20 @@ def supervise_canonical_duplicate(
     ):
         return report("blocked", "pair_unverified")
 
-    if not cleanup_current():
-        return report("blocked", "ordinary_cleanup_suspended")
+    if not plan_current():
+        return report("blocked", "ordinary_cleanup_plan_stale")
+    prepare_kwargs = dict(kwargs)
+    if config_current is not None:
+        prepare_kwargs["cleanup_current"] = plan_current
     try:
-        prepared = prepare_verified_canonical_duplicate(
-            storage, **kwargs,
-            **({"cleanup_current": cleanup_current} if config is not None else {}),
-        )
+        prepared = prepare_verified_canonical_duplicate(storage, **prepare_kwargs)
     except (ValueError, sqlite3.Error, OSError):
         # Earlier *safe*, independently committed relinks may remain. A
         # retry will skip these idempotently; neither B nor bytes were lost.
-        return report("blocked", "ordinary_cleanup_suspended"
-                      if not cleanup_current() else "relink_refused")
+        return report("blocked", "ordinary_cleanup_plan_stale"
+                      if not plan_current() else "relink_refused")
+    if not plan_current():
+        return report("blocked", "ordinary_cleanup_plan_stale", prep=prepared)
     if prepared.remaining_dependencies:
         return report("blocked", "remaining_dependencies", prep=prepared)
 
@@ -245,20 +242,19 @@ def supervise_canonical_duplicate(
         ).fetchone()
     if candidate is None or type(candidate[0]) is not str or not candidate[0]:
         return report("blocked", "revalidation_refused", prep=prepared)
-    if not cleanup_current():
-        return report("blocked", "ordinary_cleanup_suspended", prep=prepared)
-    # Legacy synthetic direct-call tests retain their historical no-config
-    # hook; real configured calls carry the live guard into the writer.
+    if not plan_current():
+        return report("blocked", "ordinary_cleanup_plan_stale", prep=prepared)
     retirement_kwargs = dict(kwargs)
-    if config is not None:
-        retirement_kwargs["cleanup_current"] = cleanup_current
+    if config_current is not None:
+        retirement_kwargs["cleanup_current"] = plan_current
     try:
         return finalize(
             retire_verified_canonical_duplicate(storage, **retirement_kwargs),
             candidate_path=candidate[0], prep=prepared,
         )
     except (ValueError, sqlite3.Error, OSError):
-        return report("blocked", "commit_refused", prep=prepared)
+        return report("blocked", "ordinary_cleanup_plan_stale"
+                      if not plan_current() else "commit_refused", prep=prepared)
 
 
 __all__ = ["SupervisedCanonicalDedup", "supervise_canonical_duplicate"]

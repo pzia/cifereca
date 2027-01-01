@@ -12,8 +12,9 @@ def build_cleanup_settings(window, *, section, page_lifetime, Gtk, Adw):
     group = Adw.PreferencesGroup()
     group.set_title("Maintenance · réglages avancés")
     group.set_description(
-        "Réglage global de cette installation. Aucune suppression automatique. "
-        "Chaque nettoyage admis nécessite encore une confirmation et des preuves Core."
+        "Réglage des suppressions historiques et de l’archivage des placements "
+        "manquants. Le dédoublonnage canonique #8776 utilise sa propre confirmation "
+        "par opération, son verrou et ses preuves Core."
     )
     section.append(group)
     status = Gtk.Label(xalign=0)
@@ -45,8 +46,8 @@ def build_cleanup_settings(window, *, section, page_lifetime, Gtk, Adw):
         enabled = destructive_cleanup_enabled(cfg)
         shown[0] = (cfg, enabled)
         status.set_label(
-            "Nettoyage destructif autorisé sous contrôles Core."
-            if enabled else "Nettoyage destructif désactivé."
+            "Suppressions historiques autorisées sous contrôles Core."
+            if enabled else "Suppressions historiques désactivées."
         )
         button.set_label("Désactiver le nettoyage" if enabled
                          else "Autoriser le nettoyage supervisé…")
@@ -113,11 +114,12 @@ def build_cleanup_settings(window, *, section, page_lifetime, Gtk, Adw):
         dialog = Adw.MessageDialog.new(
             parent,
             "Autoriser le nettoyage supervisé ?" if desired else "Désactiver le nettoyage ?",
-            ("Cette option globale permet les suppressions supervisées admissibles. "
-             "Elle ne supprime aucun fichier maintenant. Les preuves et confirmations "
-             "par opération restent obligatoires." if desired else
-             "Les nouveaux nettoyages seront bloqués. Une reprise explicite de "
-             "tombstone existant conserve ses propres contrôles."),
+            ("Cette option concerne les anciens parcours destructifs et l’archivage "
+             "des placements manquants. Le canonical dedup #8776 n’en dépend pas. "
+             "Elle ne supprime aucun fichier maintenant." if desired else
+             "Les nouveaux nettoyages des anciens parcours seront bloqués. "
+             "Le canonical dedup #8776 conserve ses propres contrôles. Une reprise "
+             "explicite de tombstone existant conserve aussi ses propres contrôles."),
         )
         dialog.add_response("cancel", "Annuler")
         dialog.add_response("accept", "Autoriser" if desired else "Désactiver")

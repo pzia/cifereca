@@ -1,7 +1,7 @@
-"""#4496: strict reader for the Core-owned destructive maintenance preference.
+"""Legacy destructive-maintenance preference outside canonical dedup #8776.
 
-The reader is not an execution grant. Core must enforce it at the live
-commit boundary independently of plan options, confirmation and proofs.
+The reader is not an execution grant. Canonical dedup uses operation-level
+confirmation and plan freshness instead of this global legacy preference.
 """
 from __future__ import annotations
 

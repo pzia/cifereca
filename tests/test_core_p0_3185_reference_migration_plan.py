@@ -78,12 +78,14 @@ def test_staged_receipt_vetoes_plan_without_file_changes(rig):
     assert all(path.read_bytes() == BYTES for path in paths)
 
 
-def test_legacy_backup_without_exact_account_link_is_unverified(rig):
+def test_legacy_backup_without_exact_account_link_is_nonblocking_history(rig):
     storage, _root, paths, _pubs, _lock = rig
     backup(rig, account="not-the-published-borrower")
     result = _plan(rig)
-    assert result.status == "blocked"
-    assert (result.backup_candidates, result.unverified_references) == (0, 1)
+    assert result.status == "review_required"
+    assert (result.backup_candidates, result.unverified_references) == (0, 0)
+    assert next(x for x in storage.backup_list()
+                if x["credential_id"] == "card-b")["local_path"] == str(paths[1])
     assert paths[1].exists()
 
 

@@ -21,12 +21,14 @@ from .duplicate_maintenance_guard import (
     _mentions_exact_path, canonical_metadata_mentions_path,
 )
 from .library_declared_links import _records
+from .acquisition_history_policy import (
+    classify_backup_projection, classify_ledger_reference,
+)
 
 _MAX_CATALOGUE = 128
 _MAX_BACKUP = 128
 _MAX_LEDGER = 100000
 _MAX_JSON = 65536
-_COMPLETED = "canonical.completed-delivery.v1"
 
 
 def _unique_pairs(pairs):
@@ -75,8 +77,9 @@ def plan_verified_canonical_reference_migration(
 
     The candidate must have passed the canonical pair's actual SHA/identity
     verification. Only precisely scoped references with already published
-    SourceReferences enter the backup candidate count; all other references
-    stay unverified. 'review_required' is never a grant to commit.
+    SourceReferences enter the backup candidate count. Terminal #8776 history
+    is preserved without a veto; active or unknown references stay unverified.
+    'review_required' is never a grant to commit.
     """
     def plan(status, reason, *, catalogue=0, backup=0, receipts=0,
              unverified=0, preview=None):
@@ -169,44 +172,14 @@ def plan_verified_canonical_reference_migration(
             ).fetchall()
             if len(backup_rows) > _MAX_BACKUP:
                 return plan("blocked", "dependency_budget")
-            for provider, cred, item, identity, account, status, digest, count in backup_rows:
-                if (identity != owner or type(provider) is not str or not provider
-                        or type(cred) is not str or not cred
-                        or type(item) is not str or not item
-                        or type(account) is not str or status != "complete"
-                        or digest != sha or count != size):
-                    unverified += 1
-                    continue
-                connection = db.execute(
-                    "SELECT connection_id,identity_id,enabled "
-                    "FROM provider_connections "
-                    "WHERE provider_id=? AND credential_id=?",
-                    (provider, cred),
-                ).fetchone()
-                account_connections = db.execute(
-                    "SELECT connection_id FROM provider_accounts "
-                    "WHERE identity_id=? AND provider_id=? AND credential_id=? "
-                    "AND account_id=? LIMIT 2",
-                    (owner, provider, cred, account),
-                ).fetchall()
-                evidence = db.execute(
-                    "SELECT COUNT(*) FROM source_references s "
-                    "JOIN origin_links o ON "
-                    "o.source_reference_id=s.source_reference_id "
-                    "WHERE s.identity_id=? AND s.provider_id=? "
-                    "AND s.credential_id=? AND s.account_id=? "
-                    "AND s.edition_id=? AND s.evidence_kind='provider_response' "
-                    "AND o.origin_kind='provider' "
-                    "AND o.identity_id=? AND o.artifact_id=? "
-                    "AND o.evidence_ref IS NOT NULL AND o.evidence_ref!=''",
-                    (owner, provider, cred, account, item, owner, artifact),
-                ).fetchone()[0]
-                if (connection is not None
-                        and connection[1:] == (owner, 1)
-                        and account_connections == [(connection[0],)]
-                        and evidence > 0):
+            for row in backup_rows:
+                classification = classify_backup_projection(
+                    db, row, identity_id=owner, artifact_id=artifact,
+                    sha256=sha, size=size,
+                )
+                if classification == "relink":
                     backup += 1
-                else:
+                elif classification == "blocked":
                     unverified += 1
 
             ledger_rows = db.execute(
@@ -225,10 +198,12 @@ def plan_verified_canonical_reference_migration(
                     return plan("blocked", "dependency_unreadable")
                 if not _mentions_exact_path(payload, path):
                     continue
+                classification = classify_ledger_reference(status, payload)
+                if classification == "historical":
+                    continue
                 exact = False
-                if (identity == owner and linked_artifact == artifact
-                        and status == "complete"
-                        and payload.get("schema") == _COMPLETED
+                if (classification == "relink"
+                        and identity == owner and linked_artifact == artifact
                         and payload.get("path") == path
                         and payload.get("sha256") == sha
                         and not any(_mentions_exact_path(value, path)

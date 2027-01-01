@@ -47,10 +47,10 @@ def preview_canonical_duplicate(
     """Inspect a *particular* pair without modifying filesystem or SQLite.
 
     Returns 'unreferenced' ONLY if two regular files re-hash under one unique
-    profile and the full destructive dependency guard proves no references.
-    Referenced copies remain ineligible even if both have the same SHA. A
-    failure to classify ownership, JSON or FS is a closed diagnostic, never
-    evidence for deletion.
+    profile and the destructive dependency guard finds no active reference.
+    Under #8776, explicit terminal history is preserved without a veto; active
+    or unknown references remain ineligible. A failure to classify ownership,
+    JSON or FS is a closed diagnostic, never evidence for deletion.
     """
     def report(status: str, reason: str, *, catalogue: int = 0,
                backup: int = 0, other: bool = False, origins: int = 0,
@@ -181,6 +181,7 @@ def preview_canonical_duplicate(
                     return report("blocked", "dependency_budget_exceeded")
                 active = candidate_has_active_dependencies_in_db(
                     db, placement_id=candidate_placement_id, path=candidate[0],
+                    historical_nonblocking=True,
                 )
                 if any(not _same_file(path, before) for path, before in observations):
                     return report("blocked", "physical_evidence_changed")
@@ -192,7 +193,8 @@ def preview_canonical_duplicate(
                     )
                 return report(
                     "unreferenced", "verified_no_active_references",
-                    origins=origins, linked_sources=linked_sources, counted=True,
+                    catalogue=catalogue, backup=backup, origins=origins,
+                    linked_sources=linked_sources, counted=True,
                 )
     except (OSError, ValueError, TypeError, RuntimeError, RecursionError):
         return report("blocked", "inspection_unavailable")

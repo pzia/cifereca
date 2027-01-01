@@ -38,9 +38,9 @@ un consentement à retirer l'autre nom. Un postcheck incertain rapporte
 
 **Reste à réceptionner :** qualification indépendante du verrou consommateur
 et des références actives pour le parcours complet (rangement, keeper,
-lots et reprise explicite), sans lever le gel destructif. La recette
-ci-dessus concerne un renommage isolé sur fixtures, pas une migration
-de bibliothèque réelle ni une preuve de nettoyage autorisé.
+lots et reprise explicite). La recette ci-dessus concerne un renommage isolé
+sur fixtures, pas une migration de bibliothèque réelle. Le retrait de doublons
+relève séparément du pipeline canonical #8776 et de sa confirmation explicite.
 
 
 ### Bilan et accès aux candidats (#8665)
@@ -62,3 +62,18 @@ L'annulation signale la révocation sans attendre les vérifications en cours.
 Les diagnostics locaux de provenance/intégrité et la reprise de retraits
 en attente ne valent pas autorisation d'adoption ou de réparation.
 Aucun nouveau writer, aucun droit ou garde globale modifiés.
+
+## Paires legacy/canoniques (#8776)
+
+Une paire présente dans le même profil, avec exactement un Placement canonique
+et un Placement legacy sur le même Artifact, est comptée dans « Doublons à
+vérifier » avec le motif `legacy_adoption_required`. Cela corrige le faux
+« 0 doublon » produit lorsque les historiques étaient tous classés comme
+blocages SQL.
+
+Ce comptage ne présélectionne aucun keeper et n’autorise aucun retrait. Il faut
+d’abord confirmer l’adoption legacy, puis exécuter le canonical dedup avec son
+propre preview, verrou et confirmation. Les reçus absents ou non concordants et
+les backups terminés non revalidables sont conservés comme historiques non
+bloquants ; les checkpoints actifs et références opérationnelles non résolues
+restent bloquants. Contrat : `docs/CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md`.

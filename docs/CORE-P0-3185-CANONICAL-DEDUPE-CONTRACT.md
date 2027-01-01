@@ -2,21 +2,23 @@
 
 **État :** primitives Core `#3171/#3719/#3185` intégrées. Le raccordement au broker public et au plugin Maintenance est proposé séparément par **#3820/#3821** (ne pas considérer ces PR comme intégrées avant leur fusion).
 
+**Arbitrage courant #8776 (01/01/2027) :** les historiques d’acquisition ne sont plus une autorité bloquante pour ce pipeline. Leur classification, leur conservation et le dégel limité au `canonical_dedup` sont définis dans [CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md](CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md), qui prévaut sur les vetoes historiques décrits ci-dessous.
+
 ## Autorité et invariants
 
 - **Artifact** : SHA-256 global et taille vérifiés sur les deux fichiers physiques. L'identité d'un Artifact n'est **pas** un droit ni une preuve de provenance.
 - **Placement** : copie physique, chemin et identité. Une consolidation reste **dans le même profil** ; aucun dédoublonnage interprofils.
-- **SourceReference / OriginLink** : chaque fournisseur, compte, droit descriptif, reçu et origine est indépendant ; ne jamais en déduire un droit à partir d'octets identiques.
-- **Métadonnées** : les reliaisons vérifiées concernent les références catalogue, `backup_items` et reçus d'acquisition terminés. Les déclarations, variantes, métadonnées opaques ou checkpoints intermédiaires qui mentionnent encore l'ancien chemin bloquent la suppression physique.
+- **SourceReference / OriginLink** : chaque fournisseur, compte, droit descriptif, reçu et origine est indépendant ; ne jamais en déduire un droit ou une origine nouvelle à partir d'octets identiques.
+- **Métadonnées** : les références catalogue et les projections/reçus exactement qualifiables sont relocalisés. Depuis #8776, les backups terminés non revalidables et journaux legacy terminaux explicites sont conservés comme historiques non bloquants ; les déclarations, variantes, métadonnées opaques, checkpoints actifs ou inconnus bloquent toujours la suppression physique.
 - La **Sync/acquisition ne déclenche jamais** un retrait physique automatique. Le programme de maintenance ne peut exécuter que des opérations confirmées explicitement.
 
 ## Pipeline Core unique
 
 `canonical_dedup_preview.preview_canonical_duplicate` : inspection **lecture seule** du candidat et du keeper, SHA/taille/inode réguliers, racine/profil, références actives. Les états `unreferenced` et `active_references` sont des **diagnostics**, pas une autorisation. L'aperçu fournit aussi `artifact_origin_links`, `linked_source_references` et `provenance_counted` après rehash réussi des **deux copies du même profil**. Ces compteurs concernent l'Artifact + l'identité, **jamais la provenance d'un chemin précis, ni un transfert de droits par SHA**. En cas d'écart de profil, de fichier altéré ou de contrôle impossible, `provenance_counted=False` interdit d'interpréter les zéros comme absence d'origine.
 
-`canonical_dedup_prepare.prepare_verified_canonical_duplicate` : relie les entrées catalogue, `backup_items`, puis les reçus terminés attestés. Les transactions SQLite sont indépendantes, idempotentes et réexécutables ; un refus intermédiaire laisse les deux fichiers présents. Aucun unlink dans cette étape.
+`canonical_dedup_prepare.prepare_verified_canonical_duplicate` : relie les entrées catalogue, les `backup_items` exactement attestés, puis les reçus terminés attestés. Les historiques non bloquants #8776 sont conservés sans réécriture. Les transactions SQLite sont indépendantes, idempotentes et réexécutables ; un refus intermédiaire laisse les deux fichiers présents. Aucun unlink dans cette étape.
 
-`canonical_dedup_supervisor.supervise_canonical_duplicate` est le **seul exécuteur canonique**. Il expose `action='preview'|'commit'|'recover'` (défaut : `preview`). Les actions `commit` et `recover` exigent **`confirmed=True` et le verrou d'acquisition partagé réellement détenu**. Elles revérifient le profil, les octets et les références sous le verrou ; une confirmation de plan ancien n'autorise jamais à sauter les contrôles.
+`canonical_dedup_supervisor.supervise_canonical_duplicate` est le **seul exécuteur canonique**. Il expose `action='preview'|'commit'|'recover'` (défaut : `preview`). Les actions `commit` et `recover` exigent **`confirmed=True` et le verrou d'acquisition partagé réellement détenu**. Elles revérifient le profil, les octets et les références sous le verrou ; une confirmation de plan ancien n'autorise jamais à sauter les contrôles. Depuis #8776, l’ancien opt-in global n’est plus consulté comme autorisation ou veto pour ce parcours : la confirmation par opération et la fraîcheur du plan restent obligatoires.
 
 `canonical_dedup_retirement.retire_verified_canonical_duplicate` : crée le tombstone `dedup_cleanup_pending` avec chemin, keeper et signature d'inode **avant tout unlink**. Après effacement vérifié, le répertoire est fsync, puis le tombstone est supprimé. Le chemin redevient disponible pour un autre livre. Le postcheck Core exige un keeper rehashé et l'absence de chemin physique candidat.
 

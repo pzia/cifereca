@@ -263,9 +263,9 @@ def test_config_revocation_blocks_prepared_plan(rig, monkeypatch):
     broker = broker_for(rig, monkeypatch, enabled=True)
     plan = broker.plan(request(rig, action="commit", confirmed=True))
     broker.service.config.set(KEY, False)
-    with pytest.raises(Conflict, match="suspendu") as exc:
+    with pytest.raises(Conflict, match="périmé") as exc:
         broker.run(plan)
-    assert exc.value.code == "ordinary_cleanup_suspended"
+    assert exc.value.code == "ordinary_cleanup_plan_stale"
     assert rows(storage) == (1, 3, 3, 3)
     assert all(path.read_bytes() == BYTES for path in paths)
 
@@ -288,7 +288,7 @@ def test_config_replacement_during_prepare_blocks_retirement(rig, monkeypatch):
     monkeypatch.setattr(supervisor, "prepare_verified_canonical_duplicate", replace_config)
     result = broker.run(plan)
     assert not result.ok and not result.changed
-    assert result.facts["reason"] == "ordinary_cleanup_suspended"
+    assert result.facts["reason"] == "ordinary_cleanup_plan_stale"
     assert storage.placement_get(pubs[1].placement_id)["state"] == "present"
     assert all(path.read_bytes() == BYTES for path in paths)
 
@@ -308,7 +308,7 @@ def test_root_change_during_prepare_blocks_retirement(rig, monkeypatch):
     monkeypatch.setattr(supervisor, "prepare_verified_canonical_duplicate", change_root)
     result = broker.run(plan)
     assert not result.ok and not result.changed
-    assert result.facts["reason"] == "ordinary_cleanup_suspended"
+    assert result.facts["reason"] == "ordinary_cleanup_plan_stale"
     assert storage.placement_get(pubs[1].placement_id)["state"] == "present"
     assert all(path.read_bytes() == BYTES for path in paths)
 
@@ -370,6 +370,6 @@ def test_disable_then_reenable_inside_prepare_invalidates_epoch(rig, monkeypatch
     monkeypatch.setattr(supervisor, "prepare_verified_canonical_duplicate", change)
     result = broker.run(plan)
     assert not result.ok and not result.changed
-    assert result.facts["reason"] == "ordinary_cleanup_suspended"
+    assert result.facts["reason"] == "ordinary_cleanup_plan_stale"
     assert storage.placement_get(pubs[1].placement_id)["state"] == "present"
     assert all(path.read_bytes() == BYTES for path in paths)

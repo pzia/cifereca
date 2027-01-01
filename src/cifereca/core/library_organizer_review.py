@@ -450,7 +450,9 @@ def _group(scope, group):
         report["category_advice"] = next(iter(categories))
         report["category_evidence"] = "verified_opf_type_claim"
     review = None
-    if group.status == "candidate_review" and len(named) == len(rows):
+    if (group.status == "candidate_review"
+            and group.reason != "legacy_adoption_required"
+            and len(named) == len(rows)):
         review = review_canonical_keeper(
             scope.storage, library_root=scope.root, identity_id=scope.identity,
             artifact_id=group.artifact_id,

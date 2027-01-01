@@ -93,8 +93,7 @@ def test_complete_backup_relinks_only_exact_published_source(rig):
 
 
 @pytest.mark.parametrize("case", [
-    "foreign_profile", "wrong_owner", "wrong_account", "wrong_sha",
-    "wrong_size", "in_progress", "unknown_source", "bytes_changed",
+    "foreign_profile", "in_progress", "bytes_changed",
 ])
 def test_unattested_backup_cannot_be_moved(rig, case):
     storage, _root, paths, pubs, _lock = rig
@@ -115,6 +114,48 @@ def test_unattested_backup_cannot_be_moved(rig, case):
                if case == "foreign_profile" else None)
     assert saved(rig) == before
     assert all(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize("case", [
+    "wrong_owner", "wrong_account", "wrong_sha", "wrong_size", "unknown_source",
+])
+def test_terminal_unattested_backup_is_preserved_as_history(rig, case):
+    storage, _root, paths, _pubs, _lock = rig
+    backup(
+        rig,
+        identity="B" if case == "wrong_owner" else None,
+        account="other-account" if case == "wrong_account" else None,
+        digest="f" * 64 if case == "wrong_sha" else None,
+        size=123 if case == "wrong_size" else None,
+        item="other-item" if case == "unknown_source" else "book",
+    )
+    before = saved(rig)
+    assert relink(rig) == 0
+    assert saved(rig) == before
+    assert all(path.read_bytes() == BYTES for path in paths)
+
+
+@pytest.mark.parametrize("status", [
+    "error", "failed", "refused", "cancelled", "canceled", "undone", "returned",
+])
+def test_terminal_backup_status_is_preserved_as_history(rig, status):
+    _storage, _root, paths, _pubs, _lock = rig
+    backup(rig, status=status)
+    before = saved(rig)
+    assert relink(rig) == 0
+    assert saved(rig) == before
+    assert all(path.read_bytes() == BYTES for path in paths)
+
+
+@pytest.mark.parametrize("status", ["retryable_error", "future_status"])
+def test_active_or_unknown_backup_status_still_blocks_relink(rig, status):
+    _storage, _root, paths, _pubs, _lock = rig
+    backup(rig, status=status)
+    before = saved(rig)
+    with pytest.raises(ValueError, match="canonical_backup_relink_unattested_projection"):
+        relink(rig)
+    assert saved(rig) == before
+    assert all(path.read_bytes() == BYTES for path in paths)
 
 
 def test_transaction_rolls_back_all_backup_paths_on_sql_error(rig):

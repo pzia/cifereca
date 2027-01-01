@@ -1,8 +1,9 @@
 """P0 #3185: explicitly confirmed, non-destructive legacy Placement adoption.
 
-A historical provider/item label is not an account. Only an exact completed
-path receipt, published source proof, uniquely bound account, current physical
-bytes and a bounded inventory permit dropping that *obsolete label*.
+A historical provider/item label is not an account. Under #8776, a unique
+published source scope, current physical bytes and a bounded operational
+inventory permit dropping that *obsolete label*; historical receipts and
+backup projections are preserved as non-blocking context.
 
 This does not relink a source, move a path, delete a file or retire a Placement.
 Subsequent duplicate cleanup still uses the canonical supervisor separately.
@@ -17,7 +18,6 @@ from pathlib import Path
 import sqlite3
 from typing import Literal
 
-from .canonical_legacy_scope_review import _completed_path_receipt_evidence
 from .canonical_publication import _same_file
 from .canonical_recovery import _lock_ok
 from .convergence_verified_presence import _verified_copy
@@ -25,6 +25,9 @@ from .duplicate_maintenance_guard import (
     _mentions_exact_path, canonical_metadata_mentions_path,
 )
 from .library_declared_links import _records
+from .acquisition_history_policy import (
+    classify_backup_projection, classify_ledger_reference,
+)
 from .missing_placement_retirement import _directory_signature
 
 _LIMIT = 100_000
@@ -68,15 +71,14 @@ def _bounded(db, sql, params=(), *, budget=_LIMIT):
         yield item
 
 
-def _references(db, *, candidate_id, candidate, artifact_size, owner_scope):
+def _references(db, *, candidate_id, candidate, artifact_evidence):
     """Recognize operational references, never edit or move them.
 
     Candidate bytes and path remain in place after adoption. Typed catalogue
-    and complete backup references may continue pointing at that same copy.
-    Unknown paths/metadata and dependencies bound to different owners block.
+    and terminal backup references may continue pointing at that same copy.
+    Active or unknown references and opaque metadata still block.
     """
     path, owner, artifact, _, provider, edition = candidate
-    credential, account = owner_scope
     catalogue = backup = 0
     for placement, identity, linked_artifact, linked_provider, linked_item, raw in _bounded(
         db, "SELECT placement_id,identity_id,artifact_id,provider_id,"
@@ -102,15 +104,21 @@ def _references(db, *, candidate_id, candidate, artifact_size, owner_scope):
         "account_id,status,sha256,size FROM backup_items WHERE local_path=?",
         (path,), budget=128,
     ):
-        p, c, item, identity, a, status, digest, size = row
-        if ((p, c, item, identity, a, status, digest, size)
-                != (provider, credential, edition, owner, account, "complete",
-                    artifact[7:], artifact_size)):
-            raise _Refusal("backup_scope_unverified")
+        if classify_backup_projection(
+            db, row, identity_id=owner, artifact_id=artifact,
+            sha256=artifact_evidence[0], size=artifact_evidence[1],
+        ) == "blocked":
+            raise _Refusal("active_backup")
         backup += 1
+    for status, raw in _bounded(
+        db, "SELECT status,metadata_json FROM acquisition_ledger"
+    ):
+        value = _json(raw, limit=1024 * 1024)
+        if (_mentions_exact_path(value, path)
+                and classify_ledger_reference(status, value)
+                not in ("historical", "relink")):
+            raise _Refusal("active_checkpoint")
 
-    # The matching ledger receipt is validated separately with strict
-    # SourceKey/stage ID/OriginLink proof and a global path-collision scan.
     # The remaining namespaces have no approved path-migration semantics.
     if canonical_metadata_mentions_path(db, path) is not False:
         raise _Refusal("opaque_reference")
@@ -217,19 +225,9 @@ def _inspect(db, *, library_root, candidate_id, keeper_id):
     if (type(credential) is not str or not credential
             or type(account) is not str or not account):
         raise _Refusal("source_scope_unverified")
-    try:
-        receipts = _completed_path_receipt_evidence(
-            db, path=path, identity=owner, artifact=artifact_id,
-            provider=provider, edition=edition, credential=credential,
-            account=account,
-        )
-    except (ValueError, TypeError, sqlite3.Error) as error:
-        raise _Refusal("receipt_unverified") from error
-    if receipts != 1:
-        raise _Refusal("receipt_unverified")
     catalogue, backup = _references(
         db, candidate_id=candidate_id, candidate=candidate,
-        artifact_size=artifact[1], owner_scope=(credential, account),
+        artifact_evidence=artifact,
     )
     if (any(not _same_file(file, before) for file, before in observations)
             or signatures != (
@@ -317,8 +315,8 @@ def adopt_verified_legacy_placement(
                 keeper_id=keeper_placement_id,
             )
             if action == "preview":
-                return report("review_required", "exact_path_receipt_attested",
-                              catalogue=catalogue, backup=backup, receipts=1,
+                return report("review_required", "verified_pair_source_scope",
+                              catalogue=catalogue, backup=backup, receipts=0,
                               token=current_token)
             if (type(expected_review_token) is not str
                     or len(expected_review_token) != 64
@@ -342,7 +340,7 @@ def adopt_verified_legacy_placement(
                 raise _Refusal("physical_changed_during_commit")
             # SQLite rollback covers the entire adoption on exceptions.
         return report("migrated", "legacy_label_cleared_no_file_mutation",
-                      catalogue=catalogue, backup=backup, receipts=1)
+                      catalogue=catalogue, backup=backup, receipts=0)
     except _Refusal as error:
         return report("blocked", str(error))
     except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError,

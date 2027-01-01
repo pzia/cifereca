@@ -13,6 +13,7 @@ _REASONS = {
     "physical_and_reference_review_required": "Copies à vérifier",
     "placement_recovery_required": "Placement historique ou indisponible",
     "legacy_source_scope_unbound": "Provenance historique à examiner",
+    "legacy_adoption_required": "Adoption legacy puis déduplication à confirmer",
     "catalogue_scope_mismatch": "Notice locale incohérente",
     "placement_or_artifact_unverified": "Placement non vérifié",
     "scope_changed": "Contexte ou preuves modifiés",

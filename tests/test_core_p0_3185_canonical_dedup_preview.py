@@ -78,7 +78,7 @@ def test_canonical_catalogue_reference_blocks_preview(rig):
     assert paths[1].exists()
 
 
-def test_legacy_backup_path_blocks_preview(rig):
+def test_terminal_legacy_backup_path_is_nonblocking_history(rig):
     storage, _root, paths, _pubs = rig
     with storage._lock, storage._connect() as db:
         db.execute(
@@ -88,9 +88,10 @@ def test_legacy_backup_path_blocks_preview(rig):
              str(paths[1])),
         )
     found = preview(rig)
-    assert found.reason == "active_references"
+    assert found.reason == "verified_no_active_references"
     assert found.backup_references == 1
-    assert not found.may_attempt_retirement
+    assert found.may_attempt_retirement
+    assert paths[1].exists()
 
 
 @pytest.mark.parametrize("dependency", ["ledger", "metadata", "unreadable_json"])

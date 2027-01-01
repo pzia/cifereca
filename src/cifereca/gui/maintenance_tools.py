@@ -49,17 +49,14 @@ class CleanupReviewGuard:
 
         self._config = self._current_config()
         self._epoch = cleanup_review_epoch(self._config)
-        self.require_current(require_enabled=False)
+        self.require_current()
 
-    def require_current(self, *, require_enabled=True):
-        from ..core.destructive_cleanup_policy import (
-            cleanup_review_epoch, destructive_cleanup_enabled,
-        )
+    def require_current(self):
+        from ..core.destructive_cleanup_policy import cleanup_review_epoch
 
         cfg = self._current_config()
         if (self._epoch is None or cfg is not self._config
-                or cleanup_review_epoch(cfg) != self._epoch
-                or (require_enabled and not destructive_cleanup_enabled(cfg))):
+                or cleanup_review_epoch(cfg) != self._epoch):
             raise MaintenancePlanChangedError(CHANGED_MESSAGE)
 
 
@@ -130,7 +127,7 @@ def preview_maintenance_tool(
                     review_guard.capture()
                 result = deepcopy(_compute_preview_plan(tool, context, control))
                 if review_guard is not None:
-                    review_guard.require_current(require_enabled=False)
+                    review_guard.require_current()
         except LockBusyError as exc:
             raise MaintenanceBusyError(BUSY_MESSAGE) from exc
     if control is not None:

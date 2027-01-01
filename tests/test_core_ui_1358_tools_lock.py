@@ -243,7 +243,7 @@ def test_cleanup_confirmation_cannot_survive_false_true_aba(tmp_path, monkeypatc
     assert guard.execute_maintenance_tool(tool, object(), plan, Control(), destructive=True, review_guard=fresh)["ok"]
 
 
-def test_cleanup_preview_while_disabled_stays_read_only(tmp_path, monkeypatch):
+def test_cleanup_execution_does_not_depend_on_legacy_opt_in(tmp_path, monkeypatch):
     from cifereca.config import Config
     monkeypatch.setattr(guard, "acquisition_lock_file", lambda: tmp_path / "guard.lock")
     cfg = Config(tmp_path / "config.json")
@@ -251,6 +251,8 @@ def test_cleanup_preview_while_disabled_stays_read_only(tmp_path, monkeypatch):
     review = guard.CleanupReviewGuard(lambda: cfg)
     plan = guard.preview_maintenance_tool(tool, object(), destructive=True, review_guard=review)
     assert tool.plan_calls == 1
-    with pytest.raises(guard.MaintenancePlanChangedError):
-        guard.execute_maintenance_tool(tool, object(), plan, Control(), destructive=True, review_guard=review)
-    assert tool.run_calls == 0
+    result = guard.execute_maintenance_tool(
+        tool, object(), plan, Control(), destructive=True, review_guard=review,
+    )
+    assert result["ok"]
+    assert tool.run_calls == 1

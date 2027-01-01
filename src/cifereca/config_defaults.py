@@ -62,7 +62,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "acquisition": {"acsm_retention_days": 7},
     "library": {"directory": "~/EBooks"},
-    # #4496: ordinary destructive maintenance requires explicit opt-in.
+    # Legacy destructive maintenance opt-in; canonical dedup is governed by #8776.
     "maintenance": {"destructive_cleanup_enabled": False},
     # Retired global Kobo backup settings are intentionally absent from new
     # configurations. Config.load() still retains legacy user-supplied keys

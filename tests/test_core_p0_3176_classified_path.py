@@ -375,7 +375,7 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
             assert len(store.acquisitions()) == len(history) == 1
             assert store.placements() == [current]
         if case in ("acsm_reconstruct", "acsm_different_sha"):
-            _receive_reconstructible_link(store, tmp_path, root, lock_path, monkeypatch,
+            _receive_reconstructible_link(store, tmp_path, root, lock_path,
                                           source, snapshot, account, sync, pid, target, data, digest,
                                           different_sha=case == "acsm_different_sha")
     else:
@@ -384,7 +384,7 @@ def test_native_classification_uses_the_common_writer_and_keeps_authority(
     resolver.close()
 
 
-def _receive_reconstructible_link(store, tmp_path, root, lock_path, monkeypatch,
+def _receive_reconstructible_link(store, tmp_path, root, lock_path,
                                  source, snapshot, account, sync, keeper, target, data, digest, *, different_sha=False):
     """Owner #3176: qualify recovery of a deliberately lost reproducible link.
 
@@ -462,11 +462,9 @@ def _receive_reconstructible_link(store, tmp_path, root, lock_path, monkeypatch,
                 store, library_root=root, candidate_placement_id=candidate,
                 keeper_placement_id=keeper, action="preview")
             assert preview.status == "preview_blocked"
-            with monkeypatch.context() as patch:
-                patch.setattr(supervisor, "_ordinary_cleanup_enabled", lambda: True)
-                rejected = supervisor.supervise_canonical_duplicate(
-                    store, library_root=root, candidate_placement_id=candidate,
-                    keeper_placement_id=keeper, action="commit", confirmed=True, shared_lock=lock)
+            rejected = supervisor.supervise_canonical_duplicate(
+                store, library_root=root, candidate_placement_id=candidate,
+                keeper_placement_id=keeper, action="commit", confirmed=True, shared_lock=lock)
             assert rejected.status == "blocked" and not rejected.removed_file
         inv = scan_identity_roots({"A": (root / "A",)})
         assert not inv.reasons
@@ -489,14 +487,8 @@ def _receive_reconstructible_link(store, tmp_path, root, lock_path, monkeypatch,
         kwargs = dict(library_root=root, candidate_placement_id=candidate,
                       keeper_placement_id=keeper, action="commit", confirmed=True,
                       shared_lock=lock)
-        held = supervisor.supervise_canonical_duplicate(store, **kwargs)
-        assert held.reason == "ordinary_cleanup_suspended"
         assert target.read_bytes() == download.read_bytes() == data
-        # Reuse the existing supervisor test admission, confined to this
-        # temporary library. Never enable production ordinary cleanup.
-        with monkeypatch.context() as patch:
-            patch.setattr(supervisor, "_ordinary_cleanup_enabled", lambda: True)
-            done = supervisor.supervise_canonical_duplicate(store, **kwargs)
+        done = supervisor.supervise_canonical_duplicate(store, **kwargs)
         assert done.finished and done.removed_file, done.reason
         assert done.receipt_relinked == 1
     assert not download.exists() and target.read_bytes() == data

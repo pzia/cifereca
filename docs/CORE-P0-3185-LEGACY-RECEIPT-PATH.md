@@ -1,5 +1,10 @@
 # P0 #3185 — preuve de chemin par reçu canonique terminé (lecture seule)
 
+> **Document historique depuis #8776 (01/01/2027).** Les diagnostics ci-dessous
+> restent des indices de lecture, mais l’absence ou la non-concordance d’un reçu
+> n’est plus une autorité bloquante pour l’adoption ou le canonical dedup. Le
+> contrat applicable est [CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md](CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md).
+
 `review_legacy_placement_scope` inspecte désormais, **seulement après rehash
 physique des deux copies du même profil**, les reçus canoniques
 `acquisition_ledger` de la source exacte (fournisseur, édition, credential,

@@ -129,6 +129,7 @@ def review_pending_canonical_duplicates(
             state = "physical_unverified"
         elif candidate_has_active_dependencies(
             storage, placement_id=item, path=row[6],
+            historical_nonblocking=True,
         ):
             state = "references_need_migration"
         else:
