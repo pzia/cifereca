@@ -61,9 +61,10 @@ def read_canonical_placement_inventory(
 ) -> CanonicalPlacementInventory:
     """Enumerate every Placement of ONE profile, even without catalog_entries.
 
-    'candidate_review' means ONLY that >=2 currently registered Placements
-    refer to one consistent Artifact within this profile. No bytes are checked
-    here: a fresh supervisor must verify paths, SHA, inodes, dependencies,
+    'candidate_review' means that >=2 registered Placements refer to one
+    consistent Artifact within this profile, or that exactly one canonical and
+    one legacy Placement form an adoption pair under #8776. No bytes are checked
+    here: fresh Core operations must verify paths, SHA, inodes, dependencies,
     borrower scope and consent under the acquisition lock before any mutation.
 
     Any SQL overflow or unreadable schema returns no partial "clean" subset.
@@ -161,6 +162,9 @@ def _read_inventory(db, identity_id):
                 status, reason = "blocked", "catalogue_scope_mismatch"
             elif present != len(entries):
                 status, reason = "blocked", "placement_recovery_required"
+            elif (legacy and len(entries) == 2
+                  and sum(not row.legacy_source_bound for row in entries) == 1):
+                status, reason = "candidate_review", "legacy_adoption_required"
             elif legacy:
                 status, reason = "blocked", "legacy_source_scope_unbound"
             elif present >= 2:

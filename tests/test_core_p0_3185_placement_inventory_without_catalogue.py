@@ -67,7 +67,7 @@ def test_missing_row_does_not_disappear_when_file_is_still_present(store, tmp_pa
     assert _snapshot(store) == before
 
 
-def test_legacy_provider_bound_copy_never_becomes_actionable(store, tmp_path):
+def test_legacy_provider_bound_copy_requires_adoption_review(store, tmp_path):
     _root, _paths, (_one, two, _foreign) = _two_accounts(store, tmp_path)
     with store._lock, store._connect() as db:
         db.execute(
@@ -75,9 +75,9 @@ def test_legacy_provider_bound_copy_never_becomes_actionable(store, tmp_path):
             ("provider-old", "book-old", two.placement_id),
         )
     result = read_canonical_placement_inventory(store, identity_id="A")
-    assert result.status == "partial"
-    assert result.groups[0].status == "blocked"
-    assert result.groups[0].reason == "legacy_source_scope_unbound"
+    assert result.status == "reviewed"
+    assert result.groups[0].status == "candidate_review"
+    assert result.groups[0].reason == "legacy_adoption_required"
 
 
 def test_broken_catalogue_scope_is_blocked_not_hidden(store, tmp_path):

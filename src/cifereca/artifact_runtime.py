@@ -75,17 +75,8 @@ def _cleanup_config(service):
 
 
 def _enforce_ordinary_dedup_hold(service, request: LibraryMutationRequest) -> None:
-    """#4496: read the current Core opt-in before planning and execution.
-
-    Preview and explicit recovery of an existing tombstone stay independent.
-    The old no-config hook is retained solely for historical synthetic tests.
-    """
-    operation = request.operation
-    if operation not in ("canonical_dedup", "delete_duplicate"):
-        return
-    action = (_canonical_maintenance_action(request)
-              if operation == "canonical_dedup" else "commit")
-    if action != "commit":
+    """Keep the legacy delete_duplicate hold; #8776 governs canonical_dedup."""
+    if request.operation != "delete_duplicate":
         return
     from .core.canonical_dedup_supervisor import _ordinary_cleanup_enabled
     config = _cleanup_config(service)
@@ -1833,7 +1824,6 @@ class LibraryMaintenanceBrokerImpl:
                         "Plan de nettoyage périmé — recommencer la revue",
                         code="ordinary_cleanup_plan_stale",
                     )
-                _enforce_ordinary_dedup_hold(self.service, request)
                 facts["cleanup_review_epoch"] = epoch
             return LibraryMutationPlan(
                 op, summary, request, destructive=destructive,
@@ -2552,7 +2542,6 @@ class LibraryMaintenanceBrokerImpl:
                     # lock or accept an untrusted already_locked flag.
                     with InterProcessLock(acquisition_lock_file(), reentrant=True, consumer=True) as lease:
                         if control is not None: control.check_cancelled()
-                        _enforce_ordinary_dedup_hold(self.service, request)
                         require_current_plan()
                         cfg = _cleanup_config(self.service)
                         configured = {}
@@ -2568,8 +2557,8 @@ class LibraryMaintenanceBrokerImpl:
                                 "config_current": lambda: (
                                     _cleanup_config(self.service) is cfg
                                     and cfg.get("library.directory", None) == raw_root
-                                    and (action != "commit" or
-                                         cleanup_review_epoch(cfg) == planned_epoch)
+                                    and (action != "commit"
+                                         or cleanup_review_epoch(cfg) == planned_epoch)
                                 ),
                             }
                         status = supervise_canonical_duplicate(

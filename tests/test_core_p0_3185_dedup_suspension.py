@@ -1,8 +1,4 @@
-"""P0 #3185 / PU #4496: ordinary deletion is suspended, recovery survives.
-
-These tests deliberately DO NOT enable the historical test-only deletion hook.
-They exercise the default product admission on synthetic SQLite and PDF bytes.
-"""
+"""#8776: canonical dedup is confirmed by operation; legacy deletion stays held."""
 from pathlib import Path
 
 import pytest
@@ -36,19 +32,18 @@ def _invoke(rig, action="preview", *, confirmed=False):
         )
 
 
-def test_preview_remains_readonly_but_confirmed_ordinary_commit_is_suspended(rig):
+def test_default_canonical_commit_requires_confirmation_but_no_legacy_opt_in(rig):
     storage, _root, paths, pubs, _lock = rig
-    original = rows(storage)
     assert _invoke(rig).status == "preview_ready"
-    denied = _invoke(rig, "commit", confirmed=True)
-    assert (denied.action, denied.status, denied.reason) == (
-        "commit", "blocked", "ordinary_cleanup_suspended",
+    completed = _invoke(rig, "commit", confirmed=True)
+    assert (completed.action, completed.status, completed.reason) == (
+        "commit", "retired", "verified_postcheck_complete",
     )
-    assert not denied.removed_file
-    assert rows(storage) == original == (1, 3, 3, 3)
-    assert storage.placement_get(pubs[1].placement_id)["state"] == "present"
-    assert all(path.read_bytes() == BYTES for path in paths)
-    assert _invoke(rig).status == "preview_ready"
+    assert completed.removed_file
+    assert rows(storage) == (1, 2, 3, 3)
+    assert storage.placement_get(pubs[1].placement_id) is None
+    assert not paths[1].exists()
+    assert paths[0].read_bytes() == paths[2].read_bytes() == BYTES
 
 
 def test_existing_confirmation_and_lock_preconditions_are_not_relaxed(rig):
@@ -64,7 +59,7 @@ def test_existing_confirmation_and_lock_preconditions_are_not_relaxed(rig):
     assert all(path.read_bytes() == BYTES for path in paths)
 
 
-def test_public_canonical_broker_cannot_bypass_default_supervisor_hold(
+def test_public_canonical_broker_executes_only_the_confirmed_plan(
     rig, monkeypatch,
 ):
     storage, _root, paths, pubs, _lock = rig
@@ -74,22 +69,18 @@ def test_public_canonical_broker_cannot_bypass_default_supervisor_hold(
         keep_placement_id=pubs[0].placement_id,
         options={"action": "commit", "confirmed": True},
     )
-    # A fresh plan and a restored plan both refuse before choosing a keeper.
-    with pytest.raises(Conflict, match="suspendu") as exc:
-        broker.plan(request)
-    assert exc.value.code == "ordinary_cleanup_suspended"
-    stale = LibraryMutationPlan(
-        "canonical_dedup", "Ancien plan confirmé", request,
-        destructive=True, facts={"action": "commit", "reason": "active_references"},
-    )
-    with pytest.raises(Conflict, match="suspendu") as exc:
-        broker.run(stale)
-    assert exc.value.code == "ordinary_cleanup_suspended"
-    assert rows(storage) == (1, 3, 3, 3)
-    assert all(path.read_bytes() == BYTES for path in paths)
+    plan = broker.plan(request)
+    assert plan.destructive
+    result = broker.run(plan)
+    assert result.ok and result.changed == 1
+    assert result.facts["status"] == "retired"
+    assert result.facts["removed_file"] is True
+    assert not paths[1].exists()
+    assert paths[0].read_bytes() == paths[2].read_bytes() == BYTES
+    assert rows(storage) == (1, 2, 3, 3)
 
 
-def test_suspended_ordinary_commit_does_not_block_existing_tombstone_recovery(
+def test_existing_tombstone_recovery_remains_explicit(
     rig, monkeypatch,
 ):
     storage, root, paths, pubs, lock_path = rig
@@ -147,7 +138,7 @@ def test_legacy_delete_duplicate_is_suspended_at_plan_and_stale_run(
     assert all(path.read_bytes() == BYTES for path in paths)
 
 
-def test_broker_preview_kept_available_while_ordinary_commit_is_suspended(
+def test_broker_preview_remains_read_only_without_legacy_opt_in(
     rig, monkeypatch,
 ):
     storage, _root, paths, pubs, _lock = rig
@@ -164,8 +155,8 @@ def test_broker_preview_kept_available_while_ordinary_commit_is_suspended(
     assert all(path.read_bytes() == BYTES for path in paths)
 
 
-def test_suspension_preserves_legacy_adoption_broker(rig, monkeypatch):
-    """The cleanup hold must not remove the independently proven SQL-only adoption."""
+def test_legacy_adoption_broker_remains_independent(rig, monkeypatch):
+    """SQL-only adoption stays independent of the legacy setting and never unlinks."""
     from tests.test_core_p0_3185_legacy_scope_review import _mark_legacy
     from tests.test_core_p0_3719_prepare_duplicate import _journal
     storage, _root, paths, pubs, _lock = rig

@@ -1,5 +1,10 @@
 # #4496 — Commande de réglage (tranche Core)
 
+> **Périmètre historique depuis #8776 :** ce réglage ne conditionne plus le
+> `canonical_dedup`. Il conserve son rôle pour les anciens parcours destructifs
+> et l’archivage des placements manquants ; le canonical dedup conserve ses
+> propres confirmation, verrou et contrôles de fraîcheur.
+
 Le réglage est local, global à l'installation et indépendant du profil
 sélectionné. La commande privée ne supprime rien, ne reçoit aucun plan
 et n'est pas exposée comme broker plugin. Confirmation explicite, valeur

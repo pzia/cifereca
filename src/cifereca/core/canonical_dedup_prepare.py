@@ -39,8 +39,9 @@ def prepare_verified_canonical_duplicate(
     """Migrate only audited reference classes, preserving both physical copies.
 
     A later destructive call MUST recheck profiles, SHA, dependency classes,
-    path, inode, and the shared lock in its own transaction. Unrecognized
-    references remain an explicit blocker; no blanket rewrite is attempted.
+    path, inode, and the shared lock in its own transaction. Active or unknown
+    references remain explicit blockers; #8776 terminal history is preserved
+    without a blanket rewrite.
     """
     if (not isinstance(library_root, Path) or not _lock_ok(shared_lock)
             or type(candidate_placement_id) is not str
@@ -92,6 +93,7 @@ def prepare_verified_canonical_duplicate(
         raise ValueError("canonical_prepare_pair_changed")
     remaining = candidate_has_active_dependencies(
         storage, placement_id=candidate_placement_id, path=current["path"],
+        historical_nonblocking=True,
     )
     return CanonicalDedupPreparation(catalogue, backup, receipt, remaining)
 

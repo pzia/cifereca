@@ -250,14 +250,8 @@ def test_restart_classification_preserves_checkpoint_and_zero_get(tmp_path, monk
                 kwargs = dict(library_root=library, candidate_placement_id=candidate["placement_id"],
                               keeper_placement_id=placement["placement_id"], shared_lock=lease,
                               action="commit", confirmed=True)
-                held = supervisor.supervise_canonical_duplicate(storage, **kwargs)
-                assert held.reason == "ordinary_cleanup_suspended"
                 assert old.samefile(new)
-                # Only the isolated existing supervisor is admitted. Restore
-                # the durable SQL choice, not the most attractive filename.
-                with monkeypatch.context() as patch:
-                    patch.setattr(supervisor, "_ordinary_cleanup_enabled", lambda: True)
-                    done = supervisor.supervise_canonical_duplicate(storage, **kwargs)
+                done = supervisor.supervise_canonical_duplicate(storage, **kwargs)
                 # Unlinking one of two hardlinks changes the surviving
                 # inode's ctime. The existing writer correctly retains the
                 # tombstone when its pre-unlink fingerprint is no longer

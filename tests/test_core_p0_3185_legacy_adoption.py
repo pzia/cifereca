@@ -71,7 +71,7 @@ def test_proven_legacy_label_is_adopted_without_mutating_any_file_or_receipt(rig
     before = rows(storage)
     preview = _adopt(rig)
     assert preview.status == "review_required"
-    assert preview.completed_path_receipts == 1
+    assert preview.completed_path_receipts == 0
     assert len(preview.review_token) == 64
     assert preview.may_delete is False
     assert (preview.catalogue_references, preview.backup_references) == (1, 1)
@@ -104,12 +104,16 @@ def test_proven_legacy_label_is_adopted_without_mutating_any_file_or_receipt(rig
     assert all(path.exists() for path in paths)
 
 
-def test_no_receipt_is_not_an_adoption_credential(rig):
+def test_no_receipt_is_historical_context_not_an_adoption_blocker(rig):
     _mark_legacy(rig)
-    result = _adopt(rig)
-    assert result.status == "blocked"
-    assert result.reason == "receipt_unverified"
-    assert _placement(rig)["provider_id"] == "seller-b"
+    preview = _adopt(rig)
+    assert preview.status == "review_required"
+    assert preview.reason == "verified_pair_source_scope"
+    assert preview.completed_path_receipts == 0
+    result = _commit(rig, expected_token=preview.review_token)
+    assert result.status == "migrated"
+    assert _placement(rig)["provider_id"] is None
+    assert _placement(rig)["source_item_id"] is None
 
 
 def test_commit_requires_independently_held_lock_and_explicit_confirmation(rig):
@@ -128,7 +132,7 @@ def test_commit_requires_independently_held_lock_and_explicit_confirmation(rig):
 
 @pytest.mark.parametrize("defect", [
     "modified_bytes", "symlink", "missing_file", "opaque_metadata",
-    "wrong_backup_account", "other_path_receipt", "foreign_catalogue",
+    "other_path_receipt", "foreign_catalogue",
 ])
 def test_unverified_path_or_refs_never_change_provider_binding(rig, defect):
     storage, _root, paths, pubs, _lock = rig
@@ -176,6 +180,53 @@ def test_unverified_path_or_refs_never_change_provider_binding(rig, defect):
     assert _placement(rig)["provider_id"] == "seller-b"
 
 
+def test_unverified_backup_account_is_preserved_as_nonblocking_history(rig):
+    storage, _root, paths, _pubs, _lock = rig
+    _mark_legacy(rig)
+    backup(rig, account="wrong-account")
+    preview = _adopt(rig)
+    assert preview.status == "review_required"
+    assert preview.backup_references == 1
+    result = _commit(rig, expected_token=preview.review_token)
+    assert result.status == "migrated"
+    with storage._lock, storage._connect() as db:
+        assert db.execute(
+            "SELECT account_id,local_path FROM backup_items WHERE credential_id='card-b'"
+        ).fetchone() == ("wrong-account", str(paths[1]))
+    assert all(path.read_bytes() == BYTES for path in paths)
+
+
+def test_terminal_failed_backup_is_nonblocking_adoption_history(rig):
+    storage, _root, paths, _pubs, _lock = rig
+    _mark_legacy(rig)
+    backup(rig, status="failed")
+    preview = _adopt(rig)
+    assert preview.status == "review_required"
+    assert preview.backup_references == 1
+    result = _commit(rig, expected_token=preview.review_token)
+    assert result.status == "migrated"
+    with storage._lock, storage._connect() as db:
+        assert db.execute(
+            "SELECT local_path,status FROM backup_items WHERE credential_id='card-b'"
+        ).fetchone() == (str(paths[1]), "failed")
+    assert all(path.read_bytes() == BYTES for path in paths)
+
+
+@pytest.mark.parametrize("status", ["downloading", "retryable_error", "future_status"])
+def test_active_or_unknown_backup_still_blocks_adoption(rig, status):
+    storage, _root, paths, _pubs, _lock = rig
+    _mark_legacy(rig)
+    backup(rig, status=status)
+    before = rows(storage)
+    preview = _adopt(rig)
+    assert preview.status == "blocked"
+    assert preview.reason == "active_backup"
+    assert _commit(rig, expected_token="0" * 64).reason == "active_backup"
+    assert rows(storage) == before
+    assert _placement(rig)["provider_id"] == "seller-b"
+    assert all(path.read_bytes() == BYTES for path in paths)
+
+
 def test_sql_abort_rolls_back_the_only_provider_binding_update(rig):
     storage, _root, paths, pubs, _lock = rig
     _mark_legacy(rig)
@@ -198,7 +249,7 @@ def test_sql_abort_rolls_back_the_only_provider_binding_update(rig):
     assert all(path.read_bytes() == BYTES for path in paths)
 
 
-def test_changed_owner_or_borrower_scope_is_not_a_migration(rig):
+def test_disabled_provider_connection_is_not_a_historical_veto(rig):
     storage, _root, paths, pubs, _lock = rig
     _mark_legacy(rig)
     _journal(rig)
@@ -209,9 +260,9 @@ def test_changed_owner_or_borrower_scope_is_not_a_migration(rig):
             "WHERE provider_id='seller-b' AND credential_id='card-b'"
         )
     result = _commit(rig)
-    assert result.status == "blocked"
-    assert result.reason == "receipt_unverified"
-    assert _placement(rig)["provider_id"] == "seller-b"
+    assert result.status == "migrated"
+    assert _placement(rig)["provider_id"] is None
+    assert _placement(rig)["source_item_id"] is None
     assert all(path.read_bytes() == BYTES for path in paths)
 
 

@@ -2,6 +2,9 @@
 
 ## Objectif
 
+**Arbitrage courant #8776 :** les historiques ne sont plus une autorité
+bloquante ; voir [CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md](CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md).
+
 `core.canonical_legacy_adoption.adopt_verified_legacy_placement` fournit un
 aperçu puis une migration **non destructive**, séparés du superviseur de
 dédoublonnage canonique. Aucun fournisseur, ADEPT, droit, fichier, chemin,
@@ -15,9 +18,11 @@ déplacé par cette tranche. Seules les deux anciennes colonnes
   et le keeper canonique ; deux chemins physiques distincts.
 - Deux fichiers réguliers non symlink vérifiés par SHA-256 et taille sous
   le répertoire déclaré unique du profil, avec contrôle d'inode.
-- Preuve d'origine publiée, SourceKey et compte/credential exacts,
-  connexion active non ambiguë et un seul reçu terminé portant **ce chemin**.
-  Toute deuxième entrée ledger mentionnant le chemin est refusée.
+- Preuve d'origine publiée et SourceKey/compte/credential unique correspondant
+  au label legacy. Depuis #8776, le reçu de chemin n'est plus une condition
+  d'admission : les reçus terminés et backups historiques sont conservés comme
+  contexte non bloquant. Les checkpoints actifs, inconnus ou illisibles sur le
+  chemin restent refusés.
 - Inventaire borné de l'ensemble des métadonnées opérationnelles :
   `catalog_entries`, `backup_items`, `artifact_variants`,
   `entitlements/artifacts/placements.metadata_json`, `metadata`,

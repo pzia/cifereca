@@ -4,7 +4,7 @@ A human-readable filename and placement under a classified folder are only
 aesthetic preferences, NEVER bibliographic classification or evidence of a
 right. Every candidate for retirement must separately pass the existing Core
 physical+dependency preview. This review cannot permit or trigger a write;
-ordinary cleanup is still suspended independently in canonical_dedup_supervisor.
+#8776 requires a separate confirmed canonical supervisor operation.
 """
 from __future__ import annotations
 

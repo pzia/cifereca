@@ -199,11 +199,11 @@ def retire_verified_canonical_duplicate(
         ):
             raise ValueError("canonical_retire_excluded_path")
 
-        # Catalogues, backup paths, completed/staged recovery receipts,
-        # operational metadata, variants and declarations all veto removal
-        # until the caller has independently relocated them.
+        # Active catalogues, checkpoints, operational metadata, variants and
+        # declarations veto removal. #8776 terminal history is preserved.
         if candidate_has_active_dependencies_in_db(
             db, placement_id=candidate_placement_id, path=candidate[0],
+            historical_nonblocking=True,
         ):
             raise ValueError("canonical_retire_active_references")
         if any(not _same_file(path, before) for path, before in observations):
@@ -359,6 +359,7 @@ def recover_canonical_duplicate_retirement(
             # reference, including a resumed acquisition staged after a crash.
             if candidate_has_active_dependencies_in_db(
                 db, placement_id=candidate_placement_id, path=candidate[0],
+                historical_nonblocking=True,
             ):
                 return CanonicalRetirementResult(True, False, True)
             copy_path = Path(candidate[0])

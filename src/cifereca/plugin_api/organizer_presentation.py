@@ -52,6 +52,10 @@ def organizer_summary_lines(summary, reasons):
         if states.get("dedup_cleanup_pending", 0):
             lines.append("Reprise bloquée depuis cette revue : un retrait en attente "
                          "ne prouve pas un tombstone canonique enregistré et vérifié.")
+    if any(reason == "legacy_adoption_required" for reason, _, _ in summary.reasons):
+        lines.append("Paire legacy/canonique : adoption puis déduplication canonique "
+                     "requises ; cette revue n’autorise aucun retrait. Les historiques "
+                     "sont conservés sans constituer un veto autonome (#8776).")
     if any(reason == "legacy_source_scope_unbound" for reason, _, _ in summary.reasons):
         lines.append("Provenance historique : diagnostic de portée exact requis ; "
                      "aucun parcours de résolution établi depuis cet inventaire. "

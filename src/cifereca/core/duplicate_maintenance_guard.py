@@ -1,9 +1,9 @@
-"""Fail-closed read-only dependency check before deleting a duplicate placement.
+"""Read-only dependency checks before deleting a duplicate placement.
 
-A SHA and matching owner scope do not guarantee that the *candidate path*
-is unreferenced. The destructive maintenance broker must not silently drop
-catalogue entries, supplier backups, recovery checkpoints or user declarations.
-This checker never rewrites references; explicit relocation belongs to #3185.
+The default legacy mode keeps every backup/ledger path as a veto. Canonical
+#8776 callers opt into historical_nonblocking for the shared classification of
+terminal history; active, unknown and operational references still fail closed.
+This checker never rewrites references.
 """
 from __future__ import annotations
 
@@ -11,6 +11,9 @@ import json
 import sqlite3
 
 from .library_declared_links import DeclarationRejected, _records
+from .acquisition_history_policy import (
+    classify_backup_projection, classify_ledger_reference,
+)
 
 
 def _mentions_exact_path(value: object, path: str, *, depth: int = 0) -> bool:
@@ -102,6 +105,7 @@ def generic_metadata_mentions_path(db: sqlite3.Connection, path: str, *,
 def candidate_has_active_dependencies(
     storage, *, placement_id: str, path: str,
     removable_variant: dict | None = None,
+    historical_nonblocking: bool = False,
 ) -> bool:
     """Fail closed when a candidate has independent SQLite references."""
     if type(path) is not str or not path or type(placement_id) is not str or not placement_id:
@@ -111,6 +115,7 @@ def candidate_has_active_dependencies(
             return candidate_has_active_dependencies_in_db(
                 db, placement_id=placement_id, path=path,
                 removable_variant=removable_variant,
+                historical_nonblocking=historical_nonblocking,
             )
     except (sqlite3.Error, OSError, DeclarationRejected):
         return True
@@ -119,6 +124,7 @@ def candidate_has_active_dependencies(
 def candidate_has_active_dependencies_in_db(
     db: sqlite3.Connection, *, placement_id: str, path: str,
     removable_variant: dict | None = None,
+    historical_nonblocking: bool = False,
 ) -> bool:
     """Same fail-closed dependency check on an ALREADY-LOCKED transaction.
 
@@ -181,21 +187,56 @@ def candidate_has_active_dependencies_in_db(
             continue
         if _mentions_exact_path(value, path):
             return True
-    if db.execute(
-        "SELECT 1 FROM backup_items WHERE local_path=? LIMIT 1",
-        (path,),
-    ).fetchone():
-        return True
-    for (raw,) in db.execute("SELECT metadata_json FROM acquisition_ledger"):
-        if type(raw) is not str or len(raw) > 1024 * 1024:
+    if historical_nonblocking:
+        placement = db.execute(
+            "SELECT identity_id,artifact_id FROM placements WHERE placement_id=?",
+            (placement_id,),
+        ).fetchone()
+        artifact = db.execute(
+            "SELECT sha256,size FROM artifacts WHERE artifact_id=?",
+            (placement[1],),
+        ).fetchone() if placement is not None else None
+        if (placement is None or artifact is None
+                or type(artifact[0]) is not str or type(artifact[1]) is not int):
             return True
-        try:
-            value = json.loads(raw)
-        except (ValueError, TypeError, RecursionError):
-            # An unknown checkpoint may still contain an active path.
+        backup_rows = db.execute(
+            "SELECT provider_id,credential_id,item_id,identity_id,account_id,"
+            "status,sha256,size FROM backup_items WHERE local_path=?",
+            (path,),
+        ).fetchall()
+        for row in backup_rows:
+            if classify_backup_projection(
+                db, row, identity_id=placement[0], artifact_id=placement[1],
+                sha256=artifact[0], size=artifact[1],
+            ) != "historical":
+                return True
+        for status, raw in db.execute(
+            "SELECT status,metadata_json FROM acquisition_ledger"
+        ):
+            if type(raw) is not str or len(raw) > 1024 * 1024:
+                return True
+            try:
+                value = json.loads(raw)
+            except (ValueError, TypeError, RecursionError):
+                return True
+            if (_mentions_exact_path(value, path)
+                    and classify_ledger_reference(status, value) != "historical"):
+                return True
+    else:
+        if db.execute(
+            "SELECT 1 FROM backup_items WHERE local_path=? LIMIT 1",
+            (path,),
+        ).fetchone():
             return True
-        if _mentions_exact_path(value, path):
-            return True
+        for (raw,) in db.execute("SELECT metadata_json FROM acquisition_ledger"):
+            if type(raw) is not str or len(raw) > 1024 * 1024:
+                return True
+            try:
+                value = json.loads(raw)
+            except (ValueError, TypeError, RecursionError):
+                return True
+            if _mentions_exact_path(value, path):
+                return True
     # An artifact variant may keep a physical source/output path
     # in metadata, independently of the candidate placement. A
     # matching SHA cannot justify unlinking that referenced name.

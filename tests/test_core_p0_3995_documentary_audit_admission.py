@@ -1,4 +1,4 @@
-"""Only repaired installed documentary audits may leave the Maintenance hold."""
+"""Documentary audits and #8776 canonical cleanup have distinct admission."""
 import json
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -93,9 +93,13 @@ def test_repaired_installed_tools_use_real_scoped_broker_plan_and_run(tmp_path):
             assert not tool.run(absent, Control()).ok
             manager.set_enabled(identifier, True)
         for identifier in ("maintenance.audit.naming", "maintenance.audit.integrity",
-                           "maintenance.repair.naming", "maintenance.cleanup.duplicates"):
+                           "maintenance.repair.naming"):
             assert not manager.status(identifier).enabled
             assert manager.status(identifier).reason_code == "maintenance_safety_hold"
+        released = manager.status("maintenance.cleanup.duplicates")
+        assert released.enabled
+        assert released.reason_code == "missing_broker"
+        assert manager.service("maintenance.cleanup.duplicates") is None
         manager.refresh()
         manager.activate()
         assert all(manager.status(identifier).enabled for identifier in TOOLS)

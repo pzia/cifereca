@@ -1,5 +1,11 @@
 # #4496 — Configuration du nettoyage destructif
 
+> **Périmètre historique depuis #8776 (01/01/2027).** Cette préférence ne
+> gouverne plus `canonical_dedup`, qui utilise la confirmation par opération et
+> la fraîcheur du plan. Elle reste limitée aux anciens parcours destructifs et
+> à l’archivage des placements manquants. Voir
+> [CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md](CORE-P0-8776-HISTORICAL-REFERENCES-DEDUP.md).
+
 Arbitrage propriétaire 19/11/2026 : remplacer le gel fixe par une
 préférence Core persistante, désactivée par défaut. Développement et
 recette fonctionnelle : opt-in explicite sur configuration et bibliothèque

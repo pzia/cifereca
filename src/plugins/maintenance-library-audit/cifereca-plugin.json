@@ -166,8 +166,8 @@
       "version": "0.2.11",
       "priority": 46,
       "instantiation": "singleton_public",
-      "enabled_by_default": false,
-      "help_text": "Suspendu — arbitrage produit #4496 : aucune suppression ordinaire de doublons autorisée. Le verrou Core est non contournable par les préférences. Les audits indépendants et la reprise des tombstones déjà existants conservent leurs propres conditions d'admission.",
+      "enabled_by_default": true,
+      "help_text": "Dédoublonnage canonique #8776 : aperçu read-only puis confirmation explicite, verrou partagé, revérification SHA/profil/références, tombstone et reprise. Les historiques d’acquisition sont conservés sans constituer un veto autonome ; aucune Sync ne supprime de fichier.",
       "capabilities": [
         "maintenance.cleanup",
         "maintenance.cleanup.duplicates",

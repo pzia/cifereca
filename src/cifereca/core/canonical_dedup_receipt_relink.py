@@ -19,6 +19,7 @@ from .canonical_recovery import (
 from .convergence_verified_presence import _verified_copy
 from .duplicate_maintenance_guard import _mentions_exact_path
 from .source_convergence import SourceKey
+from .acquisition_history_policy import classify_ledger_reference
 
 _SCHEMA = "canonical.completed-delivery.v1"
 
@@ -79,7 +80,8 @@ def relink_completed_delivery_checkpoints(
     The acquisition lock must already be held. An old operation receipt can
     point to identical bytes in the same physical profile after relocation;
     that NEVER grants new rights. Old staged/incomplete records are vetoes.
-    A later operation must still relocate all OTHER dependencies before unlink.
+    Explicit terminal legacy history is preserved under #8776. A later
+    operation must still relocate all OTHER active dependencies before unlink.
     """
     if (not isinstance(library_root, Path) or not _lock_ok(shared_lock)
             or type(candidate_placement_id) is not str
@@ -160,6 +162,11 @@ def relink_completed_delivery_checkpoints(
                 raise ValueError("canonical_receipt_relink_ledger_unreadable")
             if not _mentions_exact_path(value, candidate[0]):
                 continue
+            classification = classify_ledger_reference(status, value)
+            if classification == "historical":
+                continue
+            if classification != "relink":
+                raise ValueError("canonical_receipt_relink_checkpoint_conflict")
             if (set(value) != {
                 "schema", "source", "offer_id", "path", "sha256",
                 "receipt", "adept_receipt",
