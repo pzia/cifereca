@@ -13,6 +13,7 @@ from cifereca.core.destructive_cleanup_policy import DESTRUCTIVE_CLEANUP_KEY as 
 from cifereca.artifact_runtime import LibraryMaintenanceBrokerImpl
 from cifereca.core.canonical_publication import publish_completed_acquisition
 from cifereca.core.source_convergence import SourceKey
+from cifereca.gui import maintenance_tools as host
 from cifereca.plugin_api import LibraryMutationRequest, MaintenancePlan
 from cifereca.plugin_api.provider_rights_observation import (
     ProviderRightsScope, ProviderRightObservation, ProviderRightsSnapshot,
@@ -193,8 +194,14 @@ def test_tool_reports_pending_without_automatic_recovery_after_fs_denial(
     assert rows(storage) == (1, 2, 3, 3)
 
 
-def test_confirmed_plugin_plan_cannot_override_false_config(rig, monkeypatch):
-    storage, _root, paths, _pubs, _lock = rig
+def test_legacy_pair_remains_closed_with_false_config(rig, monkeypatch):
+    storage, _root, paths, pubs, _lock = rig
+    with storage._lock, storage._connect() as db:
+        db.execute(
+            "UPDATE placements SET provider_id='seller-b',source_item_id='book' "
+            "WHERE placement_id=?",
+            (pubs[1].placement_id,),
+        )
     broker, tool, plan = _setup(rig, monkeypatch, enabled=False)
     result = tool.run(plan, _Control())
     assert not result.ok and result.changed == 0
@@ -204,10 +211,21 @@ def test_confirmed_plugin_plan_cannot_override_false_config(rig, monkeypatch):
 
 
 def test_confirmed_plugin_plan_revoked_before_run(rig, monkeypatch):
-    storage, _root, paths, _pubs, _lock = rig
+    storage, _root, paths, _pubs, lock_path = rig
     broker, tool, plan = _setup(rig, monkeypatch, enabled=True)
+    monkeypatch.setattr(host, "acquisition_lock_file", lambda: lock_path)
+    tool.plan = lambda _context: plan
+    tool.plan_with_progress = lambda _context, _control: plan
+    review = host.CleanupReviewGuard(lambda: broker.service.config)
+    control = host.MaintenanceCancelControl()
+    reviewed = host.preview_maintenance_tool(
+        tool, object(), destructive=True, control=control, review_guard=review,
+    )
     broker.service.config.set(KEY, False)
-    result = tool.run(plan, _Control())
-    assert not result.ok and result.changed == 0
+    with pytest.raises(host.MaintenancePlanChangedError):
+        host.execute_maintenance_tool(
+            tool, object(), reviewed, control,
+            destructive=True, review_guard=review,
+        )
     assert rows(storage) == (1, 3, 3, 3)
     assert all(path.read_bytes() == BYTES for path in paths)

@@ -118,7 +118,9 @@ def test_existing_tombstone_recovery_remains_explicit(
 def test_legacy_delete_duplicate_is_suspended_at_plan_and_stale_run(
     rig, monkeypatch,
 ):
+    from tests.test_core_p0_3185_legacy_scope_review import _mark_legacy
     storage, _root, paths, pubs, _lock = rig
+    _mark_legacy(rig)
     broker = broker_for(rig, monkeypatch)
     request = LibraryMutationRequest(
         "delete_duplicate", placement_id=pubs[1].placement_id,

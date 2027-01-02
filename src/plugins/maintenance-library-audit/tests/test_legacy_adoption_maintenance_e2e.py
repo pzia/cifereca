@@ -5,9 +5,11 @@ import pytest
 
 from cifereca.artifact_runtime import LibraryMaintenanceBrokerImpl
 from cifereca.config import Config
+from cifereca.core.destructive_cleanup_policy import DESTRUCTIVE_CLEANUP_KEY as KEY
 from cifereca.gui import maintenance_tools as host
 from cifereca.locking import InterProcessLock
-from cifereca.plugin_api import MaintenanceContext
+from cifereca.plugin_api import MaintenanceContext, MaintenancePlan
+from cifereca_library_audits import DuplicateCleanupTool
 from cifereca_legacy_adoption import LegacyAdoptionTool
 from tests.test_p0_3185_supervised_cleanup_e2e import (
     BYTES,
@@ -197,6 +199,66 @@ def test_real_host_lock_and_core_adoption_preserve_files_and_all_history(
         "catalogue:legacy-adoption"
     )["placement_id"] == candidate
     assert all(path.read_bytes() == BYTES for path in paths)
+
+
+def test_adopted_pair_dedups_through_real_host_with_legacy_optin_false(
+    rig, monkeypatch,
+):
+    storage, _root, paths, publications, _lock_path = rig
+    _mark_legacy(rig)
+    _journal(rig)
+    backup(rig)
+    _catalogue(rig)
+    adoption = _tool(rig, monkeypatch)
+    context = _context()
+    control = host.MaintenanceCancelControl()
+    reviewed = host.preview_maintenance_tool(
+        adoption, context, destructive=True, control=control,
+    )
+    adopted = host.execute_maintenance_tool(
+        adoption, context, reviewed, control, destructive=True,
+    )
+    assert adopted.ok and adopted.changed == 1
+
+    broker = adoption.context.target
+    assert broker.service.config.get(KEY, False) is False
+    candidate = publications[1].placement_id
+    keeper = publications[0].placement_id
+    before = _snapshot(storage)
+    cleanup = DuplicateCleanupTool().activate(_Context(broker))
+    notice = "Chaque suppression est revérifiée par Core comme doublon du même artefact."
+    plan = MaintenancePlan(
+        tool_id=cleanup.info.id,
+        summary="Synthetic post-adoption cleanup",
+        changes=("Supprimer le doublon n°1",),
+        warnings=(notice,),
+        facts={"pairs": ((candidate, keeper),), "read_failures": 0},
+    )
+    cleanup.plan = lambda _context: plan
+    cleanup.plan_with_progress = lambda _context, _control: plan
+    result = host.execute_maintenance_tool(
+        cleanup, context, plan, control, destructive=True,
+    )
+
+    assert result.ok and result.changed == 1
+    assert result.facts == {"planned": 1, "failures": 0}
+    assert broker.service.config.get(KEY, False) is False
+    after = _snapshot(storage)
+    assert after["source_references"] == before["source_references"]
+    assert after["origin_links"] == before["origin_links"]
+    assert storage.catalog_entry_get(
+        "catalogue:legacy-adoption"
+    )["placement_id"] == keeper
+    assert storage.placement_get(candidate) is None
+    assert not paths[1].exists()
+    assert paths[0].read_bytes() == paths[2].read_bytes() == BYTES
+    assert rows(storage) == (1, 2, 3, 3)
+    with storage._lock, storage._connect() as db:
+        historical = db.execute(
+            "SELECT metadata_json FROM acquisition_ledger "
+            "WHERE acquisition_id='synthetic-legacy-adoption-history'"
+        ).fetchone()
+    assert json.loads(historical[0])["path"] == str(paths[1])
 
 
 def test_real_host_rejects_stale_preview_before_commit(rig, monkeypatch):

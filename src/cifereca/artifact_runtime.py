@@ -75,9 +75,16 @@ def _cleanup_config(service):
 
 
 def _enforce_ordinary_dedup_hold(service, request: LibraryMutationRequest) -> None:
-    """Keep the legacy delete_duplicate hold; #8776 governs canonical_dedup."""
+    """Route canonical pairs to their supervisor before the legacy hold."""
     if request.operation != "delete_duplicate":
         return
+    row = service.storage.placement_get(request.placement_id)
+    keeper = service.storage.placement_get(request.keep_placement_id)
+    if _canonical_b_pair(row, keeper):
+        raise _CanonicalDedupConflict(
+            "Utiliser le dédoublonnage canonique supervisé",
+            code="canonical_dedup_supervised_required",
+        )
     from .core.canonical_dedup_supervisor import _ordinary_cleanup_enabled
     config = _cleanup_config(service)
     enabled = (_ordinary_cleanup_enabled() if config is None
