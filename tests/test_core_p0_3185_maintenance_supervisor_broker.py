@@ -91,21 +91,26 @@ def test_explicit_canonical_broker_commit_retains_independent_origins(rig, monke
     assert rows(storage) == (1, 2, 3, 3)
 
 
-def test_canonical_legacy_delete_is_blocked_at_plan_and_stale_run(rig, monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_canonical_legacy_delete_is_blocked_at_plan_and_stale_run(
+    rig, monkeypatch, enabled,
+):
     storage, _root, paths, pubs, _lock = rig
-    broker = broker_for(rig, monkeypatch, enabled=True)
+    broker = broker_for(rig, monkeypatch, enabled=enabled)
     legacy = LibraryMutationRequest(
         "delete_duplicate", placement_id=pubs[1].placement_id,
         keep_placement_id=pubs[0].placement_id,
     )
-    with pytest.raises(Conflict, match="supervisé"):
+    with pytest.raises(Conflict, match="supervisé") as exc:
         broker.plan(legacy)
+    assert exc.value.code == "canonical_dedup_supervised_required"
     from cifereca.plugin_api import LibraryMutationPlan
     forged = LibraryMutationPlan(
         "delete_duplicate", "Stale historical plan", legacy, destructive=True,
     )
-    with pytest.raises(Conflict, match="supervisé"):
+    with pytest.raises(Conflict, match="supervisé") as exc:
         broker.run(forged)
+    assert exc.value.code == "canonical_dedup_supervised_required"
     assert rows(storage) == (1, 3, 3, 3)
     assert all(path.read_bytes() == BYTES for path in paths)
 
